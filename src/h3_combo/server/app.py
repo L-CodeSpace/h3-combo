@@ -42,6 +42,7 @@ from h3_combo.scheduler import (
     plan_smart_load,
 )
 from h3_combo.server.log_store import LogQueryResponse
+from h3_combo.server.lora_presets import discover_lora_presets
 from h3_combo.server.schemas import (
     AccelerationConfig,
     AccelerationStatusResponse,
@@ -89,69 +90,6 @@ from h3_combo.server.state import AppContainer, build_container, schedule_startu
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 REDOC_V3_JS_URL = "https://cdn.redoc.ly/redoc/v3.x/bundles/redoc.standalone.js"
-
-LORA_PRESETS: tuple[LoraPresetInfo, ...] = (
-    LoraPresetInfo(
-        id="h3-turbo-4step",
-        name="Turbo 4 步极速加速",
-        category="turbo",
-        repo_or_path="lightx2v/Minimax-h3-Turbo",
-        weight_name="minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors",
-        default_scale=1.0,
-        description="LightX2V 官方 4 步蒸馏加速插件，配合 20B/33B FL2VA 大幅提速。",
-        modality="video",
-    ),
-    LoraPresetInfo(
-        id="h3-turbo-8step",
-        name="Turbo 8 步均衡加速",
-        category="turbo",
-        repo_or_path="Comfy-Org/MiniMax-H3",
-        weight_name="loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
-        default_scale=1.0,
-        description="8 步均衡加速插件，在提速的同时保留更细腻的动态与光影层次。",
-        modality="video",
-    ),
-    LoraPresetInfo(
-        id="h3-cam-orbit",
-        name="360° 环绕运镜",
-        category="camera",
-        repo_or_path="pablodawson/MiniMax-H3-360-Orbit-LoRA",
-        weight_name="minimax_h3_flf2v_lora_v1.safetensors",
-        default_scale=0.85,
-        description="围绕人物或产品流畅 360° 环绕旋转，增强空间立体感。",
-        modality="video",
-    ),
-    LoraPresetInfo(
-        id="h3-realism-people",
-        name="写实人像电影质感",
-        category="style",
-        repo_or_path="fal/MiniMax-H3-Realism-People-LoRA",
-        weight_name="h3-realism-people-t2v-i2v-r2v.safetensors",
-        default_scale=0.75,
-        description="增强自然肤质纹理、柔和电影打光与人物真实神态，适配文生/图生/多参考。",
-        modality="video",
-    ),
-    LoraPresetInfo(
-        id="h3-video-char-swap",
-        name="Ref2VA 视频换角增强",
-        category="style",
-        repo_or_path="akatz-ai/MiniMax-H3-Character-Swap-LoRA",
-        weight_name="h3_character_swap_v1.5.safetensors",
-        default_scale=0.9,
-        description="强化 Ref2VA 视频主体替换时的人脸身份一致性与动作贴合度。",
-        modality="video",
-    ),
-    LoraPresetInfo(
-        id="h3-image-char-swap",
-        name="H3-Image 角色换人增强",
-        category="style",
-        repo_or_path="akatz-ai/MiniMax-H3-Image-Character-Swap-LoRA",
-        weight_name="h3_image_character_swap_v1.safetensors",
-        default_scale=0.9,
-        description="专用于 H3-Image 多图修图的人物身份迁移与服饰自然融合。",
-        modality="image",
-    ),
-)
 
 OPENAPI_TAGS: list[dict[str, str]] = [
     {"name": "系统状态", "description": "硬件探测、实时显存/内存遥测与匿名排队深度汇总。"},
@@ -204,11 +142,10 @@ def _resolve_image_feature_and_validate(
     is_edit: bool,
     ref_count: int,
 ) -> tuple[FeatureId, str]:
-    """解析图像任务目标功能并校验各模型专属能力边界（RGBA / 坐标框 / ControlNet / 参考数）。"""
+    """解析图像任务目标功能并校验各模型专属能力边界（RGBA / 坐标框 / 参考数）。"""
     allowed_image_features = (
         FeatureId.IMAGE_T2I,
         FeatureId.IMAGE_EDIT,
-        FeatureId.IMAGE_CONTROLNET,
         FeatureId.IMAGE_QWEN_21,
         FeatureId.IMAGE_QWEN_21_TURBO,
         FeatureId.IMAGE_FLUX3_KLEIN,
@@ -219,25 +156,17 @@ def _resolve_image_feature_and_validate(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=(
                     "model_variant 必须为有效的图像模型（image_t2i / image_edit / "
-                    "image_controlnet / image_qwen_21 / image_qwen_21_turbo / image_flux3_klein）。"
+                    "image_qwen_21 / image_qwen_21_turbo / image_flux3_klein）。"
                 ),
             )
         target_feature = body.model_variant
         if is_edit and target_feature == FeatureId.IMAGE_T2I:
             target_feature = FeatureId.IMAGE_EDIT
-    elif body.use_controlnet:
-        target_feature = FeatureId.IMAGE_CONTROLNET
     else:
         target_feature = FeatureId.IMAGE_EDIT if is_edit else FeatureId.IMAGE_T2I
 
     is_qwen = target_feature in (FeatureId.IMAGE_QWEN_21, FeatureId.IMAGE_QWEN_21_TURBO)
     is_flux3 = target_feature == FeatureId.IMAGE_FLUX3_KLEIN
-
-    if body.use_controlnet and target_feature != FeatureId.IMAGE_CONTROLNET:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="ControlNet-Union 仅适用于 H3-Image ControlNet 模型。",
-        )
 
     if (body.transparent_background or body.qwen_layer_mode != "none") and not is_qwen:
         raise HTTPException(
@@ -341,7 +270,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：MiniMax H3 视频与图像全能加速套件",
-        version="0.1.12",
+        version="0.1.13",
         description=(
             "面向 Google Colab CUDA 的零鉴权 FastAPI OpenAPI 推理引擎，集成 MiniMax-H3 全家桶"
             "（HyperFlow Flash 14B 极速视频、MiniMax-H3 Pro 33B 旗舰视频+立体声、"
@@ -541,7 +470,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         return container.prefetcher.get_status()
 
     def _ensure_cuda_feature_supported(container: AppContainer, feature_id: FeatureId) -> None:
-        """在真实 CUDA 模式下拦截上游尚未支持的 ControlNet 功能，避免白下权重或必挂。"""
+        """在真实 CUDA 模式下拦截上游尚未支持的功能，避免白下权重或必挂。"""
         spec = FEATURES[feature_id]
         if container.hardware.effective_engine == EngineMode.CUDA and not spec.cuda_supported:
             raise HTTPException(
@@ -982,12 +911,12 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         "/loras/presets",
         response_model=list[LoraPresetInfo],
         operation_id="listLoraPresets",
-        summary="获取内置精选的运镜、风格与极速 LoRA 插件清单",
+        summary="获取内置精选及本地目录（H3_LORA_DIR）LoRA 插件清单",
         tags=["任务提交"],
     )
-    def list_lora_presets() -> list[LoraPresetInfo]:
-        """返回面向视频/图片创作者精选的官方与社区 LoRA 插件列表。"""
-        return list(LORA_PRESETS)
+    def list_lora_presets(container: ContainerDep) -> list[LoraPresetInfo]:
+        """返回面向视频/图片创作者精选的官方、社区及本地扫描到的 LoRA 插件列表。"""
+        return discover_lora_presets(container.settings.lora_dir)
 
     @app.post(
         "/assets/from-artifact",
@@ -1138,11 +1067,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             height=body.height,
             duration_sec=body.duration_sec,
             generate_audio=body.generate_audio,
-            control_mode=body.control_mode.value if body.control_mode else None,
-            control_scale=body.control_scale,
             has_first_frame=body.has_first_frame,
             has_last_frame=body.has_last_frame,
-            has_control_media=body.has_control_media,
             has_mask=body.has_mask,
             ref_image_count=body.ref_image_count,
             ref_video_count=body.ref_video_count,
@@ -1176,31 +1102,15 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     # ------------------------------------------------------------------
     # 任务提交（准入受控 + 显存优先队列）
     # ------------------------------------------------------------------
-    @app.post(
-        "/jobs/image/generate",
-        response_model=JobProgressSnapshot,
-        status_code=status.HTTP_202_ACCEPTED,
-        operation_id="submitImageGenerateJob",
-        summary="提交 H3-Image 文生图任务",
-        tags=["任务提交"],
-    )
-    def submit_image_generate_job(
-        body: ImageGenerateRequest,
-        container: ContainerDep,
-    ) -> JobProgressSnapshot:
-        """提交图像生成任务（H3-Image / ControlNet / Qwen-Image 2.1 / FLUX.3 Klein）。"""
-        target_feature, prompt_clean = _resolve_image_feature_and_validate(
-            body, is_edit=False, ref_count=0
-        )
+    def _build_image_job_payload(
+        container: AppContainer,
+        body: ImageGenerateRequest | ImageEditRequest,
+        *,
+        target_feature: FeatureId,
+        prompt_clean: str,
+        ref_paths: list[str] | None = None,
+    ) -> dict[str, Any]:
         spec = FEATURES[target_feature]
-        control_img_path: str | None = None
-        if target_feature == FeatureId.IMAGE_CONTROLNET:
-            if not body.control_image_asset_id:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="启用 ControlNet 结构控图时必须提供 control_image_asset_id。",
-                )
-            control_img_path = _resolve_assets_or_404(container, (body.control_image_asset_id,))[0]
         mask_img_path = (
             _resolve_assets_or_404(container, (body.mask_image_asset_id,))[0]
             if body.mask_image_asset_id
@@ -1211,32 +1121,56 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             "rgba_generate",
             "extract_subject",
         )
+        payload: dict[str, Any] = {
+            "prompt": prompt_clean,
+            "negative_prompt": body.negative_prompt,
+            "transparent_background": effective_transparent,
+            "qwen_layer_mode": body.qwen_layer_mode,
+            "poster_text": body.poster_text.strip(),
+            "bounding_boxes": [b.model_dump() for b in body.bounding_boxes],
+            "style_preset": body.style_preset,
+            "mask_image_path": mask_img_path,
+            "loras": resolved_loras,
+            "width": body.width,
+            "height": body.height,
+            "steps": body.steps if body.steps is not None else spec.default_steps,
+            "guidance_scale": (
+                body.guidance_scale
+                if body.guidance_scale is not None
+                else spec.default_guidance_scale
+            ),
+            "seed": body.seed,
+        }
+        if ref_paths:
+            payload["reference_image_paths"] = ref_paths
+        return payload
+
+    @app.post(
+        "/jobs/image/generate",
+        response_model=JobProgressSnapshot,
+        status_code=status.HTTP_202_ACCEPTED,
+        operation_id="submitImageGenerateJob",
+        summary="提交图像生成任务（H3-Image / Qwen-Image 2.1 / FLUX.3 Klein）",
+        tags=["任务提交"],
+    )
+    def submit_image_generate_job(
+        body: ImageGenerateRequest,
+        container: ContainerDep,
+    ) -> JobProgressSnapshot:
+        """提交图像生成任务（H3-Image / Qwen-Image 2.1 / FLUX.3 Klein）。"""
+        target_feature, prompt_clean = _resolve_image_feature_and_validate(
+            body, is_edit=False, ref_count=0
+        )
+        payload = _build_image_job_payload(
+            container,
+            body,
+            target_feature=target_feature,
+            prompt_clean=prompt_clean,
+        )
         try:
             return container.queue.submit_job(
                 feature_id=target_feature,
-                payload={
-                    "prompt": prompt_clean,
-                    "negative_prompt": body.negative_prompt,
-                    "transparent_background": effective_transparent,
-                    "qwen_layer_mode": body.qwen_layer_mode,
-                    "poster_text": body.poster_text.strip(),
-                    "bounding_boxes": [b.model_dump() for b in body.bounding_boxes],
-                    "style_preset": body.style_preset,
-                    "control_image_path": control_img_path,
-                    "mask_image_path": mask_img_path,
-                    "control_mode": body.control_mode.value if body.control_mode else "canny",
-                    "control_scale": body.control_scale,
-                    "loras": resolved_loras,
-                    "width": body.width,
-                    "height": body.height,
-                    "steps": body.steps if body.steps is not None else spec.default_steps,
-                    "guidance_scale": (
-                        body.guidance_scale
-                        if body.guidance_scale is not None
-                        else spec.default_guidance_scale
-                    ),
-                    "seed": body.seed,
-                },
+                payload=payload,
                 quality_preset=body.quality_preset,
             )
         except (ModelNotLoadedError, FeatureLoadingError, FeatureDrainingError) as exc:
@@ -1259,47 +1193,17 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         target_feature, prompt_clean = _resolve_image_feature_and_validate(
             body, is_edit=True, ref_count=len(ref_paths)
         )
-        spec = FEATURES[target_feature]
-        control_img_path: str | None = None
-        if target_feature == FeatureId.IMAGE_CONTROLNET and body.control_image_asset_id:
-            control_img_path = _resolve_assets_or_404(container, (body.control_image_asset_id,))[0]
-        mask_img_path = (
-            _resolve_assets_or_404(container, (body.mask_image_asset_id,))[0]
-            if body.mask_image_asset_id
-            else None
-        )
-        resolved_loras = _resolve_loras_or_404(container, body.loras)
-        effective_transparent = body.transparent_background or body.qwen_layer_mode in (
-            "rgba_generate",
-            "extract_subject",
+        payload = _build_image_job_payload(
+            container,
+            body,
+            target_feature=target_feature,
+            prompt_clean=prompt_clean,
+            ref_paths=ref_paths,
         )
         try:
             return container.queue.submit_job(
                 feature_id=target_feature,
-                payload={
-                    "prompt": prompt_clean,
-                    "negative_prompt": body.negative_prompt,
-                    "reference_image_paths": ref_paths,
-                    "transparent_background": effective_transparent,
-                    "qwen_layer_mode": body.qwen_layer_mode,
-                    "poster_text": body.poster_text.strip(),
-                    "bounding_boxes": [b.model_dump() for b in body.bounding_boxes],
-                    "style_preset": body.style_preset,
-                    "control_image_path": control_img_path,
-                    "mask_image_path": mask_img_path,
-                    "control_mode": body.control_mode.value if body.control_mode else "canny",
-                    "control_scale": body.control_scale,
-                    "loras": resolved_loras,
-                    "width": body.width,
-                    "height": body.height,
-                    "steps": body.steps if body.steps is not None else spec.default_steps,
-                    "guidance_scale": (
-                        body.guidance_scale
-                        if body.guidance_scale is not None
-                        else spec.default_guidance_scale
-                    ),
-                    "seed": body.seed,
-                },
+                payload=payload,
                 quality_preset=body.quality_preset,
             )
         except (ModelNotLoadedError, FeatureLoadingError, FeatureDrainingError) as exc:
@@ -1310,35 +1214,28 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         response_model=JobProgressSnapshot,
         status_code=status.HTTP_202_ACCEPTED,
         operation_id="submitVideoGenerateJob",
-        summary="提交 H3 视频+立体声生成或 ControlNet 控镜头任务",
+        summary="提交 H3 FL2VA 视频+立体声生成任务（支持 60s 长视频自动切段）",
         tags=["任务提交"],
     )
     def submit_video_generate_job(
         body: VideoGenerateRequest,
         container: ContainerDep,
     ) -> JobProgressSnapshot:
-        """支持 FL2VA（14B/20B/33B）文生/首尾帧以及 ControlNet-Union（20B/33B）控镜头。"""
+        """支持 FL2VA（14B/20B/33B）文生、图生与首尾帧视频+立体声生成。"""
         allowed_variants = (
             FeatureId.VIDEO_FLASH_FL2VA,
             FeatureId.VIDEO_PRUNED_FL2VA,
             FeatureId.VIDEO_PRO_FL2VA,
-            FeatureId.VIDEO_CONTROLNET_PRUNED,
-            FeatureId.VIDEO_CONTROLNET_PRO,
         )
         if body.model_variant not in allowed_variants:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=(
                     "model_variant 必须为 video_flash_fl2va / video_pruned_fl2va / "
-                    "video_pro_fl2va / video_controlnet_pruned / video_controlnet_pro 之一。"
+                    "video_pro_fl2va 之一。"
                 ),
             )
         spec = FEATURES[body.model_variant]
-        if spec.uses_controlnet and body.duration_sec > 15.0:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="ControlNet-Union 控镜头受控制视频原长度限制，单次时长上限为 15 秒。",
-            )
         first_path = (
             _resolve_assets_or_404(container, (body.first_frame_asset_id,))[0]
             if body.first_frame_asset_id
@@ -1349,30 +1246,10 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             if body.last_frame_asset_id
             else None
         )
-        control_video_path: str | None = None
-        if spec.uses_controlnet:
-            if not body.control_video_asset_id:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="使用 ControlNet-Union 控镜头模型时必须提供 control_video_asset_id。",
-                )
-            control_video_path = _resolve_assets_or_404(container, (body.control_video_asset_id,))[
-                0
-            ]
-        elif body.control_video_asset_id:
-            control_video_path = _resolve_assets_or_404(container, (body.control_video_asset_id,))[
-                0
-            ]
-
         resolved_loras = _resolve_loras_or_404(container, body.loras)
-        is_fl2va = body.model_variant in (
-            FeatureId.VIDEO_FLASH_FL2VA,
-            FeatureId.VIDEO_PRUNED_FL2VA,
-            FeatureId.VIDEO_PRO_FL2VA,
-        )
         segments = (
             plan_long_video_segments(body.duration_sec, chunk_sec=10.0)
-            if is_fl2va and body.duration_sec > 10.0
+            if body.duration_sec > 10.0
             else ()
         )
         budget_dur = segments[0] if segments else body.duration_sec
@@ -1384,9 +1261,6 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     "negative_prompt": body.negative_prompt,
                     "first_frame_path": first_path,
                     "last_frame_path": last_path,
-                    "control_video_path": control_video_path,
-                    "control_mode": body.control_mode.value if body.control_mode else "canny",
-                    "control_scale": body.control_scale,
                     "loras": resolved_loras,
                     "width": body.width,
                     "height": body.height,

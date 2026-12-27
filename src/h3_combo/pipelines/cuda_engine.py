@@ -3,16 +3,11 @@ from __future__ import annotations
 import contextlib
 import gc
 import importlib
-import inspect
 import json
 import logging
-import math
 import os
-import re
 import threading
-from collections.abc import Sequence
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 from h3_combo.acceleration import (
@@ -44,9 +39,24 @@ from h3_combo.pipelines.hf_progress import (
 from h3_combo.pipelines.media_io import (
     align_dimension,
     align_h3_num_frames,
+    build_artifact_metadata,
     load_rgb_image,
     mux_video_and_audio_mp4,
+    save_png_with_metadata,
     save_thumbnail_webp,
+)
+from h3_combo.pipelines.prompt_compilers import (
+    build_rule_enhanced_prompt,
+    compile_flux3_layout_prompt,
+    compile_qwen21_prompt,
+)
+from h3_combo.pipelines.quant_loaders import (
+    _filter_supported_pipe_kwargs,
+    _patch_finegrained_fp8_fallback,
+    _patch_pruned_curve_adaln,
+    _resolve_direct_diffusers_class,
+    _wrap_convrot_hadamard_linears,
+    _wrap_raw_fp8_modules,
 )
 from h3_combo.scheduler.activity import ActivityPhase, ServerActivityTracker
 from h3_combo.scheduler.manager import ModelManager
@@ -54,457 +64,19 @@ from h3_combo.scheduler.queue import JobContext, JobStage, ProgressReporter
 
 logger = logging.getLogger(__name__)
 
-
-def build_rule_enhanced_prompt(prompt: str, mode: str, language: str = "auto") -> str:
-    """在 PE 模型未载入或 Mock 模式下，按 H3 最佳实践生成结构化电影级扩写提示词。"""
-    cleaned = prompt.strip()
-    if not cleaned:
-        return ""
-    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in cleaned)
-    use_zh = language == "zh" or (language == "auto" and has_cjk)
-
-    if mode == "image_edit":
-        if use_zh:
-            return (
-                f"{cleaned}。保持原图主体身份、面部结构与关键构图一致，"
-                "边缘融合自然无痕迹，全局光影与材质反射协调统一，超清细节。"
-            )
-        return (
-            f"{cleaned}. Preserve subject identity, composition, and natural "
-            "edge blending with consistent lighting, realistic textures, ultra-detailed."
-        )
-    if mode == "video_edit":
-        if use_zh:
-            return (
-                f"{cleaned}。保持参考主体外观与动作连贯，电影级稳定运镜与自然景深过渡，"
-                "同步匹配真实环境立体声与清晰声画对齐。"
-            )
-        return (
-            f"{cleaned}. Maintain consistent subject identity and fluid motion, "
-            "cinematic camera movement, natural depth of field, synchronized stereo ambience."
-        )
-    if mode == "video_gen":
-        if use_zh:
-            return (
-                f"{cleaned}。电影级 24fps 实拍质感，缓慢平稳推进运镜，体积光与细腻皮肤/材质细节，"
-                "自然物理动态，同步呈现层次丰富的 32kHz 立体声环境音效。"
-            )
-        return (
-            f"{cleaned}. Cinematic 24fps film look, smooth camera tracking, "
-            "volumetric lighting, realistic physics and micro-textures, "
-            "rich synchronized 32kHz stereo ambient audio."
-        )
-    if use_zh:
-        return (
-            f"{cleaned}。电影级商业摄影质感，柔和主光与立体轮廓光，构图平衡，"
-            "超高分辨率细腻材质纹理，自然景深与真实色彩层次。"
-        )
-    return (
-        f"{cleaned}. Editorial photography, balanced composition, soft key light "
-        "with subtle rim lighting, crisp micro-textures, natural depth of field, rich color."
-    )
-
-
-_PICTURE_TAG_RE = re.compile(r"<Picture\s+(\d+)>", re.IGNORECASE)
-
-
-def _rewrite_picture_tags_for_flux3(text: str) -> str:
-    """将统一工作台的 <Picture N>（1 起始）映射为 FLUX.3 的 <ref_image_{N-1}>（0 起始）。"""
-
-    def _repl(match: re.Match[str]) -> str:
-        idx = max(0, int(match.group(1)) - 1)
-        return f"<ref_image_{idx}>"
-
-    return _PICTURE_TAG_RE.sub(_repl, text)
-
-
-def compile_qwen21_prompt(
-    prompt: str,
-    *,
-    transparent_background: bool = False,
-    qwen_layer_mode: str = "none",
-    poster_text: str = "",
-) -> str:
-    """按 Qwen-Image 2.1 官方最佳实践拼接原生透明通道 RGBA 与精准文字海报提示词。"""
-    parts: list[str] = []
-    cleaned = prompt.strip()
-    is_rgba = transparent_background or qwen_layer_mode in ("rgba_generate", "extract_subject")
-    if is_rgba:
-        parts.append("This is an RGBA image with transparency.")
-    if qwen_layer_mode == "extract_subject":
-        parts.append("Extract the main subject cleanly into an isolated transparent layer.")
-    if cleaned:
-        parts.append(cleaned)
-    if poster_text.strip():
-        parts.append(f'Render the exact crisp legible text "{poster_text.strip()}" clearly.')
-    if is_rgba:
-        parts.append("The image has alpha channel and the background is completely transparent.")
-    return " ".join(parts).strip()
-
-
-def compile_flux3_layout_prompt(
-    prompt: str,
-    bounding_boxes: Sequence[dict[str, Any]],
-) -> str:
-    """将 FLUX.3 0~1000 坐标框数组序列化为标准结构化布局与局部编辑指令。"""
-    base_prompt = _rewrite_picture_tags_for_flux3(prompt.strip())
-    if not bounding_boxes:
-        return base_prompt
-
-    blocks: list[dict[str, Any]] = []
-    for idx, box in enumerate(bounding_boxes):
-        action = str(box.get("action", "place"))
-        region_id = str(box.get("id") or f"region_{idx + 1}")
-        raw_bbox = [int(v) for v in box.get("bbox", (0, 0, 1000, 1000))]
-        raw_src = box.get("source_bbox")
-        desc = _rewrite_picture_tags_for_flux3(str(box.get("description", "")).strip())
-        ref_idx = box.get("ref_image_index")
-        if isinstance(ref_idx, int) and ref_idx >= 1:
-            ref_token = f"<ref_image_{ref_idx - 1}>"
-            if ref_token not in desc:
-                desc = f"{ref_token} {desc}".strip()
-
-        entry: dict[str, Any] = {"id": region_id}
-        if action == "remove":
-            entry["sourceBox"] = raw_bbox
-            entry["targetBox"] = None
-            entry["description"] = desc or "remove object cleanly and fill background naturally"
-        elif action == "move":
-            entry["sourceBox"] = [int(v) for v in raw_src] if raw_src else raw_bbox
-            entry["targetBox"] = raw_bbox
-            entry["description"] = desc or "move element to targetBox while keeping identity"
-        elif action == "edit":
-            entry["sourceBox"] = raw_bbox
-            entry["targetBox"] = raw_bbox
-            entry["description"] = desc or "edit region cleanly"
-        else:
-            entry["targetBox"] = raw_bbox
-            entry["description"] = desc
-        blocks.append(entry)
-
-    layout_json = json.dumps(blocks, ensure_ascii=False)
-    return f"{base_prompt} {layout_json}".strip()
-
-
-def _filter_supported_pipe_kwargs(pipe: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
-    """按目标 Diffusers 流水线的实际签名过滤不支持的关键字参数，防止跨版本 TypeError。"""
-    # 1. ModularPipeline：优先按 pipe.input_names 过滤（保留 output 控制字段）
-    input_names = getattr(pipe, "input_names", None)
-    if isinstance(input_names, (set, list, tuple, frozenset)) and input_names:
-        allowed = set(input_names) | {"output", "callback_on_step_end"}
-        dropped = [k for k in kwargs if k not in allowed]
-        if dropped:
-            logger.debug(
-                "已为 %s 自动过滤不支持的参数：%s",
-                type(pipe).__name__,
-                ", ".join(dropped),
-            )
-            return {k: v for k, v in kwargs.items() if k in allowed}
-        return kwargs
-
-    # 2. 标准 DiffusionPipeline（如 QwenImage21Pipeline）：按 __call__ 签名过滤
-    if not callable(pipe):
-        return kwargs
-    try:
-        params = inspect.signature(pipe).parameters
-    except (TypeError, ValueError):
-        return kwargs
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return kwargs
-    allowed_sig = set(params.keys())
-    dropped_sig = [k for k in kwargs if k not in allowed_sig]
-    if dropped_sig:
-        logger.debug(
-            "已为 %s 自动过滤不支持的参数：%s",
-            type(pipe).__name__,
-            ", ".join(dropped_sig),
-        )
-        return {k: v for k, v in kwargs.items() if k in allowed_sig}
-    return kwargs
-
-
-def _wrap_raw_fp8_modules(model: Any, compute_dtype: Any) -> int:
-    """将 Unsloth 预转换的裸 FP8（float8_e4m3fn / float8_e5m2）线性层包装为按层实时转换模块。
-
-    Unsloth 的 `text_encoder-FP8.safetensors` 采用 `diffusers_layerwise` 格式：权重以原生
-    `torch.float8_e4m3fn` 存储（无 TorchAO scale 子类元数据），前向时需按层临时转成
-    `compute_dtype`（通常为 `bfloat16`）再执行 `F.linear`。本包装器保持权重常驻 FP8
-    （显存/内存减半），并完全兼容 `accelerate` 的 `enable_model_cpu_offload` 与 `.to(device)`。
-    """
-    if compute_dtype is None or not hasattr(model, "named_children"):
-        return 0
-    torch_mod = importlib.import_module("torch")
-    nn_mod = torch_mod.nn
-    f_mod = torch_mod.nn.functional
-
-    fp8_dtypes = tuple(
-        dt
-        for dt in (
-            getattr(torch_mod, "float8_e4m3fn", None),
-            getattr(torch_mod, "float8_e5m2", None),
-        )
-        if dt is not None
-    )
-    if not fp8_dtypes:
-        return 0
-
-    class _FP8WeightCastLinear(nn_mod.Linear):  # type: ignore[misc, name-defined]
-        _h3_fp8_cast_wrapped = True
-
-        def __init__(self, orig: Any, fallback_dtype: Any) -> None:
-            nn_mod.Module.__init__(self)
-            self.in_features = orig.in_features
-            self.out_features = orig.out_features
-            self.weight = orig.weight
-            self.bias = orig.bias
-            self._h3_compute_dtype = fallback_dtype
-
-        def forward(self, x: Any) -> Any:
-            target_dtype = (
-                x.dtype
-                if (hasattr(x, "is_floating_point") and x.is_floating_point())
-                else self._h3_compute_dtype
-            )
-            weight = self.weight
-            if weight.dtype != target_dtype:
-                weight = weight.to(dtype=target_dtype)
-            bias = self.bias
-            if bias is not None and bias.dtype != target_dtype:
-                bias = bias.to(dtype=target_dtype)
-            return f_mod.linear(x, weight, bias)
-
-    wrapped = 0
-
-    def _visit(parent: Any) -> None:
-        nonlocal wrapped
-        for child_name, child in list(parent.named_children()):
-            weight = getattr(child, "weight", None)
-            if (
-                weight is not None
-                and not getattr(child, "_h3_fp8_cast_wrapped", False)
-                and type(weight.data) is torch_mod.Tensor
-                and weight.dtype in fp8_dtypes
-            ):
-                if isinstance(child, nn_mod.Linear):
-                    setattr(parent, child_name, _FP8WeightCastLinear(child, compute_dtype))
-                    wrapped += 1
-                    continue
-                child.weight = nn_mod.Parameter(
-                    weight.data.to(dtype=compute_dtype),
-                    requires_grad=False,
-                )
-                wrapped += 1
-            _visit(child)
-
-    _visit(model)
-    return wrapped
-
-
-def _resolve_direct_diffusers_class(
-    diffusers_mod: Any,
-    hf_hub: Any,
-    *,
-    repo_id: str,
-    subfolder: str | None,
-    cache_dir: Path,
-    token: str | None,
-) -> Any | None:
-    """读取子目录 config.json 的 _class_name 直接解析内置 Diffusers 模型类。
-
-    绕过 `diffusers.AutoModel.from_pretrained` 在解析含 3 元组规范的 ModularPipeline
-    `model_index.json`（如 `MiniMaxAI/MiniMax-H3` 的 `vae`/`transformer`/`transformer_ref`）时
-    触发的 `ValueError: too many values to unpack (expected 2)`。
-    若存在 `auto_map` 自定义代码则返回 None，交由 `AutoModel` 走 `trust_remote_code=True`。
-    """
-    cfg_filename = f"{subfolder.rstrip('/')}/config.json" if subfolder else "config.json"
-    try:
-        cfg_path = hf_hub.hf_hub_download(
-            repo_id=repo_id,
-            filename=cfg_filename,
-            cache_dir=str(cache_dir),
-            token=token,
-        )
-        cfg_dict = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(cfg_dict, dict) or "auto_map" in cfg_dict:
-        return None
-    cls_name = str(cfg_dict.get("_class_name", "")).strip()
-    if not cls_name:
-        return None
-    return getattr(diffusers_mod, cls_name, None)
-
-
-_CONVROT_HADAMARD_CACHE: dict[tuple[int, str, Any], Any] = {}
-
-
-def _get_convrot_hadamard(torch_mod: Any, size: int, device: Any, dtype: Any) -> Any:
-    """构造与 ComfyUI / MiniMax-H3-Pruned 完全一致的正交对称 4 阶幂 Hadamard 矩阵。"""
-    key = (size, str(device), dtype)
-    cached = _CONVROT_HADAMARD_CACHE.get(key)
-    if cached is not None:
-        return cached
-    if size < 4 or (size & (size - 1)) != 0 or round(math.log(size, 4)) != math.log(size, 4):
-        msg = f"ConvRot Hadamard 分组大小必须为 4 的整数次幂，收到 {size}"
-        raise ValueError(msg)
-    seed = torch_mod.tensor(
-        [
-            [1, 1, 1, -1],
-            [1, 1, -1, 1],
-            [1, -1, 1, 1],
-            [-1, 1, 1, 1],
-        ],
-        dtype=dtype,
-        device=device,
-    )
-    matrix = seed
-    width = 4
-    while width < size:
-        matrix = torch_mod.kron(matrix, seed)
-        width *= 4
-    normalized = matrix / (size**0.5)
-    _CONVROT_HADAMARD_CACHE[key] = normalized
-    return normalized
-
-
-def _patch_pruned_curve_adaln(
-    model: Any,
-    *,
-    curve_grid: int,
-    curve_dim: int,
-    adaln_out_dtype: Any,
-) -> int:
-    """将 MiniMax-H3-Image 空壳模型原地适配为 Unsloth AdaLN-Pruned（curve 查表）结构。
-
-    Pruned 权重用 `[curve_grid, curve_dim]` 查表替代 `time_proj + time_embedder`，且查表值已包含
-    `silu` 变换，因此各 block 的 `adaln_proj` 与 `norm_out` 不再额外施加 `F.silu`。
-    """
-    torch_mod = importlib.import_module("torch")
-    nn_mod = torch_mod.nn
-
-    class _PrunedCurveTimeEmbedder(nn_mod.Module):  # type: ignore[misc, name-defined]
-        def __init__(self, table_size: int, adaln_rank: int) -> None:
-            super().__init__()
-            self.register_buffer(
-                "table",
-                torch_mod.zeros(table_size, adaln_rank, dtype=torch_mod.float32),
-                persistent=True,
-            )
-
-        @property
-        def linear_1(self) -> SimpleNamespace:
-            return SimpleNamespace(weight=self.table)
-
-        def forward(self, timestep: Any) -> Any:
-            table = self.table
-            steps = table.shape[0] - 1
-            position = timestep.to(table.dtype).flatten().clamp(0.0, 1.0) * steps
-            lower = position.long().clamp(max=steps - 1)
-            weight = (position - lower.to(table.dtype)).unsqueeze(-1)
-            return torch_mod.lerp(
-                table.index_select(0, lower),
-                table.index_select(0, lower + 1),
-                weight,
-            )
-
-    class _PrunedAdaLNModulation(nn_mod.Module):  # type: ignore[misc, name-defined]
-        def __init__(self, orig: Any, out_dtype: Any) -> None:
-            super().__init__()
-            self.hidden_size = orig.hidden_size
-            self.linear = orig.linear
-            self._out_dtype = out_dtype
-
-        def forward(self, temb: Any) -> tuple[Any, ...]:
-            proj_dtype = self.linear.weight.dtype
-            out = self.linear(temb.to(proj_dtype))
-            if self._out_dtype is not None and out.dtype != self._out_dtype:
-                out = out.to(self._out_dtype)
-            out = out.view(-1, 6 * self.hidden_size)
-            return tuple(out.chunk(6, dim=-1))
-
-    class _PrunedAdaLNOut(nn_mod.Module):  # type: ignore[misc, name-defined]
-        def __init__(self, orig: Any) -> None:
-            super().__init__()
-            self.norm = orig.norm
-            self.linear = orig.linear
-
-        def forward(self, hidden_states: Any, temb: Any, timestep_indices: Any) -> Any:
-            proj_dtype = self.linear.weight.dtype
-            proj = self.linear(temb.to(proj_dtype)).to(hidden_states.dtype)
-            shift, scale = proj.chunk(2, dim=-1)
-            normed = self.norm(hidden_states)
-            return normed * (1.0 + scale.index_select(0, timestep_indices)) + shift.index_select(
-                0, timestep_indices
-            )
-
-    patched = 0
-    if hasattr(model, "time_proj"):
-        model.time_proj = nn_mod.Identity()
-    if hasattr(model, "time_embedder"):
-        model.time_embedder = _PrunedCurveTimeEmbedder(curve_grid, curve_dim)
-        patched += 1
-    blocks = getattr(model, "transformer_blocks", None)
-    if blocks is not None:
-        for block in blocks:
-            orig_mod = getattr(block, "adaln_proj", None)
-            if orig_mod is not None and hasattr(orig_mod, "linear"):
-                block.adaln_proj = _PrunedAdaLNModulation(orig_mod, adaln_out_dtype)
-                patched += 1
-    orig_out = getattr(model, "norm_out", None)
-    if orig_out is not None and hasattr(orig_out, "linear") and hasattr(orig_out, "norm"):
-        model.norm_out = _PrunedAdaLNOut(orig_out)
-        patched += 1
-    return patched
-
-
-def _wrap_convrot_hadamard_linears(
-    model: Any,
-    target_fqns: set[str],
-    group_size: int,
-) -> int:
-    """为 Unsloth INT8-ConvRot 权重中已旋转权重的线性层挂载输入端 Hadamard 旋转包装器。"""
-    if not target_fqns or group_size <= 0 or not hasattr(model, "named_children"):
-        return 0
-    torch_mod = importlib.import_module("torch")
-    nn_mod = torch_mod.nn
-    f_mod = torch_mod.nn.functional
-
-    class _ConvRotHadamardLinear(nn_mod.Linear):  # type: ignore[misc, name-defined]
-        _h3_convrot_wrapped = True
-
-        def __init__(self, orig: Any, grp_size: int) -> None:
-            nn_mod.Module.__init__(self)
-            self.in_features = orig.in_features
-            self.out_features = orig.out_features
-            self.weight = orig.weight
-            self.bias = orig.bias
-            self._convrot_group_size = grp_size
-
-        def forward(self, x: Any) -> Any:
-            shape = x.shape
-            grp = self._convrot_group_size
-            mat = _get_convrot_hadamard(torch_mod, grp, x.device, x.dtype)
-            rotated = torch_mod.matmul(x.reshape(-1, shape[-1] // grp, grp), mat).reshape(shape)
-            return f_mod.linear(rotated, self.weight, self.bias)
-
-    wrapped = 0
-
-    def _visit(parent: Any, prefix: str) -> None:
-        nonlocal wrapped
-        for child_name, child in list(parent.named_children()):
-            fqn = f"{prefix}.{child_name}" if prefix else child_name
-            if (
-                fqn in target_fqns
-                and isinstance(child, nn_mod.Linear)
-                and not getattr(child, "_h3_convrot_wrapped", False)
-            ):
-                setattr(parent, child_name, _ConvRotHadamardLinear(child, group_size))
-                wrapped += 1
-                continue
-            _visit(child, fqn)
-
-    _visit(model, "")
-    return wrapped
+# 显式保留兼容重导出，避免外部调用方或单元测试直接导入中断
+__all__ = [
+    "H3CudaEngine",
+    "_filter_supported_pipe_kwargs",
+    "_patch_finegrained_fp8_fallback",
+    "_patch_pruned_curve_adaln",
+    "_resolve_direct_diffusers_class",
+    "_wrap_convrot_hadamard_linears",
+    "_wrap_raw_fp8_modules",
+    "build_rule_enhanced_prompt",
+    "compile_flux3_layout_prompt",
+    "compile_qwen21_prompt",
+]
 
 
 def _is_cuda_oom_error(exc: BaseException) -> bool:
@@ -971,12 +543,6 @@ class H3CudaEngine:
         torch_mod = importlib.import_module("torch")
         diffusers_mod = importlib.import_module("diffusers")
         spec = COMPONENTS[component_id]
-        if component_id in (
-            ComponentId.H3_CONTROLNET_UNION_VIDEO,
-            ComponentId.H3_CONTROLNET_UNION_IMAGE,
-        ):
-            msg = "上游 Diffusers 尚未原生支持 VideoX-Fun ControlNet-Union 分支，暂不可用。"
-            raise RuntimeError(msg)
         source = resolve_component_source(
             spec,
             quant=quant_mode,
@@ -1092,6 +658,13 @@ class H3CudaEngine:
                 transformers_mod.AutoModel,
             )
             model = te_cls.from_pretrained(source.repo_id, **te_kwargs)
+            patched_fp8 = _patch_finegrained_fp8_fallback(model)
+            if patched_fp8 > 0:
+                logger.info(
+                    "已为 %s 的 %d 个 FP8Linear 线性层启用纯 PyTorch 逐层反量化回退",
+                    component_id.value,
+                    patched_fp8,
+                )
         else:
             load_kwargs: dict[str, Any] = {
                 "torch_dtype": dtype,
@@ -1116,8 +689,6 @@ class H3CudaEngine:
                 ComponentId.H3_PRUNED_FL2VA_20B,
                 ComponentId.H3_PRUNED_REF2VA_20B,
                 ComponentId.H3_VIGGLE_REMAKE_20B,
-                ComponentId.H3_CONTROLNET_UNION_VIDEO,
-                ComponentId.H3_CONTROLNET_UNION_IMAGE,
             ):
                 load_kwargs["trust_remote_code"] = True
             # 优先读取子目录 config.json 直接调用内置 Diffusers 模型类，
@@ -1178,7 +749,6 @@ class H3CudaEngine:
         elif component_id in (
             ComponentId.H3_IMAGE_DIT_33B,
             ComponentId.H3_IMAGE_VAE,
-            ComponentId.H3_CONTROLNET_UNION_IMAGE,
         ):
             cache_keys_to_evict.add("image")
         elif component_id == ComponentId.H3_TEXT_ENCODER:
@@ -1314,11 +884,15 @@ class H3CudaEngine:
         mounted_loras: list[str] = []
 
         try:
-            # 图像生成、多图参考编辑与 ControlNet 控图（MiniMax-H3-Image）
+            png_meta = build_artifact_metadata(
+                job_id=ctx.job_id,
+                feature_id=ctx.feature_id.value,
+                payload=ctx.payload,
+            )
+            # 图像生成与多图参考编辑（MiniMax-H3-Image）
             if ctx.feature_id in (
                 FeatureId.IMAGE_T2I,
                 FeatureId.IMAGE_EDIT,
-                FeatureId.IMAGE_CONTROLNET,
             ):
                 report(JobStage.ENCODE, 0, steps, "正在复用 MiniMax-H3-Image 模块化流水线...")
                 pipe = self._get_or_build_pipeline(
@@ -1331,19 +905,12 @@ class H3CudaEngine:
 
                 te_entry = self._manager.get_component_entry(ComponentId.H3_TEXT_ENCODER)
                 vae_entry = self._manager.get_component_entry(ComponentId.H3_IMAGE_VAE)
-                cn_img_entry = (
-                    self._manager.get_component_entry(ComponentId.H3_CONTROLNET_UNION_IMAGE)
-                    if spec.uses_controlnet
-                    else None
-                )
                 update_map: dict[str, Any] = {"transformer": transformer}
                 if te_entry is not None and te_entry.handle is not None:
                     self._ensure_h3_text_encoder_group_offload(te_entry.handle)
                     update_map["text_encoder"] = te_entry.handle
                 if vae_entry is not None and vae_entry.handle is not None:
                     update_map["vae"] = vae_entry.handle
-                if cn_img_entry is not None and cn_img_entry.handle is not None:
-                    update_map["controlnet"] = cn_img_entry.handle
                 pipe.update_components(**update_map)
                 mounted_loras = self._apply_loras(pipe, loras_payload)
 
@@ -1378,13 +945,6 @@ class H3CudaEngine:
                 if ref_paths:
                     loaded_refs = [load_rgb_image(p) for p in ref_paths]
                     call_kwargs["image"] = loaded_refs[0] if len(loaded_refs) == 1 else loaded_refs
-                control_img_path = ctx.payload.get("control_image_path")
-                if spec.uses_controlnet and control_img_path:
-                    call_kwargs["control_image"] = load_rgb_image(Path(control_img_path))
-                    call_kwargs["control_mode"] = str(ctx.payload.get("control_mode", "canny"))
-                    call_kwargs["controlnet_conditioning_scale"] = float(
-                        ctx.payload.get("control_scale", 0.8)
-                    )
                 mask_img_path = ctx.payload.get("mask_image_path")
                 if mask_img_path:
                     call_kwargs["mask_image"] = load_rgb_image(Path(mask_img_path))
@@ -1399,7 +959,7 @@ class H3CudaEngine:
                 )
                 report(JobStage.DECODE, steps, steps, "正在保存生成的 PNG 图像...")
                 out_png = ctx.output_dir / "output.png"
-                images[0].save(out_png, format="PNG")
+                save_png_with_metadata(images[0], out_png, png_meta)
                 return [out_png]
 
             # Qwen-Image 2.1（标准版 & 8 步 Turbo 版，免门禁 Unsloth 骨架 + 预量化组件）
@@ -1489,6 +1049,9 @@ class H3CudaEngine:
                 if ref_paths:
                     loaded_refs = [load_rgb_image(p) for p in ref_paths]
                     qwen_kwargs["image"] = loaded_refs[0] if len(loaded_refs) == 1 else loaded_refs
+                mask_img_path = ctx.payload.get("mask_image_path")
+                if mask_img_path:
+                    qwen_kwargs["mask_image"] = load_rgb_image(Path(mask_img_path))
 
                 qwen_out = self._run_pipe_with_oom_fallback(
                     pipe=pipe,
@@ -1501,7 +1064,7 @@ class H3CudaEngine:
                 out_images = getattr(qwen_out, "images", qwen_out)
                 report(JobStage.DECODE, steps, steps, "正在保存 Qwen-Image 2.1 PNG 图像...")
                 out_png = ctx.output_dir / "output.png"
-                out_images[0].save(out_png, format="PNG")
+                save_png_with_metadata(out_images[0], out_png, png_meta)
                 return [out_png]
 
             # FLUX.3 Image Klein（5.6B · 16 步 · 免门禁 Unsloth 骨架与预量化组件）
@@ -1626,10 +1189,10 @@ class H3CudaEngine:
                 )
                 report(JobStage.DECODE, steps, steps, "正在保存 FLUX.3 Image Klein PNG 图像...")
                 out_png = ctx.output_dir / "output.png"
-                flux_images[0].save(out_png, format="PNG")
+                save_png_with_metadata(flux_images[0], out_png, png_meta)
                 return [out_png]
 
-            # 视频 + 原生立体声音频生成、ControlNet 控镜头、Ref2VA 与 Viggle 换角/重拍
+            # 视频 + 原生立体声音频生成（FL2VA / Ref2VA / Viggle 换角与重拍）
             is_ref2va = ctx.feature_id in (
                 FeatureId.VIDEO_FLASH_REF2VA,
                 FeatureId.VIDEO_PRUNED_REF2VA,
@@ -1650,11 +1213,6 @@ class H3CudaEngine:
 
             te_entry = self._manager.get_component_entry(ComponentId.H3_TEXT_ENCODER)
             vae_entry = self._manager.get_component_entry(ComponentId.H3_VIDEO_VAE)
-            cn_vid_entry = (
-                self._manager.get_component_entry(ComponentId.H3_CONTROLNET_UNION_VIDEO)
-                if spec.uses_controlnet
-                else None
-            )
             # 上游 MiniMaxH3ModularPipeline 的 fl2va 使用 transformer，ref2va 使用 transformer_ref
             transformer_key = "transformer_ref" if is_ref2va else "transformer"
             update_map = {transformer_key: transformer}
@@ -1663,8 +1221,6 @@ class H3CudaEngine:
                 update_map["text_encoder"] = te_entry.handle
             if vae_entry is not None and vae_entry.handle is not None:
                 update_map["vae"] = vae_entry.handle
-            if cn_vid_entry is not None and cn_vid_entry.handle is not None:
-                update_map["controlnet"] = cn_vid_entry.handle
             pipe.update_components(**update_map)
             effective_loras = list(loras_payload) if loras_payload else []
             if ctx.feature_id == FeatureId.VIDEO_VIGGLE_REMAKE and not any(
@@ -1713,7 +1269,6 @@ class H3CudaEngine:
             if not is_ref2va:
                 first_path = ctx.payload.get("first_frame_path")
                 last_path = ctx.payload.get("last_frame_path")
-                control_vid_path = ctx.payload.get("control_video_path")
                 upscale_vid_path = ctx.payload.get("upscale_source_video_path")
                 if first_path:
                     call_kwargs["image"] = load_rgb_image(Path(first_path))
@@ -1722,12 +1277,6 @@ class H3CudaEngine:
                 if upscale_vid_path:
                     call_kwargs["video"] = str(upscale_vid_path)
                     call_kwargs["strength"] = float(ctx.payload.get("denoise_strength", 0.35))
-                if spec.uses_controlnet and control_vid_path:
-                    call_kwargs["control_video"] = str(control_vid_path)
-                    call_kwargs["control_mode"] = str(ctx.payload.get("control_mode", "canny"))
-                    call_kwargs["controlnet_conditioning_scale"] = float(
-                        ctx.payload.get("control_scale", 0.8)
-                    )
             else:
                 ref_mod = importlib.import_module("diffusers.modular_pipelines.minimax_h3")
                 references: list[Any] = []

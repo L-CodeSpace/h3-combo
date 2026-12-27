@@ -15,7 +15,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from h3_combo.config import AppSettings
-from h3_combo.pipelines.cuda_engine import build_rule_enhanced_prompt
+from h3_combo.pipelines.prompt_compilers import build_rule_enhanced_prompt
 from h3_combo.prompts import PromptSceneContext, PromptSkillRegistry
 
 logger = logging.getLogger(__name__)

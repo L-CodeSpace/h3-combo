@@ -19,8 +19,6 @@ class ComponentId(StrEnum):
     H3_PRUNED_REF2VA_20B = "h3_pruned_ref2va_20b"
     H3_PRO_FL2VA_33B = "h3_pro_fl2va_33b"
     H3_PRO_REF2VA_33B = "h3_pro_ref2va_33b"
-    H3_CONTROLNET_UNION_VIDEO = "h3_controlnet_union_video"
-    H3_CONTROLNET_UNION_IMAGE = "h3_controlnet_union_image"
     H3_VIGGLE_ANIMATE_20B = "h3_viggle_animate_20b"
     H3_VIGGLE_REMAKE_20B = "h3_viggle_remake_20b"
     # Qwen-Image 2.1 家族（标准版与 Turbo 8 步版 100% 共享编码器与原生 RGBA VAE）
@@ -42,7 +40,6 @@ class ComponentKind(StrEnum):
     IMAGE_VAE = "image_vae"
     DIT_IMAGE = "dit_image"
     DIT_VIDEO = "dit_video"
-    CONTROLNET = "controlnet"
 
 
 class StorageTier(StrEnum):
@@ -377,55 +374,6 @@ COMPONENTS: dict[ComponentId, ComponentSpec] = {
             "官方 Diffusers 格式 AdaLN 剪枝 20B 多参考与视频编辑主干，兼顾人物一致性与显存效率。"
         ),
     ),
-    ComponentId.H3_CONTROLNET_UNION_VIDEO: ComponentSpec(
-        id=ComponentId.H3_CONTROLNET_UNION_VIDEO,
-        display_name="ControlNet-Union 视频结构控制分支",
-        kind=ComponentKind.CONTROLNET,
-        repo_id="alibaba-pai/MiniMax-H3-Fun-Controlnet-Union",
-        subfolder=None,
-        default_tier=StorageTier.VRAM,
-        default_quant=QuantMode.BF16,
-        size_gb_by_quant={
-            QuantMode.BF16: 2.0,
-            QuantMode.INT8_WO: 1.5,
-            QuantMode.FP8_WO: 1.5,
-        },
-        download_gb_by_quant={
-            QuantMode.BF16: 6.3,
-            QuantMode.INT8_WO: 6.3,
-            QuantMode.FP8_WO: 6.3,
-        },
-        pinned=False,
-        offload_vram_window_gb=1.5,
-        description=(
-            "轻量统一控制分支，叠加在 FL2VA 20B/33B 上支持 Canny 线稿、Depth 景深、"
-            "Pose 骨架、HED 软边缘与视频局部重绘。"
-        ),
-    ),
-    ComponentId.H3_CONTROLNET_UNION_IMAGE: ComponentSpec(
-        id=ComponentId.H3_CONTROLNET_UNION_IMAGE,
-        display_name="ControlNet-Union 图像结构控制分支",
-        kind=ComponentKind.CONTROLNET,
-        repo_id="akhaliq/MiniMax-H3-Image-Fun-Controlnet-Union-2.0",
-        subfolder="controlnet",
-        default_tier=StorageTier.VRAM,
-        default_quant=QuantMode.BF16,
-        size_gb_by_quant={
-            QuantMode.BF16: 2.0,
-            QuantMode.INT8_WO: 1.5,
-            QuantMode.FP8_WO: 1.5,
-        },
-        download_gb_by_quant={
-            QuantMode.BF16: 12.6,
-            QuantMode.INT8_WO: 12.6,
-            QuantMode.FP8_WO: 12.6,
-        },
-        pinned=False,
-        offload_vram_window_gb=1.5,
-        description=(
-            "图像统一控制分支（仅拉取 controlnet 子目录 12.6 GB），支持线稿/景深/骨架/局部重绘。"
-        ),
-    ),
     ComponentId.H3_VIGGLE_ANIMATE_20B: ComponentSpec(
         id=ComponentId.H3_VIGGLE_ANIMATE_20B,
         display_name="Viggle Animate Pruned 20B 角色换人主干",
@@ -697,11 +645,6 @@ COMPONENTS: dict[ComponentId, ComponentSpec] = {
         ),
     ),
 }
-
-
-def get_component_spec(component_id: ComponentId) -> ComponentSpec:
-    """获取指定组件的不可变规格定义。"""
-    return COMPONENTS[component_id]
 
 
 def get_component_size_gb(spec: ComponentSpec, quant: QuantMode | None = None) -> float:

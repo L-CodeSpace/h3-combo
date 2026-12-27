@@ -1,32 +1,16 @@
 import type {
   CachedArtifactSummary,
-  ControlNetMode,
-  LegacyWorkbenchTab,
   QualityPreset,
   StoredJobEntry,
   StoredJobParams,
+  WorkbenchTab,
 } from "../types";
 
-export const STORAGE_KEY = "h3_combo_recent_jobs_v1";
-export const MAX_STORED_JOBS = 50;
+const STORAGE_KEY = "h3_combo_recent_jobs_v1";
+const MAX_STORED_JOBS = 50;
 export const RECENT_FETCH_LIMIT = 5;
 
-const VALID_TABS = new Set<LegacyWorkbenchTab>([
-  "video",
-  "image",
-  "video-gen",
-  "video-edit",
-  "image-gen",
-  "image-edit",
-]);
-
-const VALID_CONTROL_MODES = new Set<ControlNetMode>([
-  "canny",
-  "depth",
-  "pose",
-  "hed",
-  "inpaint",
-]);
+const VALID_TABS = new Set<WorkbenchTab>(["video", "image"]);
 
 const VALID_PRESETS = new Set<QualityPreset>([
   "480p",
@@ -40,21 +24,12 @@ const VALID_PRESETS = new Set<QualityPreset>([
 function parseParams(value: unknown): StoredJobParams | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const r = value as Record<string, unknown>;
-  if (typeof r.tab !== "string" || !VALID_TABS.has(r.tab as LegacyWorkbenchTab)) {
+  if (typeof r.tab !== "string" || !VALID_TABS.has(r.tab as WorkbenchTab)) {
     return undefined;
   }
-  const params: StoredJobParams = { tab: r.tab as LegacyWorkbenchTab };
+  const params: StoredJobParams = { tab: r.tab as WorkbenchTab };
   if (typeof r.model_variant === "string") params.model_variant = r.model_variant;
   if (typeof r.negative_prompt === "string") params.negative_prompt = r.negative_prompt;
-  if (
-    typeof r.control_mode === "string" &&
-    VALID_CONTROL_MODES.has(r.control_mode as ControlNetMode)
-  ) {
-    params.control_mode = r.control_mode as ControlNetMode;
-  }
-  if (typeof r.control_scale === "number" && Number.isFinite(r.control_scale)) {
-    params.control_scale = r.control_scale;
-  }
   if (typeof r.width === "number" && Number.isFinite(r.width)) params.width = r.width;
   if (typeof r.height === "number" && Number.isFinite(r.height)) params.height = r.height;
   if (typeof r.duration_sec === "number" && Number.isFinite(r.duration_sec)) {

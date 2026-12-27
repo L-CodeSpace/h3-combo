@@ -19,8 +19,6 @@ export type ComponentId =
   | "h3_pruned_ref2va_20b"
   | "h3_pro_fl2va_33b"
   | "h3_pro_ref2va_33b"
-  | "h3_controlnet_union_video"
-  | "h3_controlnet_union_image"
   | "h3_viggle_animate_20b"
   | "h3_viggle_remake_20b"
   | "qwen_image_21_text_encoder"
@@ -34,15 +32,12 @@ export type ComponentId =
 export type FeatureId =
   | "image_t2i"
   | "image_edit"
-  | "image_controlnet"
   | "image_qwen_21"
   | "image_qwen_21_turbo"
   | "image_flux3_klein"
   | "video_flash_fl2va"
   | "video_pruned_fl2va"
   | "video_pro_fl2va"
-  | "video_controlnet_pruned"
-  | "video_controlnet_pro"
   | "video_flash_ref2va"
   | "video_pruned_ref2va"
   | "video_pro_ref2va"
@@ -53,15 +48,11 @@ export type FeatureModality = "image" | "video";
 
 export type FeatureCategory =
   | "video_gen"
-  | "video_control"
   | "video_edit"
   | "video_viggle"
   | "image_omni"
-  | "image_control"
   | "image_qwen"
   | "image_flux3";
-
-export type ControlNetMode = "canny" | "depth" | "pose" | "hed" | "inpaint";
 
 export type QwenLayerMode =
   | "none"
@@ -83,9 +74,7 @@ export interface BBoxRegionSpec {
 export type VideoGenModelId =
   | "video_flash_fl2va"
   | "video_pruned_fl2va"
-  | "video_pro_fl2va"
-  | "video_controlnet_pruned"
-  | "video_controlnet_pro";
+  | "video_pro_fl2va";
 
 export type VideoEditModelId =
   | "video_flash_ref2va"
@@ -98,7 +87,6 @@ export type VideoModelId = VideoGenModelId | VideoEditModelId;
 
 export type ImageModelId =
   | "image_t2i"
-  | "image_controlnet"
   | "image_qwen_21"
   | "image_qwen_21_turbo"
   | "image_flux3_klein";
@@ -217,7 +205,6 @@ export interface FeatureReadinessItem {
   use_case: string;
   speed_hint: string;
   recommended_for: string;
-  uses_controlnet: boolean;
   state: FeatureLifecycleState;
   readiness: FeatureReadinessKind;
   can_use_immediately: boolean;
@@ -486,13 +473,6 @@ export interface JobProgressSnapshot {
 
 export type WorkbenchTab = "video" | "image";
 
-export type LegacyWorkbenchTab =
-  | WorkbenchTab
-  | "video-gen"
-  | "video-edit"
-  | "image-gen"
-  | "image-edit";
-
 export type ArtifactReuseTarget =
   | "image-edit"
   | "video-edit"
@@ -503,7 +483,7 @@ export type ArtifactReuseTarget =
   | "video-viggle-remake";
 
 export interface StoredJobParams {
-  tab: LegacyWorkbenchTab;
+  tab: WorkbenchTab;
   model_variant?: string;
   negative_prompt?: string;
   style_preset?: string;
@@ -511,8 +491,6 @@ export interface StoredJobParams {
   qwen_layer_mode?: QwenLayerMode;
   poster_text?: string;
   bounding_boxes?: BBoxRegionSpec[];
-  control_mode?: ControlNetMode;
-  control_scale?: number;
   width?: number;
   height?: number;
   duration_sec?: number;
@@ -571,11 +549,7 @@ export interface ImageGeneratePayload {
   qwen_layer_mode?: QwenLayerMode;
   poster_text?: string;
   bounding_boxes?: BBoxRegionSpec[];
-  use_controlnet?: boolean;
-  control_image_asset_id?: string | null;
   mask_image_asset_id?: string | null;
-  control_mode?: ControlNetMode | null;
-  control_scale?: number;
   loras?: LoraAdapterSpec[];
   width: number;
   height: number;
@@ -595,11 +569,7 @@ export interface ImageEditPayload {
   poster_text?: string;
   bounding_boxes?: BBoxRegionSpec[];
   reference_asset_ids: string[];
-  use_controlnet?: boolean;
-  control_image_asset_id?: string | null;
   mask_image_asset_id?: string | null;
-  control_mode?: ControlNetMode | null;
-  control_scale?: number;
   loras?: LoraAdapterSpec[];
   width: number;
   height: number;
@@ -615,9 +585,6 @@ export interface VideoGeneratePayload {
   negative_prompt?: string;
   first_frame_asset_id: string | null;
   last_frame_asset_id: string | null;
-  control_video_asset_id?: string | null;
-  control_mode?: ControlNetMode | null;
-  control_scale?: number;
   loras?: LoraAdapterSpec[];
   width: number;
   height: number;
@@ -717,11 +684,8 @@ export interface PromptEnhancePayload {
   height?: number | null;
   duration_sec?: number | null;
   generate_audio?: boolean | null;
-  control_mode?: ControlNetMode | null;
-  control_scale?: number | null;
   has_first_frame?: boolean;
   has_last_frame?: boolean;
-  has_control_media?: boolean;
   has_mask?: boolean;
   ref_image_count?: number;
   ref_video_count?: number;

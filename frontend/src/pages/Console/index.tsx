@@ -150,9 +150,6 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
           readinessItems={consoleData.readinessSnapshot?.features ?? []}
           anyPrefetchActive={anyPrefetchActive}
           storedJobs={jobMonitor.storedJobs}
-          globalQualityPreset={
-            consoleData.budgetSnapshot?.budget.quality_preset ?? "720p"
-          }
           busyFeatureId={consoleData.busyFeatureId}
           prefetchBusyId={consoleData.prefetchBusyId}
           promptLlmConfig={consoleData.promptLlmConfig}
@@ -163,7 +160,6 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
           onToggleLightVae={handleToggleLightVae}
           onOpenModelsModal={() => openModelsModal("ready")}
           onOpenPromptLlmSettings={() => openModelsModal("llm")}
-          onQuickLoad={consoleData.handleLoadFeature}
           onJobSubmitted={(snap, prompt, params) => {
             jobMonitor.registerSubmittedJob(snap, prompt, params);
             void consoleData.refreshAll(true);

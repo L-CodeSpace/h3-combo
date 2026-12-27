@@ -48,7 +48,6 @@ class FeatureReadinessItem(BaseModel):
     use_case: str = Field(description="展示在模型右侧的一句话人话用处说明。")
     speed_hint: str = Field(description="速度与步数简述（如 极速 · 6步 / 均衡 · 20步）。")
     recommended_for: str = Field(default="", description="适用场景推荐标签。")
-    uses_controlnet: bool = Field(default=False, description="是否需要结构控制参考图/视频。")
     state: FeatureLifecycleState = Field(description="底层生命周期状态。")
     readiness: FeatureReadinessKind = Field(description="人话就绪分类。")
     can_use_immediately: bool = Field(description="是否已在显存中、0 秒立即使用。")
@@ -257,7 +256,6 @@ def build_features_readiness(
                 use_case=spec.use_case,
                 speed_hint=spec.speed_hint,
                 recommended_for=spec.recommended_for,
-                uses_controlnet=spec.uses_controlnet,
                 state=info.state,
                 readiness=readiness,
                 can_use_immediately=can_use_now,

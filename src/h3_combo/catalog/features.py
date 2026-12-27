@@ -13,7 +13,6 @@ class FeatureId(StrEnum):
     # 图片家族
     IMAGE_T2I = "image_t2i"
     IMAGE_EDIT = "image_edit"
-    IMAGE_CONTROLNET = "image_controlnet"
     IMAGE_QWEN_21 = "image_qwen_21"
     IMAGE_QWEN_21_TURBO = "image_qwen_21_turbo"
     IMAGE_FLUX3_KLEIN = "image_flux3_klein"
@@ -21,9 +20,6 @@ class FeatureId(StrEnum):
     VIDEO_FLASH_FL2VA = "video_flash_fl2va"
     VIDEO_PRUNED_FL2VA = "video_pruned_fl2va"
     VIDEO_PRO_FL2VA = "video_pro_fl2va"
-    # 视频精准控镜头（ControlNet-Union）
-    VIDEO_CONTROLNET_PRUNED = "video_controlnet_pruned"
-    VIDEO_CONTROLNET_PRO = "video_controlnet_pro"
     # 视频多参考编辑（Ref2VA）
     VIDEO_FLASH_REF2VA = "video_flash_ref2va"
     VIDEO_PRUNED_REF2VA = "video_pruned_ref2va"
@@ -44,11 +40,9 @@ class FeatureCategory(StrEnum):
     """面向创作者 UI 分组展示的模型功能类别。"""
 
     VIDEO_GEN = "video_gen"
-    VIDEO_CONTROL = "video_control"
     VIDEO_EDIT = "video_edit"
     VIDEO_VIGGLE = "video_viggle"
     IMAGE_OMNI = "image_omni"
-    IMAGE_CONTROL = "image_control"
     IMAGE_QWEN = "image_qwen"
     IMAGE_FLUX3 = "image_flux3"
 
@@ -80,7 +74,6 @@ class FeatureSpec(BaseModel):
     is_distilled_flash: bool
     ephemeral: bool
     supports_editing: bool
-    uses_controlnet: bool = False
     use_case: str
     speed_hint: str
     recommended_for: str = ""
@@ -136,36 +129,6 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description=(
             "单图/多图指令编辑（最多 16 张参考图，使用 <Picture N> 语法）；"
             "与 H3-Image 文生图 100% 复用权重（额外权重占用 0 GB）。"
-        ),
-    ),
-    FeatureId.IMAGE_CONTROLNET: FeatureSpec(
-        id=FeatureId.IMAGE_CONTROLNET,
-        display_name="H3-Image ControlNet-Union 33B",
-        modality=FeatureModality.IMAGE,
-        category=FeatureCategory.IMAGE_CONTROL,
-        primary_component=ComponentId.H3_IMAGE_DIT_33B,
-        dependencies=(
-            ComponentId.H3_TEXT_ENCODER,
-            ComponentId.H3_IMAGE_VAE,
-            ComponentId.H3_IMAGE_DIT_33B,
-            ComponentId.H3_CONTROLNET_UNION_IMAGE,
-        ),
-        default_steps=28,
-        default_guidance_scale=4.0,
-        is_distilled_flash=False,
-        ephemeral=False,
-        supports_editing=True,
-        uses_controlnet=True,
-        use_case="按参考图的线稿、景深、人物骨架或局部重绘精准控制构图",
-        speed_hint="控图 · 暂未支持",
-        recommended_for="精准构图",
-        description=(
-            "在 H3-Image 33B 基础上叠加轻量 2GB ControlNet-Union 控制分支，"
-            "支持 Canny/Depth/Pose/HED/局部重绘。"
-        ),
-        cuda_supported=False,
-        unsupported_reason=(
-            "上游 Diffusers 尚未原生支持 VideoX-Fun ControlNet-Union 分支，暂不可用"
         ),
     ),
     FeatureId.IMAGE_QWEN_21: FeatureSpec(
@@ -312,67 +275,6 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ),
     ),
     # ------------------------------------------------------------------
-    # 视频精准控镜头（ControlNet-Union）
-    # ------------------------------------------------------------------
-    FeatureId.VIDEO_CONTROLNET_PRUNED: FeatureSpec(
-        id=FeatureId.VIDEO_CONTROLNET_PRUNED,
-        display_name="FL2VA ControlNet-Union Pruned 20B",
-        modality=FeatureModality.VIDEO,
-        category=FeatureCategory.VIDEO_CONTROL,
-        primary_component=ComponentId.H3_PRUNED_FL2VA_20B,
-        dependencies=(
-            ComponentId.H3_TEXT_ENCODER,
-            ComponentId.H3_VIDEO_VAE,
-            ComponentId.H3_PRUNED_FL2VA_20B,
-            ComponentId.H3_CONTROLNET_UNION_VIDEO,
-        ),
-        default_steps=20,
-        default_guidance_scale=4.5,
-        is_distilled_flash=False,
-        ephemeral=False,
-        supports_editing=True,
-        uses_controlnet=True,
-        use_case="轻量精准控镜头：按参考视频的线稿/景深/骨架重绘，省显存",
-        speed_hint="控镜 · 暂未支持",
-        recommended_for="精准控镜头",
-        description=(
-            "20B 剪枝主干叠加 2GB ControlNet-Union 分支，按 Canny/Depth/Pose/HED 精准控视频。"
-        ),
-        cuda_supported=False,
-        unsupported_reason=(
-            "上游 Diffusers 尚未原生支持 VideoX-Fun ControlNet-Union 分支，暂不可用"
-        ),
-    ),
-    FeatureId.VIDEO_CONTROLNET_PRO: FeatureSpec(
-        id=FeatureId.VIDEO_CONTROLNET_PRO,
-        display_name="FL2VA ControlNet-Union 33B",
-        modality=FeatureModality.VIDEO,
-        category=FeatureCategory.VIDEO_CONTROL,
-        primary_component=ComponentId.H3_PRO_FL2VA_33B,
-        dependencies=(
-            ComponentId.H3_TEXT_ENCODER,
-            ComponentId.H3_VIDEO_VAE,
-            ComponentId.H3_PRO_FL2VA_33B,
-            ComponentId.H3_CONTROLNET_UNION_VIDEO,
-        ),
-        default_steps=28,
-        default_guidance_scale=5.0,
-        is_distilled_flash=False,
-        ephemeral=False,
-        supports_editing=True,
-        uses_controlnet=True,
-        use_case="旗舰精准控镜头：33B 满血按边缘/景深/人物骨架高质量重绘视频",
-        speed_hint="旗舰控镜 · 暂未支持",
-        recommended_for="影视级控镜",
-        description=(
-            "33B 旗舰主干叠加 2GB ControlNet-Union 分支，与 FL2VA 33B 100% 复用主干权重。"
-        ),
-        cuda_supported=False,
-        unsupported_reason=(
-            "上游 Diffusers 尚未原生支持 VideoX-Fun ControlNet-Union 分支，暂不可用"
-        ),
-    ),
-    # ------------------------------------------------------------------
     # 视频多参考编辑（Ref2VA）
     # ------------------------------------------------------------------
     FeatureId.VIDEO_FLASH_REF2VA: FeatureSpec(
@@ -488,11 +390,6 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
 }
 
 
-def get_feature_spec(feature_id: FeatureId) -> FeatureSpec:
-    """获取指定功能的不可变规格定义。"""
-    return FEATURES[feature_id]
-
-
 def estimate_peak_activation_vram(
     feature_id: FeatureId,
     quality: QualityPreset,
@@ -500,7 +397,6 @@ def estimate_peak_activation_vram(
 ) -> float:
     """估算单次任务推理时的峰值激活显存（“草稿纸”空间，单位：GB）。"""
     spec = FEATURES[feature_id]
-    cn_extra = 1.5 if spec.uses_controlnet else 0.0
 
     if spec.modality == FeatureModality.IMAGE:
         is_lightweight_image = spec.primary_component in (
@@ -511,11 +407,11 @@ def estimate_peak_activation_vram(
         scale = 0.65 if is_lightweight_image else 1.0
         match quality:
             case QualityPreset.IMG_1K | QualityPreset.P480:
-                return round(3.0 * scale + cn_extra, 2)
+                return round(3.0 * scale, 2)
             case QualityPreset.IMG_2K | QualityPreset.P720:
-                return round(4.5 * scale + cn_extra, 2)
+                return round(4.5 * scale, 2)
             case QualityPreset.IMG_4K | QualityPreset.P1080:
-                return round(7.0 * scale + cn_extra, 2)
+                return round(7.0 * scale, 2)
 
     duration_scale = max(0.7, min(duration_sec / 5.0, 2.2))
     base_video_act: float
@@ -537,4 +433,4 @@ def estimate_peak_activation_vram(
         backbone_factor = 1.05
     else:
         backbone_factor = 1.15
-    return round(min(base_video_act * duration_scale * backbone_factor + cn_extra, 23.5), 2)
+    return round(min(base_video_act * duration_scale * backbone_factor, 23.5), 2)

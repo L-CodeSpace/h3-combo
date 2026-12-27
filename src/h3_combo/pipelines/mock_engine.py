@@ -22,7 +22,9 @@ from h3_combo.config import AppSettings, HardwareProfile
 from h3_combo.pipelines.media_io import (
     align_dimension,
     align_h3_num_frames,
+    build_artifact_metadata,
     mux_video_and_audio_mp4,
+    save_png_with_metadata,
     save_thumbnail_webp,
 )
 from h3_combo.scheduler.activity import ActivityPhase, ServerActivityTracker
@@ -176,6 +178,11 @@ class H3MockEngine:
             mask_tag = "+Mask" if has_mask else ""
             transparent = bool(ctx.payload.get("transparent_background", False))
             bboxes = ctx.payload.get("bounding_boxes", ())
+            png_meta = build_artifact_metadata(
+                job_id=ctx.job_id,
+                feature_id=ctx.feature_id.value,
+                payload=ctx.payload,
+            )
 
             if ctx.feature_id in (FeatureId.IMAGE_QWEN_21, FeatureId.IMAGE_QWEN_21_TURBO):
                 qwen_name = (
@@ -199,7 +206,7 @@ class H3MockEngine:
                     )
                     draw.text(
                         (pad_x + 20, pad_y + 24),
-                        f"{qwen_name} RGBA ({layer_mode}){lora_tag}",
+                        f"{qwen_name} RGBA ({layer_mode}{mask_tag}){lora_tag}",
                         fill=(255, 255, 255, 255),
                     )
                     draw.text(
@@ -210,11 +217,11 @@ class H3MockEngine:
                     poster_text = str(ctx.payload.get("poster_text", "")).strip()
                     sub = poster_text or prompt
                     draw.text((pad_x + 20, pad_y + 84), sub[:60], fill=(255, 250, 210, 255))
-                    rgba.save(out_png, format="PNG")
+                    save_png_with_metadata(rgba, out_png, png_meta)
                     return [out_png]
 
                 mode_label = (
-                    f"{qwen_name} Edit({ref_count} refs){lora_tag}"
+                    f"{qwen_name} Edit({ref_count} refs{mask_tag}){lora_tag}"
                     if ref_count
                     else f"{qwen_name} ({layer_mode}){lora_tag}"
                 )
@@ -225,7 +232,7 @@ class H3MockEngine:
                     subtitle=f"prompt={prompt}",
                     step_fraction=0.45,
                 )
-                img.save(out_png, format="PNG")
+                save_png_with_metadata(img, out_png, png_meta)
                 return [out_png]
 
             if ctx.feature_id == FeatureId.IMAGE_FLUX3_KLEIN:
@@ -258,14 +265,10 @@ class H3MockEngine:
                         label_txt = f"{box.get('id', f'R{idx + 1}')}:{box.get('action', 'place')}"
                         draw.text((x0 + 6, y0 + 6), label_txt, fill=(255, 255, 255))
                 out_png = ctx.output_dir / "output.png"
-                img.save(out_png, format="PNG")
+                save_png_with_metadata(img, out_png, png_meta)
                 return [out_png]
 
-            if spec.uses_controlnet:
-                cmode = ctx.payload.get("control_mode", "canny")
-                cscale = ctx.payload.get("control_scale", 0.8)
-                mode_label = f"H3-Image ControlNet({cmode}{mask_tag}, {cscale}){lora_tag}"
-            elif ref_count:
+            if ref_count:
                 mode_label = f"H3-Image Edit ({ref_count} refs{mask_tag}){lora_tag}"
             else:
                 mode_label = f"H3-Image T2I{lora_tag}"
@@ -277,7 +280,7 @@ class H3MockEngine:
                 step_fraction=0.65,
             )
             out_png = ctx.output_dir / "output.png"
-            img.save(out_png, format="PNG")
+            save_png_with_metadata(img, out_png, png_meta)
             return [out_png]
 
         # 视频 + 原生 32kHz 立体声音轨封装
@@ -285,8 +288,6 @@ class H3MockEngine:
         duration_sec = float(ctx.payload.get("duration_sec", 5.0))
         num_frames = align_h3_num_frames(duration_sec)
         tags: list[str] = []
-        if spec.uses_controlnet:
-            tags.append(f"CN:{ctx.payload.get('control_mode', 'canny')}")
         if ctx.payload.get("lip_sync_mode"):
             tags.append("LipSync")
         if ctx.payload.get("upscale_source_video_path"):

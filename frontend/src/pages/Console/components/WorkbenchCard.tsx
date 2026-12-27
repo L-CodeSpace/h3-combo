@@ -1,21 +1,11 @@
 import {
-  AlertCircle,
-  ChevronDown,
-  ChevronUp,
   Clapperboard,
-  Clock,
-  CloudDownload,
   Film,
   Image as ImageIcon,
   Layers,
   Loader2,
   Mic,
-  Palette,
   Send,
-  Settings,
-  SlidersHorizontal,
-  Sparkles,
-  SquareDashedMousePointer,
   Volume2,
   Zap,
 } from "lucide-react";
@@ -32,11 +22,6 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
@@ -44,14 +29,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import {
-  BATCH_COUNT_OPTIONS,
-  CONTROLNET_MODE_OPTIONS,
   DIMENSION_STEP,
   IMAGE_DIM_MAX,
   IMAGE_DIM_MIN,
   IMAGE_MODEL_CATALOG,
-  IMAGE_STYLE_PRESETS,
-  QWEN_LAYER_MODE_OPTIONS,
   VIDEO_DIM_MAX,
   VIDEO_DIM_MIN,
   VIDEO_MODEL_CATALOG,
@@ -78,7 +59,6 @@ import type {
   ArtifactReuseTarget,
   BBoxRegionSpec,
   CachedArtifactSummary,
-  ControlNetMode,
   FeatureId,
   FeatureReadinessItem,
   FeatureRuntimeInfo,
@@ -88,9 +68,7 @@ import type {
   PromptEnhanceMode,
   PromptEnhanceVisualItem,
   PromptLlmConfigPublic,
-  QualityPreset,
   QwenLayerMode,
-  StorageTier,
   StoredJobEntry,
   StoredJobParams,
   VideoEditModelId,
@@ -98,10 +76,9 @@ import type {
   VideoModelId,
   WorkbenchTab,
 } from "../types";
-import { BBoxLayoutCanvas } from "./BBoxLayoutCanvas";
 import { FileDropZone } from "./FileDropZone";
+import { ImageSpecialPanels } from "./ImageSpecialPanels";
 import { LoraPluginPicker } from "./LoraPluginPicker";
-import { MaskPaintCanvas } from "./MaskPaintCanvas";
 import { ModelSelectorPanel } from "./ModelSelectorPanel";
 import { ParameterSlider, SeedField } from "./ParameterSlider";
 import {
@@ -114,6 +91,13 @@ import {
 } from "./PromptMentionTextarea";
 import { ResolutionControl } from "./ResolutionControl";
 import { StoryboardBuilder } from "./StoryboardBuilder";
+import {
+  AdvancedParamsCollapsible,
+  BatchCountPicker,
+  EnhancePromptAction,
+  ModelReadinessBanner,
+  TabReadinessPill,
+} from "./WorkbenchPrimitives";
 
 export interface WorkbenchHandle {
   selectFeature: (featureId: FeatureId) => void;
@@ -130,7 +114,6 @@ interface WorkbenchCardProps {
   readinessItems?: FeatureReadinessItem[];
   anyPrefetchActive?: boolean;
   storedJobs: StoredJobEntry[];
-  globalQualityPreset: QualityPreset;
   busyFeatureId: FeatureId | null;
   prefetchBusyId?: FeatureId | null;
   promptLlmConfig?: PromptLlmConfigPublic | null;
@@ -144,7 +127,6 @@ interface WorkbenchCardProps {
   onToggleLightVae?: (enabled: boolean) => Promise<void>;
   onOpenModelsModal?: () => void;
   onOpenPromptLlmSettings?: () => void;
-  onQuickLoad: (featureId: FeatureId, tier: StorageTier) => Promise<boolean>;
   onJobSubmitted: (
     snapshot: JobProgressSnapshot,
     prompt: string,
@@ -156,16 +138,10 @@ const VIDEO_GEN_IDS = new Set<VideoGenModelId>([
   "video_flash_fl2va",
   "video_pruned_fl2va",
   "video_pro_fl2va",
-  "video_controlnet_pruned",
-  "video_controlnet_pro",
 ]);
 
 function isVideoGenModel(id: VideoModelId): id is VideoGenModelId {
   return VIDEO_GEN_IDS.has(id as VideoGenModelId);
-}
-
-function isVideoControlNet(id: VideoModelId): boolean {
-  return id === "video_controlnet_pruned" || id === "video_controlnet_pro";
 }
 
 function isFl2vaLongVideoModel(id: VideoModelId): boolean {
@@ -178,7 +154,7 @@ function isFl2vaLongVideoModel(id: VideoModelId): boolean {
 
 function planLongVideoSegments(totalSec: number): number[] {
   const chunk = 10;
-  const minSeg = 2;
+  const minSeg = 5;
   const total = Math.max(minSeg, Math.round(totalSec));
   if (total <= chunk) return [total];
   const segs: number[] = [];
@@ -213,171 +189,6 @@ function isRef2vaModel(id: VideoModelId): boolean {
   );
 }
 
-function TabReadinessPill({ item }: { item?: FeatureReadinessItem }) {
-  if (!item) return null;
-  if (item.can_use_immediately) {
-    return (
-      <span className="ml-1 inline-flex items-center rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-        立即创作
-      </span>
-    );
-  }
-  if (item.readiness === "PREFETCHING") {
-    return (
-      <span className="ml-1 inline-flex items-center rounded-full bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
-        {item.short_badge}
-      </span>
-    );
-  }
-  if (item.readiness === "SWITCH_FAST") {
-    return (
-      <span className="ml-1 inline-flex items-center rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
-        ~{item.estimated_load_seconds}s
-      </span>
-    );
-  }
-  return null;
-}
-
-function ModelReadinessBanner({
-  feature,
-  readiness,
-  featureId,
-  isBusy,
-  anyPrefetchActive,
-  prefetchBusyId,
-  onSmartLoad,
-  onPrefetchFeature,
-  onOpenModelsModal,
-}: {
-  feature: FeatureRuntimeInfo | undefined;
-  readiness: FeatureReadinessItem | undefined;
-  featureId: FeatureId;
-  isBusy: boolean;
-  anyPrefetchActive: boolean;
-  prefetchBusyId: FeatureId | null;
-  onSmartLoad: (featureId: FeatureId) => Promise<boolean>;
-  onPrefetchFeature?: (featureId: FeatureId) => Promise<void>;
-  onOpenModelsModal?: () => void;
-}) {
-  if (!feature) return null;
-
-  if (feature.state === "LOADED_VRAM" || readiness?.can_use_immediately) {
-    return (
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/8 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
-        <span className="inline-flex items-center gap-1.5 font-medium">
-          <Zap className="size-3.5 shrink-0" />
-          <span>{feature.display_name} · 立即使用（0s，已在显存就绪）</span>
-        </span>
-        {onOpenModelsModal && (
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            onClick={onOpenModelsModal}
-            className="h-6 gap-1 px-2 text-[11px] text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
-          >
-            <Layers className="size-3" />
-            管理全部模型
-          </Button>
-        )}
-      </div>
-    );
-  }
-
-  if (feature.state === "LOADING") {
-    return (
-      <div className="flex items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/8 px-3 py-2 text-xs text-primary">
-        <span className="inline-flex items-center gap-1.5 font-medium">
-          <Loader2 className="size-3.5 shrink-0 animate-spin" />
-          {feature.display_name} 正在后台载入，完成后立即可用...
-        </span>
-      </div>
-    );
-  }
-
-  if (feature.state === "DRAINING") {
-    return (
-      <div className="flex items-center justify-between gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-        <span className="inline-flex items-center gap-1.5 font-medium">
-          <AlertCircle className="size-3.5 shrink-0" />
-          该模型正在等待剩余 {feature.pending_jobs + feature.running_jobs}{" "}
-          个作品完成后释放，暂不可提交新任务
-        </span>
-      </div>
-    );
-  }
-
-  if (readiness?.readiness === "PREFETCHING") {
-    return (
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/35 bg-sky-500/8 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
-        <span className="inline-flex items-center gap-1.5 font-medium">
-          <CloudDownload className="size-3.5 shrink-0 animate-pulse" />
-          <span>{readiness.headline}</span>
-        </span>
-      </div>
-    );
-  }
-
-  const isDownloaded = readiness
-    ? readiness.is_downloaded
-    : feature.state === "LOADED_RAM";
-  const estSec = readiness?.estimated_load_seconds ?? 5;
-  const headline =
-    readiness?.headline ?? `${feature.display_name} 尚未载入，直接提交将自动切换`;
-
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-[var(--surface-subtle)] px-3 py-2 text-xs">
-      <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-        {isDownloaded ? (
-          <Clock className="size-3.5 shrink-0 text-amber-500" />
-        ) : (
-          <CloudDownload className="size-3.5 shrink-0 text-sky-500" />
-        )}
-        <span className="text-foreground/90">{headline}</span>
-      </span>
-      <div className="flex flex-wrap items-center gap-1.5">
-        {!isDownloaded && onPrefetchFeature && (
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            disabled={anyPrefetchActive || prefetchBusyId !== null}
-            onClick={() => void onPrefetchFeature(featureId)}
-            title={
-              anyPrefetchActive
-                ? "当前已有另一个模型正在后台预下载"
-                : "提前下载到硬盘，不占显存、不影响当前生成"
-            }
-            className="gap-1"
-          >
-            {prefetchBusyId === featureId ? (
-              <Loader2 className="size-3 animate-spin" />
-            ) : (
-              <CloudDownload className="size-3" />
-            )}
-            提前下载
-          </Button>
-        )}
-        <Button
-          type="button"
-          size="xs"
-          disabled={isBusy}
-          onClick={() => void onSmartLoad(featureId)}
-          className="gap-1"
-        >
-          {isBusy ? (
-            <Loader2 className="size-3 animate-spin" />
-          ) : (
-            <Sparkles className="size-3" />
-          )}
-          {isDownloaded ? `切换使用 (~${estSec}s)` : "下载并载入"}
-        </Button>
-      </div>
-    </div>
-  );
-}
-
 export function WorkbenchCard({
   features,
   readinessItems = [],
@@ -408,7 +219,7 @@ export function WorkbenchCard({
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   // =========================================================================
-  // 视频统一工作区状态（10 款模型动态共享参数 + 专属素材槽）
+  // 视频统一工作区状态（FL2VA / Ref2VA / Viggle 动态共享参数 + 专属素材槽）
   // =========================================================================
   const [videoModel, setVideoModel] =
     useState<VideoModelId>("video_flash_fl2va");
@@ -425,10 +236,6 @@ export function WorkbenchCard({
   // FL2VA 首尾帧
   const [vFirstFrame, setVFirstFrame] = useState<File[]>([]);
   const [vLastFrame, setVLastFrame] = useState<File[]>([]);
-  // ControlNet-Union 控镜
-  const [vControlVideo, setVControlVideo] = useState<File[]>([]);
-  const [vControlMode, setVControlMode] = useState<ControlNetMode>("canny");
-  const [vControlScale, setVControlScale] = useState(0.8);
   // Ref2VA & Viggle 参考素材
   const [vRefImages, setVRefImages] = useState<File[]>([]);
   const [vRefVideos, setVRefVideos] = useState<File[]>([]);
@@ -442,7 +249,7 @@ export function WorkbenchCard({
   const [isTogglingLightVae, setIsTogglingLightVae] = useState(false);
 
   // =========================================================================
-  // 图片统一工作区状态（H3-Image / ControlNet / Qwen-Image 2.1 / FLUX.3 Klein）
+  // 图片统一工作区状态（H3-Image / Qwen-Image 2.1 / FLUX.3 Klein）
   // =========================================================================
   const [imageModel, setImageModel] = useState<ImageModelId>("image_t2i");
   const [iPrompt, setIPrompt] = useState("");
@@ -454,9 +261,7 @@ export function WorkbenchCard({
   const [iCfg, setICfg] = useState(1.0);
   const [iSeed, setISeed] = useState("42");
   const [iRefImages, setIRefImages] = useState<File[]>([]);
-  const [iControlImage, setIControlImage] = useState<File[]>([]);
-  const [iControlMode, setIControlMode] = useState<ControlNetMode>("canny");
-  const [iControlScale, setIControlScale] = useState(0.8);
+  const [iMaskEnabled, setIMaskEnabled] = useState(false);
   const [iMaskFile, setIMaskFile] = useState<File | null>(null);
   const [iLoras, setILoras] = useState<LoraAdapterSpec[]>([]);
   // Qwen-Image 2.1 原生透明通道 / 抠图 / 文字海报
@@ -470,6 +275,7 @@ export function WorkbenchCard({
   const isQwenImageModel =
     imageModel === "image_qwen_21" || imageModel === "image_qwen_21_turbo";
   const isFlux3ImageModel = imageModel === "image_flux3_klein";
+  const supportsMaskPaint = !isFlux3ImageModel;
   const imageMaxRefs = isQwenImageModel || isFlux3ImageModel ? 10 : 16;
 
   const handleSelectImageModel = (nextModel: ImageModelId) => {
@@ -491,9 +297,14 @@ export function WorkbenchCard({
     }
     if (!nextIsFlux3) {
       setIBBoxEnabled(false);
+    } else {
+      setIMaskEnabled(false);
+      setIMaskFile(null);
     }
     const maxRefs = nextIsQwen || nextIsFlux3 ? 10 : 16;
-    setIRefImages((prev) => (prev.length > maxRefs ? prev.slice(0, maxRefs) : prev));
+    setIRefImages((prev) =>
+      prev.length > maxRefs ? prev.slice(0, maxRefs) : prev
+    );
   };
 
   const handleSelectQwenLayerMode = (mode: QwenLayerMode) => {
@@ -523,7 +334,7 @@ export function WorkbenchCard({
     setLipSyncMode(true);
   };
 
-  // 对口型模式下上传人声/歌曲音频后，自动探测时长并同步到视频时长滑块（2–15s）
+  // 对口型模式下上传人声/歌曲音频后，自动探测时长并同步到视频时长滑块（5–15s）
   useEffect(() => {
     if (!lipSyncMode || vRefAudios.length === 0) return;
     const audioFile = vRefAudios[0];
@@ -532,7 +343,7 @@ export function WorkbenchCard({
     const audio = new Audio();
     const handleMeta = () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
-        const clamped = Math.min(15, Math.max(2, Math.round(audio.duration)));
+        const clamped = Math.min(15, Math.max(5, Math.round(audio.duration)));
         setVDuration(clamped);
         toast.info(`已按音频时长自动设为 ${clamped} 秒`);
       }
@@ -545,16 +356,12 @@ export function WorkbenchCard({
     };
   }, [lipSyncMode, vRefAudios]);
 
-  // 切换出局部重绘或移除原图时自动清空画笔蒙版
+  // 关闭局部涂抹或清空参考图时自动清理蒙版文件
   useEffect(() => {
-    if (
-      imageModel !== "image_controlnet" ||
-      iControlMode !== "inpaint" ||
-      iControlImage.length === 0
-    ) {
+    if (!supportsMaskPaint || !iMaskEnabled || iRefImages.length === 0) {
       setIMaskFile(null);
     }
-  }, [imageModel, iControlMode, iControlImage.length]);
+  }, [supportsMaskPaint, iMaskEnabled, iRefImages.length]);
 
   const handleStoryboardPrompt = useCallback((synthesized: string) => {
     setVPrompt(synthesized);
@@ -581,21 +388,18 @@ export function WorkbenchCard({
     VIDEO_MODEL_CATALOG.find((m) => m.id === videoModel) ??
     VIDEO_MODEL_CATALOG[0]!;
   const isVideoEditKind = !isVideoGenModel(videoModel);
-  const isVideoCN = isVideoControlNet(videoModel);
   const isViggle = isViggleModel(videoModel);
   const isViggleAnimate = videoModel === "video_viggle_animate";
   const effectiveImageFeatureId: FeatureId =
-    imageModel === "image_controlnet"
-      ? "image_controlnet"
-      : imageModel === "image_qwen_21"
-        ? "image_qwen_21"
-        : imageModel === "image_qwen_21_turbo"
-          ? "image_qwen_21_turbo"
-          : imageModel === "image_flux3_klein"
-            ? "image_flux3_klein"
-            : iRefImages.length > 0
-              ? "image_edit"
-              : "image_t2i";
+    imageModel === "image_qwen_21"
+      ? "image_qwen_21"
+      : imageModel === "image_qwen_21_turbo"
+        ? "image_qwen_21_turbo"
+        : imageModel === "image_flux3_klein"
+          ? "image_flux3_klein"
+          : iRefImages.length > 0
+            ? "image_edit"
+            : "image_t2i";
 
   // 历史缓存产物列表（供 @ 提及引用）
   const cachedAllMentions = useMemo<CachedMentionSource[]>(() => {
@@ -792,9 +596,7 @@ export function WorkbenchCard({
     };
 
     if (mode === "video_gen") {
-      if (isVideoCN) {
-        await pushVid(`Control Video Keyframe (${vControlMode})`, vControlVideo[0]);
-      } else if (vFirstFrame[0] && vLastFrame[0]) {
+      if (vFirstFrame[0] && vLastFrame[0]) {
         await pushImg("First Frame / Picture 1", vFirstFrame[0]);
         await pushImg("Last Frame / Picture 2", vLastFrame[0]);
       } else if (vFirstFrame[0]) {
@@ -819,11 +621,8 @@ export function WorkbenchCard({
     for (let i = 0; i < iRefImages.length && items.length < 8; i += 1) {
       await pushImg(`<Picture ${i + 1}>`, iRefImages[i]);
     }
-    if (imageModel === "image_controlnet") {
-      await pushImg(`Control Reference (${iControlMode})`, iControlImage[0]);
-      if (iMaskFile) {
-        await pushImg("Inpaint Mask (white=redraw)", iMaskFile);
-      }
+    if (iMaskEnabled && iMaskFile) {
+      await pushImg("Inpaint Mask (white=redraw)", iMaskFile);
     }
     return items;
   };
@@ -855,11 +654,8 @@ export function WorkbenchCard({
               height: vHeight,
               duration_sec: vDuration,
               generate_audio: vAudio,
-              control_mode: isVideoCN ? vControlMode : null,
-              control_scale: isVideoCN ? vControlScale : null,
               has_first_frame: vFirstFrame.length > 0,
               has_last_frame: vLastFrame.length > 0,
-              has_control_media: isVideoCN && vControlVideo.length > 0,
               ref_image_count: vRefImages.length,
               ref_video_count: vRefVideos.length,
               ref_audio_count: vRefAudios.length,
@@ -873,13 +669,7 @@ export function WorkbenchCard({
               feature_id: effectiveImageFeatureId,
               width: iWidth,
               height: iHeight,
-              control_mode:
-                imageModel === "image_controlnet" ? iControlMode : null,
-              control_scale:
-                imageModel === "image_controlnet" ? iControlScale : null,
-              has_control_media:
-                imageModel === "image_controlnet" && iControlImage.length > 0,
-              has_mask: Boolean(iMaskFile),
+              has_mask: Boolean(iMaskEnabled && iMaskFile),
               ref_image_count: iRefImages.length,
               existing_negative_prompt: iNegPrompt.trim(),
               visual_inputs: visualInputs,
@@ -923,68 +713,14 @@ export function WorkbenchCard({
     currentPrompt: string,
     setter: React.Dispatch<React.SetStateAction<string>>
   ) => (
-    <div className="inline-flex items-center gap-0.5">
-      <Button
-        type="button"
-        size="xs"
-        variant="ghost"
-        disabled={enhancingMode !== null}
-        onClick={() => void handleEnhancePrompt(mode, currentPrompt, setter)}
-        title={
-          isExternalLlmReady
-            ? `使用外接模型 ${promptLlmConfig?.model || ""} 润色提示词`
-            : "未配置外接模型时将使用本地模板补全，点击右侧齿轮配置外接大模型"
-        }
-        className="h-6 gap-1 px-2 text-[11px] text-amber-600 hover:bg-amber-500/10 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300"
-      >
-        {enhancingMode === mode ? (
-          <Loader2 className="size-3 animate-spin" />
-        ) : (
-          <Sparkles className="size-3" />
-        )}
-        <span>一键润色</span>
-        {isExternalLlmReady && (
-          <span className="size-1.5 rounded-full bg-emerald-500" />
-        )}
-      </Button>
-      {onOpenPromptLlmSettings && (
-        <Button
-          type="button"
-          size="xs"
-          variant="ghost"
-          onClick={onOpenPromptLlmSettings}
-          aria-label="配置外接润色模型"
-          title="配置全局外接润色模型（URL / API Key）"
-          className="h-6 w-6 px-0 text-muted-foreground hover:text-foreground"
-        >
-          <Settings className="size-3" />
-        </Button>
-      )}
-    </div>
-  );
-
-  const renderBatchPicker = (unit: "条" | "张") => (
-    <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-2.5 py-1.5 text-xs">
-      <span className="text-muted-foreground">一次出片</span>
-      <div className="inline-flex items-center gap-1">
-        {BATCH_COUNT_OPTIONS.map((count) => (
-          <button
-            key={count}
-            type="button"
-            onClick={() => setBatchCount(count)}
-            className={cn(
-              "h-6 min-w-7 rounded px-1.5 text-[11px] transition-colors",
-              batchCount === count
-                ? "bg-primary font-semibold text-primary-foreground shadow-2xs"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground"
-            )}
-          >
-            {count}
-            {unit}
-          </button>
-        ))}
-      </div>
-    </div>
+    <EnhancePromptAction
+      mode={mode}
+      enhancingMode={enhancingMode}
+      isExternalLlmReady={isExternalLlmReady}
+      promptLlmConfig={promptLlmConfig}
+      onEnhance={() => void handleEnhancePrompt(mode, currentPrompt, setter)}
+      onOpenSettings={onOpenPromptLlmSettings}
+    />
   );
 
   const appendTag = (
@@ -1071,7 +807,6 @@ export function WorkbenchCard({
         if (
           featureId === "image_t2i" ||
           featureId === "image_edit" ||
-          featureId === "image_controlnet" ||
           featureId === "image_qwen_21" ||
           featureId === "image_qwen_21_turbo" ||
           featureId === "image_flux3_klein"
@@ -1090,9 +825,7 @@ export function WorkbenchCard({
       applyReuseJob(entry: StoredJobEntry, randomizeSeed = false) {
         const isImg =
           entry.feature_id.startsWith("image") ||
-          entry.params?.tab === "image" ||
-          entry.params?.tab === "image-gen" ||
-          entry.params?.tab === "image-edit";
+          String(entry.params?.tab ?? "").startsWith("image");
         const p = entry.params;
         const nextSeed = randomizeSeed
           ? String(Math.floor(Math.random() * 999999))
@@ -1103,7 +836,6 @@ export function WorkbenchCard({
         if (isImg) {
           setActiveTab("image");
           const nextImgModel: ImageModelId =
-            entry.feature_id === "image_controlnet" ||
             entry.feature_id === "image_qwen_21" ||
             entry.feature_id === "image_qwen_21_turbo" ||
             entry.feature_id === "image_flux3_klein"
@@ -1122,9 +854,6 @@ export function WorkbenchCard({
           } else {
             setIBoundingBoxes([]);
           }
-          if (p?.control_mode) setIControlMode(p.control_mode);
-          if (typeof p?.control_scale === "number")
-            setIControlScale(p.control_scale);
           if (typeof p?.width === "number" && typeof p?.height === "number") {
             setIWidth(
               snapToStep(p.width, DIMENSION_STEP, IMAGE_DIM_MIN, IMAGE_DIM_MAX)
@@ -1145,9 +874,6 @@ export function WorkbenchCard({
           }
           if (entry.prompt) setVPrompt(entry.prompt);
           setVNegPrompt(p?.negative_prompt ?? "");
-          if (p?.control_mode) setVControlMode(p.control_mode);
-          if (typeof p?.control_scale === "number")
-            setVControlScale(p.control_scale);
           if (typeof p?.width === "number" && typeof p?.height === "number") {
             setVWidth(
               snapToStep(p.width, DIMENSION_STEP, VIDEO_DIM_MIN, VIDEO_DIM_MAX)
@@ -1156,7 +882,8 @@ export function WorkbenchCard({
               snapToStep(p.height, DIMENSION_STEP, VIDEO_DIM_MIN, VIDEO_DIM_MAX)
             );
           }
-          if (typeof p?.duration_sec === "number") setVDuration(p.duration_sec);
+          if (typeof p?.duration_sec === "number")
+            setVDuration(Math.max(5, p.duration_sec));
           if (p && "steps" in p) setVSteps(p.steps ?? null);
           if (nextSeed) setVSeed(nextSeed);
           if (typeof p?.generate_audio === "boolean")
@@ -1227,7 +954,7 @@ export function WorkbenchCard({
             }
             setVFirstFrame([file]);
             setVGenInputMode("frames");
-            if (!isVideoGenModel(videoModel) || isVideoControlNet(videoModel)) {
+            if (!isVideoGenModel(videoModel)) {
               setVideoModel("video_flash_fl2va");
             }
             setActiveTab("video");
@@ -1255,12 +982,11 @@ export function WorkbenchCard({
               }
               return [...prev, file].slice(0, imageMaxRefs);
             });
-            if (imageModel === "image_controlnet") {
-              setImageModel("image_t2i");
-            }
             setActiveTab("image");
             toast.success(
-              duplicated ? "该产物已在图片修图参考列表中" : "已加入图片修图参考"
+              duplicated
+                ? "该产物已在图片修图参考列表中"
+                : "已加入图片修图参考"
             );
           } else if (target === "video-viggle-animate") {
             if (artifact.content_type.startsWith("video/")) {
@@ -1316,7 +1042,9 @@ export function WorkbenchCard({
             }
             setActiveTab("video");
             toast.success(
-              duplicated ? "该产物已在视频编辑参考列表中" : "已加入视频编辑参考素材"
+              duplicated
+                ? "该产物已在视频编辑参考列表中"
+                : "已加入视频编辑参考素材"
             );
           } else if (target === "video-first-frame") {
             setVFirstFrame([file]);
@@ -1344,7 +1072,7 @@ export function WorkbenchCard({
         }
       },
     }),
-    [videoModel, imageModel, imageMaxRefs]
+    [videoModel, imageMaxRefs]
   );
 
   const runOrSmartLoad = async (
@@ -1360,7 +1088,7 @@ export function WorkbenchCard({
   };
 
   // =========================================================================
-  // 统一视频提交（自动按所选模型路由至 FL2VA / ControlNet / Ref2VA / Viggle）
+  // 统一视频提交（自动按所选模型路由至 FL2VA / Ref2VA / Viggle）
   // =========================================================================
   const handleVideoSubmit = async (evt: React.FormEvent) => {
     evt.preventDefault();
@@ -1371,26 +1099,18 @@ export function WorkbenchCard({
         toast.warning("请先描述想要生成的视频画面");
         return;
       }
-      if (isVideoCN && vControlVideo.length === 0) {
-        toast.warning("精准控镜头模式请先上传 1 段参考控制视频");
-        return;
-      }
       const doSubmit = async () => {
         setIsSubmitting(true);
         try {
           const qualityPreset = inferVideoQualityPreset(vWidth, vHeight);
-          const includeFrames = isVideoCN || vGenInputMode === "frames";
+          const includeFrames = vGenInputMode === "frames";
           const firstId =
             includeFrames && vFirstFrame[0]
               ? await resolveAssetId(vFirstFrame[0])
               : null;
           const lastId =
-            !isVideoCN && vGenInputMode === "frames" && vLastFrame[0]
+            includeFrames && vLastFrame[0]
               ? await resolveAssetId(vLastFrame[0])
-              : null;
-          const controlVidId =
-            isVideoCN && vControlVideo[0]
-              ? await resolveAssetId(vControlVideo[0])
               : null;
           const baseSeed = Number(vSeed) || 42;
           const neg = vNegPrompt.trim();
@@ -1403,9 +1123,6 @@ export function WorkbenchCard({
               negative_prompt: neg,
               first_frame_asset_id: firstId,
               last_frame_asset_id: lastId,
-              control_video_asset_id: controlVidId,
-              control_mode: isVideoCN ? vControlMode : null,
-              control_scale: vControlScale,
               loras: vLoras,
               width: vWidth,
               height: vHeight,
@@ -1421,8 +1138,6 @@ export function WorkbenchCard({
               tab: "video",
               model_variant: videoModel,
               negative_prompt: neg || undefined,
-              control_mode: isVideoCN ? vControlMode : undefined,
-              control_scale: isVideoCN ? vControlScale : undefined,
               width: vWidth,
               height: vHeight,
               duration_sec: vDuration,
@@ -1436,7 +1151,12 @@ export function WorkbenchCard({
             batchCount > 1
               ? `已提交 ${batchCount} 条视频创作任务`
               : "视频创作已开始",
-            { description: batchCount === 1 ? `作品编号 #${lastJobId.slice(0, 8)}` : undefined }
+            {
+              description:
+                batchCount === 1
+                  ? `作品编号 #${lastJobId.slice(0, 8)}`
+                  : undefined,
+            }
           );
         } catch (err) {
           const msg = err instanceof Error ? err.message : "提交失败";
@@ -1458,7 +1178,9 @@ export function WorkbenchCard({
       }
     } else if (editModel === "video_viggle_animate") {
       if (vRefVideos.length === 0 || vRefImages.length === 0) {
-        toast.warning("Viggle 一键换角请同时上传「原动作视频」和「目标人物图」");
+        toast.warning(
+          "Viggle 一键换角请同时上传「原动作视频」和「目标人物图」"
+        );
         return;
       }
     } else if (editModel === "video_viggle_remake") {
@@ -1491,9 +1213,7 @@ export function WorkbenchCard({
         const qualityPreset = inferVideoQualityPreset(vWidth, vHeight);
         const [imgIds, vidIds, audIds] = await Promise.all([
           Promise.all(vRefImages.map(resolveAssetId)),
-          Promise.all(
-            (lipSyncMode ? [] : vRefVideos).map(resolveAssetId)
-          ),
+          Promise.all((lipSyncMode ? [] : vRefVideos).map(resolveAssetId)),
           Promise.all(vRefAudios.map(resolveAssetId)),
         ]);
         const baseSeed = Number(vSeed) || 42;
@@ -1546,7 +1266,12 @@ export function WorkbenchCard({
           batchCount > 1
             ? `已提交 ${batchCount} 条视频任务`
             : "视频任务已加入创作队列",
-          { description: batchCount === 1 ? `作品编号 #${lastJobId.slice(0, 8)}` : undefined }
+          {
+            description:
+              batchCount === 1
+                ? `作品编号 #${lastJobId.slice(0, 8)}`
+                : undefined,
+          }
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : "提交失败";
@@ -1559,7 +1284,7 @@ export function WorkbenchCard({
   };
 
   // =========================================================================
-  // 统一图片提交（H3-Image / ControlNet / Qwen-Image 2.1 / FLUX.3 Klein）
+  // 统一图片提交（H3-Image / Qwen-Image 2.1 / FLUX.3 Klein）
   // =========================================================================
   const handleImageSubmit = async (evt: React.FormEvent) => {
     evt.preventDefault();
@@ -1577,23 +1302,14 @@ export function WorkbenchCard({
       toast.warning("请先描述你想要生成的图片或修改要求");
       return;
     }
-    const useCN = imageModel === "image_controlnet";
-    if (useCN && iControlImage.length === 0) {
-      toast.warning("结构控图模式请先上传 1 张控制参考图");
-      return;
-    }
 
     const doSubmit = async () => {
       setIsSubmitting(true);
       try {
         const qualityPreset = inferImageQualityPreset(iWidth, iHeight);
         const refAssetIds = await Promise.all(iRefImages.map(resolveAssetId));
-        const controlImgId =
-          useCN && iControlImage[0]
-            ? await resolveAssetId(iControlImage[0])
-            : null;
         const maskImgId =
-          useCN && iControlMode === "inpaint" && iMaskFile
+          supportsMaskPaint && iMaskEnabled && iMaskFile && refAssetIds.length > 0
             ? await resolveAssetId(iMaskFile)
             : null;
         const baseSeed = Number(iSeed) || 42;
@@ -1630,11 +1346,7 @@ export function WorkbenchCard({
                   prompt,
                   negative_prompt: neg,
                   reference_asset_ids: refAssetIds,
-                  use_controlnet: useCN,
-                  control_image_asset_id: controlImgId,
                   mask_image_asset_id: maskImgId,
-                  control_mode: useCN ? iControlMode : null,
-                  control_scale: iControlScale,
                   loras: iLoras,
                   width: iWidth,
                   height: iHeight,
@@ -1647,11 +1359,7 @@ export function WorkbenchCard({
                   ...commonExtra,
                   prompt,
                   negative_prompt: neg,
-                  use_controlnet: useCN,
-                  control_image_asset_id: controlImgId,
                   mask_image_asset_id: maskImgId,
-                  control_mode: useCN ? iControlMode : null,
-                  control_scale: iControlScale,
                   loras: iLoras,
                   width: iWidth,
                   height: iHeight,
@@ -1676,10 +1384,7 @@ export function WorkbenchCard({
               qwen_layer_mode:
                 effectiveLayerMode !== "none" ? effectiveLayerMode : undefined,
               poster_text: effectivePosterText || undefined,
-              bounding_boxes:
-                activeBoxes.length > 0 ? activeBoxes : undefined,
-              control_mode: useCN ? iControlMode : undefined,
-              control_scale: useCN ? iControlScale : undefined,
+              bounding_boxes: activeBoxes.length > 0 ? activeBoxes : undefined,
               width: iWidth,
               height: iHeight,
               steps: iSteps,
@@ -1697,7 +1402,9 @@ export function WorkbenchCard({
               : "图片生成已开始",
           {
             description:
-              batchCount === 1 ? `作品编号 #${lastJobId.slice(0, 8)}` : undefined,
+              batchCount === 1
+                ? `作品编号 #${lastJobId.slice(0, 8)}`
+                : undefined,
           }
         );
       } catch (err) {
@@ -1715,14 +1422,12 @@ export function WorkbenchCard({
     if (lipSyncMode) return `开始对口型拍片${suffix}`;
     if (videoModel === "video_viggle_animate") return `开始一键换角${suffix}`;
     if (videoModel === "video_viggle_remake") return `开始全景重拍${suffix}`;
-    if (isVideoCN) return `开始控镜拍片${suffix}`;
     if (isVideoEditKind) return `开始编辑视频${suffix}`;
     return `开始生成视频${suffix}`;
   })();
 
   const imageSubmitLabel = (() => {
     const suffix = batchCount > 1 ? ` (${batchCount}张)` : "";
-    if (imageModel === "image_controlnet") return `开始结构控图${suffix}`;
     if (isQwenImageModel && iQwenLayerMode === "extract_subject") {
       return `开始一键抠图${suffix}`;
     }
@@ -1747,12 +1452,18 @@ export function WorkbenchCard({
           {/* 顶部 2 大创作者入口：视频 ｜ 图片 */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <TabsList className="grid w-full max-w-md grid-cols-2 gap-1 p-1 group-data-horizontal/tabs:h-auto">
-              <TabsTrigger value="video" className="h-9 gap-1.5 text-sm font-medium">
+              <TabsTrigger
+                value="video"
+                className="h-9 gap-1.5 text-sm font-medium"
+              >
                 <Film className="size-4" />
                 <span>视频</span>
                 <TabReadinessPill item={readinessMap.get(videoModel)} />
               </TabsTrigger>
-              <TabsTrigger value="image" className="h-9 gap-1.5 text-sm font-medium">
+              <TabsTrigger
+                value="image"
+                className="h-9 gap-1.5 text-sm font-medium"
+              >
                 <ImageIcon className="size-4" />
                 <span>图片</span>
                 <TabReadinessPill
@@ -1776,7 +1487,7 @@ export function WorkbenchCard({
           </div>
 
           {/* =============================================================== */}
-          {/* Tab 1: 🎬 视频（10 款模型统一入口 + 快捷场景 + 左右双栏 Studio） */}
+          {/* Tab 1: 🎬 视频（8 款模型统一入口 + 快捷场景 + 左右双栏 Studio） */}
           {/* =============================================================== */}
           <TabsContent value="video" className="space-y-4">
             <ModelSelectorPanel
@@ -1791,7 +1502,7 @@ export function WorkbenchCard({
 
             {/* 创作者特色快捷模式栏：纯文字/首尾帧 ｜ 对口型口播/唱歌 ｜ 分镜短片 */}
             <div className="flex flex-wrap items-center gap-2">
-              {isVideoGenModel(videoModel) && !isVideoCN && !lipSyncMode && (
+              {isVideoGenModel(videoModel) && !lipSyncMode && (
                 <div className="inline-flex items-center rounded-full border border-border bg-muted/40 p-0.5 text-xs">
                   <button
                     type="button"
@@ -1891,7 +1602,10 @@ export function WorkbenchCard({
                 {lipSyncMode ? (
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <Label htmlFor="v-lipsync-prompt" className="text-xs font-medium">
+                      <Label
+                        htmlFor="v-lipsync-prompt"
+                        className="text-xs font-medium"
+                      >
                         表情与镜头说明（可选 · 留空即可自动自然对口型）
                       </Label>
                       <Badge
@@ -1943,7 +1657,7 @@ export function WorkbenchCard({
                       addFileToReferenceAndGetTag(jobId, art, kind, "video")
                     }
                   />
-                ) : !isVideoCN && !isViggleAnimate ? (
+                ) : !isViggleAnimate ? (
                   <PromptMentionTextarea
                     id="v-prompt"
                     label="画面与声音描述（输入 @ 可引用历史图片设为首尾帧或转多参考）"
@@ -1967,24 +1681,15 @@ export function WorkbenchCard({
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <Label htmlFor="v-prompt" className="text-xs font-medium">
-                        {isViggleAnimate
-                          ? "补充说明（可选 · 留空即可直接无缝换角）"
-                          : "重绘画面与风格描述"}
+                        补充说明（可选 · 留空即可直接无缝换角）
                       </Label>
-                      {!isViggleAnimate &&
-                        renderEnhanceButton("video_gen", vPrompt, setVPrompt)}
                     </div>
                     <Textarea
                       id="v-prompt"
                       value={vPrompt}
                       onChange={(e) => setVPrompt(e.target.value)}
-                      placeholder={
-                        isViggleAnimate
-                          ? "可不填；如需调整光影氛围或细节可在此补充..."
-                          : "描述希望按参考视频结构重绘出的新画面、服装材质、光影与环境声音..."
-                      }
-                      rows={isViggleAnimate ? 2 : 4}
-                      required={!isViggleAnimate}
+                      placeholder="可不填；如需调整光影氛围或细节可在此补充..."
+                      rows={2}
                       className="bg-background"
                     />
                   </div>
@@ -2048,60 +1753,6 @@ export function WorkbenchCard({
                       onChange={setVRefImages}
                       tagPrefix="Picture"
                       onInsertTag={(tag) => appendTag(setVPrompt, tag)}
-                    />
-                  </div>
-                ) : isVideoCN ? (
-                  <div className="space-y-3 rounded-xl border border-border/80 bg-[var(--surface-subtle)] p-3">
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      <FileDropZone
-                        label="控制参考视频（锁定动作/构图）"
-                        accept="video/*"
-                        maxFiles={1}
-                        files={vControlVideo}
-                        onChange={setVControlVideo}
-                        required
-                      />
-                      <FileDropZone
-                        label="首帧画面（可选）"
-                        accept="image/*"
-                        maxFiles={1}
-                        files={vFirstFrame}
-                        onChange={setVFirstFrame}
-                      />
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <Label className="text-xs text-muted-foreground">
-                        控制方式（告诉 AI 照着原视频的什么来拍）
-                      </Label>
-                      <div className="flex flex-wrap gap-1.5">
-                        {CONTROLNET_MODE_OPTIONS.map((opt) => (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            onClick={() => setVControlMode(opt.value)}
-                            title={opt.hint}
-                            className={cn(
-                              "rounded-lg border px-2.5 py-1 text-xs transition-colors",
-                              vControlMode === opt.value
-                                ? "border-primary bg-primary/10 font-semibold text-primary"
-                                : "border-border bg-background text-muted-foreground hover:text-foreground"
-                            )}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <ParameterSlider
-                      label="结构贴合度"
-                      value={vControlScale}
-                      min={0.1}
-                      max={2.0}
-                      step={0.1}
-                      hint="越高越严格跟随原视频轮廓"
-                      onChange={setVControlScale}
                     />
                   </div>
                 ) : isVideoEditKind ? (
@@ -2180,7 +1831,7 @@ export function WorkbenchCard({
                     <ParameterSlider
                       label="视频时长"
                       value={vDuration}
-                      min={2}
+                      min={5}
                       max={supportsLongVideo ? 60 : 15}
                       step={1}
                       unit="秒"
@@ -2228,57 +1879,46 @@ export function WorkbenchCard({
                   onChange={setVLoras}
                 />
 
-                {renderBatchPicker("条")}
+                <BatchCountPicker
+                  unit="条"
+                  value={batchCount}
+                  onChange={setBatchCount}
+                />
 
-                <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
-                  <CollapsibleTrigger
-                    render={
-                      <button
-                        type="button"
-                        className="inline-flex items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                <AdvancedParamsCollapsible
+                  open={advancedOpen}
+                  onOpenChange={setAdvancedOpen}
+                >
+                  <ParameterSlider
+                    label="画面精细度（步数）"
+                    value={vSteps}
+                    autoValue={selectedVideoSpec.defaultSteps}
+                    autoLabel={`自动 (${selectedVideoSpec.defaultSteps})`}
+                    min={1}
+                    max={60}
+                    step={1}
+                    onChange={setVSteps}
+                    onResetAuto={() => setVSteps(null)}
+                  />
+                  <SeedField value={vSeed} onChange={setVSeed} />
+                  {!selectedVideoSpec.isDistilled && !isViggle && (
+                    <div className="space-y-1">
+                      <Label
+                        htmlFor="v-neg-prompt"
+                        className="text-[11px] text-muted-foreground"
+                      >
+                        不希望出现的元素（可选）
+                      </Label>
+                      <Input
+                        id="v-neg-prompt"
+                        value={vNegPrompt}
+                        onChange={(e) => setVNegPrompt(e.target.value)}
+                        placeholder="例如：模糊、变形、文字水印、闪烁..."
+                        className="h-8 bg-background text-xs"
                       />
-                    }
-                  >
-                    <SlidersHorizontal className="size-3.5" />
-                    <span>专业微调（默认已优化）</span>
-                    {advancedOpen ? (
-                      <ChevronUp className="size-3.5" />
-                    ) : (
-                      <ChevronDown className="size-3.5" />
-                    )}
-                  </CollapsibleTrigger>
-                  <CollapsibleContent className="mt-2.5 space-y-3 border-t border-border/60 pt-2.5">
-                    <ParameterSlider
-                      label="画面精细度（步数）"
-                      value={vSteps}
-                      autoValue={selectedVideoSpec.defaultSteps}
-                      autoLabel={`自动 (${selectedVideoSpec.defaultSteps})`}
-                      min={1}
-                      max={60}
-                      step={1}
-                      onChange={setVSteps}
-                      onResetAuto={() => setVSteps(null)}
-                    />
-                    <SeedField value={vSeed} onChange={setVSeed} />
-                    {!selectedVideoSpec.isDistilled && !isViggle && (
-                      <div className="space-y-1">
-                        <Label
-                          htmlFor="v-neg-prompt"
-                          className="text-[11px] text-muted-foreground"
-                        >
-                          不希望出现的元素（可选）
-                        </Label>
-                        <Input
-                          id="v-neg-prompt"
-                          value={vNegPrompt}
-                          onChange={(e) => setVNegPrompt(e.target.value)}
-                          placeholder="例如：模糊、变形、文字水印、闪烁..."
-                          className="h-8 bg-background text-xs"
-                        />
-                      </div>
-                    )}
-                  </CollapsibleContent>
-                </Collapsible>
+                    </div>
+                  )}
+                </AdvancedParamsCollapsible>
 
                 <Button
                   type="submit"
@@ -2348,8 +1988,14 @@ export function WorkbenchCard({
                   }
                   rows={4}
                   required={
-                    !(isQwenImageModel && iQwenLayerMode === "extract_subject") &&
-                    !(isFlux3ImageModel && iBBoxEnabled && iBoundingBoxes.length > 0)
+                    !(
+                      isQwenImageModel && iQwenLayerMode === "extract_subject"
+                    ) &&
+                    !(
+                      isFlux3ImageModel &&
+                      iBBoxEnabled &&
+                      iBoundingBoxes.length > 0
+                    )
                   }
                   headerAction={renderEnhanceButton(
                     iRefImages.length > 0 ? "image_edit" : "image_t2i",
@@ -2363,190 +2009,30 @@ export function WorkbenchCard({
                   }
                 />
 
-                {/* 通用一键画风预设条 */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                    <Palette className="size-3" />
-                    画风预设：
-                  </span>
-                  {IMAGE_STYLE_PRESETS.map((preset) => {
-                    const active = iStylePreset === preset.value;
-                    return (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        onClick={() =>
-                          setIStylePreset(active ? "" : preset.value)
-                        }
-                        title={preset.value}
-                        className={cn(
-                          "rounded-full border px-2.5 py-0.5 text-[11px] transition-colors",
-                          active
-                            ? "border-primary bg-primary/12 font-medium text-primary"
-                            : "border-border bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground"
-                        )}
-                      >
-                        {preset.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Qwen-Image 2.1 / Turbo 专属：原生 RGBA 透明通道 / 一键抠图 / 文字海报 */}
-                {isQwenImageModel && (
-                  <div className="space-y-3 rounded-xl border border-primary/25 bg-primary/4 p-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
-                        <Sparkles className="size-3.5 text-primary" />
-                        Qwen-Image 2.1 专属能力（原生 RGBA 透明通道 & 精准排版）
-                      </span>
-                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
-                        <span className="text-muted-foreground">透明底 PNG</span>
-                        <Switch
-                          size="sm"
-                          checked={iTransparentBg}
-                          onCheckedChange={(checked) => {
-                            setITransparentBg(checked);
-                            if (checked && iQwenLayerMode === "none") {
-                              setIQwenLayerMode("rgba_generate");
-                            } else if (
-                              !checked &&
-                              (iQwenLayerMode === "rgba_generate" ||
-                                iQwenLayerMode === "extract_subject")
-                            ) {
-                              setIQwenLayerMode("none");
-                            }
-                          }}
-                        />
-                      </label>
-                    </div>
-
-                    <div className="flex flex-wrap gap-1.5">
-                      {QWEN_LAYER_MODE_OPTIONS.map((opt) => (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => handleSelectQwenLayerMode(opt.value)}
-                          title={opt.hint}
-                          className={cn(
-                            "rounded-lg border px-2.5 py-1 text-xs transition-colors",
-                            iQwenLayerMode === opt.value
-                              ? "border-primary bg-primary/12 font-semibold text-primary"
-                              : "border-border bg-background text-muted-foreground hover:text-foreground"
-                          )}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    {iQwenLayerMode === "poster_text" && (
-                      <div className="space-y-1">
-                        <Label
-                          htmlFor="i-poster-text"
-                          className="text-[11px] text-muted-foreground"
-                        >
-                          画面精准呈现文字（支持中英文标题/标语）
-                        </Label>
-                        <Input
-                          id="i-poster-text"
-                          value={iPosterText}
-                          onChange={(e) => setIPosterText(e.target.value)}
-                          placeholder='例如：夏日冰咖节 SUMMER COFFEE 2026'
-                          className="h-8 bg-background text-xs"
-                        />
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* FLUX.3 Image Klein 专属：交互式 0–1000 坐标框画布 */}
-                {isFlux3ImageModel && (
-                  <div className="space-y-3 rounded-xl border border-primary/25 bg-primary/4 p-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
-                        <SquareDashedMousePointer className="size-3.5 text-primary" />
-                        坐标框精准排版 / 局部改移删（0–1000 归一化）
-                      </span>
-                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
-                        <span className="text-muted-foreground">
-                          {iBBoxEnabled
-                            ? `已启用（${iBoundingBoxes.length} 个区域）`
-                            : "开启拉框编辑器"}
-                        </span>
-                        <Switch
-                          size="sm"
-                          checked={iBBoxEnabled}
-                          onCheckedChange={setIBBoxEnabled}
-                        />
-                      </label>
-                    </div>
-
-                    {iBBoxEnabled && (
-                      <BBoxLayoutCanvas
-                        width={iWidth}
-                        height={iHeight}
-                        sourceFile={iRefImages[0] ?? null}
-                        refImageCount={iRefImages.length}
-                        boxes={iBoundingBoxes}
-                        onChange={setIBoundingBoxes}
-                      />
-                    )}
-                  </div>
-                )}
-
-                {imageModel === "image_controlnet" && (
-                  <div className="space-y-3 rounded-xl border border-border/80 bg-[var(--surface-subtle)] p-3">
-                    <FileDropZone
-                      label="结构控制参考图（锁定构图/线稿/人物姿态）"
-                      accept="image/*"
-                      maxFiles={1}
-                      files={iControlImage}
-                      onChange={setIControlImage}
-                      required
-                    />
-
-                    <div className="space-y-1.5">
-                      <Label className="text-xs text-muted-foreground">
-                        控制方式
-                      </Label>
-                      <div className="flex flex-wrap gap-1.5">
-                        {CONTROLNET_MODE_OPTIONS.map((opt) => (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            onClick={() => setIControlMode(opt.value)}
-                            title={opt.hint}
-                            className={cn(
-                              "rounded-lg border px-2.5 py-1 text-xs transition-colors",
-                              iControlMode === opt.value
-                                ? "border-primary bg-primary/10 font-semibold text-primary"
-                                : "border-border bg-background text-muted-foreground hover:text-foreground"
-                            )}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <ParameterSlider
-                      label="结构贴合度"
-                      value={iControlScale}
-                      min={0.1}
-                      max={2.0}
-                      step={0.1}
-                      onChange={setIControlScale}
-                    />
-
-                    {iControlMode === "inpaint" && iControlImage[0] && (
-                      <MaskPaintCanvas
-                        sourceFile={iControlImage[0]}
-                        onMaskChange={handleMaskChange}
-                      />
-                    )}
-                  </div>
-                )}
+                <ImageSpecialPanels
+                  isQwenImageModel={isQwenImageModel}
+                  isFlux3ImageModel={isFlux3ImageModel}
+                  supportsMaskPaint={supportsMaskPaint}
+                  stylePreset={iStylePreset}
+                  onStylePresetChange={setIStylePreset}
+                  transparentBg={iTransparentBg}
+                  onTransparentBgChange={setITransparentBg}
+                  qwenLayerMode={iQwenLayerMode}
+                  onSelectQwenLayerMode={handleSelectQwenLayerMode}
+                  posterText={iPosterText}
+                  onPosterTextChange={setIPosterText}
+                  bboxEnabled={iBBoxEnabled}
+                  onBBoxEnabledChange={setIBBoxEnabled}
+                  boundingBoxes={iBoundingBoxes}
+                  onBoundingBoxesChange={setIBoundingBoxes}
+                  maskEnabled={iMaskEnabled}
+                  onMaskEnabledChange={setIMaskEnabled}
+                  onMaskChange={handleMaskChange}
+                  hasMask={Boolean(iMaskFile)}
+                  width={iWidth}
+                  height={iHeight}
+                  refImages={iRefImages}
+                />
 
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2597,60 +2083,49 @@ export function WorkbenchCard({
                   onChange={setILoras}
                 />
 
-                {renderBatchPicker("张")}
+                <BatchCountPicker
+                  unit="张"
+                  value={batchCount}
+                  onChange={setBatchCount}
+                />
 
-                <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
-                  <CollapsibleTrigger
-                    render={
-                      <button
-                        type="button"
-                        className="inline-flex items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
-                      />
-                    }
-                  >
-                    <SlidersHorizontal className="size-3.5" />
-                    <span>专业微调（默认已优化）</span>
-                    {advancedOpen ? (
-                      <ChevronUp className="size-3.5" />
-                    ) : (
-                      <ChevronDown className="size-3.5" />
-                    )}
-                  </CollapsibleTrigger>
-                  <CollapsibleContent className="mt-2.5 space-y-3 border-t border-border/60 pt-2.5">
-                    <ParameterSlider
-                      label="画面精细度（步数）"
-                      value={iSteps}
-                      min={1}
-                      max={80}
-                      step={1}
-                      onChange={setISteps}
+                <AdvancedParamsCollapsible
+                  open={advancedOpen}
+                  onOpenChange={setAdvancedOpen}
+                >
+                  <ParameterSlider
+                    label="画面精细度（步数）"
+                    value={iSteps}
+                    min={1}
+                    max={80}
+                    step={1}
+                    onChange={setISteps}
+                  />
+                  <ParameterSlider
+                    label="文字贴合度"
+                    value={iCfg}
+                    min={1.0}
+                    max={15.0}
+                    step={0.5}
+                    onChange={setICfg}
+                  />
+                  <SeedField value={iSeed} onChange={setISeed} />
+                  <div className="space-y-1">
+                    <Label
+                      htmlFor="i-neg-prompt"
+                      className="text-[11px] text-muted-foreground"
+                    >
+                      不希望出现的元素（可选）
+                    </Label>
+                    <Input
+                      id="i-neg-prompt"
+                      value={iNegPrompt}
+                      onChange={(e) => setINegPrompt(e.target.value)}
+                      placeholder="例如：低画质、模糊、水印、畸形手指..."
+                      className="h-8 bg-background text-xs"
                     />
-                    <ParameterSlider
-                      label="文字贴合度"
-                      value={iCfg}
-                      min={1.0}
-                      max={15.0}
-                      step={0.5}
-                      onChange={setICfg}
-                    />
-                    <SeedField value={iSeed} onChange={setISeed} />
-                    <div className="space-y-1">
-                      <Label
-                        htmlFor="i-neg-prompt"
-                        className="text-[11px] text-muted-foreground"
-                      >
-                        不希望出现的元素（可选）
-                      </Label>
-                      <Input
-                        id="i-neg-prompt"
-                        value={iNegPrompt}
-                        onChange={(e) => setINegPrompt(e.target.value)}
-                        placeholder="例如：低画质、模糊、水印、畸形手指..."
-                        className="h-8 bg-background text-xs"
-                      />
-                    </div>
-                  </CollapsibleContent>
-                </Collapsible>
+                  </div>
+                </AdvancedParamsCollapsible>
 
                 <Button
                   type="submit"

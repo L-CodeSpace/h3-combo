@@ -3,7 +3,6 @@ import type {
   AttentionBackend,
   CacheStrategy,
   CompileMode,
-  ControlNetMode,
   FeatureCategory,
   FeatureLifecycleState,
   ImageModelId,
@@ -161,15 +160,12 @@ export const BATCH_COUNT_OPTIONS: ReadonlyArray<number> = [1, 2, 3, 4];
 export const FEATURE_CREATOR_LABELS: Record<string, string> = {
   image_t2i: "H3 高清生图",
   image_edit: "H3 多图修图",
-  image_controlnet: "H3 结构控图",
   image_qwen_21: "Qwen 2.1",
   image_qwen_21_turbo: "Qwen 2.1 Turbo",
   image_flux3_klein: "FLUX.3 Klein",
   video_flash_fl2va: "极速视频 14B",
   video_pruned_fl2va: "均衡视频 20B",
   video_pro_fl2va: "电影旗舰 33B",
-  video_controlnet_pruned: "精准控镜 20B",
-  video_controlnet_pro: "旗舰控镜 33B",
   video_flash_ref2va: "极速视频编辑 14B",
   video_pruned_ref2va: "均衡视频编辑 20B",
   video_pro_ref2va: "旗舰视频编辑 33B",
@@ -179,11 +175,9 @@ export const FEATURE_CREATOR_LABELS: Record<string, string> = {
 
 export const CATEGORY_LABELS: Record<FeatureCategory, string> = {
   video_gen: "通用视频生成（文字 / 首尾帧）",
-  video_control: "精准控镜头（线稿 / 景深 / 骨架）",
   video_edit: "多参考视频编辑（图 / 视频 / 音频融合）",
   video_viggle: "角色换人与全景重拍（Viggle）",
   image_omni: "H3-Image 33B（全能生图与多图修图）",
-  image_control: "H3-Image 结构控图（ControlNet）",
   image_qwen: "Qwen-Image 2.1（原生透明通道 & 文字排版）",
   image_flux3: "FLUX.3 Image Klein（0–1000 坐标框精准排版/编辑）",
 };
@@ -223,18 +217,6 @@ export const QWEN_LAYER_MODE_OPTIONS: ReadonlyArray<{
   },
 ];
 
-export const CONTROLNET_MODE_OPTIONS: ReadonlyArray<{
-  value: ControlNetMode;
-  label: string;
-  hint: string;
-}> = [
-  { value: "canny", label: "线稿边缘", hint: "锁定画面轮廓线条" },
-  { value: "depth", label: "空间景深", hint: "锁定镜头透视与远近层次" },
-  { value: "pose", label: "人物骨架", hint: "精准复刻人物动作姿态" },
-  { value: "hed", label: "柔和边界", hint: "保留自然构图、更适合风格重绘" },
-  { value: "inpaint", label: "局部重绘", hint: "保持周边不变，重绘局部画面" },
-];
-
 export interface ModelCatalogEntry<T extends string = string> {
   id: T;
   name: string;
@@ -272,24 +254,6 @@ export const VIDEO_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<VideoModelId>>
       category: "video_gen",
       speedHint: "旗舰 · 28步",
       useCase: "33B 满血电影级画质与物理动态，适合最终成片与首尾帧大片",
-      defaultSteps: 28,
-      isDistilled: false,
-    },
-    {
-      id: "video_controlnet_pruned",
-      name: "FL2VA ControlNet-Union Pruned 20B",
-      category: "video_control",
-      speedHint: "控镜 · 暂未支持",
-      useCase: "轻量精准控镜头：按参考视频的线稿/景深/骨架重绘，省显存",
-      defaultSteps: 20,
-      isDistilled: false,
-    },
-    {
-      id: "video_controlnet_pro",
-      name: "FL2VA ControlNet-Union 33B",
-      category: "video_control",
-      speedHint: "旗舰控镜 · 暂未支持",
-      useCase: "旗舰精准控镜头：33B 满血按边缘/景深/人物骨架高质量重绘视频",
       defaultSteps: 28,
       isDistilled: false,
     },
@@ -351,16 +315,6 @@ export const IMAGE_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<ImageModelId>>
       defaultSteps: 6,
       defaultCfg: 1.0,
       isDistilled: true,
-    },
-    {
-      id: "image_controlnet",
-      name: "H3-Image ControlNet-Union 33B",
-      category: "image_control",
-      speedHint: "控图 · 暂未支持",
-      useCase: "按参考图的线稿、景深、人物骨架或画笔涂抹局部重绘精准控制构图",
-      defaultSteps: 28,
-      defaultCfg: 4.0,
-      isDistilled: false,
     },
     {
       id: "image_qwen_21_turbo",

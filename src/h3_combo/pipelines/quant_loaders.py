@@ -1,0 +1,439 @@
+from __future__ import annotations
+
+import importlib
+import inspect
+import json
+import logging
+import math
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+def _filter_supported_pipe_kwargs(pipe: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """按目标 Diffusers 流水线的实际签名过滤不支持的关键字参数，防止跨版本 TypeError。"""
+    input_names = getattr(pipe, "input_names", None)
+    if isinstance(input_names, (set, list, tuple, frozenset)) and input_names:
+        allowed = set(input_names) | {"output", "callback_on_step_end"}
+        dropped = [k for k in kwargs if k not in allowed]
+        if dropped:
+            logger.debug(
+                "已为 %s 自动过滤不支持的参数：%s",
+                type(pipe).__name__,
+                ", ".join(dropped),
+            )
+            return {k: v for k, v in kwargs.items() if k in allowed}
+        return kwargs
+
+    if not callable(pipe):
+        return kwargs
+    try:
+        params = inspect.signature(pipe).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    allowed_sig = set(params.keys())
+    dropped_sig = [k for k in kwargs if k not in allowed_sig]
+    if dropped_sig:
+        logger.debug(
+            "已为 %s 自动过滤不支持的参数：%s",
+            type(pipe).__name__,
+            ", ".join(dropped_sig),
+        )
+        return {k: v for k, v in kwargs.items() if k in allowed_sig}
+    return kwargs
+
+
+def _wrap_raw_fp8_modules(model: Any, compute_dtype: Any) -> int:
+    """将 Unsloth 预转换的裸 FP8（float8_e4m3fn / float8_e5m2）线性层包装为按层实时转换模块。"""
+    if compute_dtype is None or not hasattr(model, "named_children"):
+        return 0
+    torch_mod = importlib.import_module("torch")
+    nn_mod = torch_mod.nn
+    f_mod = torch_mod.nn.functional
+
+    fp8_dtypes = tuple(
+        dt
+        for dt in (
+            getattr(torch_mod, "float8_e4m3fn", None),
+            getattr(torch_mod, "float8_e5m2", None),
+        )
+        if dt is not None
+    )
+    if not fp8_dtypes:
+        return 0
+
+    class _FP8WeightCastLinear(nn_mod.Linear):  # type: ignore[misc, name-defined]
+        _h3_fp8_cast_wrapped = True
+
+        def __init__(self, orig: Any, fallback_dtype: Any) -> None:
+            nn_mod.Module.__init__(self)
+            self.in_features = orig.in_features
+            self.out_features = orig.out_features
+            self.weight = orig.weight
+            self.bias = orig.bias
+            self._h3_compute_dtype = fallback_dtype
+
+        def forward(self, x: Any) -> Any:
+            target_dtype = (
+                x.dtype
+                if (hasattr(x, "is_floating_point") and x.is_floating_point())
+                else self._h3_compute_dtype
+            )
+            weight = self.weight
+            if weight.dtype != target_dtype:
+                weight = weight.to(dtype=target_dtype)
+            bias = self.bias
+            if bias is not None and bias.dtype != target_dtype:
+                bias = bias.to(dtype=target_dtype)
+            return f_mod.linear(x, weight, bias)
+
+    wrapped = 0
+
+    def _visit(parent: Any) -> None:
+        nonlocal wrapped
+        for child_name, child in list(parent.named_children()):
+            weight = getattr(child, "weight", None)
+            if (
+                weight is not None
+                and not getattr(child, "_h3_fp8_cast_wrapped", False)
+                and type(weight.data) is torch_mod.Tensor
+                and weight.dtype in fp8_dtypes
+            ):
+                if isinstance(child, nn_mod.Linear):
+                    setattr(parent, child_name, _FP8WeightCastLinear(child, compute_dtype))
+                    wrapped += 1
+                    continue
+                child.weight = nn_mod.Parameter(
+                    weight.data.to(dtype=compute_dtype),
+                    requires_grad=False,
+                )
+                wrapped += 1
+            _visit(child)
+
+    _visit(model)
+    return wrapped
+
+
+def _resolve_direct_diffusers_class(
+    diffusers_mod: Any,
+    hf_hub: Any,
+    *,
+    repo_id: str,
+    subfolder: str | None,
+    cache_dir: Path,
+    token: str | None,
+) -> Any | None:
+    """读取子目录 config.json 的 _class_name 直接解析内置 Diffusers 模型类。"""
+    cfg_filename = f"{subfolder.rstrip('/')}/config.json" if subfolder else "config.json"
+    try:
+        cfg_path = hf_hub.hf_hub_download(
+            repo_id=repo_id,
+            filename=cfg_filename,
+            cache_dir=str(cache_dir),
+            token=token,
+        )
+        cfg_dict = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(cfg_dict, dict) or "auto_map" in cfg_dict:
+        return None
+    cls_name = str(cfg_dict.get("_class_name", "")).strip()
+    if not cls_name:
+        return None
+    return getattr(diffusers_mod, cls_name, None)
+
+
+_CONVROT_HADAMARD_CACHE: dict[tuple[int, str, Any], Any] = {}
+
+
+def _get_convrot_hadamard(torch_mod: Any, size: int, device: Any, dtype: Any) -> Any:
+    """构造与 ComfyUI / MiniMax-H3-Pruned 完全一致的正交对称 4 阶幂 Hadamard 矩阵。"""
+    key = (size, str(device), dtype)
+    cached = _CONVROT_HADAMARD_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if size < 4 or (size & (size - 1)) != 0 or round(math.log(size, 4)) != math.log(size, 4):
+        msg = f"ConvRot Hadamard 分组大小必须为 4 的整数次幂，收到 {size}"
+        raise ValueError(msg)
+    seed = torch_mod.tensor(
+        [
+            [1, 1, 1, -1],
+            [1, 1, -1, 1],
+            [1, -1, 1, 1],
+            [-1, 1, 1, 1],
+        ],
+        dtype=dtype,
+        device=device,
+    )
+    matrix = seed
+    width = 4
+    while width < size:
+        matrix = torch_mod.kron(matrix, seed)
+        width *= 4
+    normalized = matrix / (size**0.5)
+    _CONVROT_HADAMARD_CACHE[key] = normalized
+    return normalized
+
+
+def _patch_pruned_curve_adaln(
+    model: Any,
+    *,
+    curve_grid: int,
+    curve_dim: int,
+    adaln_out_dtype: Any,
+) -> int:
+    """将 MiniMax-H3-Image 空壳模型原地适配为 Unsloth AdaLN-Pruned（curve 查表）结构。"""
+    torch_mod = importlib.import_module("torch")
+    nn_mod = torch_mod.nn
+
+    class _PrunedCurveTimeEmbedder(nn_mod.Module):  # type: ignore[misc, name-defined]
+        def __init__(self, table_size: int, adaln_rank: int) -> None:
+            super().__init__()
+            self.register_buffer(
+                "table",
+                torch_mod.zeros(table_size, adaln_rank, dtype=torch_mod.float32),
+                persistent=True,
+            )
+
+        @property
+        def linear_1(self) -> SimpleNamespace:
+            return SimpleNamespace(weight=self.table)
+
+        def forward(self, timestep: Any) -> Any:
+            table = self.table
+            steps = table.shape[0] - 1
+            position = timestep.to(table.dtype).flatten().clamp(0.0, 1.0) * steps
+            lower = position.long().clamp(max=steps - 1)
+            weight = (position - lower.to(table.dtype)).unsqueeze(-1)
+            return torch_mod.lerp(
+                table.index_select(0, lower),
+                table.index_select(0, lower + 1),
+                weight,
+            )
+
+    class _PrunedAdaLNModulation(nn_mod.Module):  # type: ignore[misc, name-defined]
+        def __init__(self, orig: Any, out_dtype: Any) -> None:
+            super().__init__()
+            self.hidden_size = orig.hidden_size
+            self.linear = orig.linear
+            self._out_dtype = out_dtype
+
+        def forward(self, temb: Any) -> tuple[Any, ...]:
+            proj_dtype = self.linear.weight.dtype
+            out = self.linear(temb.to(proj_dtype))
+            if self._out_dtype is not None and out.dtype != self._out_dtype:
+                out = out.to(self._out_dtype)
+            out = out.view(-1, 6 * self.hidden_size)
+            return tuple(out.chunk(6, dim=-1))
+
+    class _PrunedAdaLNOut(nn_mod.Module):  # type: ignore[misc, name-defined]
+        def __init__(self, orig: Any) -> None:
+            super().__init__()
+            self.norm = orig.norm
+            self.linear = orig.linear
+
+        def forward(self, hidden_states: Any, temb: Any, timestep_indices: Any) -> Any:
+            proj_dtype = self.linear.weight.dtype
+            proj = self.linear(temb.to(proj_dtype)).to(hidden_states.dtype)
+            shift, scale = proj.chunk(2, dim=-1)
+            normed = self.norm(hidden_states)
+            return normed * (1.0 + scale.index_select(0, timestep_indices)) + shift.index_select(
+                0, timestep_indices
+            )
+
+    patched = 0
+    if hasattr(model, "time_proj"):
+        model.time_proj = nn_mod.Identity()
+    if hasattr(model, "time_embedder"):
+        model.time_embedder = _PrunedCurveTimeEmbedder(curve_grid, curve_dim)
+        patched += 1
+    blocks = getattr(model, "transformer_blocks", None)
+    if blocks is not None:
+        for block in blocks:
+            orig_mod = getattr(block, "adaln_proj", None)
+            if orig_mod is not None and hasattr(orig_mod, "linear"):
+                block.adaln_proj = _PrunedAdaLNModulation(orig_mod, adaln_out_dtype)
+                patched += 1
+    orig_out = getattr(model, "norm_out", None)
+    if orig_out is not None and hasattr(orig_out, "linear") and hasattr(orig_out, "norm"):
+        model.norm_out = _PrunedAdaLNOut(orig_out)
+        patched += 1
+    return patched
+
+
+def _wrap_convrot_hadamard_linears(
+    model: Any,
+    target_fqns: set[str],
+    group_size: int,
+) -> int:
+    """为 Unsloth INT8-ConvRot 权重中已旋转权重的线性层挂载输入端 Hadamard 旋转包装器。"""
+    if not target_fqns or group_size <= 0 or not hasattr(model, "named_children"):
+        return 0
+    torch_mod = importlib.import_module("torch")
+    nn_mod = torch_mod.nn
+    f_mod = torch_mod.nn.functional
+
+    class _ConvRotHadamardLinear(nn_mod.Linear):  # type: ignore[misc, name-defined]
+        _h3_convrot_wrapped = True
+
+        def __init__(self, orig: Any, grp_size: int) -> None:
+            nn_mod.Module.__init__(self)
+            self.in_features = orig.in_features
+            self.out_features = orig.out_features
+            self.weight = orig.weight
+            self.bias = orig.bias
+            self._convrot_group_size = grp_size
+
+        def forward(self, x: Any) -> Any:
+            shape = x.shape
+            grp = self._convrot_group_size
+            mat = _get_convrot_hadamard(torch_mod, grp, x.device, x.dtype)
+            rotated = torch_mod.matmul(x.reshape(-1, shape[-1] // grp, grp), mat).reshape(shape)
+            return f_mod.linear(rotated, self.weight, self.bias)
+
+    wrapped = 0
+
+    def _visit(parent: Any, prefix: str) -> None:
+        nonlocal wrapped
+        for child_name, child in list(parent.named_children()):
+            fqn = f"{prefix}.{child_name}" if prefix else child_name
+            if (
+                fqn in target_fqns
+                and isinstance(child, nn_mod.Linear)
+                and not getattr(child, "_h3_convrot_wrapped", False)
+            ):
+                setattr(parent, child_name, _ConvRotHadamardLinear(child, group_size))
+                wrapped += 1
+                continue
+            _visit(child, fqn)
+
+    _visit(model, "")
+    return wrapped
+
+
+def _dequantize_block_fp8(
+    torch_mod: Any,
+    weight: Any,
+    weight_scale_inv: Any,
+    block_size: Any,
+    target_dtype: Any,
+) -> Any:
+    """将 Transformers FineGrained FP8（含逐块 128×128 或逐张量缩放）权重按需反量化至计算精度。"""
+    if weight.element_size() > 1:
+        return weight.to(dtype=target_dtype) if weight.dtype != target_dtype else weight
+
+    if weight_scale_inv.dtype == torch_mod.uint8:
+        scale = (weight_scale_inv.to(torch_mod.float32) - 127.0).exp2().to(target_dtype)
+    else:
+        scale = weight_scale_inv.to(target_dtype)
+
+    w = weight.to(target_dtype)
+    if scale.device != w.device:
+        scale = scale.to(device=w.device)
+    if block_size is None:
+        return w.mul_(scale)
+
+    bm, bn = int(block_size[0]), int(block_size[1])
+    rows, cols = int(w.shape[-2]), int(w.shape[-1])
+    full_cols, rem_cols = divmod(cols, bn)
+    scale_rows = scale.repeat_interleave(bm, dim=-2)[..., :rows, :]
+    if full_cols > 0:
+        w[..., : full_cols * bn].unflatten(-1, (full_cols, bn)).mul_(
+            scale_rows[..., :full_cols, None]
+        )
+    if rem_cols:
+        w[..., full_cols * bn :].mul_(scale_rows[..., full_cols:])
+    return w
+
+
+def _patch_finegrained_fp8_fallback(model: Any) -> int:
+    """当 finegrained-fp8 Triton 核不可用时，为 FP8Linear 挂载纯 PyTorch 逐层反量化回退。
+
+    - 若环境中 `kernels` 兼容且 `finegrained-fp8` 核可载入，则保持原生 Triton 路径不修改。
+    - 若 `kernels` 版本不兼容或核载入失败，则替换为保留 `weight`/`weight_scale_inv` 的包装层，
+      兼容 `leaf_level` 组卸载与 33 GB FP8 内存占用，避免推理阶段抛出 `ImportError`。
+    """
+    if not hasattr(model, "named_children"):
+        return 0
+
+    has_fp8_linear = False
+    for mod in model.modules() if hasattr(model, "modules") else ():
+        if (
+            type(mod).__name__ == "FP8Linear"
+            and getattr(mod, "weight_scale_inv", None) is not None
+            and not getattr(mod, "_h3_finegrained_fp8_fallback", False)
+        ):
+            has_fp8_linear = True
+            break
+    if not has_fp8_linear:
+        return 0
+
+    try:
+        fg_mod = importlib.import_module("transformers.integrations.finegrained_fp8")
+        loader = getattr(fg_mod, "load_finegrained_fp8_kernel", None)
+        if callable(loader):
+            loader()
+            return 0
+    except Exception as exc:
+        logger.info(
+            "finegrained-fp8 Triton 核暂不可用（%s），自动启用纯 PyTorch 逐层反量化回退。",
+            exc,
+        )
+
+    torch_mod = importlib.import_module("torch")
+    nn_mod = torch_mod.nn
+    f_mod = torch_mod.nn.functional
+
+    class _PyTorchFineGrainedFP8Linear(nn_mod.Linear):  # type: ignore[misc, name-defined]
+        _h3_finegrained_fp8_fallback = True
+
+        def __init__(self, orig: Any) -> None:
+            nn_mod.Module.__init__(self)
+            self.in_features = orig.in_features
+            self.out_features = orig.out_features
+            self.block_size = getattr(orig, "block_size", None)
+            self.weight = orig.weight
+            self.weight_scale_inv = orig.weight_scale_inv
+            self.bias = orig.bias
+
+        def forward(self, x: Any) -> Any:
+            target_dtype = (
+                x.dtype
+                if (hasattr(x, "is_floating_point") and x.is_floating_point())
+                else torch_mod.bfloat16
+            )
+            w = _dequantize_block_fp8(
+                torch_mod,
+                self.weight,
+                self.weight_scale_inv,
+                self.block_size,
+                target_dtype,
+            )
+            if w.device != x.device:
+                w = w.to(device=x.device)
+            bias = self.bias
+            if bias is not None and (bias.dtype != target_dtype or bias.device != x.device):
+                bias = bias.to(device=x.device, dtype=target_dtype)
+            return f_mod.linear(x, w, bias)
+
+    patched = 0
+
+    def _visit(parent: Any) -> None:
+        nonlocal patched
+        for child_name, child in list(parent.named_children()):
+            if (
+                type(child).__name__ == "FP8Linear"
+                and getattr(child, "weight_scale_inv", None) is not None
+                and not getattr(child, "_h3_finegrained_fp8_fallback", False)
+            ):
+                setattr(parent, child_name, _PyTorchFineGrainedFP8Linear(child))
+                patched += 1
+                continue
+            _visit(child)
+
+    _visit(model)
+    return patched

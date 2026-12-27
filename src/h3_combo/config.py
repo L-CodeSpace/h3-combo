@@ -57,6 +57,13 @@ class AppSettings(BaseSettings):
         default=Path("./uploads"),
         description="上传参考素材的隔离存储根目录。",
     )
+    lora_dir: Path | None = Field(
+        default=None,
+        description=(
+            "可选的本地或 Google Drive 自定义 LoRA 目录（H3_LORA_DIR），"
+            "自动扫描其中的 .safetensors 权重并展示在插件列表中。"
+        ),
+    )
     ram_redline_ratio: float = Field(
         default=0.85,
         ge=0.5,

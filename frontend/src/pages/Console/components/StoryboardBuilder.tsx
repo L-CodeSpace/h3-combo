@@ -42,7 +42,7 @@ function formatTimeMark(sec: number): string {
   return Number.isInteger(rounded) ? `${rounded}s` : `${rounded.toFixed(1)}s`;
 }
 
-export function buildStoryboardPrompt(
+function buildStoryboardPrompt(
   shots: StoryboardShot[],
   durationSec: number
 ): string {

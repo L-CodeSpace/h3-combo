@@ -8,7 +8,6 @@ from h3_combo.catalog.components import (
     StorageTier,
     get_component_download_gb,
     get_component_size_gb,
-    get_component_spec,
     resolve_component_source,
 )
 from h3_combo.catalog.features import (
@@ -19,7 +18,6 @@ from h3_combo.catalog.features import (
     FeatureSpec,
     QualityPreset,
     estimate_peak_activation_vram,
-    get_feature_spec,
 )
 
 __all__ = [
@@ -39,7 +37,5 @@ __all__ = [
     "estimate_peak_activation_vram",
     "get_component_download_gb",
     "get_component_size_gb",
-    "get_component_spec",
-    "get_feature_spec",
     "resolve_component_source",
 ]

@@ -30,11 +30,8 @@ class PromptSceneContext:
     height: int | None = None
     duration_sec: int | None = None
     generate_audio: bool | None = None
-    control_mode: str | None = None
-    control_scale: float | None = None
     has_first_frame: bool = False
     has_last_frame: bool = False
-    has_control_media: bool = False
     has_mask: bool = False
     ref_image_count: int = 0
     ref_video_count: int = 0
@@ -240,22 +237,7 @@ class PromptSkillRegistry:
                 ),
             )
 
-        # 2. Video ControlNet-Union
-        if fid in (FeatureId.VIDEO_CONTROLNET_PRUNED, FeatureId.VIDEO_CONTROLNET_PRO):
-            cmode = ctx.control_mode or "canny"
-            return (
-                "video_controlnet",
-                f"视频控镜 · {cmode} · {dur_short}",
-                ("video_base", "video_controlnet"),
-                (
-                    f"Active sub-mode: **Video ControlNet-Union (`{cmode}`, "
-                    f"scale={ctx.control_scale or 0.8:.2f})** over `{dur_str}s`. "
-                    "Use the base 3-field H3 structure (`integrated_multimodal_description`, "
-                    "`overall_soundscape`, `non_diegetic_music`) aligned with the control video."
-                ),
-            )
-
-        # 3. Video Ref2VA 多参考编辑
+        # 2. Video Ref2VA 多参考编辑
         if (
             fid
             in (
@@ -278,26 +260,7 @@ class PromptSkillRegistry:
                 ),
             )
 
-        # 4. Image ControlNet-Union
-        if fid == FeatureId.IMAGE_CONTROLNET:
-            cmode = ctx.control_mode or "canny"
-            base_img_skill = "image_edit" if ctx.ref_image_count > 0 else "image_t2i"
-            return (
-                "image_controlnet",
-                f"结构控图 · {cmode}",
-                (base_img_skill, "image_controlnet"),
-                (
-                    f"Active sub-mode: **H3-Image ControlNet-Union (`{cmode}`, "
-                    f"scale={ctx.control_scale or 0.8:.2f})**. "
-                    + (
-                        "A mask image is attached for local inpainting."
-                        if ctx.has_mask
-                        else "Respect the structural layout from the control image."
-                    )
-                ),
-            )
-
-        # 5. Image Multi-Reference Edit
+        # 3. Image Multi-Reference Edit
         if (
             fid == FeatureId.IMAGE_EDIT
             or ctx.mode == "image_edit"
@@ -458,17 +421,12 @@ class PromptSkillRegistry:
                 "ENABLED" if ctx.generate_audio else "DISABLED (set soundscape & music to N/A)"
             )
             lines.append(f"- Native Stereo Audio Generation: {audio_state}")
-        if ctx.control_mode:
-            scale_txt = f" (scale={ctx.control_scale:.2f})" if ctx.control_scale else ""
-            lines.append(f"- ControlNet Mode: {ctx.control_mode}{scale_txt}")
 
         slots: list[str] = []
         if ctx.has_first_frame:
             slots.append("first_frame")
         if ctx.has_last_frame:
             slots.append("last_frame")
-        if ctx.has_control_media:
-            slots.append("control_reference")
         if ctx.has_mask:
             slots.append("inpaint_mask")
         if ctx.ref_image_count > 0:

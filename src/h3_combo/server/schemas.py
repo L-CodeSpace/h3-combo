@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -214,16 +213,6 @@ class AccelerationStatusResponse(BaseModel):
     )
 
 
-class ControlNetMode(StrEnum):
-    """ControlNet-Union 支持的结构控制方式。"""
-
-    CANNY = "canny"
-    DEPTH = "depth"
-    POSE = "pose"
-    HED = "hed"
-    INPAINT = "inpaint"
-
-
 QwenLayerMode = Literal["none", "rgba_generate", "extract_subject", "poster_text"]
 
 
@@ -314,14 +303,14 @@ class LoraPresetInfo(BaseModel):
 
 
 class ImageGenerateRequest(BaseModel):
-    """提交图像生成任务（支持 H3-Image、ControlNet、Qwen-Image 2.1/Turbo 与 FLUX.3 Klein）。"""
+    """提交图像生成任务（支持 H3-Image、Qwen-Image 2.1/Turbo 与 FLUX.3 Klein）。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     model_variant: FeatureId | None = Field(
         default=None,
         description=(
-            "可选图像模型：image_t2i / image_controlnet / image_qwen_21 / "
+            "可选图像模型：image_t2i / image_qwen_21 / "
             "image_qwen_21_turbo / image_flux3_klein；留空沿用 H3-Image。"
         ),
     )
@@ -356,27 +345,9 @@ class ImageGenerateRequest(BaseModel):
         max_length=12,
         description="FLUX.3 Image Klein 专属 0~1000 坐标框排版/局部编辑区域清单。",
     )
-    use_controlnet: bool = Field(
-        default=False,
-        description="是否启用 H3-Image ControlNet-Union 33B 结构控图。",
-    )
-    control_image_asset_id: str | None = Field(
-        default=None,
-        description="启用 ControlNet 时的结构控制参考图 asset_id。",
-    )
-    control_mode: ControlNetMode | None = Field(
-        default=None,
-        description="结构控制模式（canny 线稿 / depth 景深 / pose 骨架 / hed 软边缘 / inpaint）。",
-    )
-    control_scale: float = Field(
-        default=0.8,
-        ge=0.1,
-        le=2.0,
-        description="ControlNet 结构控制贴合度（默认 0.8）。",
-    )
     mask_image_asset_id: str | None = Field(
         default=None,
-        description="局部重绘（inpaint）画笔涂抹生成的黑白蒙版图 asset_id（白色为重绘区域）。",
+        description="局部重绘画笔涂抹生成的黑白蒙版图 asset_id（白色为重绘区域）。",
     )
     loras: tuple[LoraAdapterSpec, ...] = Field(
         default=(),
@@ -404,14 +375,14 @@ class ImageGenerateRequest(BaseModel):
 
 
 class ImageEditRequest(BaseModel):
-    """提交多图参考编辑任务（支持 H3-Image、ControlNet、Qwen-Image 2.1/Turbo 与 FLUX.3 Klein）。"""
+    """提交多图参考编辑任务（支持 H3-Image、Qwen-Image 2.1/Turbo 与 FLUX.3 Klein）。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     model_variant: FeatureId | None = Field(
         default=None,
         description=(
-            "可选图像模型：image_edit / image_controlnet / image_qwen_21 / "
+            "可选图像模型：image_edit / image_qwen_21 / "
             "image_qwen_21_turbo / image_flux3_klein；留空沿用 H3-Image。"
         ),
     )
@@ -459,24 +430,6 @@ class ImageEditRequest(BaseModel):
             "（H3 最多 16，Qwen/FLUX 最多 10）。"
         ),
     )
-    use_controlnet: bool = Field(
-        default=False,
-        description="是否叠加 H3-Image ControlNet-Union 结构控制。",
-    )
-    control_image_asset_id: str | None = Field(
-        default=None,
-        description="可选结构控制参考图 asset_id。",
-    )
-    control_mode: ControlNetMode | None = Field(
-        default=None,
-        description="结构控制模式。",
-    )
-    control_scale: float = Field(
-        default=0.8,
-        ge=0.1,
-        le=2.0,
-        description="结构控制贴合度。",
-    )
     mask_image_asset_id: str | None = Field(
         default=None,
         description="可选局部重绘黑白蒙版图 asset_id（白色为重绘区域）。",
@@ -507,16 +460,15 @@ class ImageEditRequest(BaseModel):
 
 
 class VideoGenerateRequest(BaseModel):
-    """提交 MiniMax-H3 视频+立体声生成或 ControlNet 控镜头任务。"""
+    """提交 MiniMax-H3 FL2VA 视频+立体声生成任务（支持文生、图生与首尾帧）。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     model_variant: FeatureId = Field(
         default=FeatureId.VIDEO_FLASH_FL2VA,
         description=(
-            "可选：video_flash_fl2va（14B 极速）、video_pruned_fl2va（20B 均衡）、"
-            "video_pro_fl2va（33B 旗舰）、video_controlnet_pruned（20B 控镜）或 "
-            "video_controlnet_pro（33B 旗舰控镜）。"
+            "可选：video_flash_fl2va（14B 极速）、video_pruned_fl2va（20B 均衡）或 "
+            "video_pro_fl2va（33B 旗舰）。"
         ),
     )
     prompt: str = Field(..., min_length=1, max_length=4000, description="视频与音效描述提示词。")
@@ -532,20 +484,6 @@ class VideoGenerateRequest(BaseModel):
     last_frame_asset_id: str | None = Field(
         default=None,
         description="可选的尾帧图片 asset_id（用于首尾帧平滑插值）。",
-    )
-    control_video_asset_id: str | None = Field(
-        default=None,
-        description="选择 ControlNet-Union 控镜头模型时的控制参考视频 asset_id。",
-    )
-    control_mode: ControlNetMode | None = Field(
-        default=None,
-        description="ControlNet 控镜头方式（canny/depth/pose/hed/inpaint）。",
-    )
-    control_scale: float = Field(
-        default=0.8,
-        ge=0.1,
-        le=2.0,
-        description="ControlNet 结构控制贴合度（0.1 ~ 2.0）。",
     )
     loras: tuple[LoraAdapterSpec, ...] = Field(
         default=(),
@@ -812,9 +750,7 @@ class PromptEnhanceRequest(BaseModel):
     )
     feature_id: FeatureId | None = Field(
         default=None,
-        description=(
-            "当前工作台选中的具体 H3 模型 ID（用于匹配 14B/20B/33B/ControlNet/Viggle 能力）。"
-        ),
+        description="当前工作台选中的具体模型 ID（用于匹配 14B/20B/33B/Viggle/Qwen/FLUX 能力）。",
     )
     width: int | None = Field(default=None, ge=64, le=8192, description="目标画幅宽度（像素）。")
     height: int | None = Field(default=None, ge=64, le=8192, description="目标画幅高度（像素）。")
@@ -822,15 +758,8 @@ class PromptEnhanceRequest(BaseModel):
         default=None, ge=1, le=60, description="目标视频时长（秒），用于生成精准时间轴。"
     )
     generate_audio: bool | None = Field(default=None, description="是否开启同步立体声音效生成。")
-    control_mode: ControlNetMode | None = Field(
-        default=None, description="ControlNet-Union 控制模式（canny/depth/pose/hed/inpaint）。"
-    )
-    control_scale: float | None = Field(
-        default=None, ge=0.1, le=2.0, description="ControlNet 结构贴合强度。"
-    )
     has_first_frame: bool = Field(default=False, description="是否已上传首帧图片。")
     has_last_frame: bool = Field(default=False, description="是否已上传尾帧图片。")
-    has_control_media: bool = Field(default=False, description="是否已上传控制视频/控制图。")
     has_mask: bool = Field(default=False, description="是否已上传局部重绘蒙版。")
     ref_image_count: int = Field(default=0, ge=0, le=16, description="已上传的参考图片数量。")
     ref_video_count: int = Field(default=0, ge=0, le=8, description="已上传的参考视频数量。")
@@ -884,7 +813,6 @@ __all__ = [
     "BudgetSnapshot",
     "ComponentTierRequest",
     "ComponentTierResponse",
-    "ControlNetMode",
     "DryRunRequest",
     "DryRunResult",
     "FeatureLoadRequest",

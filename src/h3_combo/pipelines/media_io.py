@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import math
 import shutil
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from PIL import Image, ImageDraw
+from PIL.PngImagePlugin import PngInfo
 
 logger = logging.getLogger(__name__)
 
@@ -25,9 +27,14 @@ def align_dimension(value: int, multiple: int = 32) -> int:
 
 
 def align_h3_num_frames(duration_sec: float, fps: int = 24) -> int:
-    """将目标视频时长对齐到 MiniMax-H3 的帧数结构（17 * n + 5，原生 24fps）。"""
-    target = max(22, round(duration_sec * fps))
-    n = max(1, round((target - 5) / 17.0))
+    """将目标视频时长对齐到 MiniMax-H3 的帧数结构（17 * n + 5，24fps，钳位至 [124, 345]）。
+
+    上游 MiniMax-H3 要求视频时长在 5.0s ~ 15.0s 之间且对齐后的帧数落在 [120, 360] 区间；
+    对应 17 * n + 5 的合法整数范围恰好为 n ∈ [7, 20]（即 124 ~ 345 帧）。
+    """
+    target = round(duration_sec * fps)
+    n = round((target - 5) / 17.0)
+    n = max(7, min(20, n))
     return 17 * n + 5
 
 
@@ -35,17 +42,18 @@ def plan_long_video_segments(
     total_duration_sec: float,
     *,
     chunk_sec: float = 10.0,
-    min_segment_sec: float = 2.0,
+    min_segment_sec: float = 5.0,
 ) -> tuple[float, ...]:
-    """将目标视频总时长按 chunk_sec（默认 10s）切分为安全分段序列，避免 <2s 碎段。
+    """将目标视频总时长按 chunk_sec（默认 10s）切分为安全分段序列，避免 <5s 碎段。
 
     示例：
     - 8s  -> (8.0,)
+    - 10s -> (10.0,)
+    - 11s -> (6.0, 5.0)
     - 15s -> (10.0, 5.0)
     - 20s -> (10.0, 10.0)
+    - 21s -> (10.0, 6.0, 5.0)
     - 25s -> (10.0, 10.0, 5.0)
-    - 11s -> (9.0, 2.0)
-    - 21s -> (10.0, 9.0, 2.0)
     - 60s -> (10.0, 10.0, 10.0, 10.0, 10.0, 10.0)
     """
     total = max(min_segment_sec, round(float(total_duration_sec), 2))
@@ -72,6 +80,57 @@ def load_rgb_image(path: Path) -> Image.Image:
     """读取图片并统一转换为 RGB 通道格式。"""
     with Image.open(path) as img:
         return img.convert("RGB")
+
+
+def build_artifact_metadata(
+    *,
+    job_id: str,
+    feature_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """提取可安全落盘到 PNG/MP4 元数据的生成参数（不含本地文件路径），便于拖回一键复原。"""
+    meta: dict[str, Any] = {
+        "job_id": job_id,
+        "feature_id": feature_id,
+        "prompt": str(payload.get("prompt", "")),
+        "negative_prompt": str(payload.get("negative_prompt", "")),
+        "width": int(payload.get("width", 1024)),
+        "height": int(payload.get("height", 1024)),
+        "steps": payload.get("steps"),
+        "guidance_scale": payload.get("guidance_scale"),
+        "seed": payload.get("seed"),
+    }
+    if "duration_sec" in payload:
+        meta["duration_sec"] = payload["duration_sec"]
+    if "generate_audio" in payload:
+        meta["generate_audio"] = bool(payload["generate_audio"])
+    if payload.get("style_preset"):
+        meta["style_preset"] = str(payload["style_preset"])
+    if payload.get("transparent_background"):
+        meta["transparent_background"] = True
+    if payload.get("qwen_layer_mode") and payload.get("qwen_layer_mode") != "none":
+        meta["qwen_layer_mode"] = str(payload["qwen_layer_mode"])
+    if payload.get("poster_text"):
+        meta["poster_text"] = str(payload["poster_text"])
+    if payload.get("bounding_boxes"):
+        meta["bounding_boxes"] = payload["bounding_boxes"]
+    return meta
+
+
+def save_png_with_metadata(
+    image: Image.Image,
+    output_path: Path,
+    metadata: dict[str, Any] | None = None,
+) -> Path:
+    """保存 PNG 并在 tEXt 元数据块嵌入 `h3_combo_params` JSON，支持跨设备复原生成参数。"""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if metadata:
+        pnginfo = PngInfo()
+        pnginfo.add_text("h3_combo_params", json.dumps(metadata, ensure_ascii=False))
+        image.save(output_path, format="PNG", pnginfo=pnginfo)
+    else:
+        image.save(output_path, format="PNG")
+    return output_path
 
 
 def _write_pcm16_wav(
