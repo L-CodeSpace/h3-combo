@@ -128,6 +128,15 @@ def apply_offload_engine(
                             offload_type="block_level",
                             num_blocks_per_group=2,
                             use_stream=allow_stream,
+                            low_cpu_mem_usage=True,
+                        )
+                    except TypeError:
+                        target.enable_group_offload(
+                            onload_device=torch_mod.device("cuda"),
+                            offload_device=torch_mod.device("cpu"),
+                            offload_type="block_level",
+                            num_blocks_per_group=2,
+                            use_stream=False,
                         )
                     except Exception:
                         target.enable_group_offload(
@@ -136,6 +145,7 @@ def apply_offload_engine(
                             offload_type="block_level",
                             num_blocks_per_group=2,
                             use_stream=False,
+                            low_cpu_mem_usage=True,
                         )
                     target._h3_group_offload_applied = True
                     return engine.value

@@ -191,9 +191,11 @@ class H3CudaEngine:
             apply_fn = getattr(hooks_mod, "apply_group_offloading", None)
             if apply_fn is None:
                 return
-            # 重要：Diffusers group_offloading 的 use_stream=True 会为整模型参数创建不可换出的
-            # pinned 内存副本（33 GB 编码器 + 19 GB DiT 会锁满 Colab 53 GB 容器触发 OOM Killer，
-            # 且挂载耗时 2 分钟以上）。仅在物理内存 >= 64 GB 时启用流预取。
+            # 重要：
+            # 1) use_stream=True 在 low_cpu_mem_usage=False 时会锁页全部参数，53 GB 容器易 OOM；
+            # 2) low_cpu_mem_usage=True 使 ModuleGroup.keep_cpu_copies=True 且不 pin_memory，
+            #    offload 时直接回指原始只读 file-backed mmap 张量而非执行 GPU->CPU 拷贝，
+            #    避免 33 GB FP8 编码器在前向卸载时膨胀成 33 GB 匿名脏内存把 Colab 53 GB 撑爆。
             allow_stream = self.hardware.total_ram_gb >= 64.0
             self._log_memory_checkpoint("32B 文本编码器挂载分层卸载前")
             try:
@@ -203,6 +205,15 @@ class H3CudaEngine:
                     offload_device=torch_mod.device("cpu"),
                     offload_type="leaf_level",
                     use_stream=allow_stream,
+                    low_cpu_mem_usage=True,
+                )
+            except TypeError:
+                apply_fn(
+                    te_model,
+                    onload_device=torch_mod.device("cuda"),
+                    offload_device=torch_mod.device("cpu"),
+                    offload_type="leaf_level",
+                    use_stream=False,
                 )
             except Exception:
                 apply_fn(
@@ -211,11 +222,12 @@ class H3CudaEngine:
                     offload_device=torch_mod.device("cpu"),
                     offload_type="leaf_level",
                     use_stream=False,
+                    low_cpu_mem_usage=True,
                 )
             te_model._h3_group_offload_applied = True
             logger.info(
                 "已为 32B 共享文本编码器启用 leaf_level 分层卸载"
-                "（use_stream=%s，可用显存 %.1f GB）",
+                "（use_stream=%s，low_cpu_mem_usage=True，可用显存 %.1f GB）",
                 allow_stream,
                 self.hardware.usable_vram_gb,
             )
