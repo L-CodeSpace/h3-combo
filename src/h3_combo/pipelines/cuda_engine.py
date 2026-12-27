@@ -598,10 +598,13 @@ class H3CudaEngine:
             return pipe
 
     def _ensure_h3_text_encoder_group_offload(self, te_model: Any) -> None:
-        """在显存 < 36 GB（如 L4 22 GB）时对 32B 文本编码器启用分块流式卸载防 OOM。
+        """在显存 < 36 GB（如 L4 22 GB）时对 32B 文本编码器启用 leaf_level 分层流式卸载防 OOM。
 
-        Diffusers 的 ComponentsManager 会原生识别 `_is_group_offload_enabled(module)`，
-        避免把 33 GB 的 Qwen3-VL-32B 整块搬进 22 GB 显存；改为每次仅流式预取 2 层（约 1.2 GB）。
+        使用 `leaf_level` 而非 `block_level`：部分 Diffusers 版本在 `encoders.py` 中直接调用
+        `text_encoder.model(...)`（绕过顶层 `Qwen3VLForConditionalGeneration` 钩子），导致
+        `block_level` 下 `embed_tokens` 滞留 CPU；`leaf_level` 为每个叶子层（含 `embed_tokens`）
+        单独挂钩，无论上层怎么调用都能自动迁入 CUDA 并保持峰值显存 < 2 GB，同时原生被
+        `ComponentsManager._is_group_offload_enabled` 识别跳过整块搬运。
         """
         if (
             te_model is None
@@ -621,8 +624,7 @@ class H3CudaEngine:
                     te_model,
                     onload_device=torch_mod.device("cuda"),
                     offload_device=torch_mod.device("cpu"),
-                    offload_type="block_level",
-                    num_blocks_per_group=2,
+                    offload_type="leaf_level",
                     use_stream=True,
                 )
             except Exception:
@@ -630,17 +632,16 @@ class H3CudaEngine:
                     te_model,
                     onload_device=torch_mod.device("cuda"),
                     offload_device=torch_mod.device("cpu"),
-                    offload_type="block_level",
-                    num_blocks_per_group=2,
+                    offload_type="leaf_level",
                     use_stream=False,
                 )
             te_model._h3_group_offload_applied = True
             logger.info(
-                "已为 32B 共享文本编码器启用 block_level 分块流式卸载（可用显存 %.1f GB < 36 GB）",
+                "已为 32B 共享文本编码器启用 leaf_level 分层流式卸载（可用显存 %.1f GB < 36 GB）",
                 self.hardware.usable_vram_gb,
             )
         except Exception as exc:
-            logger.warning("32B 文本编码器分块卸载启用失败（%s），将沿用默认卸载。", exc)
+            logger.warning("32B 文本编码器分层卸载启用失败（%s），将沿用默认卸载。", exc)
 
     def _pin_module_cpu_memory(self, handle: Any) -> None:
         """按宿主机内存余量条件启用锁页内存（pin_memory），防止小内存容器触发 OOM Killer。

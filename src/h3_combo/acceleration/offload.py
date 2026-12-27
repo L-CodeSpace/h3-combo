@@ -73,16 +73,20 @@ def apply_offload_engine(
                 transformer.to("cuda")
             return engine.value
         case OffloadEngine.MMGP:
+            # ModularPipeline 使用 ComponentsManager 托管组件，直接交由 Diffusers 原生分组流式卸载
+            if getattr(pipe, "components_manager", None) is not None:
+                return apply_offload_engine(
+                    pipe, transformer, OffloadEngine.DIFFUSERS_GROUP_STREAM, hardware
+                )
             try:
-                mmgp_mod = importlib.import_module("mmgp")
-                offload = mmgp_mod.offload
-                profile_type = mmgp_mod.profile_type
+                offload_mod = importlib.import_module("mmgp.offload")
+                profile_type = offload_mod.profile_type
                 profile = (
                     profile_type.HighRAM_HighVRAM_Fastest
                     if hardware.total_vram_gb >= 38.0
                     else profile_type.HighRAM_LowVRAM_Fast
                 )
-                offload.profile(pipe, profile, quantizeTransformer=False)
+                offload_mod.profile(pipe, profile, quantizeTransformer=False)
             except Exception as exc:
                 logger.warning(
                     "mmgp.offload.profile 挂载失败（%s），自动回退到 Diffusers 分组异步卸载。",
@@ -97,13 +101,26 @@ def apply_offload_engine(
             try:
                 torch_mod = importlib.import_module("torch")
                 target = transformer if transformer is not None else pipe
+                if getattr(target, "_h3_group_offload_applied", False):
+                    return engine.value
                 if hasattr(target, "enable_group_offload"):
-                    target.enable_group_offload(
-                        onload_device=torch_mod.device("cuda"),
-                        offload_device=torch_mod.device("cpu"),
-                        offload_type="block_level",
-                        use_stream=True,
-                    )
+                    try:
+                        target.enable_group_offload(
+                            onload_device=torch_mod.device("cuda"),
+                            offload_device=torch_mod.device("cpu"),
+                            offload_type="block_level",
+                            num_blocks_per_group=2,
+                            use_stream=True,
+                        )
+                    except Exception:
+                        target.enable_group_offload(
+                            onload_device=torch_mod.device("cuda"),
+                            offload_device=torch_mod.device("cpu"),
+                            offload_type="block_level",
+                            num_blocks_per_group=2,
+                            use_stream=False,
+                        )
+                    target._h3_group_offload_applied = True
                     return engine.value
             except Exception as exc:
                 logger.warning("分组异步卸载启用失败（%s），自动回退到自动 CPU 卸载。", exc)
