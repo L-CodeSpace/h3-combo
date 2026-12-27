@@ -115,6 +115,10 @@ class AppSettings(BaseSettings):
         default=None,
         description="外接提示词润色模型的后端持久化配置文件路径（留空默认保存在 cache_dir 内）。",
     )
+    log_file: Path | None = Field(
+        default=None,
+        description="后端运行日志落盘文件路径（留空默认保存在 cache_dir/logs/h3_combo.log）。",
+    )
     prompt_skills_dir: Path | None = Field(
         default=None,
         description=(

@@ -25,9 +25,10 @@ from h3_combo.catalog import (
     FeatureId,
     QuantMode,
     StorageTier,
+    get_component_size_gb,
 )
 from h3_combo.config import AppSettings, HardwareProfile
-from h3_combo.pipelines.hf_progress import make_hf_tqdm_class
+from h3_combo.pipelines.hf_progress import download_hf_component_with_progress
 from h3_combo.pipelines.media_io import (
     align_dimension,
     align_h3_num_frames,
@@ -283,23 +284,19 @@ class H3CudaEngine:
             quant_mode.value,
         )
 
-        # 步骤 1：预拉取对应组件子目录并实时汇报 Hugging Face 下载进度（GB / % / MB/s）
+        # 步骤 1：参考 Wan2GP 逐文件下载 + 禁用 Xet + 实时磁盘增量进度播报
         if self._activity is not None:
             try:
-                hf_hub = importlib.import_module("huggingface_hub")
-                tqdm_cls = make_hf_tqdm_class(
-                    activity=self._activity,
+                download_hf_component_with_progress(
+                    repo_id=spec.repo_id,
+                    subfolder=spec.subfolder,
+                    cache_dir=self.settings.cache_dir,
+                    token=self.settings.hf_token,
                     component_id=component_id,
                     component_name=spec.display_name,
                     target_tier=tier,
-                )
-                allow_patterns = [f"{spec.subfolder}/*"] if spec.subfolder else None
-                hf_hub.snapshot_download(
-                    repo_id=spec.repo_id,
-                    allow_patterns=allow_patterns,
-                    cache_dir=str(self.settings.cache_dir),
-                    token=self.settings.hf_token,
-                    tqdm_class=tqdm_cls,
+                    estimated_total_gb=get_component_size_gb(spec, quant_mode),
+                    activity=self._activity,
                 )
             except Exception as exc:
                 logger.warning("预下载进度捕获跳过（%s），将由 Diffusers 直接加载。", exc)

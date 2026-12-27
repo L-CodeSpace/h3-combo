@@ -13,6 +13,7 @@ import type {
   ImageEditPayload,
   ImageGeneratePayload,
   JobProgressSnapshot,
+  LogQueryResponse,
   LoraPresetInfo,
   MaintenanceDemoteAllResponse,
   MaintenanceUnloadIdleResponse,
@@ -111,6 +112,38 @@ async function apiRequest<T>(
 
 export async function getSystemStatus(): Promise<SystemStatusResponse> {
   const { data } = await apiRequest<SystemStatusResponse>("/system/status");
+  return data;
+}
+
+export async function querySystemLogs(params?: {
+  start_line?: number;
+  end_line?: number;
+  after_line?: number;
+  tail?: number;
+  level?: string;
+  search?: string;
+}): Promise<LogQueryResponse> {
+  const qs = new URLSearchParams();
+  if (params?.start_line !== undefined) {
+    qs.set("start_line", String(params.start_line));
+  }
+  if (params?.end_line !== undefined) {
+    qs.set("end_line", String(params.end_line));
+  }
+  if (params?.after_line !== undefined) {
+    qs.set("after_line", String(params.after_line));
+  }
+  if (params?.tail !== undefined) {
+    qs.set("tail", String(params.tail));
+  }
+  if (params?.level && params.level !== "ALL") {
+    qs.set("level", params.level);
+  }
+  if (params?.search?.trim()) {
+    qs.set("search", params.search.trim());
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const { data } = await apiRequest<LogQueryResponse>(`/system/logs${suffix}`);
   return data;
 }
 

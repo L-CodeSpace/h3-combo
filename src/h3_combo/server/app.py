@@ -6,7 +6,17 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.responses import FileResponse, HTMLResponse
 from sse_starlette.sse import EventSourceResponse
 
@@ -31,6 +41,7 @@ from h3_combo.scheduler import (
     build_features_readiness,
     plan_smart_load,
 )
+from h3_combo.server.log_store import LogQueryResponse
 from h3_combo.server.schemas import (
     AccelerationConfig,
     AccelerationStatusResponse,
@@ -227,6 +238,14 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         container.loader.start()
         container.queue.start()
         schedule_startup_preloads(container)
+        container.log_store.append_message(
+            level="INFO",
+            logger_name="h3_combo.server",
+            message=(
+                f"H3-Combo 服务已启动（引擎={container.hardware.effective_engine.value}，"
+                f"设备={container.hardware.device_name}，日志={container.log_store.log_file}）"
+            ),
+        )
         app.state.container = container
         try:
             yield
@@ -235,10 +254,11 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             container.loader.stop()
             container.prefetcher.stop()
             container.prompt_llm.close()
+            container.log_store.close()
 
     app = FastAPI(
         title="H3-Combo：MiniMax H3 视频与图像全能加速套件",
-        version="0.1.0",
+        version="0.1.1",
         description=(
             "面向 Google Colab CUDA 的零鉴权 FastAPI OpenAPI 推理引擎，集成 MiniMax-H3 全家桶"
             "（HyperFlow Flash 14B 极速视频、MiniMax-H3 Pro 33B 旗舰视频+立体声、"
@@ -330,6 +350,70 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 }
 
         return EventSourceResponse(_event_gen())
+
+    @app.get(
+        "/system/logs",
+        response_model=LogQueryResponse,
+        operation_id="querySystemLogs",
+        summary="按起始/结束行号或尾部增量查询全量内存运行日志",
+        tags=["系统状态"],
+    )
+    def query_system_logs(
+        container: ContainerDep,
+        start_line: Annotated[
+            int | None,
+            Query(ge=1, description="起始行号（1-indexed，包含）。"),
+        ] = None,
+        end_line: Annotated[
+            int | None,
+            Query(ge=1, description="结束行号（1-indexed，包含）。"),
+        ] = None,
+        after_line: Annotated[
+            int | None,
+            Query(ge=0, description="增量拉取游标：仅返回大于该行号的新增日志。"),
+        ] = None,
+        tail: Annotated[
+            int,
+            Query(ge=1, le=2000, description="未指定起止行时默认返回的最新行数。"),
+        ] = 200,
+        level: Annotated[
+            str | None,
+            Query(description="可选日志级别筛选（ALL/DEBUG/INFO/WARNING/ERROR）。"),
+        ] = None,
+        search: Annotated[
+            str | None,
+            Query(max_length=200, description="可选关键词过滤（不区分大小写）。"),
+        ] = None,
+    ) -> LogQueryResponse:
+        """查询全量内存日志（同步落盘到文件），支持起止行区间查看与向上滚动翻页。"""
+        return container.log_store.query(
+            start_line=start_line,
+            end_line=end_line,
+            after_line=after_line,
+            tail=tail,
+            level=level,
+            search=search,
+        )
+
+    @app.get(
+        "/system/logs/download",
+        operation_id="downloadSystemLogFile",
+        summary="下载后端落盘的完整日志文件（h3_combo.log）",
+        tags=["系统状态"],
+    )
+    def download_system_log_file(container: ContainerDep) -> FileResponse:
+        """直接下载当前服务落盘的原始日志文件。"""
+        log_path = container.log_store.log_file
+        if not log_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="日志文件尚未生成。",
+            )
+        return FileResponse(
+            log_path,
+            media_type="text/plain; charset=utf-8",
+            filename=log_path.name,
+        )
 
     # ------------------------------------------------------------------
     # 模型池、资源预算与排空式卸载

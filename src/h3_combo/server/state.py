@@ -14,6 +14,7 @@ from h3_combo.scheduler import (
     ServerActivityTracker,
     VramPriorityJobQueue,
 )
+from h3_combo.server.log_store import InMemoryFileLogStore
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,7 @@ class AppContainer:
 
     settings: AppSettings
     hardware: HardwareProfile
+    log_store: InMemoryFileLogStore
     assets: AssetStore
     activity: ServerActivityTracker
     pipeline_service: H3PipelineService
@@ -40,6 +42,10 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
     cfg.cache_dir.mkdir(parents=True, exist_ok=True)
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
     cfg.upload_dir.mkdir(parents=True, exist_ok=True)
+
+    log_path = cfg.log_file or (cfg.cache_dir / "logs" / "h3_combo.log")
+    log_store = InMemoryFileLogStore(log_path)
+    log_store.attach_to_logging()
 
     hardware = probe_hardware(cfg)
     assets = AssetStore(cfg.upload_dir)
@@ -94,6 +100,7 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
     return AppContainer(
         settings=cfg,
         hardware=hardware,
+        log_store=log_store,
         assets=assets,
         activity=activity,
         pipeline_service=pipeline_service,

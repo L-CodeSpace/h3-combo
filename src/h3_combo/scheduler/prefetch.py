@@ -15,6 +15,7 @@ from h3_combo.catalog import (
     FEATURES,
     ComponentId,
     FeatureId,
+    StorageTier,
     get_component_size_gb,
 )
 from h3_combo.config import AppSettings, EngineMode, HardwareProfile
@@ -373,21 +374,52 @@ class BackgroundPrefetchManager:
                 comp_size = get_component_size_gb(comp_spec, comp_spec.default_quant)
 
                 if self._hardware.effective_engine == EngineMode.CUDA:
-                    hf_hub = importlib.import_module("huggingface_hub")
-                    allow_patterns = [f"{comp_spec.subfolder}/*"] if comp_spec.subfolder else None
-                    tqdm_cls = self._make_prefetch_tqdm_class(
-                        feature_id=feature_id,
-                        component_id=cid,
-                        base_done_gb=done_gb,
-                        comp_size_gb=comp_size,
-                        total_gb=total_gb,
+                    from h3_combo.pipelines.hf_progress import (
+                        download_hf_component_with_progress,
                     )
-                    hf_hub.snapshot_download(
+
+                    def _on_prefetch_progress(
+                        frac: float,
+                        _comp_dl_gb: float,
+                        _comp_tot_gb: float,
+                        speed_mb_s: float | None,
+                        eta_s: float | None,
+                        fname: str,
+                        _cid: ComponentId = cid,
+                        _comp_name: str = comp_spec.display_name,
+                        _base_gb: float = done_gb,
+                        _comp_sz: float = comp_size,
+                    ) -> None:
+                        cur_done = _base_gb + _comp_sz * frac
+                        overall = min(cur_done / max(total_gb, 1e-3), 1.0)
+                        pct = overall * 100.0
+                        spd_txt = f" · {speed_mb_s:.1f} MB/s" if speed_mb_s is not None else ""
+                        self._update_progress(
+                            feature_id=feature_id,
+                            component_id=_cid,
+                            progress=overall,
+                            downloaded_gb=cur_done,
+                            total_gb=total_gb,
+                            speed_mb_s=speed_mb_s,
+                            eta_seconds=eta_s,
+                            message=(
+                                f"后台预下载 {feat_spec.display_name}"
+                                f"（{_comp_name} · {fname} · {pct:.1f}% · "
+                                f"{cur_done:.2f}/{total_gb:.2f} GB{spd_txt}）"
+                            ),
+                        )
+
+                    download_hf_component_with_progress(
                         repo_id=comp_spec.repo_id,
-                        allow_patterns=allow_patterns,
-                        cache_dir=str(self._settings.cache_dir),
+                        subfolder=comp_spec.subfolder,
+                        cache_dir=self._settings.cache_dir,
                         token=self._settings.hf_token,
-                        tqdm_class=tqdm_cls,
+                        component_id=cid,
+                        component_name=comp_spec.display_name,
+                        target_tier=StorageTier.DISK,
+                        estimated_total_gb=comp_size,
+                        on_progress=_on_prefetch_progress,
+                        stop_event=self._stop_event,
                     )
                 else:
                     delay = min(self._settings.mock_step_delay_s, 0.15)

@@ -3,8 +3,12 @@ import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import type { ThemeMode } from "@/hooks/useTheme";
-import { ConsoleHeader } from "./components/ConsoleHeader";
+import {
+  ConsoleHeader,
+  type ConsoleViewMode,
+} from "./components/ConsoleHeader";
 import { JobsPanel } from "./components/JobsPanel";
+import { LogsPage } from "./components/LogsPage";
 import {
   ModelResourceModal,
   type ModelResourceModalTab,
@@ -27,6 +31,7 @@ interface ConsolePageProps {
 
 export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
   const workbenchRef = useRef<WorkbenchHandle>(null);
+  const [activeView, setActiveView] = useState<ConsoleViewMode>("studio");
   const [modelsModalOpen, setModelsModalOpen] = useState(false);
   const [modelsModalTab, setModelsModalTab] =
     useState<ModelResourceModalTab>("ready");
@@ -113,6 +118,8 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
         budgetSnapshot={consoleData.budgetSnapshot}
         readinessSnapshot={consoleData.readinessSnapshot}
         activity={consoleData.activity}
+        activeView={activeView}
+        onViewChange={setActiveView}
         isRefreshing={consoleData.isRefreshing}
         onRefresh={() => void consoleData.refreshAll(false)}
         onOpenModelsModal={() => openModelsModal("ready")}
@@ -132,6 +139,11 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
         {/* 顶部实时服务器活动条（推理步数 + 后台加载 + 0 显存预下载） */}
         <ServerActivityBar activity={consoleData.activity} />
 
+        {/* 独立彩色实时日志页面 */}
+        {activeView === "logs" && <LogsPage active={activeView === "logs"} />}
+
+        {/* 聚焦主工作台与产物库（切到日志页时保持挂载不丢草稿） */}
+        <div className={activeView === "studio" ? "space-y-5" : "hidden"}>
         {/* 聚焦主工作台：创作生成 & 编辑 */}
         <WorkbenchCard
           features={consoleData.budgetSnapshot?.features ?? []}
@@ -185,6 +197,7 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
           }}
           onUpscaleVideo={handleUpscaleVideo}
         />
+        </div>
       </main>
 
       {/* 模型可用状态清单 & 高级显存/加速管理模态框 */}

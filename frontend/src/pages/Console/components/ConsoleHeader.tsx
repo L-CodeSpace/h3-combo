@@ -6,6 +6,7 @@ import {
   RefreshCw,
   Sparkles,
   Sun,
+  Terminal,
 } from "lucide-react";
 import { motion } from "motion/react";
 import { Badge } from "@/components/ui/badge";
@@ -24,11 +25,15 @@ import type {
   SystemStatusResponse,
 } from "../types";
 
+export type ConsoleViewMode = "studio" | "logs";
+
 interface ConsoleHeaderProps {
   systemStatus: SystemStatusResponse | null;
   budgetSnapshot: BudgetSnapshot | null;
   readinessSnapshot: FeaturesReadinessSnapshot | null;
   activity: ServerActivitySnapshot | null;
+  activeView: ConsoleViewMode;
+  onViewChange: (view: ConsoleViewMode) => void;
   isRefreshing: boolean;
   onRefresh: () => void;
   onOpenModelsModal: () => void;
@@ -50,6 +55,8 @@ export function ConsoleHeader({
   systemStatus,
   readinessSnapshot,
   activity,
+  activeView,
+  onViewChange,
   isRefreshing,
   onRefresh,
   onOpenModelsModal,
@@ -107,6 +114,19 @@ export function ConsoleHeader({
                   (提前下载中)
                 </span>
               )}
+            </Button>
+
+            <Button
+              type="button"
+              size="xs"
+              variant={activeView === "logs" ? "default" : "outline"}
+              onClick={() =>
+                onViewChange(activeView === "logs" ? "studio" : "logs")
+              }
+              className="h-7 gap-1.5 rounded-full px-3 text-xs font-medium"
+            >
+              <Terminal className="size-3.5" />
+              <span>{activeView === "logs" ? "返回创作台" : "实时日志"}</span>
             </Button>
 
             {queue && queue.total_queued > 0 && (

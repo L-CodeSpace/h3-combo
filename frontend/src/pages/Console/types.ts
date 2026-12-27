@@ -689,6 +689,25 @@ export interface PromptEnhanceResponse {
   note: string;
 }
 
+export interface LogEntry {
+  line: number;
+  timestamp: string;
+  level: string;
+  logger_name: string;
+  message: string;
+  raw: string;
+}
+
+export interface LogQueryResponse {
+  log_file: string;
+  total_lines: number;
+  start_line: number;
+  end_line: number;
+  has_more_before: boolean;
+  has_more_after: boolean;
+  entries: LogEntry[];
+}
+
 export type SmartActionKind =
   | "LOAD_TO_VRAM"
   | "LOAD_TO_OFFLOAD"
