@@ -104,13 +104,25 @@ def _trim_host_malloc() -> None:
 def _flush_cuda_cache() -> None:
     """安全释放 Python 循环引用并归还 PyTorch CUDA 空闲显存缓存。"""
     gc.collect()
+    gc.collect()
     _trim_host_malloc()
     try:
         torch_mod = importlib.import_module("torch")
         if torch_mod.cuda.is_available():
             torch_mod.cuda.empty_cache()
+            if hasattr(torch_mod.cuda, "ipc_collect"):
+                torch_mod.cuda.ipc_collect()
     except ImportError:
         pass
+
+
+def _snap_hyperflow_flash_steps(steps: int) -> int:
+    """HyperFlow H3 Flash 两时间步调度器仅接受 4 / 6 / 8 步，自动吸附到最近合法档位。"""
+    if steps <= 4:
+        return 4
+    if steps <= 7:
+        return 6
+    return 8
 
 
 class H3CudaEngine:
@@ -146,6 +158,7 @@ class H3CudaEngine:
         repo_id: str,
         workflow: str | None,
         dtype: Any,
+        use_hyperflow_flash_blocks: bool = False,
     ) -> Any:
         """按任务类型复用 ModularPipeline 骨架，避免每次推理重复初始化与重复加载权重。"""
         with self._pipe_lock:
@@ -156,16 +169,34 @@ class H3CudaEngine:
             diffusers_mod = importlib.import_module("diffusers")
             components_manager = diffusers_mod.ComponentsManager()
             components_manager.enable_auto_cpu_offload(device="cuda")
-            from_kwargs: dict[str, Any] = {
-                "components_manager": components_manager,
-                "cache_dir": str(self.settings.cache_dir),
-                "token": self.settings.hf_token,
-                "trust_remote_code": True,
-            }
-            if workflow is not None:
-                from_kwargs["workflow"] = workflow
+            if use_hyperflow_flash_blocks:
+                try:
+                    flash_mod = importlib.import_module("hyperflow_h3_flash")
+                except ImportError as exc:
+                    msg = (
+                        "HyperFlow H3 Flash 14B 需要安装 hyperflow-h3-flash 包"
+                        "以提供两时间步 (t, r) flash_blocks 调度器。"
+                    )
+                    raise RuntimeError(msg) from exc
+                blocks = flash_mod.flash_blocks(workflow or "t2va")
+                try:
+                    pipe = blocks.init_pipeline(
+                        repo_id,
+                        components_manager=components_manager,
+                    )
+                except TypeError:
+                    pipe = blocks.init_pipeline(repo_id)
+            else:
+                from_kwargs: dict[str, Any] = {
+                    "components_manager": components_manager,
+                    "cache_dir": str(self.settings.cache_dir),
+                    "token": self.settings.hf_token,
+                    "trust_remote_code": True,
+                }
+                if workflow is not None:
+                    from_kwargs["workflow"] = workflow
+                pipe = diffusers_mod.ModularPipeline.from_pretrained(repo_id, **from_kwargs)
 
-            pipe = diffusers_mod.ModularPipeline.from_pretrained(repo_id, **from_kwargs)
             # 仅拉取轻量骨架组件（如 tokenizer/processor/scheduler/audio_vae），
             # 跳过全部重权重（含 Ref2VA 的 transformer_ref，防止额外偷下 61.7 GB 原版权重）
             heavy_names = {"transformer", "transformer_ref", "text_encoder", "vae"}
@@ -174,11 +205,25 @@ class H3CudaEngine:
                 if isinstance(component_names, (list, tuple, set)):
                     light_names = [n for n in component_names if n not in heavy_names]
                     if light_names:
-                        pipe.load_components(names=light_names, dtype=dtype)
+                        try:
+                            pipe.load_components(
+                                names=light_names,
+                                dtype=dtype,
+                                cache_dir=str(self.settings.cache_dir),
+                                token=self.settings.hf_token,
+                            )
+                        except TypeError:
+                            pipe.load_components(names=light_names, dtype=dtype)
                 else:
                     pipe.load_components(dtype=dtype)
             except TypeError:
                 pipe.load_components(dtype=dtype)
+
+            # audio_vae 为 fp32 音频解码器，始终固定使用原生 SDPA 防止全局 attention 切换破坏音轨
+            audio_vae = getattr(pipe, "audio_vae", None)
+            if audio_vae is not None and hasattr(audio_vae, "set_attention_backend"):
+                with contextlib.suppress(Exception):
+                    audio_vae.set_attention_backend("native")
 
             self._pipe_cache[cache_key] = pipe
             return pipe
@@ -561,6 +606,7 @@ class H3CudaEngine:
         quant_mode: QuantMode,
         *,
         stop_event: threading.Event | None = None,
+        report_loader_activity: bool = True,
     ) -> Any:
         """从 Hugging Face Hub 加载单个组件权重（支持预量化单文件与目录）并放置到指定层级。"""
         if stop_event is not None and stop_event.is_set():
@@ -600,7 +646,7 @@ class H3CudaEngine:
 
         # 步骤 1：参考 Wan2GP 逐文件/精确单文件下载 + 禁用 Xet + 断流自动重连 + 实时瞬时网速
         downloaded_single_file: Path | None = None
-        if self._activity is not None:
+        if self._activity is not None or source.weight_file is not None:
             try:
                 downloaded_single_file = download_hf_component_with_progress(
                     repo_id=source.repo_id,
@@ -612,7 +658,7 @@ class H3CudaEngine:
                     component_name=spec.display_name,
                     target_tier=tier,
                     estimated_total_gb=source.download_gb,
-                    activity=self._activity,
+                    activity=self._activity if report_loader_activity else None,
                     stop_event=stop_event,
                 )
             except DownloadCancelledError:
@@ -623,14 +669,15 @@ class H3CudaEngine:
             if stop_event is not None and stop_event.is_set():
                 raise DownloadCancelledError(f"组件 {component_id.value} 加载已取消。")
 
-            self._activity.update_loader(
-                phase=ActivityPhase.LOADING,
-                component_id=component_id,
-                component_name=spec.display_name,
-                target_tier=tier,
-                progress=0.85,
-                message=f"正在载入权重到 {tier.value}：{spec.display_name}",
-            )
+            if self._activity is not None and report_loader_activity:
+                self._activity.update_loader(
+                    phase=ActivityPhase.LOADING,
+                    component_id=component_id,
+                    component_name=spec.display_name,
+                    target_tier=tier,
+                    progress=0.85,
+                    message=f"正在载入权重到 {tier.value}：{spec.display_name}",
+                )
 
         if stop_event is not None and stop_event.is_set():
             raise DownloadCancelledError(f"组件 {component_id.value} 加载已取消。")
@@ -683,6 +730,23 @@ class H3CudaEngine:
                 "Qwen3VLForConditionalGeneration",
                 transformers_mod.AutoModel,
             )
+            if component_id == ComponentId.H3_TEXT_ENCODER:
+                # 在加载前直接把 config.text_config.num_hidden_layers 裁为 51，
+                # 让 from_pretrained 根本不从磁盘读取第 51..63 层（节省 ~6.5 GB 磁盘读与内存）。
+                with contextlib.suppress(Exception):
+                    cfg_kw = {
+                        "cache_dir": str(self.settings.cache_dir),
+                        "token": self.settings.hf_token,
+                    }
+                    if source.subfolder:
+                        cfg_kw["subfolder"] = source.subfolder
+                    te_cfg = transformers_mod.AutoConfig.from_pretrained(source.repo_id, **cfg_kw)
+                    text_cfg = getattr(te_cfg, "text_config", None)
+                    if text_cfg is not None and getattr(text_cfg, "num_hidden_layers", 0) > 51:
+                        text_cfg.num_hidden_layers = 51
+                        if getattr(text_cfg, "layer_types", None):
+                            text_cfg.layer_types = text_cfg.layer_types[:51]
+                        te_kwargs["config"] = te_cfg
             model = te_cls.from_pretrained(source.repo_id, **te_kwargs)
             if component_id == ComponentId.H3_TEXT_ENCODER:
                 dropped_layers, dropped_lm_head = _prune_h3_text_encoder_unused_tail(
@@ -766,6 +830,52 @@ class H3CudaEngine:
             return moved
         return handle
 
+    @staticmethod
+    def _release_module_hooks_and_cuda(mod: Any) -> None:
+        """解除 Accelerate/Diffusers 卸载钩子并将模块迁出 CUDA，打破循环引用确保显存归零。"""
+        if mod is None:
+            return
+        with contextlib.suppress(Exception):
+            acc_hooks = importlib.import_module("accelerate.hooks")
+            if hasattr(acc_hooks, "remove_hook_from_module"):
+                acc_hooks.remove_hook_from_module(mod, recurse=True)
+        with contextlib.suppress(Exception):
+            diff_hooks = importlib.import_module("diffusers.hooks")
+            if hasattr(diff_hooks, "HookRegistry"):
+                for sub in mod.modules() if hasattr(mod, "modules") else (mod,):
+                    reg = getattr(sub, "_diffusers_hook", None)
+                    if reg is not None and hasattr(reg, "hooks"):
+                        for hook_name in list(reg.hooks.keys()):
+                            with contextlib.suppress(Exception):
+                                reg.remove_hook(hook_name, recurse=False)
+        if hasattr(mod, "to"):
+            with contextlib.suppress(Exception):
+                mod.to("cpu")
+
+    def _release_pipeline_resources(self, pipe: Any) -> None:
+        """彻底清理被淘汰 ModularPipeline / DiffusionPipeline 持有的组件与 CUDA 钩子引用。"""
+        if pipe is None:
+            return
+        cm = getattr(pipe, "components_manager", None) or getattr(pipe, "_components_manager", None)
+        if cm is not None:
+            if hasattr(cm, "disable_auto_cpu_offload"):
+                with contextlib.suppress(Exception):
+                    cm.disable_auto_cpu_offload()
+            if hasattr(cm, "get_ids") and hasattr(cm, "remove"):
+                with contextlib.suppress(Exception):
+                    for cid in list(cm.get_ids() or ()):
+                        with contextlib.suppress(Exception):
+                            cm.remove(cid)
+        for attr in ("transformer", "transformer_ref", "text_encoder", "vae", "audio_vae"):
+            comp = getattr(pipe, attr, None)
+            if comp is not None:
+                self._release_module_hooks_and_cuda(comp)
+                with contextlib.suppress(Exception):
+                    setattr(pipe, attr, None)
+        if hasattr(pipe, "components") and isinstance(pipe.components, dict):
+            with contextlib.suppress(Exception):
+                pipe.components.clear()
+
     def unload_component(self, component_id: ComponentId, handle: Any) -> None:
         """销毁模型对象引用、清理关联流水线缓存并立即归还 CUDA 显存缓存。"""
         self._compiled_ids.discard(component_id)
@@ -789,14 +899,26 @@ class H3CudaEngine:
         ):
             cache_keys_to_evict.add("image")
         elif component_id == ComponentId.H3_TEXT_ENCODER:
-            cache_keys_to_evict.update({"image", "fl2va", "ref2va"})
+            cache_keys_to_evict.update(
+                {"image", "t2va", "fl2va", "ref2va", "flash_t2va", "flash_fl2va", "flash_ref2va"}
+            )
         else:
-            cache_keys_to_evict.update({"fl2va", "ref2va"})
+            cache_keys_to_evict.update(
+                {"t2va", "fl2va", "ref2va", "flash_t2va", "flash_fl2va", "flash_ref2va"}
+            )
 
+        evicted_pipes: list[Any] = []
         with self._pipe_lock:
             for key in cache_keys_to_evict:
-                self._pipe_cache.pop(key, None)
+                evicted = self._pipe_cache.pop(key, None)
+                if evicted is not None:
+                    evicted_pipes.append(evicted)
 
+        for evicted in evicted_pipes:
+            self._release_pipeline_resources(evicted)
+        evicted_pipes.clear()
+
+        self._release_module_hooks_and_cuda(handle)
         del handle
         _flush_cuda_cache()
 
@@ -977,7 +1099,10 @@ class H3CudaEngine:
                     "正在从本地高速盘载入 32B 编码器（低内存双阶段 1/2）...",
                 )
                 te_entry.handle = self.load_component(
-                    ComponentId.H3_TEXT_ENCODER, te_entry.tier, te_entry.quant_mode
+                    ComponentId.H3_TEXT_ENCODER,
+                    te_entry.tier,
+                    te_entry.quant_mode,
+                    report_loader_activity=False,
                 )
             self._ensure_h3_text_encoder_group_offload(te_entry.handle)
             stage1_update: dict[str, Any] = {"text_encoder": te_entry.handle}
@@ -1018,7 +1143,10 @@ class H3CudaEngine:
         # 阶段 2：从本地缓存重加载 DiT 主干并执行 vae_encoder + denoise + decode
         report(JobStage.DENOISE, 0, steps, "正在载入 DiT 主干进入去噪推理（低内存双阶段 2/2）...")
         transformer = self.load_component(
-            primary_component_id, primary_entry.tier, primary_entry.quant_mode
+            primary_component_id,
+            primary_entry.tier,
+            primary_entry.quant_mode,
+            report_loader_activity=False,
         )
         primary_entry.handle = transformer
         apply_attention_backend(transformer, plan.attention_backend)
@@ -1446,7 +1574,7 @@ class H3CudaEngine:
                 save_png_with_metadata(flux_images[0], out_png, png_meta)
                 return [out_png]
 
-            # 视频 + 原生立体声音频生成（FL2VA / Ref2VA / Viggle 换角与重拍）
+            # 视频 + 原生立体声音频生成（T2VA / FL2VA / Ref2VA / Viggle 换角与重拍）
             is_ref2va = ctx.feature_id in (
                 FeatureId.VIDEO_FLASH_REF2VA,
                 FeatureId.VIDEO_PRUNED_REF2VA,
@@ -1454,14 +1582,37 @@ class H3CudaEngine:
                 FeatureId.VIDEO_VIGGLE_ANIMATE,
                 FeatureId.VIDEO_VIGGLE_REMAKE,
             )
-            workflow = "ref2va" if is_ref2va else "fl2va"
-            report(JobStage.ENCODE, 0, steps, f"正在复用 MiniMax-H3 ({workflow}) 模块化流水线...")
+            is_flash_video = ctx.feature_id in (
+                FeatureId.VIDEO_FLASH_FL2VA,
+                FeatureId.VIDEO_FLASH_REF2VA,
+            )
+            has_keyframes = bool(
+                ctx.payload.get("first_frame_path") or ctx.payload.get("last_frame_path")
+            )
+            if is_ref2va:
+                workflow = "ref2va"
+            elif has_keyframes:
+                workflow = "fl2va"
+            else:
+                workflow = "t2va"
+
+            if is_flash_video:
+                steps = _snap_hyperflow_flash_steps(steps)
+
+            cache_key = f"flash_{workflow}" if is_flash_video else workflow
+            report(
+                JobStage.ENCODE,
+                0,
+                steps,
+                f"正在复用 MiniMax-H3 ({cache_key}) 模块化流水线...",
+            )
 
             pipe = self._get_or_build_pipeline(
-                cache_key=workflow,
+                cache_key=cache_key,
                 repo_id="MiniMaxAI/MiniMax-H3",
                 workflow=workflow,
                 dtype=dtype,
+                use_hyperflow_flash_blocks=is_flash_video,
             )
             active_pipe = pipe
 
