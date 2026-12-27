@@ -220,6 +220,83 @@ def _filter_supported_pipe_kwargs(pipe: Any, kwargs: dict[str, Any]) -> dict[str
     return kwargs
 
 
+def _wrap_raw_fp8_modules(model: Any, compute_dtype: Any) -> int:
+    """将 Unsloth 预转换的裸 FP8（float8_e4m3fn / float8_e5m2）线性层包装为按层实时转换模块。
+
+    Unsloth 的 `text_encoder-FP8.safetensors` 采用 `diffusers_layerwise` 格式：权重以原生
+    `torch.float8_e4m3fn` 存储（无 TorchAO scale 子类元数据），前向时需按层临时转成
+    `compute_dtype`（通常为 `bfloat16`）再执行 `F.linear`。本包装器保持权重常驻 FP8
+    （显存/内存减半），并完全兼容 `accelerate` 的 `enable_model_cpu_offload` 与 `.to(device)`。
+    """
+    if compute_dtype is None or not hasattr(model, "named_children"):
+        return 0
+    torch_mod = importlib.import_module("torch")
+    nn_mod = torch_mod.nn
+    f_mod = torch_mod.nn.functional
+
+    fp8_dtypes = tuple(
+        dt
+        for dt in (
+            getattr(torch_mod, "float8_e4m3fn", None),
+            getattr(torch_mod, "float8_e5m2", None),
+        )
+        if dt is not None
+    )
+    if not fp8_dtypes:
+        return 0
+
+    class _FP8WeightCastLinear(nn_mod.Linear):  # type: ignore[misc, name-defined]
+        _h3_fp8_cast_wrapped = True
+
+        def __init__(self, orig: Any, fallback_dtype: Any) -> None:
+            nn_mod.Module.__init__(self)
+            self.in_features = orig.in_features
+            self.out_features = orig.out_features
+            self.weight = orig.weight
+            self.bias = orig.bias
+            self._h3_compute_dtype = fallback_dtype
+
+        def forward(self, x: Any) -> Any:
+            target_dtype = (
+                x.dtype
+                if (hasattr(x, "is_floating_point") and x.is_floating_point())
+                else self._h3_compute_dtype
+            )
+            weight = self.weight
+            if weight.dtype != target_dtype:
+                weight = weight.to(dtype=target_dtype)
+            bias = self.bias
+            if bias is not None and bias.dtype != target_dtype:
+                bias = bias.to(dtype=target_dtype)
+            return f_mod.linear(x, weight, bias)
+
+    wrapped = 0
+
+    def _visit(parent: Any) -> None:
+        nonlocal wrapped
+        for child_name, child in list(parent.named_children()):
+            weight = getattr(child, "weight", None)
+            if (
+                weight is not None
+                and not getattr(child, "_h3_fp8_cast_wrapped", False)
+                and type(weight.data) is torch_mod.Tensor
+                and weight.dtype in fp8_dtypes
+            ):
+                if isinstance(child, nn_mod.Linear):
+                    setattr(parent, child_name, _FP8WeightCastLinear(child, compute_dtype))
+                    wrapped += 1
+                    continue
+                child.weight = nn_mod.Parameter(
+                    weight.data.to(dtype=compute_dtype),
+                    requires_grad=False,
+                )
+                wrapped += 1
+            _visit(child)
+
+    _visit(model)
+    return wrapped
+
+
 def _is_cuda_oom_error(exc: BaseException) -> bool:
     """判断异常是否属于 PyTorch CUDA 显存不足（OutOfMemoryError）。"""
     name = type(exc).__name__.lower()
@@ -460,7 +537,8 @@ class H3CudaEngine:
                 raw_sd[key] = handle.get_tensor(key)
 
         has_torchao_meta = any(
-            ("Float8Tensor" in v or "Int8Tensor" in v or "_type" in v) for v in metadata.values()
+            ("Float8Tensor" in v or "Int8Tensor" in v or "AffineQuantizedTensor" in v)
+            for v in metadata.values()
         )
         state_dict: dict[str, Any] = raw_sd
         if has_torchao_meta:
@@ -500,6 +578,16 @@ class H3CudaEngine:
         if hasattr(model, "tie_weights"):
             with contextlib.suppress(Exception):
                 model.tie_weights()
+        # Unsloth 预转换 FP8 文本编码器使用原生 float8_e4m3fn 权重（diffusers_layerwise 格式），
+        # 需为裸 FP8 线性层挂载按层动态反量化包装器，避免 F.linear 报 BFloat16 != Float8_e4m3fn。
+        wrapped_fp8 = _wrap_raw_fp8_modules(model, dtype)
+        if wrapped_fp8 > 0:
+            logger.info(
+                "已为单文件预量化模型 %s 的 %d 个裸 FP8 层启用按层动态转换（计算精度=%s）",
+                component_id.value,
+                wrapped_fp8,
+                dtype,
+            )
         if missing:
             logger.debug(
                 "单文件预量化模型 %s 存在 %d 个未匹配键（首项：%s）",
@@ -515,7 +603,6 @@ class H3CudaEngine:
                 unexpected[0],
             )
         model.requires_grad_(False)
-        del dtype
         return model
 
     def load_component(
