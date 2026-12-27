@@ -133,11 +133,49 @@ export function LogsPage({ active }: { active: boolean }) {
     [levelFilter, searchText, scrollToBottom]
   );
 
-  // 切换到日志页或筛选条件变化时（非手动区间模式下）重新拉取最新日志
+  const queryRange = useCallback(
+    async (s: number | undefined, e: number | undefined) => {
+      setIsLoading(true);
+      try {
+        const resp = await querySystemLogs({
+          start_line: s,
+          end_line: e,
+          level: levelFilter,
+          search: searchText,
+        });
+        setEntries(resp.entries);
+        setTotalLines(resp.total_lines);
+        setLoadedStart(resp.start_line);
+        setLoadedEnd(resp.end_line);
+        loadedEndRef.current = resp.end_line;
+        setHasMoreBefore(resp.has_more_before);
+        setLogFilePath(resp.log_file);
+        setRangeMode(true);
+        setUnseenCount(0);
+      } catch (err) {
+        toast.error("按行查询日志失败", {
+          description: err instanceof Error ? err.message : "请求失败",
+        });
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [levelFilter, searchText]
+  );
+
+  // 切换到日志页或筛选条件变化时自动刷新（兼容实时模式与指定行区间模式）
   useEffect(() => {
-    if (!active || rangeMode) return;
-    void loadLatest(false);
-  }, [active, rangeMode, loadLatest]);
+    if (!active) return;
+    if (!rangeMode) {
+      void loadLatest(false);
+      return;
+    }
+    const s = startInput.trim() ? Number(startInput.trim()) : undefined;
+    const e = endInput.trim() ? Number(endInput.trim()) : undefined;
+    if (s !== undefined || e !== undefined) {
+      void queryRange(s, e);
+    }
+  }, [active, rangeMode, loadLatest, queryRange, startInput, endInput]);
 
   // 自动增量刷新（仅拉取 after_line 之后的新增行，零重复传输）
   useEffect(() => {
@@ -253,33 +291,10 @@ export function LogsPage({ active }: { active: boolean }) {
       return;
     }
 
-    setIsLoading(true);
-    try {
-      const resp = await querySystemLogs({
-        start_line: s,
-        end_line: e,
-        level: levelFilter,
-        search: searchText,
-      });
-      setEntries(resp.entries);
-      setTotalLines(resp.total_lines);
-      setLoadedStart(resp.start_line);
-      setLoadedEnd(resp.end_line);
-      loadedEndRef.current = resp.end_line;
-      setHasMoreBefore(resp.has_more_before);
-      setLogFilePath(resp.log_file);
-      setRangeMode(true);
-      setUnseenCount(0);
-      window.requestAnimationFrame(() => {
-        if (viewportRef.current) viewportRef.current.scrollTop = 0;
-      });
-    } catch (err) {
-      toast.error("按行查询日志失败", {
-        description: err instanceof Error ? err.message : "请求失败",
-      });
-    } finally {
-      setIsLoading(false);
-    }
+    await queryRange(s, e);
+    window.requestAnimationFrame(() => {
+      if (viewportRef.current) viewportRef.current.scrollTop = 0;
+    });
   };
 
   const handleScroll = () => {

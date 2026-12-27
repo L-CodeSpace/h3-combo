@@ -6,11 +6,13 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import threading
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from h3_combo.acceleration import (
@@ -298,6 +300,213 @@ def _wrap_raw_fp8_modules(model: Any, compute_dtype: Any) -> int:
     return wrapped
 
 
+def _resolve_direct_diffusers_class(
+    diffusers_mod: Any,
+    hf_hub: Any,
+    *,
+    repo_id: str,
+    subfolder: str | None,
+    cache_dir: Path,
+    token: str | None,
+) -> Any | None:
+    """读取子目录 config.json 的 _class_name 直接解析内置 Diffusers 模型类。
+
+    绕过 `diffusers.AutoModel.from_pretrained` 在解析含 3 元组规范的 ModularPipeline
+    `model_index.json`（如 `MiniMaxAI/MiniMax-H3` 的 `vae`/`transformer`/`transformer_ref`）时
+    触发的 `ValueError: too many values to unpack (expected 2)`。
+    若存在 `auto_map` 自定义代码则返回 None，交由 `AutoModel` 走 `trust_remote_code=True`。
+    """
+    cfg_filename = f"{subfolder.rstrip('/')}/config.json" if subfolder else "config.json"
+    try:
+        cfg_path = hf_hub.hf_hub_download(
+            repo_id=repo_id,
+            filename=cfg_filename,
+            cache_dir=str(cache_dir),
+            token=token,
+        )
+        cfg_dict = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(cfg_dict, dict) or "auto_map" in cfg_dict:
+        return None
+    cls_name = str(cfg_dict.get("_class_name", "")).strip()
+    if not cls_name:
+        return None
+    return getattr(diffusers_mod, cls_name, None)
+
+
+_CONVROT_HADAMARD_CACHE: dict[tuple[int, str, Any], Any] = {}
+
+
+def _get_convrot_hadamard(torch_mod: Any, size: int, device: Any, dtype: Any) -> Any:
+    """构造与 ComfyUI / MiniMax-H3-Pruned 完全一致的正交对称 4 阶幂 Hadamard 矩阵。"""
+    key = (size, str(device), dtype)
+    cached = _CONVROT_HADAMARD_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if size < 4 or (size & (size - 1)) != 0 or round(math.log(size, 4)) != math.log(size, 4):
+        msg = f"ConvRot Hadamard 分组大小必须为 4 的整数次幂，收到 {size}"
+        raise ValueError(msg)
+    seed = torch_mod.tensor(
+        [
+            [1, 1, 1, -1],
+            [1, 1, -1, 1],
+            [1, -1, 1, 1],
+            [-1, 1, 1, 1],
+        ],
+        dtype=dtype,
+        device=device,
+    )
+    matrix = seed
+    width = 4
+    while width < size:
+        matrix = torch_mod.kron(matrix, seed)
+        width *= 4
+    normalized = matrix / (size**0.5)
+    _CONVROT_HADAMARD_CACHE[key] = normalized
+    return normalized
+
+
+def _patch_pruned_curve_adaln(
+    model: Any,
+    *,
+    curve_grid: int,
+    curve_dim: int,
+    adaln_out_dtype: Any,
+) -> int:
+    """将 MiniMax-H3-Image 空壳模型原地适配为 Unsloth AdaLN-Pruned（curve 查表）结构。
+
+    Pruned 权重用 `[curve_grid, curve_dim]` 查表替代 `time_proj + time_embedder`，且查表值已包含
+    `silu` 变换，因此各 block 的 `adaln_proj` 与 `norm_out` 不再额外施加 `F.silu`。
+    """
+    torch_mod = importlib.import_module("torch")
+    nn_mod = torch_mod.nn
+
+    class _PrunedCurveTimeEmbedder(nn_mod.Module):  # type: ignore[misc, name-defined]
+        def __init__(self, table_size: int, adaln_rank: int) -> None:
+            super().__init__()
+            self.register_buffer(
+                "table",
+                torch_mod.zeros(table_size, adaln_rank, dtype=torch_mod.float32),
+                persistent=True,
+            )
+
+        @property
+        def linear_1(self) -> SimpleNamespace:
+            return SimpleNamespace(weight=self.table)
+
+        def forward(self, timestep: Any) -> Any:
+            table = self.table
+            steps = table.shape[0] - 1
+            position = timestep.to(table.dtype).flatten().clamp(0.0, 1.0) * steps
+            lower = position.long().clamp(max=steps - 1)
+            weight = (position - lower.to(table.dtype)).unsqueeze(-1)
+            return torch_mod.lerp(
+                table.index_select(0, lower),
+                table.index_select(0, lower + 1),
+                weight,
+            )
+
+    class _PrunedAdaLNModulation(nn_mod.Module):  # type: ignore[misc, name-defined]
+        def __init__(self, orig: Any, out_dtype: Any) -> None:
+            super().__init__()
+            self.hidden_size = orig.hidden_size
+            self.linear = orig.linear
+            self._out_dtype = out_dtype
+
+        def forward(self, temb: Any) -> tuple[Any, ...]:
+            proj_dtype = self.linear.weight.dtype
+            out = self.linear(temb.to(proj_dtype))
+            if self._out_dtype is not None and out.dtype != self._out_dtype:
+                out = out.to(self._out_dtype)
+            out = out.view(-1, 6 * self.hidden_size)
+            return tuple(out.chunk(6, dim=-1))
+
+    class _PrunedAdaLNOut(nn_mod.Module):  # type: ignore[misc, name-defined]
+        def __init__(self, orig: Any) -> None:
+            super().__init__()
+            self.norm = orig.norm
+            self.linear = orig.linear
+
+        def forward(self, hidden_states: Any, temb: Any, timestep_indices: Any) -> Any:
+            proj_dtype = self.linear.weight.dtype
+            proj = self.linear(temb.to(proj_dtype)).to(hidden_states.dtype)
+            shift, scale = proj.chunk(2, dim=-1)
+            normed = self.norm(hidden_states)
+            return normed * (1.0 + scale.index_select(0, timestep_indices)) + shift.index_select(
+                0, timestep_indices
+            )
+
+    patched = 0
+    if hasattr(model, "time_proj"):
+        model.time_proj = nn_mod.Identity()
+    if hasattr(model, "time_embedder"):
+        model.time_embedder = _PrunedCurveTimeEmbedder(curve_grid, curve_dim)
+        patched += 1
+    blocks = getattr(model, "transformer_blocks", None)
+    if blocks is not None:
+        for block in blocks:
+            orig_mod = getattr(block, "adaln_proj", None)
+            if orig_mod is not None and hasattr(orig_mod, "linear"):
+                block.adaln_proj = _PrunedAdaLNModulation(orig_mod, adaln_out_dtype)
+                patched += 1
+    orig_out = getattr(model, "norm_out", None)
+    if orig_out is not None and hasattr(orig_out, "linear") and hasattr(orig_out, "norm"):
+        model.norm_out = _PrunedAdaLNOut(orig_out)
+        patched += 1
+    return patched
+
+
+def _wrap_convrot_hadamard_linears(
+    model: Any,
+    target_fqns: set[str],
+    group_size: int,
+) -> int:
+    """为 Unsloth INT8-ConvRot 权重中已旋转权重的线性层挂载输入端 Hadamard 旋转包装器。"""
+    if not target_fqns or group_size <= 0 or not hasattr(model, "named_children"):
+        return 0
+    torch_mod = importlib.import_module("torch")
+    nn_mod = torch_mod.nn
+    f_mod = torch_mod.nn.functional
+
+    class _ConvRotHadamardLinear(nn_mod.Linear):  # type: ignore[misc, name-defined]
+        _h3_convrot_wrapped = True
+
+        def __init__(self, orig: Any, grp_size: int) -> None:
+            nn_mod.Module.__init__(self)
+            self.in_features = orig.in_features
+            self.out_features = orig.out_features
+            self.weight = orig.weight
+            self.bias = orig.bias
+            self._convrot_group_size = grp_size
+
+        def forward(self, x: Any) -> Any:
+            shape = x.shape
+            grp = self._convrot_group_size
+            mat = _get_convrot_hadamard(torch_mod, grp, x.device, x.dtype)
+            rotated = torch_mod.matmul(x.reshape(-1, shape[-1] // grp, grp), mat).reshape(shape)
+            return f_mod.linear(rotated, self.weight, self.bias)
+
+    wrapped = 0
+
+    def _visit(parent: Any, prefix: str) -> None:
+        nonlocal wrapped
+        for child_name, child in list(parent.named_children()):
+            fqn = f"{prefix}.{child_name}" if prefix else child_name
+            if (
+                fqn in target_fqns
+                and isinstance(child, nn_mod.Linear)
+                and not getattr(child, "_h3_convrot_wrapped", False)
+            ):
+                setattr(parent, child_name, _ConvRotHadamardLinear(child, group_size))
+                wrapped += 1
+                continue
+            _visit(child, fqn)
+
+    _visit(model, "")
+    return wrapped
+
+
 def _is_cuda_oom_error(exc: BaseException) -> bool:
     """判断异常是否属于 PyTorch CUDA 显存不足（OutOfMemoryError）。"""
     name = type(exc).__name__.lower()
@@ -566,6 +775,28 @@ class H3CudaEngine:
         cfg_repo = source.config_repo_id or source.repo_id
         cfg_sub = source.config_subfolder
 
+        # 0. 先读取单文件权重与元数据（需提前获知 adaln_form / curve_dim 才能构建正确骨架）
+        raw_sd: dict[str, Any] = {}
+        metadata: dict[str, str] = {}
+        with safetensors_mod.safe_open(
+            str(local_weight_path), framework="pt", device="cpu"
+        ) as handle:
+            metadata = dict(handle.metadata() or {})
+            for key in handle.keys():  # noqa: SIM118
+                raw_sd[key] = handle.get_tensor(key)
+
+        unsloth_meta: dict[str, Any] = {}
+        raw_umeta = metadata.get("unsloth_metadata")
+        if raw_umeta:
+            with contextlib.suppress(Exception):
+                parsed_umeta = json.loads(raw_umeta)
+                if isinstance(parsed_umeta, dict):
+                    unsloth_meta = parsed_umeta
+
+        is_pruned_curve = unsloth_meta.get("adaln_form") == "curve"
+        curve_dim = int(unsloth_meta.get("curve_dim", 8)) if is_pruned_curve else 0
+        curve_grid = int(unsloth_meta.get("curve_grid", 1025)) if is_pruned_curve else 0
+
         # 1. 在 meta 设备创建零内存占用的模型骨架
         if kind == ComponentKind.TEXT_ENCODER:
             transformers_mod = importlib.import_module("transformers")
@@ -600,6 +831,8 @@ class H3CudaEngine:
                 token=self.settings.hf_token,
             )
             cfg_dict = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+            if is_pruned_curve and curve_dim > 0:
+                cfg_dict["time_embed_dim"] = curve_dim
             cls_name = str(cfg_dict.get("_class_name", "")).strip()
             model_cls = getattr(diffusers_mod, cls_name, None) if cls_name else None
             if model_cls is None:
@@ -610,17 +843,29 @@ class H3CudaEngine:
                 raise RuntimeError(msg)
             with accelerate_mod.init_empty_weights():
                 model = model_cls.from_config(cfg_dict)
+                if is_pruned_curve and curve_dim > 0:
+                    adaln_out_name = str(unsloth_meta.get("adaln_out_dtype", "")).strip()
+                    adaln_out_dt = dtype
+                    if adaln_out_name:
+                        with contextlib.suppress(Exception):
+                            torch_mod_tmp = importlib.import_module("torch")
+                            adaln_out_dt = getattr(torch_mod_tmp, adaln_out_name, dtype)
+                    patched_adaln = _patch_pruned_curve_adaln(
+                        model,
+                        curve_grid=curve_grid,
+                        curve_dim=curve_dim,
+                        adaln_out_dtype=adaln_out_dt,
+                    )
+                    logger.info(
+                        "已为单文件预量化模型 %s 适配 AdaLN-Pruned 查表"
+                        "（curve=%d×%d，适配 %d 个子模块）",
+                        component_id.value,
+                        curve_grid,
+                        curve_dim,
+                        patched_adaln,
+                    )
 
-        # 2. 读取单文件 safetensors 权重与 TorchAO 元数据
-        raw_sd: dict[str, Any] = {}
-        metadata: dict[str, str] = {}
-        with safetensors_mod.safe_open(
-            str(local_weight_path), framework="pt", device="cpu"
-        ) as handle:
-            metadata = dict(handle.metadata() or {})
-            for key in handle.keys():  # noqa: SIM118
-                raw_sd[key] = handle.get_tensor(key)
-
+        # 2. 反序列化 TorchAO 量化子类张量（Int8Tensor / Float8Tensor）
         has_torchao_meta = any(
             ("Float8Tensor" in v or "Int8Tensor" in v or "AffineQuantizedTensor" in v)
             for v in metadata.values()
@@ -672,6 +917,18 @@ class H3CudaEngine:
                 component_id.value,
                 wrapped_fp8,
                 dtype,
+            )
+        # Unsloth INT8-ConvRot 权重已对指定线性层烘焙 Hadamard 旋转（W <- W @ H），
+        # 需在输入端挂载对称 Hadamard 旋转包装器以保证数值严格等价。
+        if unsloth_meta.get("activation_rotation") == "convrot_hadamard_v1":
+            rot_group = int(unsloth_meta.get("activation_rotation_group", 256))
+            rot_fqns = {str(x) for x in (unsloth_meta.get("activation_rotation_fqns") or ())}
+            wrapped_rot = _wrap_convrot_hadamard_linears(model, rot_fqns, rot_group)
+            logger.info(
+                "已为单文件预量化模型 %s 的 %d 个 ConvRot 线性层启用 Hadamard 旋转（group=%d）",
+                component_id.value,
+                wrapped_rot,
+                rot_group,
             )
         if missing:
             logger.debug(
@@ -854,7 +1111,22 @@ class H3CudaEngine:
                 ComponentId.H3_CONTROLNET_UNION_IMAGE,
             ):
                 load_kwargs["trust_remote_code"] = True
-            model = diffusers_mod.AutoModel.from_pretrained(source.repo_id, **load_kwargs)
+            # 优先读取子目录 config.json 直接调用内置 Diffusers 模型类，
+            # 绕过 AutoModel 解析三元组 model_index.json 时的 unpack 报错。
+            hf_hub = importlib.import_module("huggingface_hub")
+            direct_cls = _resolve_direct_diffusers_class(
+                diffusers_mod,
+                hf_hub,
+                repo_id=source.repo_id,
+                subfolder=source.subfolder,
+                cache_dir=self.settings.cache_dir,
+                token=self.settings.hf_token,
+            )
+            if direct_cls is not None:
+                direct_kwargs = {k: v for k, v in load_kwargs.items() if k != "trust_remote_code"}
+                model = direct_cls.from_pretrained(source.repo_id, **direct_kwargs)
+            else:
+                model = diffusers_mod.AutoModel.from_pretrained(source.repo_id, **load_kwargs)
 
         return self.move_component(component_id, model, tier)
 
@@ -1248,6 +1520,13 @@ class H3CudaEngine:
                             token=self.settings.hf_token,
                             trust_remote_code=True,
                         )
+                        # 按上游 Flux3AutoPromptUpsampleStep 文档移除 prompt_upsampler 子块，
+                        # 避免未加载 18GB 门禁 Qwen3.5-9B 时报 NoneType.apply_chat_template。
+                        for blocks_attr in ("blocks", "_blocks"):
+                            blocks_obj = getattr(pipe, blocks_attr, None)
+                            sub_blocks = getattr(blocks_obj, "sub_blocks", None)
+                            if sub_blocks is not None and hasattr(sub_blocks, "pop"):
+                                sub_blocks.pop("prompt_upsampler", None)
                         # scheduler 与 image_processor 均为 from_config 本地零下载构造，
                         # 绝不调用全量 load_components（modular_model_index 指向门禁仓 BFL）
                         config_only_names = [
