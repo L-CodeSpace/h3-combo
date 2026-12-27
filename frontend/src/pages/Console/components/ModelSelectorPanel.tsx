@@ -30,8 +30,13 @@ interface ModelSelectorPanelProps<T extends FeatureId> {
 }
 
 function StatusDot({ item }: { item?: FeatureReadinessItem }) {
-  if (!item) {
-    return <span className="size-2 shrink-0 rounded-full bg-muted-foreground/40" />;
+  if (!item || item.supported === false) {
+    return (
+      <span
+        title={item?.unsupported_reason ?? "暂未支持"}
+        className="size-2 shrink-0 rounded-full bg-muted-foreground/35"
+      />
+    );
   }
   if (item.can_use_immediately) {
     return (
@@ -67,6 +72,16 @@ function StatusDot({ item }: { item?: FeatureReadinessItem }) {
 
 function MiniReadinessTag({ item }: { item?: FeatureReadinessItem }) {
   if (!item) return null;
+  if (item.supported === false) {
+    return (
+      <Badge
+        variant="secondary"
+        className="h-5 px-1.5 text-[10px] font-normal text-muted-foreground"
+      >
+        暂未支持
+      </Badge>
+    );
+  }
   if (item.can_use_immediately) {
     return (
       <Badge
@@ -142,12 +157,25 @@ export function ModelSelectorPanel<T extends FeatureId>({
     }
   }
 
-  const quickCategoryEntries = grouped.map((g) => ({
-    category: g.category,
-    label: CATEGORY_LABELS[g.category].split("（")[0] ?? g.category,
-    firstId: g.items[0]?.id,
-    active: g.items.some((it) => it.id === selectedId),
-  }));
+  const quickCategoryEntries = grouped.map((g) => {
+    const firstSupported = g.items.find(
+      (it) => readinessMap.get(it.id)?.supported !== false
+    );
+    const allUnsupported =
+      g.items.length > 0 &&
+      g.items.every((it) => readinessMap.get(it.id)?.supported === false);
+    const firstReason = g.items
+      .map((it) => readinessMap.get(it.id)?.unsupported_reason)
+      .find(Boolean);
+    return {
+      category: g.category,
+      label: CATEGORY_LABELS[g.category].split("（")[0] ?? g.category,
+      firstId: firstSupported?.id ?? g.items[0]?.id,
+      active: g.items.some((it) => it.id === selectedId),
+      disabled: allUnsupported,
+      disabledReason: firstReason ?? "暂未支持",
+    };
+  });
 
   const showList = alwaysExpanded || expanded;
 
@@ -161,7 +189,10 @@ export function ModelSelectorPanel<T extends FeatureId>({
               <button
                 key={cat.category}
                 type="button"
+                disabled={cat.disabled}
+                title={cat.disabled ? cat.disabledReason : undefined}
                 onClick={() => {
+                  if (cat.disabled) return;
                   if (cat.firstId && !cat.active) {
                     onSelect(cat.firstId);
                   }
@@ -169,12 +200,15 @@ export function ModelSelectorPanel<T extends FeatureId>({
                 }}
                 className={cn(
                   "rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
-                  cat.active
-                    ? "border-primary bg-primary/10 text-primary"
-                    : "border-border bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                  cat.disabled
+                    ? "cursor-not-allowed border-border/60 bg-muted/40 text-muted-foreground/60"
+                    : cat.active
+                      ? "border-primary bg-primary/10 text-primary"
+                      : "border-border bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground"
                 )}
               >
                 {cat.label}
+                {cat.disabled ? "（暂未支持）" : ""}
               </button>
             ))}
           </div>
@@ -243,9 +277,13 @@ export function ModelSelectorPanel<T extends FeatureId>({
                 {group.items.map((model) => {
                   const isSelected = model.id === selectedId;
                   const rItem = readinessMap.get(model.id);
-                  const useCaseText = rItem?.use_case || model.useCase;
+                  const isUnsupported = rItem?.supported === false;
+                  const useCaseText = isUnsupported
+                    ? (rItem?.unsupported_reason ?? "上游 Diffusers 暂未支持")
+                    : rItem?.use_case || model.useCase;
                   const speedText = rItem?.speed_hint || model.speedHint;
                   const canPrefetch =
+                    !isUnsupported &&
                     Boolean(onPrefetchFeature) &&
                     rItem !== undefined &&
                     !rItem.is_downloaded &&
@@ -257,14 +295,22 @@ export function ModelSelectorPanel<T extends FeatureId>({
                       key={model.id}
                       role="radio"
                       aria-checked={isSelected}
-                      tabIndex={0}
+                      aria-disabled={isUnsupported}
+                      tabIndex={isUnsupported ? -1 : 0}
+                      title={
+                        isUnsupported
+                          ? (rItem?.unsupported_reason ?? "暂未支持")
+                          : undefined
+                      }
                       onClick={() => {
+                        if (isUnsupported) return;
                         onSelect(model.id);
                         if (!alwaysExpanded) {
                           setExpanded(false);
                         }
                       }}
                       onKeyDown={(evt) => {
+                        if (isUnsupported) return;
                         if (evt.key === "Enter" || evt.key === " ") {
                           evt.preventDefault();
                           onSelect(model.id);
@@ -274,10 +320,12 @@ export function ModelSelectorPanel<T extends FeatureId>({
                         }
                       }}
                       className={cn(
-                        "group flex cursor-pointer flex-col gap-1.5 rounded-lg border px-3 py-2 transition-all sm:flex-row sm:items-center sm:justify-between",
-                        isSelected
-                          ? "border-primary bg-background shadow-2xs ring-1 ring-primary/25"
-                          : "border-transparent bg-background/60 hover:border-border hover:bg-background"
+                        "group flex flex-col gap-1.5 rounded-lg border px-3 py-2 transition-all sm:flex-row sm:items-center sm:justify-between",
+                        isUnsupported
+                          ? "cursor-not-allowed border-transparent bg-muted/35 opacity-60"
+                          : isSelected
+                            ? "cursor-pointer border-primary bg-background shadow-2xs ring-1 ring-primary/25"
+                            : "cursor-pointer border-transparent bg-background/60 hover:border-border hover:bg-background"
                       )}
                     >
                       {/* 左侧：单选态 + 状态灯 + 模型名 + 速度徽章 */}

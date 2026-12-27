@@ -74,6 +74,10 @@ class FeatureReadinessItem(BaseModel):
     pending_jobs: int = Field(default=0, description="排队中的任务数。")
     running_jobs: int = Field(default=0, description="正在执行的任务数。")
     supports_editing: bool = Field(default=False, description="是否支持参考图/视频编辑。")
+    supported: bool = Field(default=True, description="当前 CUDA 引擎是否已支持此功能。")
+    unsupported_reason: str | None = Field(
+        default=None, description="暂未支持时的原因说明（支持时为 null）。"
+    )
 
 
 class FeaturesReadinessSnapshot(BaseModel):
@@ -180,7 +184,13 @@ def build_features_readiness(
         est_load_s = _estimate_post_download_seconds(plan, loaded_components)
         evict_summary = _build_evict_summary(plan)
 
-        if info.state == FeatureLifecycleState.LOADED_VRAM:
+        if not spec.cuda_supported:
+            readiness = FeatureReadinessKind.NEEDS_DOWNLOAD
+            headline = spec.unsupported_reason or "暂未支持"
+            short_badge = "暂未支持"
+            can_use_now = False
+            est_load_s = 0
+        elif info.state == FeatureLifecycleState.LOADED_VRAM:
             ready_now_count += 1
             readiness = FeatureReadinessKind.READY_NOW
             headline = "立即使用（已在显存就绪，无需等待）"
@@ -263,6 +273,8 @@ def build_features_readiness(
                 pending_jobs=info.pending_jobs,
                 running_jobs=info.running_jobs,
                 supports_editing=spec.supports_editing,
+                supported=spec.cuda_supported,
+                unsupported_reason=spec.unsupported_reason,
             )
         )
 

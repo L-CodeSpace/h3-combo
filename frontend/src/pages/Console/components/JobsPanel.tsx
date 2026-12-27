@@ -3,6 +3,8 @@ import {
   Filter,
   History,
   Inbox,
+  LayoutGrid,
+  List,
   Loader2,
   Search,
   Trash2,
@@ -38,7 +40,19 @@ import type {
   StoredJobEntry,
 } from "../types";
 import { ArtifactLightbox } from "./ArtifactLightbox";
-import { JobCard } from "./JobCard";
+import { JobCard, type JobCardLayout } from "./JobCard";
+
+const GALLERY_LAYOUT_STORAGE_KEY = "h3_combo_gallery_layout";
+
+function readInitialGalleryLayout(): JobCardLayout {
+  try {
+    const saved = window.localStorage.getItem(GALLERY_LAYOUT_STORAGE_KEY);
+    if (saved === "list" || saved === "grid") return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return "grid";
+}
 
 interface JobsPanelProps {
   storedJobs: StoredJobEntry[];
@@ -94,9 +108,21 @@ export function JobsPanel({
   );
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
-  // 本地缓存历史搜索与按类型筛选
+  // 本地缓存历史搜索、类型筛选与排版布局（卡片 / 列表）
   const [historyQuery, setHistoryQuery] = useState("");
   const [historyKind, setHistoryKind] = useState<HistoryFilterKind>("all");
+  const [layoutMode, setLayoutMode] = useState<JobCardLayout>(
+    readInitialGalleryLayout
+  );
+
+  const handleLayoutChange = (next: JobCardLayout) => {
+    setLayoutMode(next);
+    try {
+      window.localStorage.setItem(GALLERY_LAYOUT_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const filteredEntries = useMemo(() => {
     const q = historyQuery.trim().toLowerCase();
@@ -220,28 +246,68 @@ export function JobsPanel({
                 )}
               </div>
 
-              <div className="flex items-center gap-1 rounded-lg border border-border/70 bg-muted/50 p-0.5 text-xs">
-                {(
-                  [
-                    { key: "all", label: "全部" },
-                    { key: "image", label: "图像" },
-                    { key: "video", label: "视频" },
-                  ] as const
-                ).map((item) => (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1 rounded-lg border border-border/70 bg-muted/50 p-0.5 text-xs">
+                  {(
+                    [
+                      { key: "all", label: "全部" },
+                      { key: "image", label: "图像" },
+                      { key: "video", label: "视频" },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => setHistoryKind(item.key)}
+                      className={cn(
+                        "rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors",
+                        historyKind === item.key
+                          ? "bg-background text-foreground shadow-2xs ring-1 ring-border/70"
+                          : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* 卡片布局 / 列表排列切换 */}
+                <div
+                  role="group"
+                  aria-label="作品排版切换"
+                  className="flex items-center gap-0.5 rounded-lg border border-border/70 bg-muted/50 p-0.5 text-xs"
+                >
                   <button
-                    key={item.key}
                     type="button"
-                    onClick={() => setHistoryKind(item.key)}
+                    aria-pressed={layoutMode === "grid"}
+                    title="卡片布局"
+                    onClick={() => handleLayoutChange("grid")}
                     className={cn(
-                      "rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors",
-                      historyKind === item.key
+                      "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium transition-colors",
+                      layoutMode === "grid"
                         ? "bg-background text-foreground shadow-2xs ring-1 ring-border/70"
                         : "text-muted-foreground hover:text-foreground"
                     )}
                   >
-                    {item.label}
+                    <LayoutGrid className="size-3.5" />
+                    <span>卡片</span>
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    aria-pressed={layoutMode === "list"}
+                    title="列表排列"
+                    onClick={() => handleLayoutChange("list")}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium transition-colors",
+                      layoutMode === "list"
+                        ? "bg-background text-foreground shadow-2xs ring-1 ring-border/70"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    <List className="size-3.5" />
+                    <span>列表</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -263,6 +329,7 @@ export function JobsPanel({
               </div>
               <JobCard
                 jobId={lookupJobId}
+                layout="list"
                 meta={
                   storedJobs.find((j) => j.job_id === lookupJobId) ?? {
                     job_id: lookupJobId,
@@ -317,7 +384,13 @@ export function JobsPanel({
               )}
             </div>
           ) : (
-            <div className="space-y-2.5">
+            <div
+              className={cn(
+                layoutMode === "grid"
+                  ? "grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"
+                  : "space-y-2.5"
+              )}
+            >
               <AnimatePresence initial={false}>
                 {filteredEntries.map(({ meta, originalIdx }) => {
                   const cacheEntry = jobCache[meta.job_id];
@@ -327,6 +400,7 @@ export function JobsPanel({
                     <JobCard
                       key={meta.job_id}
                       jobId={meta.job_id}
+                      layout={layoutMode}
                       meta={meta}
                       cacheEntry={cacheEntry}
                       allowRemove

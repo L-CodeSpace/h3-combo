@@ -370,16 +370,15 @@ class H3CudaEngine:
                 from_kwargs["workflow"] = workflow
 
             pipe = diffusers_mod.ModularPipeline.from_pretrained(repo_id, **from_kwargs)
-            # 仅拉取轻量骨架组件（如 tokenizer/scheduler），重权重由 ModelManager 注入
+            # 仅拉取轻量骨架组件（如 tokenizer/processor/scheduler/audio_vae），
+            # 跳过全部重权重（含 Ref2VA 的 transformer_ref，防止额外偷下 61.7 GB 原版权重）
+            heavy_names = {"transformer", "transformer_ref", "text_encoder", "vae"}
             try:
                 component_names = getattr(pipe, "component_names", None)
-                heavy_names = {"transformer", "text_encoder", "vae"}
                 if isinstance(component_names, (list, tuple, set)):
                     light_names = [n for n in component_names if n not in heavy_names]
                     if light_names:
                         pipe.load_components(names=light_names, dtype=dtype)
-                    else:
-                        pipe.load_components(dtype=dtype)
                 else:
                     pipe.load_components(dtype=dtype)
             except TypeError:
@@ -387,6 +386,51 @@ class H3CudaEngine:
 
             self._pipe_cache[cache_key] = pipe
             return pipe
+
+    def _ensure_h3_text_encoder_group_offload(self, te_model: Any) -> None:
+        """在显存 < 36 GB（如 L4 22 GB）时对 32B 文本编码器启用分块流式卸载防 OOM。
+
+        Diffusers 的 ComponentsManager 会原生识别 `_is_group_offload_enabled(module)`，
+        避免把 33 GB 的 Qwen3-VL-32B 整块搬进 22 GB 显存；改为每次仅流式预取 2 层（约 1.2 GB）。
+        """
+        if (
+            te_model is None
+            or not self.hardware.cuda_available
+            or self.hardware.usable_vram_gb >= 36.0
+            or getattr(te_model, "_h3_group_offload_applied", False)
+        ):
+            return
+        try:
+            torch_mod = importlib.import_module("torch")
+            hooks_mod = importlib.import_module("diffusers.hooks")
+            apply_fn = getattr(hooks_mod, "apply_group_offloading", None)
+            if apply_fn is None:
+                return
+            try:
+                apply_fn(
+                    te_model,
+                    onload_device=torch_mod.device("cuda"),
+                    offload_device=torch_mod.device("cpu"),
+                    offload_type="block_level",
+                    num_blocks_per_group=2,
+                    use_stream=True,
+                )
+            except Exception:
+                apply_fn(
+                    te_model,
+                    onload_device=torch_mod.device("cuda"),
+                    offload_device=torch_mod.device("cpu"),
+                    offload_type="block_level",
+                    num_blocks_per_group=2,
+                    use_stream=False,
+                )
+            te_model._h3_group_offload_applied = True
+            logger.info(
+                "已为 32B 共享文本编码器启用 block_level 分块流式卸载（可用显存 %.1f GB < 36 GB）",
+                self.hardware.usable_vram_gb,
+            )
+        except Exception as exc:
+            logger.warning("32B 文本编码器分块卸载启用失败（%s），将沿用默认卸载。", exc)
 
     def _pin_module_cpu_memory(self, handle: Any) -> None:
         """尝试将处于 RAM 热待命的权重张量锁页（pin_memory），加速 PCIe 传输。"""
@@ -620,6 +664,12 @@ class H3CudaEngine:
         torch_mod = importlib.import_module("torch")
         diffusers_mod = importlib.import_module("diffusers")
         spec = COMPONENTS[component_id]
+        if component_id in (
+            ComponentId.H3_CONTROLNET_UNION_VIDEO,
+            ComponentId.H3_CONTROLNET_UNION_IMAGE,
+        ):
+            msg = "上游 Diffusers 尚未原生支持 VideoX-Fun ControlNet-Union 分支，暂不可用。"
+            raise RuntimeError(msg)
         source = resolve_component_source(
             spec,
             quant=quant_mode,
@@ -901,6 +951,9 @@ class H3CudaEngine:
         torch_mod = importlib.import_module("torch")
 
         spec = FEATURES[ctx.feature_id]
+        if not spec.cuda_supported:
+            msg = spec.unsupported_reason or f"功能 '{spec.display_name}' 暂未支持真实 CUDA 推理。"
+            raise RuntimeError(msg)
         plan = resolve_acceleration_plan(
             accel_config,
             self.hardware,
@@ -963,6 +1016,7 @@ class H3CudaEngine:
                 )
                 update_map: dict[str, Any] = {"transformer": transformer}
                 if te_entry is not None and te_entry.handle is not None:
+                    self._ensure_h3_text_encoder_group_offload(te_entry.handle)
                     update_map["text_encoder"] = te_entry.handle
                 if vae_entry is not None and vae_entry.handle is not None:
                     update_map["vae"] = vae_entry.handle
@@ -1105,8 +1159,10 @@ class H3CudaEngine:
                         ctx, report, steps, plan_summary
                     ),
                 }
-                if not is_turbo and negative_prompt and guidance_scale > 1.0:
-                    qwen_kwargs["negative_prompt"] = negative_prompt
+                if not is_turbo and guidance_scale > 1.0:
+                    # 上游 QwenImage21Pipeline 要求 true_cfg_scale > 1 时提供 negative_prompt
+                    # 才激活真正的 CFG，未填时默认传空字符串 "" 以免静默退化为 1.0。
+                    qwen_kwargs["negative_prompt"] = negative_prompt or ""
                 ref_paths = [Path(p) for p in ctx.payload.get("reference_image_paths", ())]
                 if ref_paths:
                     loaded_refs = [load_rgb_image(p) for p in ref_paths]
@@ -1149,15 +1205,23 @@ class H3CudaEngine:
                             token=self.settings.hf_token,
                             trust_remote_code=True,
                         )
-                        # 从免门禁 Unsloth 仓库加载轻量分词器/调度器，不回源 BFL gated 仓库
-                        with contextlib.suppress(Exception):
-                            proc = transformers_mod.AutoProcessor.from_pretrained(
-                                flux_repo,
-                                subfolder="text_encoder",
-                                cache_dir=str(self.settings.cache_dir),
-                                token=self.settings.hf_token,
-                            )
-                            pipe.update_components(tokenizer=proc)
+                        # scheduler 与 image_processor 均为 from_config 本地零下载构造，
+                        # 绝不调用全量 load_components（modular_model_index 指向门禁仓 BFL）
+                        config_only_names = [
+                            name
+                            for name in ("scheduler", "image_processor")
+                            if name in (getattr(pipe, "component_names", None) or ())
+                        ]
+                        if config_only_names:
+                            pipe.load_components(names=config_only_names)
+                        # 从免门禁 Unsloth 仓库加载分词/多模态处理器，不回源 BFL gated 仓库
+                        proc = transformers_mod.AutoProcessor.from_pretrained(
+                            flux_repo,
+                            subfolder="text_encoder",
+                            cache_dir=str(self.settings.cache_dir),
+                            token=self.settings.hf_token,
+                        )
+                        pipe.update_components(tokenizer=proc)
                         self._pipe_cache["flux3_klein"] = pipe
                 active_pipe = pipe
 
@@ -1241,8 +1305,11 @@ class H3CudaEngine:
                 if spec.uses_controlnet
                 else None
             )
-            update_map = {"transformer": transformer}
+            # 上游 MiniMaxH3ModularPipeline 的 fl2va 使用 transformer，ref2va 使用 transformer_ref
+            transformer_key = "transformer_ref" if is_ref2va else "transformer"
+            update_map = {transformer_key: transformer}
             if te_entry is not None and te_entry.handle is not None:
+                self._ensure_h3_text_encoder_group_offload(te_entry.handle)
                 update_map["text_encoder"] = te_entry.handle
             if vae_entry is not None and vae_entry.handle is not None:
                 update_map["vae"] = vae_entry.handle

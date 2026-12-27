@@ -85,6 +85,8 @@ class FeatureSpec(BaseModel):
     speed_hint: str
     recommended_for: str = ""
     description: str
+    cuda_supported: bool = True
+    unsupported_reason: str | None = None
 
 
 FEATURES: dict[FeatureId, FeatureSpec] = {
@@ -102,13 +104,13 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
             ComponentId.H3_IMAGE_VAE,
             ComponentId.H3_IMAGE_DIT_33B,
         ),
-        default_steps=28,
-        default_guidance_scale=4.0,
+        default_steps=6,
+        default_guidance_scale=1.0,
         is_distilled_flash=False,
         ephemeral=False,
         supports_editing=False,
         use_case="文字直接生成最高 4K 大图；上传参考图即自动变多图修图",
-        speed_hint="旗舰 · 28步",
+        speed_hint="旗舰 · 6步",
         recommended_for="高清直出",
         description="基于 MiniMax-H3-Image 的原生高清文生图，最高直出 4K（16MP）。",
     ),
@@ -123,13 +125,13 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
             ComponentId.H3_IMAGE_VAE,
             ComponentId.H3_IMAGE_DIT_33B,
         ),
-        default_steps=28,
-        default_guidance_scale=4.0,
+        default_steps=6,
+        default_guidance_scale=1.0,
         is_distilled_flash=False,
         ephemeral=False,
         supports_editing=True,
         use_case="上传 1–16 张参考图进行换装、换背景与多图融合，0 额外显存",
-        speed_hint="旗舰 · 28步",
+        speed_hint="旗舰 · 6步",
         recommended_for="多图合成修图",
         description=(
             "单图/多图指令编辑（最多 16 张参考图，使用 <Picture N> 语法）；"
@@ -155,11 +157,15 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         supports_editing=True,
         uses_controlnet=True,
         use_case="按参考图的线稿、景深、人物骨架或局部重绘精准控制构图",
-        speed_hint="控图 · 28步",
+        speed_hint="控图 · 暂未支持",
         recommended_for="精准构图",
         description=(
             "在 H3-Image 33B 基础上叠加轻量 2GB ControlNet-Union 控制分支，"
             "支持 Canny/Depth/Pose/HED/局部重绘。"
+        ),
+        cuda_supported=False,
+        unsupported_reason=(
+            "上游 Diffusers 尚未原生支持 VideoX-Fun ControlNet-Union 分支，暂不可用"
         ),
     ),
     FeatureId.IMAGE_QWEN_21: FeatureSpec(
@@ -327,10 +333,14 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         supports_editing=True,
         uses_controlnet=True,
         use_case="轻量精准控镜头：按参考视频的线稿/景深/骨架重绘，省显存",
-        speed_hint="控镜 · 20步",
+        speed_hint="控镜 · 暂未支持",
         recommended_for="精准控镜头",
         description=(
             "20B 剪枝主干叠加 2GB ControlNet-Union 分支，按 Canny/Depth/Pose/HED 精准控视频。"
+        ),
+        cuda_supported=False,
+        unsupported_reason=(
+            "上游 Diffusers 尚未原生支持 VideoX-Fun ControlNet-Union 分支，暂不可用"
         ),
     ),
     FeatureId.VIDEO_CONTROLNET_PRO: FeatureSpec(
@@ -352,10 +362,14 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         supports_editing=True,
         uses_controlnet=True,
         use_case="旗舰精准控镜头：33B 满血按边缘/景深/人物骨架高质量重绘视频",
-        speed_hint="旗舰控镜 · 28步",
+        speed_hint="旗舰控镜 · 暂未支持",
         recommended_for="影视级控镜",
         description=(
             "33B 旗舰主干叠加 2GB ControlNet-Union 分支，与 FL2VA 33B 100% 复用主干权重。"
+        ),
+        cuda_supported=False,
+        unsupported_reason=(
+            "上游 Diffusers 尚未原生支持 VideoX-Fun ControlNet-Union 分支，暂不可用"
         ),
     ),
     # ------------------------------------------------------------------

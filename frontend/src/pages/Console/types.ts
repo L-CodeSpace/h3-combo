@@ -233,6 +233,8 @@ export interface FeatureReadinessItem {
   pending_jobs: number;
   running_jobs: number;
   supports_editing: boolean;
+  supported?: boolean;
+  unsupported_reason?: string | null;
 }
 
 export interface FeaturesReadinessSnapshot {

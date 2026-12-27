@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from sse_starlette.sse import EventSourceResponse
 
 from h3_combo.catalog import FEATURES, ComponentId, FeatureId, StorageTier
-from h3_combo.config import AppSettings, sample_live_memory
+from h3_combo.config import AppSettings, EngineMode, sample_live_memory
 from h3_combo.pipelines import (
     PromptLlmError,
     extract_video_frame,
@@ -341,7 +341,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：MiniMax H3 视频与图像全能加速套件",
-        version="0.1.7",
+        version="0.1.8",
         description=(
             "面向 Google Colab CUDA 的零鉴权 FastAPI OpenAPI 推理引擎，集成 MiniMax-H3 全家桶"
             "（HyperFlow Flash 14B 极速视频、MiniMax-H3 Pro 33B 旗舰视频+立体声、"
@@ -540,6 +540,15 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         """查看当前单任务后台预下载通道的进度、网速与已下载体积。"""
         return container.prefetcher.get_status()
 
+    def _ensure_cuda_feature_supported(container: AppContainer, feature_id: FeatureId) -> None:
+        """在真实 CUDA 模式下拦截上游尚未支持的 ControlNet 功能，避免白下权重或必挂。"""
+        spec = FEATURES[feature_id]
+        if container.hardware.effective_engine == EngineMode.CUDA and not spec.cuda_supported:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=spec.unsupported_reason or f"功能 '{spec.display_name}' 暂未支持。",
+            )
+
     @app.post(
         "/models/features/{feature_id}/prefetch",
         response_model=PrefetchStatus,
@@ -553,6 +562,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         container: ContainerDep,
     ) -> PrefetchStatus:
         """单任务后台预下载权重到本地缓存目录，不占用显存/内存、不打断正在生成的任务。"""
+        _ensure_cuda_feature_supported(container, feature_id)
         budget_snap = container.queue.get_budget_snapshot()
         loaded_cids = {c.component_id for c in budget_snap.budget.components}
         try:
@@ -616,6 +626,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         两个小功能可共存时返回 can_coexist=true 且无需弹窗；需要降级旧模型到内存
         或卸载到硬盘（或单卡显存装不下自动改用异步换页）时返回完整变动清单供模态框确认。
         """
+        _ensure_cuda_feature_supported(container, body.feature_id)
         pending_map, running_map = container.queue.get_feature_job_counts()
         return plan_smart_load(
             container.manager,
@@ -642,6 +653,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
         若目标旧模型有排队任务则先置为 DRAINING 等待跑完后再自动接续载入新功能。
         """
+        _ensure_cuda_feature_supported(container, body.feature_id)
         pending_map, running_map = container.queue.get_feature_job_counts()
         plan = plan_smart_load(
             container.manager,
@@ -688,6 +700,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
         若模型已处于目标层级则直接返回 200 OK；预算超限或正在排空返回 409。
         """
+        _ensure_cuda_feature_supported(container, feature_id)
         req = body or FeatureLoadRequest()
         try:
             info, is_async = container.loader.enqueue_load(

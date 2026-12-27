@@ -347,10 +347,12 @@ export function ModelResourceModal({
                         0) * 100
                     )
                   : null;
+                const isUnsupported = item.supported === false;
                 const isActionBusy =
                   busyFeatureId === item.feature_id ||
                   item.readiness === "LOADING";
                 const prefetchDisabled =
+                  isUnsupported ||
                   anyPrefetchActive ||
                   prefetchBusyId !== null ||
                   item.is_downloaded;
@@ -360,11 +362,13 @@ export function ModelResourceModal({
                     key={item.feature_id}
                     className={cn(
                       "flex flex-col gap-2.5 rounded-xl border p-3.5 transition-colors sm:flex-row sm:items-center sm:justify-between",
-                      item.can_use_immediately
-                        ? "border-emerald-500/40 bg-emerald-500/[0.04]"
-                        : isThisDownloading
-                          ? "border-sky-500/40 bg-sky-500/[0.04]"
-                          : "border-border/80 bg-[var(--surface-subtle)]"
+                      isUnsupported
+                        ? "border-border/60 bg-muted/30 opacity-65"
+                        : item.can_use_immediately
+                          ? "border-emerald-500/40 bg-emerald-500/[0.04]"
+                          : isThisDownloading
+                            ? "border-sky-500/40 bg-sky-500/[0.04]"
+                            : "border-border/80 bg-[var(--surface-subtle)]"
                     )}
                   >
                     <div className="min-w-0 flex-1 space-y-1">
@@ -407,7 +411,7 @@ export function ModelResourceModal({
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
-                      {!item.is_downloaded && (
+                      {!isUnsupported && !item.is_downloaded && (
                         <Button
                           type="button"
                           size="sm"
@@ -437,7 +441,18 @@ export function ModelResourceModal({
                         </Button>
                       )}
 
-                      {item.can_use_immediately ? (
+                      {isUnsupported ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          disabled
+                          title={item.unsupported_reason ?? "暂未支持"}
+                          className="h-8 text-xs"
+                        >
+                          暂未支持
+                        </Button>
+                      ) : item.can_use_immediately ? (
                         <Button
                           type="button"
                           size="sm"
