@@ -2266,7 +2266,6 @@ export function WorkbenchCard({
               anyPrefetchActive={anyPrefetchActive}
               prefetchBusyId={prefetchBusyId}
               onPrefetchFeature={onPrefetchFeature}
-              alwaysExpanded
             />
 
             <ModelReadinessBanner

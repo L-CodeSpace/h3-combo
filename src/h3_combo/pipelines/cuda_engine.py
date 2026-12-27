@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import importlib
+import inspect
 import json
 import logging
 import re
@@ -180,6 +181,43 @@ def compile_flux3_layout_prompt(
 
     layout_json = json.dumps(blocks, ensure_ascii=False)
     return f"{base_prompt} {layout_json}".strip()
+
+
+def _filter_supported_pipe_kwargs(pipe: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """按目标 Diffusers 流水线的实际签名过滤不支持的关键字参数，防止跨版本 TypeError。"""
+    # 1. ModularPipeline：优先按 pipe.input_names 过滤（保留 output 控制字段）
+    input_names = getattr(pipe, "input_names", None)
+    if isinstance(input_names, (set, list, tuple, frozenset)) and input_names:
+        allowed = set(input_names) | {"output", "callback_on_step_end"}
+        dropped = [k for k in kwargs if k not in allowed]
+        if dropped:
+            logger.debug(
+                "已为 %s 自动过滤不支持的参数：%s",
+                type(pipe).__name__,
+                ", ".join(dropped),
+            )
+            return {k: v for k, v in kwargs.items() if k in allowed}
+        return kwargs
+
+    # 2. 标准 DiffusionPipeline（如 QwenImage21Pipeline）：按 __call__ 签名过滤
+    if not callable(pipe):
+        return kwargs
+    try:
+        params = inspect.signature(pipe).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    allowed_sig = set(params.keys())
+    dropped_sig = [k for k in kwargs if k not in allowed_sig]
+    if dropped_sig:
+        logger.debug(
+            "已为 %s 自动过滤不支持的参数：%s",
+            type(pipe).__name__,
+            ", ".join(dropped_sig),
+        )
+        return {k: v for k, v in kwargs.items() if k in allowed_sig}
+    return kwargs
 
 
 def _is_cuda_oom_error(exc: BaseException) -> bool:
@@ -662,8 +700,37 @@ class H3CudaEngine:
         return handle
 
     def unload_component(self, component_id: ComponentId, handle: Any) -> None:
-        """销毁模型对象引用并立即归还 CUDA 显存缓存。"""
+        """销毁模型对象引用、清理关联流水线缓存并立即归还 CUDA 显存缓存。"""
         self._compiled_ids.discard(component_id)
+        cache_keys_to_evict: set[str] = set()
+        if component_id in (
+            ComponentId.QWEN_IMAGE_21_TEXT_ENCODER,
+            ComponentId.QWEN_IMAGE_21_VAE,
+            ComponentId.QWEN_IMAGE_21_DIT_7B,
+            ComponentId.QWEN_IMAGE_21_TURBO_DIT_7B,
+        ):
+            cache_keys_to_evict.update({"qwen_image_21", "qwen_image_21_turbo"})
+        elif component_id in (
+            ComponentId.FLUX3_KLEIN_TEXT_ENCODER,
+            ComponentId.FLUX3_KLEIN_VAE,
+            ComponentId.FLUX3_KLEIN_DIT_5B,
+        ):
+            cache_keys_to_evict.add("flux3_klein")
+        elif component_id in (
+            ComponentId.H3_IMAGE_DIT_33B,
+            ComponentId.H3_IMAGE_VAE,
+            ComponentId.H3_CONTROLNET_UNION_IMAGE,
+        ):
+            cache_keys_to_evict.add("image")
+        elif component_id == ComponentId.H3_TEXT_ENCODER:
+            cache_keys_to_evict.update({"image", "fl2va", "ref2va"})
+        else:
+            cache_keys_to_evict.update({"fl2va", "ref2va"})
+
+        with self._pipe_lock:
+            for key in cache_keys_to_evict:
+                self._pipe_cache.pop(key, None)
+
         del handle
         _flush_cuda_cache()
 
@@ -703,9 +770,10 @@ class H3CudaEngine:
         report: ProgressReporter,
         steps: int,
     ) -> Any:
-        """执行推理，若常驻 VRAM 模式发生 CUDA OOM，自动清理碎片并降级异步换页重试一次。"""
+        """执行推理，自动过滤流水线不支持的多余参数，并在 CUDA OOM 时降级换页重试一次。"""
+        safe_kwargs = _filter_supported_pipe_kwargs(pipe, call_kwargs)
         try:
-            return pipe(**call_kwargs)
+            return pipe(**safe_kwargs)
         except Exception as exc:
             if not _is_cuda_oom_error(exc):
                 raise
@@ -730,7 +798,7 @@ class H3CudaEngine:
                 OffloadEngine.DIFFUSERS_GROUP_STREAM,
                 self.hardware,
             )
-            return pipe(**call_kwargs)
+            return pipe(**safe_kwargs)
 
     def execute(
         self,
@@ -916,7 +984,20 @@ class H3CudaEngine:
                         pipe.vae.enable_tiling(tile_decode_batch_size=8)
                     except TypeError:
                         pipe.vae.enable_tiling()
-                apply_offload_engine(pipe, transformer, plan.offload_engine, self.hardware)
+                # QwenImage21Pipeline 是标准 DiffusionPipeline（无 ComponentsManager）：
+                # text_encoder 与 vae 常驻 RAM，若走 NONE_RESIDENT 仅移 transformer 到 cuda，
+                # 会在编码/解码阶段触发 CPU vs CUDA 设备不匹配。启用一次 model_cpu_offload
+                # 可按阶段自动将 text_encoder / transformer / vae 切入 CUDA 并显著降低显存峰值。
+                qwen_offload = plan.offload_engine
+                if qwen_offload == OffloadEngine.NONE_RESIDENT and hasattr(
+                    pipe, "enable_model_cpu_offload"
+                ):
+                    if not getattr(pipe, "_h3_model_cpu_offload_applied", False):
+                        pipe.enable_model_cpu_offload()
+                        pipe._h3_model_cpu_offload_applied = True
+                    qwen_offload = OffloadEngine.DIFFUSERS_AUTO_CPU
+                else:
+                    apply_offload_engine(pipe, transformer, qwen_offload, self.hardware)
 
                 width = align_dimension(int(ctx.payload.get("width", 1024)))
                 height = align_dimension(int(ctx.payload.get("height", 1024)))
@@ -931,13 +1012,13 @@ class H3CudaEngine:
                     "width": width,
                     "height": height,
                     "num_inference_steps": steps,
-                    "guidance_scale": guidance_scale,
+                    "true_cfg_scale": 1.0 if is_turbo else guidance_scale,
                     "generator": torch_mod.Generator("cuda").manual_seed(seed),
                     "callback_on_step_end": self._build_step_callback(
                         ctx, report, steps, plan_summary
                     ),
                 }
-                if negative_prompt and guidance_scale > 1.0:
+                if not is_turbo and negative_prompt and guidance_scale > 1.0:
                     qwen_kwargs["negative_prompt"] = negative_prompt
                 ref_paths = [Path(p) for p in ctx.payload.get("reference_image_paths", ())]
                 if ref_paths:
@@ -948,7 +1029,7 @@ class H3CudaEngine:
                     pipe=pipe,
                     transformer=transformer,
                     call_kwargs=qwen_kwargs,
-                    current_offload=plan.offload_engine,
+                    current_offload=qwen_offload,
                     report=report,
                     steps=steps,
                 )
@@ -1023,7 +1104,6 @@ class H3CudaEngine:
                     "width": width,
                     "height": height,
                     "num_inference_steps": steps,
-                    "guidance_scale": guidance_scale,
                     "generator": torch_mod.Generator("cuda").manual_seed(seed),
                     "callback_on_step_end": self._build_step_callback(
                         ctx, report, steps, plan_summary

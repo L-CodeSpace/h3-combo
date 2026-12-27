@@ -1248,6 +1248,11 @@ class VramPriorityJobQueue:
                                 ),
                             )
             except Exception as exc:
+                logger.exception(
+                    "任务 %s（%s）执行失败",
+                    rec.job_id[:8],
+                    rec.feature_id.value,
+                )
                 # 即使某段异常，若已有已完成片段也自动拼接保留，不浪费已算出的视频
                 partial_merged: Path | None = None
                 if rec.is_long_video and rec.completed_segment_paths:

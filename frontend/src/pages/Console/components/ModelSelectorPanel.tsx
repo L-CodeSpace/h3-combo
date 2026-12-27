@@ -179,18 +179,22 @@ export function ModelSelectorPanel<T extends FeatureId>({
             ))}
           </div>
 
-          <button
-            type="button"
-            onClick={() => setExpanded((prev) => !prev)}
-            className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
-          >
-            <span>{expanded ? "收起模型列表" : `展开全部 ${models.length} 款模型`}</span>
-            {expanded ? (
-              <ChevronUp className="size-3.5" />
-            ) : (
-              <ChevronDown className="size-3.5" />
-            )}
-          </button>
+          {!alwaysExpanded && (
+            <button
+              type="button"
+              onClick={() => setExpanded((prev) => !prev)}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+            >
+              <span>
+                {expanded ? "收起模型列表" : `展开全部 ${models.length} 款模型`}
+              </span>
+              {expanded ? (
+                <ChevronUp className="size-3.5" />
+              ) : (
+                <ChevronDown className="size-3.5" />
+              )}
+            </button>
+          )}
         </div>
       )}
 
