@@ -397,6 +397,7 @@ export function WorkbenchCard({
 }: WorkbenchCardProps) {
   const cardRef = useRef<HTMLDivElement>(null);
   const serverAssetMapRef = useRef<WeakMap<File, string>>(new WeakMap());
+  const pendingArtifactRefsRef = useRef<Set<string>>(new Set());
 
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("video");
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -449,8 +450,8 @@ export function WorkbenchCard({
   const [iStylePreset, setIStylePreset] = useState("");
   const [iWidth, setIWidth] = useState(1024);
   const [iHeight, setIHeight] = useState(1024);
-  const [iSteps, setISteps] = useState(28);
-  const [iCfg, setICfg] = useState(4.0);
+  const [iSteps, setISteps] = useState(6);
+  const [iCfg, setICfg] = useState(1.0);
   const [iSeed, setISeed] = useState("42");
   const [iRefImages, setIRefImages] = useState<File[]>([]);
   const [iControlImage, setIControlImage] = useState<File[]>([]);
@@ -1175,6 +1176,11 @@ export function WorkbenchCard({
         artifact: CachedArtifactSummary,
         target: ArtifactReuseTarget
       ) {
+        const dedupeKey = `${jobId}:${artifact.filename}:${target}`;
+        if (pendingArtifactRefsRef.current.has(dedupeKey)) {
+          return;
+        }
+        pendingArtifactRefsRef.current.add(dedupeKey);
         try {
           const extractFrame =
             target === "video-last-frame-continue" ? "last" : "none";
@@ -1241,12 +1247,21 @@ export function WorkbenchCard({
           }
 
           if (target === "image-edit") {
-            setIRefImages((prev) => [...prev, file].slice(0, imageMaxRefs));
+            let duplicated = false;
+            setIRefImages((prev) => {
+              if (prev.some((f) => f.name === file.name)) {
+                duplicated = true;
+                return prev;
+              }
+              return [...prev, file].slice(0, imageMaxRefs);
+            });
             if (imageModel === "image_controlnet") {
               setImageModel("image_t2i");
             }
             setActiveTab("image");
-            toast.success("已加入图片修图参考");
+            toast.success(
+              duplicated ? "该产物已在图片修图参考列表中" : "已加入图片修图参考"
+            );
           } else if (target === "video-viggle-animate") {
             if (artifact.content_type.startsWith("video/")) {
               setVRefVideos([file]);
@@ -1260,24 +1275,49 @@ export function WorkbenchCard({
             if (artifact.content_type.startsWith("video/")) {
               setVRefVideos([file]);
             } else {
-              setVRefImages((prev) => [...prev, file].slice(0, 4));
+              setVRefImages((prev) =>
+                prev.some((f) => f.name === file.name)
+                  ? prev
+                  : [...prev, file].slice(0, 4)
+              );
             }
             setVideoModel("video_viggle_remake");
             setActiveTab("video");
             toast.success("已带入 Viggle 全景重拍");
           } else if (target === "video-edit") {
+            let duplicated = false;
             if (artifact.content_type.startsWith("video/")) {
-              setVRefVideos((prev) => [...prev, file].slice(0, 3));
+              setVRefVideos((prev) => {
+                if (prev.some((f) => f.name === file.name)) {
+                  duplicated = true;
+                  return prev;
+                }
+                return [...prev, file].slice(0, 3);
+              });
             } else if (artifact.content_type.startsWith("audio/")) {
-              setVRefAudios((prev) => [...prev, file].slice(0, 2));
+              setVRefAudios((prev) => {
+                if (prev.some((f) => f.name === file.name)) {
+                  duplicated = true;
+                  return prev;
+                }
+                return [...prev, file].slice(0, 2);
+              });
             } else {
-              setVRefImages((prev) => [...prev, file].slice(0, 9));
+              setVRefImages((prev) => {
+                if (prev.some((f) => f.name === file.name)) {
+                  duplicated = true;
+                  return prev;
+                }
+                return [...prev, file].slice(0, 9);
+              });
             }
             if (isVideoGenModel(videoModel)) {
               setVideoModel("video_flash_ref2va");
             }
             setActiveTab("video");
-            toast.success("已加入视频编辑参考素材");
+            toast.success(
+              duplicated ? "该产物已在视频编辑参考列表中" : "已加入视频编辑参考素材"
+            );
           } else if (target === "video-first-frame") {
             setVFirstFrame([file]);
             setVGenInputMode("frames");
@@ -1299,6 +1339,8 @@ export function WorkbenchCard({
         } catch (err) {
           const msg = err instanceof Error ? err.message : "引用产物失败";
           toast.error("引用产物失败", { description: msg });
+        } finally {
+          pendingArtifactRefsRef.current.delete(dedupeKey);
         }
       },
     }),

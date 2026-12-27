@@ -106,12 +106,14 @@ class BackgroundPrefetchManager:
             logger.debug("写入缓存标记失败（%s）：%s", component_id.value, exc)
 
     def is_component_cached(self, component_id: ComponentId) -> bool:
-        """判断单个底层组件权重是否已存在于本地磁盘缓存中。"""
-        if self._marker_path(component_id).is_file():
-            return True
+        """判断单个底层组件权重是否已存在于本地磁盘缓存中。
 
+        在 MOCK 模式下直接信任 `.done` 标记；在真实 CUDA 模式下始终通过 HF 本地缓存探测
+        （带 15 秒内存节流）校验真实权重文件存在且非空，若 `.done` 指向已删除的失效缓存则自动清理。
+        """
+        marker = self._marker_path(component_id)
         if self._hardware.effective_engine != EngineMode.CUDA:
-            return False
+            return marker.is_file()
 
         now = time.monotonic()
         with self._lock:
@@ -120,6 +122,15 @@ class BackgroundPrefetchManager:
                 return cached_probe[1]
 
         found = self._probe_hf_local_cache(component_id)
+        if not found and marker.is_file():
+            try:
+                marker.unlink()
+                logger.info(
+                    "检测到失效的本地缓存标记 %s（实际权重文件缺失），已自动清理。",
+                    marker.name,
+                )
+            except OSError:
+                pass
         with self._lock:
             self._hf_probe_cache[component_id] = (now, found)
         return found
@@ -145,7 +156,8 @@ class BackgroundPrefetchManager:
                     cache_dir=str(self._settings.cache_dir),
                     local_files_only=True,
                 )
-                if Path(local_file).is_file():
+                local_path = Path(local_file)
+                if local_path.is_file() and local_path.stat().st_size > 0:
                     self.mark_component_cached(component_id)
                     return True
                 return False

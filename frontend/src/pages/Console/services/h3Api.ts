@@ -52,25 +52,51 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function parseBudgetDetail(detail: unknown): {
+function sanitizeErrorText(status: number, raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return `请求失败（HTTP ${status}）`;
+  const lower = trimmed.toLowerCase();
+  const looksLikeHtml =
+    lower.startsWith("<!doctype") ||
+    lower.startsWith("<html") ||
+    (lower.includes("<head") && lower.includes("<body"));
+  if (looksLikeHtml) {
+    if (lower.includes("no interface is running")) {
+      return "后端服务已断开或正在重启，请检查 Colab 运行状态后刷新重试";
+    }
+    if (status === 502 || status === 503 || status === 504) {
+      return `反向代理暂时无响应（HTTP ${status}），请稍后重试`;
+    }
+    if (status === 404) {
+      return "后端接口暂不可达（HTTP 404），请确认服务正在运行";
+    }
+    return `网关返回异常页面（HTTP ${status}），请稍后重试`;
+  }
+  return trimmed.length > 220 ? `${trimmed.slice(0, 220)}…` : trimmed;
+}
+
+function parseBudgetDetail(
+  detail: unknown,
+  status: number
+): {
   message: string;
   suggestions: string[];
 } {
   if (typeof detail === "string" && detail.trim()) {
-    return { message: detail, suggestions: [] };
+    return { message: sanitizeErrorText(status, detail), suggestions: [] };
   }
   if (isRecord(detail)) {
     const typed = detail as Partial<BudgetExceededDetail>;
     const msg =
       typeof typed.message === "string" && typed.message.trim()
-        ? typed.message
-        : JSON.stringify(detail);
+        ? sanitizeErrorText(status, typed.message)
+        : sanitizeErrorText(status, JSON.stringify(detail));
     const suggestions = Array.isArray(typed.suggestions)
       ? typed.suggestions.filter((s): s is string => typeof s === "string")
       : [];
     return { message: msg, suggestions };
   }
-  return { message: "请求失败", suggestions: [] };
+  return { message: `请求失败（HTTP ${status}）`, suggestions: [] };
 }
 
 async function apiRequest<T>(
@@ -92,7 +118,7 @@ async function apiRequest<T>(
 
   if (!resp.ok) {
     const detail = isRecord(parsed) ? parsed.detail : undefined;
-    const { message, suggestions } = parseBudgetDetail(detail);
+    const { message, suggestions } = parseBudgetDetail(detail, resp.status);
     throw new ApiError(
       message || `HTTP ${resp.status}`,
       resp.status,

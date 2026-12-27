@@ -482,9 +482,9 @@ COMPONENTS: dict[ComponentId, ComponentSpec] = {
         default_tier=StorageTier.RAM,
         default_quant=QuantMode.FP8_WO,
         size_gb_by_quant={
-            QuantMode.FP8_WO: 6.0,
-            QuantMode.INT8_WO: 7.0,
-            QuantMode.BF16: 15.0,
+            QuantMode.FP8_WO: 9.0,
+            QuantMode.INT8_WO: 9.0,
+            QuantMode.BF16: 16.5,
         },
         download_gb_by_quant={
             QuantMode.FP8_WO: 8.8,
@@ -613,8 +613,8 @@ COMPONENTS: dict[ComponentId, ComponentSpec] = {
         default_tier=StorageTier.RAM,
         default_quant=QuantMode.FP8_WO,
         size_gb_by_quant={
-            QuantMode.FP8_WO: 4.5,
-            QuantMode.INT8_WO: 5.0,
+            QuantMode.FP8_WO: 5.5,
+            QuantMode.INT8_WO: 5.5,
             QuantMode.BF16: 8.5,
         },
         download_gb_by_quant={

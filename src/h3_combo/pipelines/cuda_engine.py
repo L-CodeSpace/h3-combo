@@ -6,6 +6,7 @@ import importlib
 import inspect
 import json
 import logging
+import os
 import re
 import threading
 from collections.abc import Sequence
@@ -433,11 +434,30 @@ class H3CudaEngine:
             logger.warning("32B 文本编码器分块卸载启用失败（%s），将沿用默认卸载。", exc)
 
     def _pin_module_cpu_memory(self, handle: Any) -> None:
-        """尝试将处于 RAM 热待命的权重张量锁页（pin_memory），加速 PCIe 传输。"""
+        """按宿主机内存余量条件启用锁页内存（pin_memory），防止小内存容器触发 OOM Killer。
+
+        在 Colab 53 GB 等容器环境中，将多套 5–10 GB 模型全部锁页为不可换出内存容易瞬间触发
+        Linux cgroup SIGKILL（退出码 137）。默认仅在物理内存 >= 64 GB 且实时可用内存 >= 16 GB，
+        或用户显式设置 H3_ENABLE_PIN_MEMORY=1 时启用；设置 H3_ENABLE_PIN_MEMORY=0 可强制关闭。
+        """
         if not self.hardware.cuda_available or handle is None:
             return
         if not hasattr(handle, "parameters"):
             return
+        env_flag = os.environ.get("H3_ENABLE_PIN_MEMORY", "").strip().lower()
+        if env_flag in ("0", "false", "off", "no"):
+            return
+        force_enable = env_flag in ("1", "true", "on", "yes")
+        if not force_enable:
+            if self.hardware.total_ram_gb < 64.0:
+                return
+            try:
+                psutil_mod = importlib.import_module("psutil")
+                avail_gb = float(psutil_mod.virtual_memory().available) / (1024**3)
+                if avail_gb < 16.0:
+                    return
+            except Exception:
+                return
         try:
             for param in handle.parameters():
                 dev = getattr(param, "device", None)
@@ -445,6 +465,27 @@ class H3CudaEngine:
                     param.data = param.data.pin_memory()
         except Exception as exc:
             logger.debug("锁页内存（pin_memory）跳过：%s", exc)
+
+    def _log_memory_checkpoint(self, label: str) -> None:
+        """在关键推理阶段记录宿主机 RAM 与 CUDA 显存实时水位，便于定位原生崩溃或 OOM。"""
+        ram_info = ""
+        vram_info = ""
+        with contextlib.suppress(Exception):
+            psutil_mod = importlib.import_module("psutil")
+            vm = psutil_mod.virtual_memory()
+            ram_info = (
+                f"RAM={vm.used / (1024**3):.1f}/{vm.total / (1024**3):.1f} GB"
+                f"（可用 {vm.available / (1024**3):.1f} GB）"
+            )
+        with contextlib.suppress(Exception):
+            torch_mod = importlib.import_module("torch")
+            if torch_mod.cuda.is_available():
+                alloc = torch_mod.cuda.memory_allocated() / (1024**3)
+                resv = torch_mod.cuda.memory_reserved() / (1024**3)
+                vram_info = f"VRAM已分配={alloc:.1f} GB / 已保留={resv:.1f} GB"
+        detail = "，".join(part for part in (ram_info, vram_info) if part)
+        if detail:
+            logger.info("[%s] %s", label, detail)
 
     def _apply_loras(self, pipe: Any, loras: Any) -> list[str]:
         """按任务请求动态挂载 LoRA 权重（支持 HF 仓库或本地 .safetensors），返回已挂适配器名。"""
@@ -1191,6 +1232,7 @@ class H3CudaEngine:
                     "正在复用 FLUX.3 Image Klein 免门禁模块化流水线...",
                 )
                 flux_repo = "unsloth/flux-3-image-klein-FP8"
+                self._log_memory_checkpoint("FLUX.3 Klein 推理开始")
                 with self._pipe_lock:
                     pipe = self._pipe_cache.get("flux3_klein")
                     if pipe is None:
@@ -1198,6 +1240,7 @@ class H3CudaEngine:
                         transformers_mod = importlib.import_module("transformers")
                         components_manager = diffusers_mod.ComponentsManager()
                         components_manager.enable_auto_cpu_offload(device="cuda")
+                        logger.info("FLUX.3 Klein：正在初始化免门禁 ModularPipeline 骨架...")
                         pipe = diffusers_mod.ModularPipeline.from_pretrained(
                             flux_repo,
                             components_manager=components_manager,
@@ -1213,8 +1256,13 @@ class H3CudaEngine:
                             if name in (getattr(pipe, "component_names", None) or ())
                         ]
                         if config_only_names:
+                            logger.info(
+                                "FLUX.3 Klein：本地构造轻量配置组件 %s",
+                                ", ".join(config_only_names),
+                            )
                             pipe.load_components(names=config_only_names)
                         # 从免门禁 Unsloth 仓库加载分词/多模态处理器，不回源 BFL gated 仓库
+                        logger.info("FLUX.3 Klein：正在从免门禁仓库加载 AutoProcessor...")
                         proc = transformers_mod.AutoProcessor.from_pretrained(
                             flux_repo,
                             subfolder="text_encoder",
@@ -1232,6 +1280,10 @@ class H3CudaEngine:
                     flux_update["text_encoder"] = te_entry.handle
                 if vae_entry is not None and vae_entry.handle is not None:
                     flux_update["vae"] = vae_entry.handle
+                logger.info(
+                    "FLUX.3 Klein：正在注入组件 %s",
+                    ", ".join(flux_update.keys()),
+                )
                 pipe.update_components(**flux_update)
                 mounted_loras = self._apply_loras(pipe, loras_payload)
 
@@ -1244,7 +1296,16 @@ class H3CudaEngine:
                         pipe.vae.enable_tiling(tile_decode_batch_size=8)
                     except TypeError:
                         pipe.vae.enable_tiling()
-                apply_offload_engine(pipe, transformer, plan.offload_engine, self.hardware)
+                # FLUX.3 Klein 已由 ComponentsManager.enable_auto_cpu_offload 统一托管：
+                # NONE_RESIDENT 时不再强行 transformer.to("cuda") 破坏自动换页钩子与显存峰值控制。
+                flux_offload = plan.offload_engine
+                if (
+                    flux_offload == OffloadEngine.NONE_RESIDENT
+                    and getattr(pipe, "components_manager", None) is not None
+                ):
+                    flux_offload = OffloadEngine.DIFFUSERS_AUTO_CPU
+                else:
+                    apply_offload_engine(pipe, transformer, flux_offload, self.hardware)
 
                 width = align_dimension(int(ctx.payload.get("width", 1024)))
                 height = align_dimension(int(ctx.payload.get("height", 1024)))
@@ -1266,11 +1327,12 @@ class H3CudaEngine:
                     loaded_refs = [load_rgb_image(p) for p in ref_paths]
                     flux_kwargs["image"] = loaded_refs[0] if len(loaded_refs) == 1 else loaded_refs
 
+                self._log_memory_checkpoint("FLUX.3 Klein 开始前向推理")
                 flux_images = self._run_pipe_with_oom_fallback(
                     pipe=pipe,
                     transformer=transformer,
                     call_kwargs=flux_kwargs,
-                    current_offload=plan.offload_engine,
+                    current_offload=flux_offload,
                     report=report,
                     steps=steps,
                 )
@@ -1422,8 +1484,9 @@ class H3CudaEngine:
             return artifacts
         finally:
             self._unload_loras(active_pipe, mounted_loras)
-            if ctx.execution_tier in (StorageTier.RAM, StorageTier.OFFLOAD_STREAM):
-                if hasattr(transformer, "to"):
-                    with contextlib.suppress(Exception):
-                        transformer.to("cpu")
-                _flush_cuda_cache()
+            if ctx.execution_tier in (StorageTier.RAM, StorageTier.OFFLOAD_STREAM) and hasattr(
+                transformer, "to"
+            ):
+                with contextlib.suppress(Exception):
+                    transformer.to("cpu")
+            _flush_cuda_cache()

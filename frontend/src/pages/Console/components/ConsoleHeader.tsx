@@ -65,7 +65,7 @@ export function ConsoleHeader({
 }: ConsoleHeaderProps) {
   const queue = systemStatus?.queue;
   const readyNow = readinessSnapshot?.ready_now_count ?? 0;
-  const totalModels = readinessSnapshot?.total_count ?? 13;
+  const totalModels = readinessSnapshot?.total_count ?? 16;
   const isPrefetching = Boolean(
     activity?.prefetch || readinessSnapshot?.prefetch.active
   );
@@ -102,7 +102,14 @@ export function ConsoleHeader({
               )}
             >
               {isPrefetching ? (
-                <CloudDownload className="size-3.5 animate-pulse text-sky-500" />
+                <CloudDownload
+                  className={cn(
+                    "size-3.5 animate-pulse",
+                    readyNow > 0
+                      ? "text-sky-600 dark:text-sky-300"
+                      : "text-primary-foreground"
+                  )}
+                />
               ) : (
                 <Layers className="size-3.5" />
               )}
@@ -110,8 +117,15 @@ export function ConsoleHeader({
                 可用模型 · {readyNow}/{totalModels} 立即创作
               </span>
               {isPrefetching && (
-                <span className="font-mono text-[10px] text-sky-600 dark:text-sky-300">
-                  (提前下载中)
+                <span
+                  className={cn(
+                    "rounded-full px-1.5 py-0.2 font-mono text-[10px] font-medium",
+                    readyNow > 0
+                      ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                      : "bg-primary-foreground/20 text-primary-foreground"
+                  )}
+                >
+                  提前下载中
                 </span>
               )}
             </Button>

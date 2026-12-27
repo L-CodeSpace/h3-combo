@@ -470,9 +470,9 @@ export function JobCard({
               )}
             </div>
           </div>
-          <p className="flex items-center gap-1.5 text-xs text-destructive">
-            <AlertCircle className="size-3.5 shrink-0" />
-            <span>{cacheEntry.message}</span>
+          <p className="flex items-start gap-1.5 text-xs text-destructive">
+            <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+            <span className="line-clamp-3 break-all">{cacheEntry.message}</span>
           </p>
           {meta?.prompt && (
             <p className="line-clamp-2 text-xs text-muted-foreground">
