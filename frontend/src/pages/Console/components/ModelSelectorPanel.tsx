@@ -33,8 +33,8 @@ function StatusDot({ item }: { item?: FeatureReadinessItem }) {
   if (!item || item.supported === false) {
     return (
       <span
-        title={item?.unsupported_reason ?? "暂未支持"}
-        className="size-2 shrink-0 rounded-full bg-muted-foreground/35"
+        title={item?.unsupported_reason ?? "需换更高配置"}
+        className="size-2 shrink-0 rounded-full bg-amber-500/60"
       />
     );
   }
@@ -75,10 +75,10 @@ function MiniReadinessTag({ item }: { item?: FeatureReadinessItem }) {
   if (item.supported === false) {
     return (
       <Badge
-        variant="secondary"
-        className="h-5 px-1.5 text-[10px] font-normal text-muted-foreground"
+        variant="outline"
+        className="h-5 border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
       >
-        暂未支持
+        {item.short_badge || "需换更高配置"}
       </Badge>
     );
   }
@@ -173,7 +173,7 @@ export function ModelSelectorPanel<T extends FeatureId>({
       firstId: firstSupported?.id ?? g.items[0]?.id,
       active: g.items.some((it) => it.id === selectedId),
       disabled: allUnsupported,
-      disabledReason: firstReason ?? "暂未支持",
+      disabledReason: firstReason ?? "需换更高配置",
     };
   });
 
@@ -208,7 +208,7 @@ export function ModelSelectorPanel<T extends FeatureId>({
                 )}
               >
                 {cat.label}
-                {cat.disabled ? "（暂未支持）" : ""}
+                {cat.disabled ? "（需更高配置）" : ""}
               </button>
             ))}
           </div>
@@ -279,7 +279,7 @@ export function ModelSelectorPanel<T extends FeatureId>({
                   const rItem = readinessMap.get(model.id);
                   const isUnsupported = rItem?.supported === false;
                   const useCaseText = isUnsupported
-                    ? (rItem?.unsupported_reason ?? "上游 Diffusers 暂未支持")
+                    ? (rItem?.unsupported_reason ?? "当前设备配置不足，请更换更高配置设备")
                     : rItem?.use_case || model.useCase;
                   const speedText = rItem?.speed_hint || model.speedHint;
                   const canPrefetch =
@@ -299,7 +299,7 @@ export function ModelSelectorPanel<T extends FeatureId>({
                       tabIndex={isUnsupported ? -1 : 0}
                       title={
                         isUnsupported
-                          ? (rItem?.unsupported_reason ?? "暂未支持")
+                          ? (rItem?.unsupported_reason ?? "当前设备配置不足")
                           : undefined
                       }
                       onClick={() => {

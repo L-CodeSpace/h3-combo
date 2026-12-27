@@ -17,6 +17,7 @@ from h3_combo.catalog.features import (
     FeatureModality,
     FeatureSpec,
     QualityPreset,
+    check_feature_hardware_support,
     estimate_peak_activation_vram,
 )
 
@@ -34,6 +35,7 @@ __all__ = [
     "QuantMode",
     "ResolvedComponentSource",
     "StorageTier",
+    "check_feature_hardware_support",
     "estimate_peak_activation_vram",
     "get_component_download_gb",
     "get_component_size_gb",

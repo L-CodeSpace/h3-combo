@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict
@@ -80,6 +81,8 @@ class FeatureSpec(BaseModel):
     description: str
     cuda_supported: bool = True
     unsupported_reason: str | None = None
+    min_recommended_vram_gb: float = 16.0
+    min_recommended_ram_gb: float = 24.0
 
 
 FEATURES: dict[FeatureId, FeatureSpec] = {
@@ -106,6 +109,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         speed_hint="旗舰 · 6步",
         recommended_for="高清直出",
         description="基于 MiniMax-H3-Image 的原生高清文生图，最高直出 4K（16MP）。",
+        min_recommended_vram_gb=36.0,
+        min_recommended_ram_gb=64.0,
     ),
     FeatureId.IMAGE_EDIT: FeatureSpec(
         id=FeatureId.IMAGE_EDIT,
@@ -130,6 +135,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
             "单图/多图指令编辑（最多 16 张参考图，使用 <Picture N> 语法）；"
             "与 H3-Image 文生图 100% 复用权重（额外权重占用 0 GB）。"
         ),
+        min_recommended_vram_gb=36.0,
+        min_recommended_ram_gb=64.0,
     ),
     FeatureId.IMAGE_QWEN_21: FeatureSpec(
         id=FeatureId.IMAGE_QWEN_21,
@@ -229,6 +236,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
             "4-8 步极速抽卡（CFG=1.0），支持文生视频、图生视频与首尾帧插值，"
             "同步输出 32kHz 立体声音轨。"
         ),
+        min_recommended_vram_gb=36.0,
+        min_recommended_ram_gb=64.0,
     ),
     FeatureId.VIDEO_PRUNED_FL2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRUNED_FL2VA,
@@ -250,6 +259,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         speed_hint="均衡 · 20步",
         recommended_for="日常主力",
         description="20B 剪枝均衡版文生/图生/首尾帧视频+立体声模型，兼顾速度与电影质感。",
+        min_recommended_vram_gb=36.0,
+        min_recommended_ram_gb=64.0,
     ),
     FeatureId.VIDEO_PRO_FL2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRO_FL2VA,
@@ -273,6 +284,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description=(
             "33B 满血电影质感视频+立体声生成（20-30 步，支持 MagCache/FirstBlockCache 加速）。"
         ),
+        min_recommended_vram_gb=40.0,
+        min_recommended_ram_gb=80.0,
     ),
     # ------------------------------------------------------------------
     # 视频多参考编辑（Ref2VA）
@@ -297,6 +310,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         speed_hint="极速 · 6步",
         recommended_for="快速多参考",
         description="4-8 步极速全能多参考视频生成与指令视频编辑，支持上传参考图片、视频与音频。",
+        min_recommended_vram_gb=36.0,
+        min_recommended_ram_gb=64.0,
     ),
     FeatureId.VIDEO_PRUNED_REF2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRUNED_REF2VA,
@@ -318,6 +333,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         speed_hint="均衡 · 20步",
         recommended_for="多参考主力",
         description="20B 剪枝多参考视频生成与编辑模型，支持多图、参考视频与音频融合。",
+        min_recommended_vram_gb=36.0,
+        min_recommended_ram_gb=64.0,
     ),
     FeatureId.VIDEO_PRO_REF2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRO_REF2VA,
@@ -341,6 +358,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description=(
             "33B 旗舰多参考视频生成与 V2V 编辑（最多 9 图 + 3 视频 + 音频），空闲后自动卸载。"
         ),
+        min_recommended_vram_gb=40.0,
+        min_recommended_ram_gb=80.0,
     ),
     # ------------------------------------------------------------------
     # 角色换人与全景重拍（Viggle）
@@ -365,6 +384,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         speed_hint="极速换角 · 6步",
         recommended_for="视频换主角",
         description="基于 MiniMax-H3 的 DMD 少步角色替换模型，保留原镜头动作精准替换人物。",
+        min_recommended_vram_gb=36.0,
+        min_recommended_ram_gb=64.0,
     ),
     FeatureId.VIDEO_VIGGLE_REMAKE: FeatureSpec(
         id=FeatureId.VIDEO_VIGGLE_REMAKE,
@@ -386,6 +407,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         speed_hint="极速重拍 · 6步",
         recommended_for="整片换景换物",
         description="Viggle 全景重拍模型，支持多角色替换、道具增删、天气光影与整体风格重制。",
+        min_recommended_vram_gb=36.0,
+        min_recommended_ram_gb=64.0,
     ),
 }
 
@@ -434,3 +457,49 @@ def estimate_peak_activation_vram(
     else:
         backbone_factor = 1.15
     return round(min(base_video_act * duration_scale * backbone_factor, 23.5), 2)
+
+
+def check_feature_hardware_support(
+    feature_id: FeatureId,
+    *,
+    total_vram_gb: float,
+    total_ram_gb: float,
+    device_name: str,
+    cuda_mode: bool,
+) -> tuple[bool, str | None]:
+    """校验当前真实 CUDA 设备显存与内存是否达到该模型的流畅运行门槛。
+
+    当设备配置低于门槛（例如 L4 22GB 显存 / 53GB 内存运行依赖 32B 文本编码器的 MiniMax-H3）时，
+    强行换页会导致生成效率降低 50% 以上，默认直接拦截并明确提示更换至 A100 / H100。
+    高级用户若坚持降级运行，可设置环境变量 `H3_ALLOW_LOW_SPEC_FALLBACK=1` 放行。
+    """
+    spec = FEATURES[feature_id]
+    if not spec.cuda_supported:
+        return False, spec.unsupported_reason or f"功能 '{spec.display_name}' 暂未支持。"
+
+    if not cuda_mode:
+        return True, None
+
+    if os.environ.get("H3_ALLOW_LOW_SPEC_FALLBACK", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return True, None
+
+    if total_vram_gb < spec.min_recommended_vram_gb or total_ram_gb < spec.min_recommended_ram_gb:
+        rec_gpu = (
+            "A100 (80G) 或 H100"
+            if spec.min_recommended_ram_gb >= 80.0
+            else "A100 (40G/80G) 或 H100"
+        )
+        reason = (
+            f"当前设备（{device_name} · {total_vram_gb:.1f} GB 显存 / {total_ram_gb:.1f} GB 内存）"
+            f"配置不足：流畅运行该模型需 ≥{int(spec.min_recommended_vram_gb)} GB 显存与 "
+            f"≥{int(spec.min_recommended_ram_gb)} GB 内存，强行换页会导致生成效率降低 50% 以上，"
+            f"请更换为 {rec_gpu} 设备。"
+        )
+        return False, reason
+
+    return True, None

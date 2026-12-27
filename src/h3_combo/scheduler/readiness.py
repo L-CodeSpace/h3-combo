@@ -12,8 +12,10 @@ from h3_combo.catalog import (
     FeatureCategory,
     FeatureId,
     FeatureModality,
+    check_feature_hardware_support,
     get_component_size_gb,
 )
+from h3_combo.config import EngineMode
 from h3_combo.scheduler.budget import FeatureLifecycleState
 from h3_combo.scheduler.manager import ModelManager
 from h3_combo.scheduler.prefetch import BackgroundPrefetchManager, PrefetchStatus
@@ -183,10 +185,18 @@ def build_features_readiness(
         est_load_s = _estimate_post_download_seconds(plan, loaded_components)
         evict_summary = _build_evict_summary(plan)
 
-        if not spec.cuda_supported:
+        hw_supported, hw_reason = check_feature_hardware_support(
+            fid,
+            total_vram_gb=manager.hardware.total_vram_gb,
+            total_ram_gb=manager.hardware.total_ram_gb,
+            device_name=manager.hardware.device_name,
+            cuda_mode=manager.hardware.effective_engine == EngineMode.CUDA,
+        )
+
+        if not hw_supported:
             readiness = FeatureReadinessKind.NEEDS_DOWNLOAD
-            headline = spec.unsupported_reason or "暂未支持"
-            short_badge = "暂未支持"
+            headline = hw_reason or "当前设备配置不足，请更换更高配置设备"
+            short_badge = "需换更高配置" if spec.cuda_supported else "暂未支持"
             can_use_now = False
             est_load_s = 0
         elif info.state == FeatureLifecycleState.LOADED_VRAM:
@@ -267,12 +277,12 @@ def build_features_readiness(
                 evict_summary=evict_summary,
                 headline=headline,
                 short_badge=short_badge,
-                requires_confirmation=plan.requires_confirmation,
+                requires_confirmation=False if not hw_supported else plan.requires_confirmation,
                 pending_jobs=info.pending_jobs,
                 running_jobs=info.running_jobs,
                 supports_editing=spec.supports_editing,
-                supported=spec.cuda_supported,
-                unsupported_reason=spec.unsupported_reason,
+                supported=hw_supported,
+                unsupported_reason=hw_reason,
             )
         )
 

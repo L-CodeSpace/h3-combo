@@ -236,9 +236,9 @@ def _classify_tier(
     if "L4" in name_upper or (20.0 <= total_vram_gb < 36.0 and sm_major >= 8 and sm_minor >= 9):
         return (
             HardwareTier.L4_24G,
-            ("video_flash_fl2va",),
+            ("image_qwen_21_turbo", "image_flux3_klein", "image_qwen_21"),
         )
-    return (HardwareTier.CUSTOM_CUDA, ("video_flash_fl2va",))
+    return (HardwareTier.CUSTOM_CUDA, ("image_qwen_21_turbo", "image_flux3_klein"))
 
 
 def probe_hardware(settings: AppSettings) -> HardwareProfile:

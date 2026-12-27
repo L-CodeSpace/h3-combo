@@ -77,6 +77,20 @@ export function ModelReadinessBanner({
 }) {
   if (!feature) return null;
 
+  if (readiness?.supported === false) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+        <span className="inline-flex items-start gap-2 font-medium leading-relaxed">
+          <AlertCircle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span>
+            {readiness.unsupported_reason ||
+              `${feature.display_name} 需要更高显存/内存设备，当前设备强行换页会导致效率降低 50% 以上，请更换 A100 / H100。`}
+          </span>
+        </span>
+      </div>
+    );
+  }
+
   if (feature.state === "LOADED_VRAM" || readiness?.can_use_immediately) {
     return (
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/8 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">

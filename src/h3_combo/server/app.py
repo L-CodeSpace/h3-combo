@@ -20,7 +20,13 @@ from fastapi import (
 from fastapi.responses import FileResponse, HTMLResponse
 from sse_starlette.sse import EventSourceResponse
 
-from h3_combo.catalog import FEATURES, ComponentId, FeatureId, StorageTier
+from h3_combo.catalog import (
+    FEATURES,
+    ComponentId,
+    FeatureId,
+    StorageTier,
+    check_feature_hardware_support,
+)
 from h3_combo.config import AppSettings, EngineMode, sample_live_memory
 from h3_combo.pipelines import (
     PromptLlmError,
@@ -270,7 +276,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：MiniMax H3 视频与图像全能加速套件",
-        version="0.1.15",
+        version="0.1.16",
         description=(
             "面向 Google Colab CUDA 的零鉴权 FastAPI OpenAPI 推理引擎，集成 MiniMax-H3 全家桶"
             "（HyperFlow Flash 14B 极速视频、MiniMax-H3 Pro 33B 旗舰视频+立体声、"
@@ -470,12 +476,18 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         return container.prefetcher.get_status()
 
     def _ensure_cuda_feature_supported(container: AppContainer, feature_id: FeatureId) -> None:
-        """在真实 CUDA 模式下拦截上游尚未支持的功能，避免白下权重或必挂。"""
-        spec = FEATURES[feature_id]
-        if container.hardware.effective_engine == EngineMode.CUDA and not spec.cuda_supported:
+        """在真实 CUDA 模式下拦截硬件配置不足或上游暂不支持的功能，避免强行换页严重降速。"""
+        supported, reason = check_feature_hardware_support(
+            feature_id,
+            total_vram_gb=container.hardware.total_vram_gb,
+            total_ram_gb=container.hardware.total_ram_gb,
+            device_name=container.hardware.device_name,
+            cuda_mode=container.hardware.effective_engine == EngineMode.CUDA,
+        )
+        if not supported:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=spec.unsupported_reason or f"功能 '{spec.display_name}' 暂未支持。",
+                detail=reason or f"当前设备暂不适合运行 '{FEATURES[feature_id].display_name}'。",
             )
 
     @app.post(

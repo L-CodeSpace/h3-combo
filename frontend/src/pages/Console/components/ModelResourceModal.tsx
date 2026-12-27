@@ -445,12 +445,12 @@ export function ModelResourceModal({
                         <Button
                           type="button"
                           size="sm"
-                          variant="secondary"
+                          variant="outline"
                           disabled
-                          title={item.unsupported_reason ?? "暂未支持"}
-                          className="h-8 text-xs"
+                          title={item.unsupported_reason ?? "当前设备配置不足，请更换更高配置"}
+                          className="h-8 border-amber-500/40 text-xs text-amber-700 dark:text-amber-300"
                         >
-                          暂未支持
+                          {item.short_badge || "需换更高配置"}
                         </Button>
                       ) : item.can_use_immediately ? (
                         <Button
