@@ -619,13 +619,18 @@ class H3CudaEngine:
             apply_fn = getattr(hooks_mod, "apply_group_offloading", None)
             if apply_fn is None:
                 return
+            # 重要：Diffusers group_offloading 的 use_stream=True 会为整模型参数创建不可换出的
+            # pinned 内存副本（33 GB 编码器 + 19 GB DiT 会锁满 Colab 53 GB 容器触发 OOM Killer，
+            # 且挂载耗时 2 分钟以上）。仅在物理内存 >= 64 GB 时启用流预取。
+            allow_stream = self.hardware.total_ram_gb >= 64.0
+            self._log_memory_checkpoint("32B 文本编码器挂载分层卸载前")
             try:
                 apply_fn(
                     te_model,
                     onload_device=torch_mod.device("cuda"),
                     offload_device=torch_mod.device("cpu"),
                     offload_type="leaf_level",
-                    use_stream=True,
+                    use_stream=allow_stream,
                 )
             except Exception:
                 apply_fn(
@@ -637,9 +642,12 @@ class H3CudaEngine:
                 )
             te_model._h3_group_offload_applied = True
             logger.info(
-                "已为 32B 共享文本编码器启用 leaf_level 分层流式卸载（可用显存 %.1f GB < 36 GB）",
+                "已为 32B 共享文本编码器启用 leaf_level 分层卸载"
+                "（use_stream=%s，可用显存 %.1f GB）",
+                allow_stream,
                 self.hardware.usable_vram_gb,
             )
+            self._log_memory_checkpoint("32B 文本编码器挂载分层卸载后")
         except Exception as exc:
             logger.warning("32B 文本编码器分层卸载启用失败（%s），将沿用默认卸载。", exc)
 

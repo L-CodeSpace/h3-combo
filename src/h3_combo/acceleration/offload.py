@@ -60,6 +60,15 @@ def resolve_offload_engine(
     return requested, None
 
 
+def _is_modular_pipeline(pipe: Any) -> bool:
+    """判断流水线是否为 Diffusers ModularPipeline（由 ComponentsManager 托管组件）。"""
+    return (
+        getattr(pipe, "components_manager", None) is not None
+        or getattr(pipe, "_components_manager", None) is not None
+        or hasattr(pipe, "update_components")
+    )
+
+
 def apply_offload_engine(
     pipe: Any,
     transformer: Any | None,
@@ -67,14 +76,17 @@ def apply_offload_engine(
     hardware: HardwareProfile,
 ) -> str:
     """将选定的显存换页引擎挂载到 Diffusers 推理流水线或 DiT 主干上。"""
+    # Diffusers group_offload 的 use_stream=True 会把全部参数 pin_memory() 为不可换出锁页内存，
+    # 在 Colab 53 GB 容器中叠加 33B 编码器极易触发 Linux OOM Killer (SIGKILL)。
+    allow_stream = hardware.total_ram_gb >= 64.0
     match engine:
         case OffloadEngine.NONE_RESIDENT:
             if transformer is not None and hasattr(transformer, "to"):
                 transformer.to("cuda")
             return engine.value
         case OffloadEngine.MMGP:
-            # ModularPipeline 使用 ComponentsManager 托管组件，直接交由 Diffusers 原生分组流式卸载
-            if getattr(pipe, "components_manager", None) is not None:
+            # ModularPipeline 使用 ComponentsManager 托管组件，直接交由 Diffusers 原生分组卸载
+            if _is_modular_pipeline(pipe):
                 return apply_offload_engine(
                     pipe, transformer, OffloadEngine.DIFFUSERS_GROUP_STREAM, hardware
                 )
@@ -82,9 +94,14 @@ def apply_offload_engine(
                 offload_mod = importlib.import_module("mmgp.offload")
                 profile_type = offload_mod.profile_type
                 profile = (
-                    profile_type.HighRAM_HighVRAM_Fastest
+                    getattr(profile_type, "HighRAM_HighVRAM_Fastest", None)
+                    or getattr(profile_type, "HighRAM_HighVRAM", 1)
                     if hardware.total_vram_gb >= 38.0
-                    else profile_type.HighRAM_LowVRAM_Fast
+                    else (
+                        getattr(profile_type, "HighRAM_LowVRAM_Fast", None)
+                        or getattr(profile_type, "HighRAM_LowVRAM", None)
+                        or getattr(profile_type, "LowRAM_LowVRAM", 4)
+                    )
                 )
                 offload_mod.profile(pipe, profile, quantizeTransformer=False)
             except Exception as exc:
@@ -110,7 +127,7 @@ def apply_offload_engine(
                             offload_device=torch_mod.device("cpu"),
                             offload_type="block_level",
                             num_blocks_per_group=2,
-                            use_stream=True,
+                            use_stream=allow_stream,
                         )
                     except Exception:
                         target.enable_group_offload(
@@ -128,8 +145,11 @@ def apply_offload_engine(
                 pipe, transformer, OffloadEngine.DIFFUSERS_AUTO_CPU, hardware
             )
         case OffloadEngine.DIFFUSERS_AUTO_CPU:
-            if hasattr(pipe, "components_manager") and pipe.components_manager is not None:
-                pipe.components_manager.enable_auto_cpu_offload(device="cuda")
+            cm = getattr(pipe, "components_manager", None) or getattr(
+                pipe, "_components_manager", None
+            )
+            if cm is not None:
+                cm.enable_auto_cpu_offload(device="cuda")
                 return "diffusers_components_manager"
             if hasattr(pipe, "enable_model_cpu_offload"):
                 pipe.enable_model_cpu_offload()
