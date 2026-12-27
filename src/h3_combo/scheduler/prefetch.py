@@ -15,8 +15,9 @@ from h3_combo.catalog import (
     FEATURES,
     ComponentId,
     FeatureId,
+    ResolvedComponentSource,
     StorageTier,
-    get_component_size_gb,
+    resolve_component_source,
 )
 from h3_combo.config import AppSettings, EngineMode, HardwareProfile
 from h3_combo.scheduler.activity import (
@@ -123,18 +124,40 @@ class BackgroundPrefetchManager:
             self._hf_probe_cache[component_id] = (now, found)
         return found
 
-    def _probe_hf_local_cache(self, component_id: ComponentId) -> bool:
+    def resolve_source(self, component_id: ComponentId) -> ResolvedComponentSource:
+        """结合当前显卡能力与用户仓库覆写配置解析组件的真实下载来源与体积。"""
         spec = COMPONENTS[component_id]
+        return resolve_component_source(
+            spec,
+            quant=spec.default_quant,
+            supports_fp8=self._hardware.supports_fp8,
+            repo_overrides=self._settings.component_repo_overrides,
+        )
+
+    def _probe_hf_local_cache(self, component_id: ComponentId) -> bool:
+        src = self.resolve_source(component_id)
         try:
             hf_hub = importlib.import_module("huggingface_hub")
-            allow_patterns = [f"{spec.subfolder}/*"] if spec.subfolder else None
+            if src.weight_file:
+                local_file = hf_hub.hf_hub_download(
+                    repo_id=src.repo_id,
+                    filename=src.weight_file,
+                    cache_dir=str(self._settings.cache_dir),
+                    local_files_only=True,
+                )
+                if Path(local_file).is_file():
+                    self.mark_component_cached(component_id)
+                    return True
+                return False
+
+            allow_patterns = [f"{src.subfolder}/*"] if src.subfolder else None
             local_dir = hf_hub.snapshot_download(
-                repo_id=spec.repo_id,
+                repo_id=src.repo_id,
                 allow_patterns=allow_patterns,
                 cache_dir=str(self._settings.cache_dir),
                 local_files_only=True,
             )
-            target = Path(local_dir) / spec.subfolder if spec.subfolder else Path(local_dir)
+            target = Path(local_dir) / src.subfolder if src.subfolder else Path(local_dir)
             if target.is_dir() and any(target.iterdir()):
                 self.mark_component_cached(component_id)
                 return True
@@ -201,10 +224,7 @@ class BackgroundPrefetchManager:
                 return self._status, False
 
             total_gb = round(
-                sum(
-                    get_component_size_gb(COMPONENTS[cid], COMPONENTS[cid].default_quant)
-                    for cid in missing
-                ),
+                sum(self.resolve_source(cid).download_gb for cid in missing),
                 2,
             )
             self._status = PrefetchStatus(
@@ -371,7 +391,8 @@ class BackgroundPrefetchManager:
                 if self._stop_event.is_set():
                     return
                 comp_spec = COMPONENTS[cid]
-                comp_size = get_component_size_gb(comp_spec, comp_spec.default_quant)
+                src = self.resolve_source(cid)
+                comp_size = src.download_gb
 
                 if self._hardware.effective_engine == EngineMode.CUDA:
                     from h3_combo.pipelines.hf_progress import (
@@ -410,8 +431,9 @@ class BackgroundPrefetchManager:
                         )
 
                     download_hf_component_with_progress(
-                        repo_id=comp_spec.repo_id,
-                        subfolder=comp_spec.subfolder,
+                        repo_id=src.repo_id,
+                        subfolder=src.subfolder,
+                        weight_file=src.weight_file,
                         cache_dir=self._settings.cache_dir,
                         token=self._settings.hf_token,
                         component_id=cid,

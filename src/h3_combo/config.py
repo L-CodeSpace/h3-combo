@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 import psutil
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -138,6 +139,33 @@ class AppSettings(BaseSettings):
         default="",
         description="可选的初始外接提示词润色模型名称（如 gpt-4o-mini / gemini-2.5-flash）。",
     )
+    component_repo_overrides: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "可选的组件权重仓库覆写映射（环境变量 H3_COMPONENT_REPO_OVERRIDES，JSON 字典）。"
+            "值支持 'org/repo'、'org/repo::subfolder' 或 'org/repo::file.safetensors'，"
+            "可用于一键切换社区无审查/Abliterated 或镜像权重源。"
+        ),
+    )
+
+    @field_validator("component_repo_overrides", mode="before")
+    @classmethod
+    def _parse_component_repo_overrides(cls, value: Any) -> dict[str, str]:
+        if value is None or value == "":
+            return {}
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return {}
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                msg = "H3_COMPONENT_REPO_OVERRIDES 必须是 JSON 对象（字典）。"
+                raise TypeError(msg)
+            return {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(v).strip()}
+        if isinstance(value, dict):
+            return {str(k).strip(): str(v).strip() for k, v in value.items() if str(v).strip()}
+        msg = "component_repo_overrides 必须是字典或 JSON 对象字符串。"
+        raise ValueError(msg)
 
 
 class HardwareProfile(BaseModel):

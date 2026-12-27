@@ -790,7 +790,19 @@ export function JobCard({
                   key={art.filename}
                   className="overflow-hidden rounded-lg border border-border bg-background"
                 >
-                  <div className="group relative flex aspect-video items-center justify-center bg-black/90">
+                  <div
+                    style={
+                      isImage
+                        ? {
+                            backgroundColor: "var(--muted)",
+                            backgroundImage:
+                              "conic-gradient(rgba(148,163,184,0.26) 90deg, transparent 90deg 180deg, rgba(148,163,184,0.26) 180deg 270deg, transparent 270deg)",
+                            backgroundSize: "14px 14px",
+                          }
+                        : undefined
+                    }
+                    className="group relative flex aspect-video items-center justify-center bg-black/90"
+                  >
                     {isImage ? (
                       <>
                         <img

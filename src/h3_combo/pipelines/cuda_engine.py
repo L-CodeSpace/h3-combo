@@ -3,8 +3,11 @@ from __future__ import annotations
 import contextlib
 import gc
 import importlib
+import json
 import logging
+import re
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +25,12 @@ from h3_combo.catalog import (
     COMPONENTS,
     FEATURES,
     ComponentId,
+    ComponentKind,
     FeatureId,
     QuantMode,
+    ResolvedComponentSource,
     StorageTier,
-    get_component_size_gb,
+    resolve_component_source,
 )
 from h3_combo.config import AppSettings, HardwareProfile
 from h3_combo.pipelines.hf_progress import download_hf_component_with_progress
@@ -91,6 +96,87 @@ def build_rule_enhanced_prompt(prompt: str, mode: str, language: str = "auto") -
         f"{cleaned}. Editorial photography, balanced composition, soft key light "
         "with subtle rim lighting, crisp micro-textures, natural depth of field, rich color."
     )
+
+
+_PICTURE_TAG_RE = re.compile(r"<Picture\s+(\d+)>", re.IGNORECASE)
+
+
+def _rewrite_picture_tags_for_flux3(text: str) -> str:
+    """将统一工作台的 <Picture N>（1 起始）映射为 FLUX.3 的 <ref_image_{N-1}>（0 起始）。"""
+
+    def _repl(match: re.Match[str]) -> str:
+        idx = max(0, int(match.group(1)) - 1)
+        return f"<ref_image_{idx}>"
+
+    return _PICTURE_TAG_RE.sub(_repl, text)
+
+
+def compile_qwen21_prompt(
+    prompt: str,
+    *,
+    transparent_background: bool = False,
+    qwen_layer_mode: str = "none",
+    poster_text: str = "",
+) -> str:
+    """按 Qwen-Image 2.1 官方最佳实践拼接原生透明通道 RGBA 与精准文字海报提示词。"""
+    parts: list[str] = []
+    cleaned = prompt.strip()
+    is_rgba = transparent_background or qwen_layer_mode in ("rgba_generate", "extract_subject")
+    if is_rgba:
+        parts.append("This is an RGBA image with transparency.")
+    if qwen_layer_mode == "extract_subject":
+        parts.append("Extract the main subject cleanly into an isolated transparent layer.")
+    if cleaned:
+        parts.append(cleaned)
+    if poster_text.strip():
+        parts.append(f'Render the exact crisp legible text "{poster_text.strip()}" clearly.')
+    if is_rgba:
+        parts.append("The image has alpha channel and the background is completely transparent.")
+    return " ".join(parts).strip()
+
+
+def compile_flux3_layout_prompt(
+    prompt: str,
+    bounding_boxes: Sequence[dict[str, Any]],
+) -> str:
+    """将 FLUX.3 0~1000 坐标框数组序列化为标准结构化布局与局部编辑指令。"""
+    base_prompt = _rewrite_picture_tags_for_flux3(prompt.strip())
+    if not bounding_boxes:
+        return base_prompt
+
+    blocks: list[dict[str, Any]] = []
+    for idx, box in enumerate(bounding_boxes):
+        action = str(box.get("action", "place"))
+        region_id = str(box.get("id") or f"region_{idx + 1}")
+        raw_bbox = [int(v) for v in box.get("bbox", (0, 0, 1000, 1000))]
+        raw_src = box.get("source_bbox")
+        desc = _rewrite_picture_tags_for_flux3(str(box.get("description", "")).strip())
+        ref_idx = box.get("ref_image_index")
+        if isinstance(ref_idx, int) and ref_idx >= 1:
+            ref_token = f"<ref_image_{ref_idx - 1}>"
+            if ref_token not in desc:
+                desc = f"{ref_token} {desc}".strip()
+
+        entry: dict[str, Any] = {"id": region_id}
+        if action == "remove":
+            entry["sourceBox"] = raw_bbox
+            entry["targetBox"] = None
+            entry["description"] = desc or "remove object cleanly and fill background naturally"
+        elif action == "move":
+            entry["sourceBox"] = [int(v) for v in raw_src] if raw_src else raw_bbox
+            entry["targetBox"] = raw_bbox
+            entry["description"] = desc or "move element to targetBox while keeping identity"
+        elif action == "edit":
+            entry["sourceBox"] = raw_bbox
+            entry["targetBox"] = raw_bbox
+            entry["description"] = desc or "edit region cleanly"
+        else:
+            entry["targetBox"] = raw_bbox
+            entry["description"] = desc
+        blocks.append(entry)
+
+    layout_json = json.dumps(blocks, ensure_ascii=False)
+    return f"{base_prompt} {layout_json}".strip()
 
 
 def _is_cuda_oom_error(exc: BaseException) -> bool:
@@ -257,49 +343,181 @@ class H3CudaEngine:
         logger.info("当前视频 VAE 未暴露 LightVAE 专用接口，已自动保持标准 VAE 解码。")
         return False
 
+    def _load_torchao_single_file_model(
+        self,
+        *,
+        component_id: ComponentId,
+        kind: ComponentKind,
+        source: ResolvedComponentSource,
+        local_weight_path: Path,
+        dtype: Any,
+    ) -> Any:
+        """直接反序列化 Unsloth 预量化 TorchAO 单文件（Int8Tensor / Float8Tensor）并注入空壳模型。
+
+        全程零 BF16 下载、零运行时二次量化，直接复原原生 Diffusers / Transformers 键名权重。
+        """
+        accelerate_mod = importlib.import_module("accelerate")
+        hf_hub = importlib.import_module("huggingface_hub")
+        safetensors_mod = importlib.import_module("safetensors")
+
+        cfg_repo = source.config_repo_id or source.repo_id
+        cfg_sub = source.config_subfolder
+
+        # 1. 在 meta 设备创建零内存占用的模型骨架
+        if kind == ComponentKind.TEXT_ENCODER:
+            transformers_mod = importlib.import_module("transformers")
+            cfg_kwargs: dict[str, Any] = {
+                "cache_dir": str(self.settings.cache_dir),
+                "token": self.settings.hf_token,
+            }
+            if cfg_sub:
+                cfg_kwargs["subfolder"] = cfg_sub
+            config = transformers_mod.AutoConfig.from_pretrained(cfg_repo, **cfg_kwargs)
+            archs = getattr(config, "architectures", None) or ()
+            model_cls = (
+                getattr(transformers_mod, str(archs[0]), None) if archs else None
+            ) or getattr(
+                transformers_mod,
+                "Qwen3VLForConditionalGeneration",
+                transformers_mod.AutoModel,
+            )
+            with accelerate_mod.init_empty_weights():
+                model = (
+                    model_cls._from_config(config)
+                    if hasattr(model_cls, "_from_config")
+                    else model_cls(config)
+                )
+        else:
+            diffusers_mod = importlib.import_module("diffusers")
+            cfg_filename = f"{cfg_sub.rstrip('/')}/config.json" if cfg_sub else "config.json"
+            cfg_path = hf_hub.hf_hub_download(
+                repo_id=cfg_repo,
+                filename=cfg_filename,
+                cache_dir=str(self.settings.cache_dir),
+                token=self.settings.hf_token,
+            )
+            cfg_dict = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+            cls_name = str(cfg_dict.get("_class_name", "")).strip()
+            model_cls = getattr(diffusers_mod, cls_name, None) if cls_name else None
+            if model_cls is None:
+                msg = (
+                    f"无法在 diffusers 中找到预量化模型类 '{cls_name}'"
+                    f"（组件 {component_id.value}）。"
+                )
+                raise RuntimeError(msg)
+            with accelerate_mod.init_empty_weights():
+                model = model_cls.from_config(cfg_dict)
+
+        # 2. 读取单文件 safetensors 权重与 TorchAO 元数据
+        raw_sd: dict[str, Any] = {}
+        metadata: dict[str, str] = {}
+        with safetensors_mod.safe_open(
+            str(local_weight_path), framework="pt", device="cpu"
+        ) as handle:
+            metadata = dict(handle.metadata() or {})
+            for key in handle.keys():  # noqa: SIM118
+                raw_sd[key] = handle.get_tensor(key)
+
+        has_torchao_meta = any(
+            ("Float8Tensor" in v or "Int8Tensor" in v or "_type" in v) for v in metadata.values()
+        )
+        state_dict: dict[str, Any] = raw_sd
+        if has_torchao_meta:
+            unflatten_fn: Any = None
+            for mod_name in (
+                "torchao.prototype.safetensors.safetensors_support",
+                "torchao.safetensors",
+            ):
+                with contextlib.suppress(ImportError):
+                    mod = importlib.import_module(mod_name)
+                    unflatten_fn = getattr(mod, "unflatten_tensor_state_dict", None)
+                    if unflatten_fn is not None:
+                        break
+            if unflatten_fn is None:
+                msg = (
+                    "加载 Unsloth 预量化 TorchAO 权重需要 torchao>=0.18 的 "
+                    "unflatten_tensor_state_dict 支持，请升级 torchao。"
+                )
+                raise RuntimeError(msg)
+            state_dict = unflatten_fn(raw_sd, metadata)
+
+        # 3. 按 assign=True 原地注入预量化张量，保留 Float8Tensor/Int8Tensor 子类语义
+        missing, unexpected = model.load_state_dict(state_dict, assign=True, strict=False)
+        if missing:
+            logger.debug(
+                "单文件预量化模型 %s 存在 %d 个未匹配键（首项：%s）",
+                component_id.value,
+                len(missing),
+                missing[0],
+            )
+        if unexpected:
+            logger.debug(
+                "单文件预量化模型 %s 存在 %d 个多余键（首项：%s）",
+                component_id.value,
+                len(unexpected),
+                unexpected[0],
+            )
+        model.requires_grad_(False)
+        del dtype
+        return model
+
     def load_component(
         self,
         component_id: ComponentId,
         tier: StorageTier,
         quant_mode: QuantMode,
     ) -> Any:
-        """从 Hugging Face Hub 加载单个 H3 组件权重并放置到指定存储层级。"""
+        """从 Hugging Face Hub 加载单个组件权重（支持预量化单文件与目录）并放置到指定层级。"""
         torch_mod = importlib.import_module("torch")
         diffusers_mod = importlib.import_module("diffusers")
         spec = COMPONENTS[component_id]
+        source = resolve_component_source(
+            spec,
+            quant=quant_mode,
+            supports_fp8=self.hardware.supports_fp8,
+            repo_overrides=self.settings.component_repo_overrides,
+        )
 
         common_kwargs: dict[str, Any] = {
             "cache_dir": str(self.settings.cache_dir),
             "token": self.settings.hf_token,
         }
-        q_cfg = build_quantization_config(quant_mode, self.hardware)
+        q_cfg = (
+            None
+            if source.is_prequantized
+            else build_quantization_config(source.effective_quant, self.hardware)
+        )
         dtype = torch_mod.bfloat16 if self.hardware.supports_bf16 else torch_mod.float16
 
         logger.info(
-            "正在加载组件 %s（仓库=%s，子目录=%s，层级=%s，量化=%s）",
+            "正在加载组件 %s（仓库=%s，子目录=%s，单文件=%s，层级=%s，量化=%s，预量化=%s）",
             component_id.value,
-            spec.repo_id,
-            spec.subfolder,
+            source.repo_id,
+            source.subfolder,
+            source.weight_file,
             tier.value,
-            quant_mode.value,
+            source.effective_quant.value,
+            source.is_prequantized,
         )
 
-        # 步骤 1：参考 Wan2GP 逐文件下载 + 禁用 Xet + 实时磁盘增量进度播报
+        # 步骤 1：参考 Wan2GP 逐文件/精确单文件下载 + 禁用 Xet + 实时磁盘增量进度播报
+        downloaded_single_file: Path | None = None
         if self._activity is not None:
             try:
-                download_hf_component_with_progress(
-                    repo_id=spec.repo_id,
-                    subfolder=spec.subfolder,
+                downloaded_single_file = download_hf_component_with_progress(
+                    repo_id=source.repo_id,
+                    subfolder=source.subfolder,
+                    weight_file=source.weight_file,
                     cache_dir=self.settings.cache_dir,
                     token=self.settings.hf_token,
                     component_id=component_id,
                     component_name=spec.display_name,
                     target_tier=tier,
-                    estimated_total_gb=get_component_size_gb(spec, quant_mode),
+                    estimated_total_gb=source.download_gb,
                     activity=self._activity,
                 )
             except Exception as exc:
-                logger.warning("预下载进度捕获跳过（%s），将由 Diffusers 直接加载。", exc)
+                logger.warning("预下载进度捕获跳过（%s），将由加载器直接拉取。", exc)
 
             self._activity.update_loader(
                 phase=ActivityPhase.LOADING,
@@ -307,34 +525,65 @@ class H3CudaEngine:
                 component_name=spec.display_name,
                 target_tier=tier,
                 progress=0.85,
-                message=f"正在量化并载入权重到 {tier.value}：{spec.display_name}",
+                message=f"正在载入权重到 {tier.value}：{spec.display_name}",
             )
+
+        # 单文件预量化通道（Unsloth TorchAO INT8/FP8 单文件或用户覆写单文件）
+        if source.weight_file:
+            if downloaded_single_file is None:
+                hf_hub = importlib.import_module("huggingface_hub")
+                downloaded_single_file = Path(
+                    hf_hub.hf_hub_download(
+                        repo_id=source.repo_id,
+                        filename=source.weight_file.lstrip("/"),
+                        cache_dir=str(self.settings.cache_dir),
+                        token=self.settings.hf_token,
+                    )
+                )
+            model = self._load_torchao_single_file_model(
+                component_id=component_id,
+                kind=spec.kind,
+                source=source,
+                local_weight_path=downloaded_single_file,
+                dtype=dtype,
+            )
+            return self.move_component(component_id, model, tier)
 
         if component_id in (ComponentId.H3_FLASH_FL2VA_14B, ComponentId.H3_FLASH_REF2VA_14B):
             model = diffusers_mod.AutoModel.from_pretrained(
-                spec.repo_id,
-                subfolder=spec.subfolder,
+                source.repo_id,
+                subfolder=source.subfolder,
                 trust_remote_code=True,
                 torch_dtype=dtype,
                 **common_kwargs,
             )
-        elif component_id == ComponentId.H3_TEXT_ENCODER:
+        elif component_id in (
+            ComponentId.H3_TEXT_ENCODER,
+            ComponentId.QWEN_IMAGE_21_TEXT_ENCODER,
+            ComponentId.FLUX3_KLEIN_TEXT_ENCODER,
+        ):
             transformers_mod = importlib.import_module("transformers")
             te_kwargs: dict[str, Any] = {
-                "subfolder": spec.subfolder,
                 "torch_dtype": dtype,
                 **common_kwargs,
             }
+            if source.subfolder:
+                te_kwargs["subfolder"] = source.subfolder
             if q_cfg is not None:
                 te_kwargs["quantization_config"] = q_cfg
-            model = transformers_mod.AutoModel.from_pretrained(spec.repo_id, **te_kwargs)
+            te_cls = getattr(
+                transformers_mod,
+                "Qwen3VLForConditionalGeneration",
+                transformers_mod.AutoModel,
+            )
+            model = te_cls.from_pretrained(source.repo_id, **te_kwargs)
         else:
             load_kwargs: dict[str, Any] = {
                 "torch_dtype": dtype,
                 **common_kwargs,
             }
-            if spec.subfolder:
-                load_kwargs["subfolder"] = spec.subfolder
+            if source.subfolder:
+                load_kwargs["subfolder"] = source.subfolder
             if q_cfg is not None and component_id in (
                 ComponentId.H3_IMAGE_DIT_33B,
                 ComponentId.H3_PRO_FL2VA_33B,
@@ -343,14 +592,20 @@ class H3CudaEngine:
                 ComponentId.H3_PRUNED_REF2VA_20B,
                 ComponentId.H3_VIGGLE_ANIMATE_20B,
                 ComponentId.H3_VIGGLE_REMAKE_20B,
+                ComponentId.QWEN_IMAGE_21_DIT_7B,
+                ComponentId.QWEN_IMAGE_21_TURBO_DIT_7B,
+                ComponentId.FLUX3_KLEIN_DIT_5B,
             ):
                 load_kwargs["quantization_config"] = q_cfg
             if component_id in (
+                ComponentId.H3_PRUNED_FL2VA_20B,
+                ComponentId.H3_PRUNED_REF2VA_20B,
+                ComponentId.H3_VIGGLE_REMAKE_20B,
                 ComponentId.H3_CONTROLNET_UNION_VIDEO,
                 ComponentId.H3_CONTROLNET_UNION_IMAGE,
             ):
                 load_kwargs["trust_remote_code"] = True
-            model = diffusers_mod.AutoModel.from_pretrained(spec.repo_id, **load_kwargs)
+            model = diffusers_mod.AutoModel.from_pretrained(source.repo_id, **load_kwargs)
 
         return self.move_component(component_id, model, tier)
 
@@ -533,7 +788,10 @@ class H3CudaEngine:
                     and hasattr(pipe, "vae")
                     and hasattr(pipe.vae, "enable_tiling")
                 ):
-                    pipe.vae.enable_tiling()
+                    try:
+                        pipe.vae.enable_tiling(tile_decode_batch_size=8)
+                    except TypeError:
+                        pipe.vae.enable_tiling()
                 apply_offload_engine(pipe, transformer, plan.offload_engine, self.hardware)
 
                 width = align_dimension(int(ctx.payload.get("width", 1024)))
@@ -580,6 +838,183 @@ class H3CudaEngine:
                 images[0].save(out_png, format="PNG")
                 return [out_png]
 
+            # Qwen-Image 2.1（标准版 & 8 步 Turbo 版，免门禁 Unsloth 骨架 + 预量化组件）
+            if ctx.feature_id in (FeatureId.IMAGE_QWEN_21, FeatureId.IMAGE_QWEN_21_TURBO):
+                is_turbo = ctx.feature_id == FeatureId.IMAGE_QWEN_21_TURBO
+                qwen_repo = (
+                    "unsloth/Qwen-Image-2.1-Turbo-FP8" if is_turbo else "unsloth/Qwen-Image-2.1"
+                )
+                cache_key = "qwen_image_21_turbo" if is_turbo else "qwen_image_21"
+                report(JobStage.ENCODE, 0, steps, f"正在准备 {spec.display_name} 推理流水线...")
+                with self._pipe_lock:
+                    pipe = self._pipe_cache.get(cache_key)
+                    if pipe is None:
+                        diffusers_mod = importlib.import_module("diffusers")
+                        te_entry = self._manager.get_component_entry(
+                            ComponentId.QWEN_IMAGE_21_TEXT_ENCODER
+                        )
+                        vae_entry = self._manager.get_component_entry(ComponentId.QWEN_IMAGE_21_VAE)
+                        pipe_kwargs: dict[str, Any] = {
+                            "transformer": transformer,
+                            "torch_dtype": dtype,
+                            "cache_dir": str(self.settings.cache_dir),
+                            "token": self.settings.hf_token,
+                        }
+                        if te_entry is not None and te_entry.handle is not None:
+                            pipe_kwargs["text_encoder"] = te_entry.handle
+                        if vae_entry is not None and vae_entry.handle is not None:
+                            pipe_kwargs["vae"] = vae_entry.handle
+                        pipe_cls = getattr(
+                            diffusers_mod,
+                            "QwenImage21Pipeline",
+                            diffusers_mod.DiffusionPipeline,
+                        )
+                        pipe = pipe_cls.from_pretrained(qwen_repo, **pipe_kwargs)
+                        self._pipe_cache[cache_key] = pipe
+                active_pipe = pipe
+                mounted_loras = self._apply_loras(pipe, loras_payload)
+
+                if (
+                    plan.enable_tiled_vae
+                    and hasattr(pipe, "vae")
+                    and hasattr(pipe.vae, "enable_tiling")
+                ):
+                    try:
+                        pipe.vae.enable_tiling(tile_decode_batch_size=8)
+                    except TypeError:
+                        pipe.vae.enable_tiling()
+                apply_offload_engine(pipe, transformer, plan.offload_engine, self.hardware)
+
+                width = align_dimension(int(ctx.payload.get("width", 1024)))
+                height = align_dimension(int(ctx.payload.get("height", 1024)))
+                qwen_prompt = compile_qwen21_prompt(
+                    prompt,
+                    transparent_background=bool(ctx.payload.get("transparent_background", False)),
+                    qwen_layer_mode=str(ctx.payload.get("qwen_layer_mode", "none")),
+                    poster_text=str(ctx.payload.get("poster_text", "")),
+                )
+                qwen_kwargs: dict[str, Any] = {
+                    "prompt": qwen_prompt,
+                    "width": width,
+                    "height": height,
+                    "num_inference_steps": steps,
+                    "guidance_scale": guidance_scale,
+                    "generator": torch_mod.Generator("cuda").manual_seed(seed),
+                    "callback_on_step_end": self._build_step_callback(
+                        ctx, report, steps, plan_summary
+                    ),
+                }
+                if negative_prompt and guidance_scale > 1.0:
+                    qwen_kwargs["negative_prompt"] = negative_prompt
+                ref_paths = [Path(p) for p in ctx.payload.get("reference_image_paths", ())]
+                if ref_paths:
+                    loaded_refs = [load_rgb_image(p) for p in ref_paths]
+                    qwen_kwargs["image"] = loaded_refs[0] if len(loaded_refs) == 1 else loaded_refs
+
+                qwen_out = self._run_pipe_with_oom_fallback(
+                    pipe=pipe,
+                    transformer=transformer,
+                    call_kwargs=qwen_kwargs,
+                    current_offload=plan.offload_engine,
+                    report=report,
+                    steps=steps,
+                )
+                out_images = getattr(qwen_out, "images", qwen_out)
+                report(JobStage.DECODE, steps, steps, "正在保存 Qwen-Image 2.1 PNG 图像...")
+                out_png = ctx.output_dir / "output.png"
+                out_images[0].save(out_png, format="PNG")
+                return [out_png]
+
+            # FLUX.3 Image Klein（5.6B · 16 步 · 免门禁 Unsloth 骨架与预量化组件）
+            if ctx.feature_id == FeatureId.IMAGE_FLUX3_KLEIN:
+                report(
+                    JobStage.ENCODE,
+                    0,
+                    steps,
+                    "正在复用 FLUX.3 Image Klein 免门禁模块化流水线...",
+                )
+                flux_repo = "unsloth/flux-3-image-klein-FP8"
+                with self._pipe_lock:
+                    pipe = self._pipe_cache.get("flux3_klein")
+                    if pipe is None:
+                        diffusers_mod = importlib.import_module("diffusers")
+                        transformers_mod = importlib.import_module("transformers")
+                        components_manager = diffusers_mod.ComponentsManager()
+                        components_manager.enable_auto_cpu_offload(device="cuda")
+                        pipe = diffusers_mod.ModularPipeline.from_pretrained(
+                            flux_repo,
+                            components_manager=components_manager,
+                            cache_dir=str(self.settings.cache_dir),
+                            token=self.settings.hf_token,
+                            trust_remote_code=True,
+                        )
+                        # 从免门禁 Unsloth 仓库加载轻量分词器/调度器，不回源 BFL gated 仓库
+                        with contextlib.suppress(Exception):
+                            proc = transformers_mod.AutoProcessor.from_pretrained(
+                                flux_repo,
+                                subfolder="text_encoder",
+                                cache_dir=str(self.settings.cache_dir),
+                                token=self.settings.hf_token,
+                            )
+                            pipe.update_components(tokenizer=proc)
+                        self._pipe_cache["flux3_klein"] = pipe
+                active_pipe = pipe
+
+                te_entry = self._manager.get_component_entry(ComponentId.FLUX3_KLEIN_TEXT_ENCODER)
+                vae_entry = self._manager.get_component_entry(ComponentId.FLUX3_KLEIN_VAE)
+                flux_update: dict[str, Any] = {"transformer": transformer}
+                if te_entry is not None and te_entry.handle is not None:
+                    flux_update["text_encoder"] = te_entry.handle
+                if vae_entry is not None and vae_entry.handle is not None:
+                    flux_update["vae"] = vae_entry.handle
+                pipe.update_components(**flux_update)
+                mounted_loras = self._apply_loras(pipe, loras_payload)
+
+                if (
+                    plan.enable_tiled_vae
+                    and hasattr(pipe, "vae")
+                    and hasattr(pipe.vae, "enable_tiling")
+                ):
+                    try:
+                        pipe.vae.enable_tiling(tile_decode_batch_size=8)
+                    except TypeError:
+                        pipe.vae.enable_tiling()
+                apply_offload_engine(pipe, transformer, plan.offload_engine, self.hardware)
+
+                width = align_dimension(int(ctx.payload.get("width", 1024)))
+                height = align_dimension(int(ctx.payload.get("height", 1024)))
+                bboxes = ctx.payload.get("bounding_boxes", ())
+                flux_prompt = compile_flux3_layout_prompt(prompt, bboxes)
+                flux_kwargs: dict[str, Any] = {
+                    "prompt": flux_prompt,
+                    "width": width,
+                    "height": height,
+                    "num_inference_steps": steps,
+                    "guidance_scale": guidance_scale,
+                    "generator": torch_mod.Generator("cuda").manual_seed(seed),
+                    "callback_on_step_end": self._build_step_callback(
+                        ctx, report, steps, plan_summary
+                    ),
+                    "output": "images",
+                }
+                ref_paths = [Path(p) for p in ctx.payload.get("reference_image_paths", ())]
+                if ref_paths:
+                    loaded_refs = [load_rgb_image(p) for p in ref_paths]
+                    flux_kwargs["image"] = loaded_refs[0] if len(loaded_refs) == 1 else loaded_refs
+
+                flux_images = self._run_pipe_with_oom_fallback(
+                    pipe=pipe,
+                    transformer=transformer,
+                    call_kwargs=flux_kwargs,
+                    current_offload=plan.offload_engine,
+                    report=report,
+                    steps=steps,
+                )
+                report(JobStage.DECODE, steps, steps, "正在保存 FLUX.3 Image Klein PNG 图像...")
+                out_png = ctx.output_dir / "output.png"
+                flux_images[0].save(out_png, format="PNG")
+                return [out_png]
+
             # 视频 + 原生立体声音频生成、ControlNet 控镜头、Ref2VA 与 Viggle 换角/重拍
             is_ref2va = ctx.feature_id in (
                 FeatureId.VIDEO_FLASH_REF2VA,
@@ -614,7 +1049,20 @@ class H3CudaEngine:
             if cn_vid_entry is not None and cn_vid_entry.handle is not None:
                 update_map["controlnet"] = cn_vid_entry.handle
             pipe.update_components(**update_map)
-            mounted_loras = self._apply_loras(pipe, loras_payload)
+            effective_loras = list(loras_payload) if loras_payload else []
+            if ctx.feature_id == FeatureId.VIDEO_VIGGLE_REMAKE and not any(
+                isinstance(x, dict) and x.get("repo_or_path") == "Viggle/Viggle-Remake"
+                for x in effective_loras
+            ):
+                effective_loras.insert(
+                    0,
+                    {
+                        "repo_or_path": "Viggle/Viggle-Remake",
+                        "weight_name": "lora/edit/pytorch_lora_weights.safetensors",
+                        "scale": 1.0,
+                    },
+                )
+            mounted_loras = self._apply_loras(pipe, effective_loras)
 
             if (
                 plan.enable_tiled_vae

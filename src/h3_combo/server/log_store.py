@@ -159,9 +159,11 @@ class InMemoryFileLogStore:
             msg = f"{msg}\n{exc_txt}" if msg else exc_txt
         level = record.levelname.upper()
         logger_name = record.name or "root"
-        ts = datetime.fromtimestamp(record.created, tz=UTC).astimezone().strftime(
-            "%Y-%m-%d %H:%M:%S.%f"
-        )[:-3]
+        ts = (
+            datetime.fromtimestamp(record.created, tz=UTC)
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        )
         self.append_message(level=level, logger_name=logger_name, message=msg, timestamp=ts)
 
     def append_message(

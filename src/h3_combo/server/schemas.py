@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from h3_combo.acceleration import (
     AccelerationConfig,
@@ -224,6 +224,56 @@ class ControlNetMode(StrEnum):
     INPAINT = "inpaint"
 
 
+QwenLayerMode = Literal["none", "rgba_generate", "extract_subject", "poster_text"]
+
+
+def _validate_bbox_coords(box: tuple[int, int, int, int], field_label: str) -> None:
+    ymin, xmin, ymax, xmax = box
+    if not (0 <= ymin < ymax <= 1000 and 0 <= xmin < xmax <= 1000):
+        msg = (
+            f"{field_label} 坐标必须满足 0 <= ymin < ymax <= 1000 且 "
+            f"0 <= xmin < xmax <= 1000，当前为 {list(box)}。"
+        )
+        raise ValueError(msg)
+
+
+class BBoxRegionSpec(BaseModel):
+    """FLUX.3 Image Klein 原生 0~1000 坐标框排版与精准局部编辑区域定义。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str = Field(..., min_length=1, max_length=64, description="坐标区域唯一标识。")
+    action: Literal["place", "edit", "move", "remove"] = Field(
+        default="place",
+        description="区域操作：place 精准生成 / edit 局部改写 / move 物体移动 / remove 消除。",
+    )
+    bbox: tuple[int, int, int, int] = Field(
+        description="目标区域 0~1000 归一化坐标 [ymin, xmin, ymax, xmax]。"
+    )
+    source_bbox: tuple[int, int, int, int] | None = Field(
+        default=None,
+        description="执行 move 物体移动时的原区域 0~1000 坐标 [ymin, xmin, ymax, xmax]。",
+    )
+    description: str = Field(
+        default="",
+        max_length=500,
+        description="该区域内需要绘制、修改或替换的画面描述。",
+    )
+    ref_image_index: int | None = Field(
+        default=None,
+        ge=1,
+        le=10,
+        description="可选绑定第 N 张参考图（自动映射为 FLUX.3 的 <ref_image_{N-1}>）。",
+    )
+
+    @model_validator(mode="after")
+    def _check_boxes(self) -> BBoxRegionSpec:
+        _validate_bbox_coords(self.bbox, "bbox")
+        if self.source_bbox is not None:
+            _validate_bbox_coords(self.source_bbox, "source_bbox")
+        return self
+
+
 class LoraAdapterSpec(BaseModel):
     """动态挂载的 LoRA 风格、运镜或极速加速插件声明。"""
 
@@ -264,15 +314,47 @@ class LoraPresetInfo(BaseModel):
 
 
 class ImageGenerateRequest(BaseModel):
-    """提交 MiniMax-H3-Image 文生图或结构控图任务（支持可选 ControlNet-Union）。"""
+    """提交图像生成任务（支持 H3-Image、ControlNet、Qwen-Image 2.1/Turbo 与 FLUX.3 Klein）。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    model_variant: FeatureId | None = Field(
+        default=None,
+        description=(
+            "可选图像模型：image_t2i / image_controlnet / image_qwen_21 / "
+            "image_qwen_21_turbo / image_flux3_klein；留空沿用 H3-Image。"
+        ),
+    )
     prompt: str = Field(..., min_length=1, max_length=4000, description="文生图提示词。")
     negative_prompt: str = Field(
         default="",
         max_length=2000,
         description="可选负面提示词（CFG > 1 时用于抑制不需要的元素）。",
+    )
+    style_preset: str | None = Field(
+        default=None,
+        max_length=80,
+        description="可选画风预设标签（如电影实拍、电商白底、赛博霓虹等）。",
+    )
+    transparent_background: bool = Field(
+        default=False,
+        description="是否输出原生透明通道 PNG（仅 Qwen-Image 2.1 / 2.1 Turbo 支持）。",
+    )
+    qwen_layer_mode: QwenLayerMode = Field(
+        default="none",
+        description=(
+            "Qwen-Image 2.1 专属模式：none / rgba_generate / extract_subject / poster_text。"
+        ),
+    )
+    poster_text: str = Field(
+        default="",
+        max_length=300,
+        description="海报文字渲染模式下希望在画面中精确呈现的文字内容。",
+    )
+    bounding_boxes: tuple[BBoxRegionSpec, ...] = Field(
+        default=(),
+        max_length=12,
+        description="FLUX.3 Image Klein 专属 0~1000 坐标框排版/局部编辑区域清单。",
     )
     use_controlnet: bool = Field(
         default=False,
@@ -303,8 +385,18 @@ class ImageGenerateRequest(BaseModel):
     )
     width: int = Field(default=1024, ge=256, le=4736, description="输出图片宽度（像素）。")
     height: int = Field(default=1024, ge=256, le=4736, description="输出图片高度（像素）。")
-    steps: int = Field(default=28, ge=1, le=80, description="去噪采样步数。")
-    guidance_scale: float = Field(default=4.0, ge=1.0, le=15.0, description="CFG 引导强度。")
+    steps: int | None = Field(
+        default=None,
+        ge=1,
+        le=80,
+        description="去噪采样步数（留空时按所选图像模型自动采用推荐步数）。",
+    )
+    guidance_scale: float | None = Field(
+        default=None,
+        ge=1.0,
+        le=15.0,
+        description="CFG 引导强度（留空时按所选图像模型自动采用推荐值）。",
+    )
     seed: int = Field(default=42, ge=0, description="随机种子。")
     quality_preset: QualityPreset = Field(
         default=QualityPreset.IMG_2K, description="对应的激活显存估算档位。"
@@ -312,13 +404,19 @@ class ImageGenerateRequest(BaseModel):
 
 
 class ImageEditRequest(BaseModel):
-    """提交 MiniMax-H3-Image 多图参考编辑任务（支持可选 ControlNet-Union）。"""
+    """提交多图参考编辑任务（支持 H3-Image、ControlNet、Qwen-Image 2.1/Turbo 与 FLUX.3 Klein）。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    model_variant: FeatureId | None = Field(
+        default=None,
+        description=(
+            "可选图像模型：image_edit / image_controlnet / image_qwen_21 / "
+            "image_qwen_21_turbo / image_flux3_klein；留空沿用 H3-Image。"
+        ),
+    )
     prompt: str = Field(
-        ...,
-        min_length=1,
+        default="",
         max_length=4000,
         description="图像编辑指令，可使用 <Picture 1>、<Picture 2> 指代上传的参考图。",
     )
@@ -327,11 +425,39 @@ class ImageEditRequest(BaseModel):
         max_length=2000,
         description="可选负面提示词（CFG > 1 时生效）。",
     )
+    style_preset: str | None = Field(
+        default=None,
+        max_length=80,
+        description="可选画风预设标签。",
+    )
+    transparent_background: bool = Field(
+        default=False,
+        description="是否输出原生透明通道 PNG（仅 Qwen-Image 2.1 / 2.1 Turbo 支持）。",
+    )
+    qwen_layer_mode: QwenLayerMode = Field(
+        default="none",
+        description=(
+            "Qwen-Image 2.1 专属模式：none / rgba_generate / extract_subject / poster_text。"
+        ),
+    )
+    poster_text: str = Field(
+        default="",
+        max_length=300,
+        description="海报文字渲染模式下希望精确呈现的文字内容。",
+    )
+    bounding_boxes: tuple[BBoxRegionSpec, ...] = Field(
+        default=(),
+        max_length=12,
+        description="FLUX.3 Image Klein 专属 0~1000 坐标框局部改写/移动/消除区域清单。",
+    )
     reference_asset_ids: tuple[str, ...] = Field(
         ...,
         min_length=1,
         max_length=16,
-        description="通过 POST /assets/upload 上传得到的 1 至 16 个素材 asset_id。",
+        description=(
+            "通过 POST /assets/upload 上传得到的参考图素材 asset_id"
+            "（H3 最多 16，Qwen/FLUX 最多 10）。"
+        ),
     )
     use_controlnet: bool = Field(
         default=False,
@@ -362,8 +488,18 @@ class ImageEditRequest(BaseModel):
     )
     width: int = Field(default=1024, ge=256, le=4736, description="输出图片宽度（像素）。")
     height: int = Field(default=1024, ge=256, le=4736, description="输出图片高度（像素）。")
-    steps: int = Field(default=28, ge=1, le=80, description="去噪采样步数。")
-    guidance_scale: float = Field(default=4.0, ge=1.0, le=15.0, description="CFG 引导强度。")
+    steps: int | None = Field(
+        default=None,
+        ge=1,
+        le=80,
+        description="去噪采样步数（留空时按所选模型自动采用推荐步数）。",
+    )
+    guidance_scale: float | None = Field(
+        default=None,
+        ge=1.0,
+        le=15.0,
+        description="CFG 引导强度（留空时按所选模型自动采用推荐值）。",
+    )
     seed: int = Field(default=42, ge=0, description="随机种子。")
     quality_preset: QualityPreset = Field(
         default=QualityPreset.IMG_2K, description="对应的激活显存估算档位。"
@@ -685,9 +821,7 @@ class PromptEnhanceRequest(BaseModel):
     duration_sec: int | None = Field(
         default=None, ge=1, le=60, description="目标视频时长（秒），用于生成精准时间轴。"
     )
-    generate_audio: bool | None = Field(
-        default=None, description="是否开启同步立体声音效生成。"
-    )
+    generate_audio: bool | None = Field(default=None, description="是否开启同步立体声音效生成。")
     control_mode: ControlNetMode | None = Field(
         default=None, description="ControlNet-Union 控制模式（canny/depth/pose/hed/inpaint）。"
     )
@@ -746,6 +880,7 @@ __all__ = [
     "AccelerationStatusResponse",
     "ArtifactToAssetRequest",
     "AssetRecord",
+    "BBoxRegionSpec",
     "BudgetSnapshot",
     "ComponentTierRequest",
     "ComponentTierResponse",

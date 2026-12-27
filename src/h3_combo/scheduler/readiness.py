@@ -164,10 +164,7 @@ def build_features_readiness(
             loaded_components=loaded_components,
         )
         missing_gb = round(
-            sum(
-                get_component_size_gb(COMPONENTS[cid], COMPONENTS[cid].default_quant)
-                for cid in missing_cids
-            ),
+            sum(prefetcher.resolve_source(cid).download_gb for cid in missing_cids),
             1,
         )
         is_downloaded = len(missing_cids) == 0

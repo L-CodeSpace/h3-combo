@@ -16,9 +16,9 @@ echo "=== [2/4] 使用 uv 零编译极速安装 h3-combo 与预编译 Hub 加速
 # 避免在 Colab 上耗时从 CUDA 源码编译 sageattention / flash-attn。
 uv pip install --system -e "${REPO_DIR}[cuda,accel]"
 
-echo "=== [3/4] 检查 Diffusers MiniMax-H3 支持与 Flash 扩展 ==="
-if ! python3 -c "import diffusers.modular_pipelines.minimax_h3" >/dev/null 2>&1; then
-  echo "[提示] 当前 diffusers 尚未内置 minimax_h3，正在从 GitHub main 安装最新 diffusers..."
+echo "=== [3/4] 检查 Diffusers（MiniMax-H3 / Qwen-Image 2.1 / FLUX.3）与 Flash 扩展 ==="
+if ! python3 -c "import diffusers.modular_pipelines.minimax_h3; from diffusers import QwenImage21Pipeline" >/dev/null 2>&1; then
+  echo "[提示] 当前 diffusers 尚未内置 minimax_h3 或 QwenImage21Pipeline，正在拉取最新 diffusers..."
   uv pip install --system --upgrade "diffusers @ git+https://github.com/huggingface/diffusers.git"
 fi
 
@@ -34,7 +34,7 @@ print("PyTorch:", torch.__version__, "| CUDA 可用:", torch.cuda.is_available()
 if torch.cuda.is_available():
     props = torch.cuda.get_device_properties(0)
     print(f"GPU: {props.name} | SM{props.major}{props.minor} | 显存: {props.total_memory / (1024**3):.1f} GB")
-for pkg in ("diffusers", "transformers", "kernels", "mmgp", "torchao", "av", "httpx", "einops", "soundfile"):
+for pkg in ("diffusers", "transformers", "bitsandbytes", "kernels", "mmgp", "torchao", "av", "httpx", "einops", "soundfile"):
     print(f"  - {pkg}: {'已安装' if importlib.util.find_spec(pkg) else '未安装'}")
 PY
 echo "=== 极速安装完成（零 CUDA 源码编译） ==="

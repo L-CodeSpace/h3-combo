@@ -10,10 +10,12 @@ import {
   Layers,
   Loader2,
   Mic,
+  Palette,
   Send,
   Settings,
   SlidersHorizontal,
   Sparkles,
+  SquareDashedMousePointer,
   Volume2,
   Zap,
 } from "lucide-react";
@@ -48,6 +50,8 @@ import {
   IMAGE_DIM_MAX,
   IMAGE_DIM_MIN,
   IMAGE_MODEL_CATALOG,
+  IMAGE_STYLE_PRESETS,
+  QWEN_LAYER_MODE_OPTIONS,
   VIDEO_DIM_MAX,
   VIDEO_DIM_MIN,
   VIDEO_MODEL_CATALOG,
@@ -72,6 +76,7 @@ import {
 import type {
   AccelerationConfig,
   ArtifactReuseTarget,
+  BBoxRegionSpec,
   CachedArtifactSummary,
   ControlNetMode,
   FeatureId,
@@ -84,6 +89,7 @@ import type {
   PromptEnhanceVisualItem,
   PromptLlmConfigPublic,
   QualityPreset,
+  QwenLayerMode,
   StorageTier,
   StoredJobEntry,
   StoredJobParams,
@@ -92,6 +98,7 @@ import type {
   VideoModelId,
   WorkbenchTab,
 } from "../types";
+import { BBoxLayoutCanvas } from "./BBoxLayoutCanvas";
 import { FileDropZone } from "./FileDropZone";
 import { LoraPluginPicker } from "./LoraPluginPicker";
 import { MaskPaintCanvas } from "./MaskPaintCanvas";
@@ -434,11 +441,12 @@ export function WorkbenchCard({
   const [isTogglingLightVae, setIsTogglingLightVae] = useState(false);
 
   // =========================================================================
-  // 图片统一工作区状态（文生图 + 多图修图合一 + 可选 ControlNet + 画笔重绘）
+  // 图片统一工作区状态（H3-Image / ControlNet / Qwen-Image 2.1 / FLUX.3 Klein）
   // =========================================================================
   const [imageModel, setImageModel] = useState<ImageModelId>("image_t2i");
   const [iPrompt, setIPrompt] = useState("");
   const [iNegPrompt, setINegPrompt] = useState("");
+  const [iStylePreset, setIStylePreset] = useState("");
   const [iWidth, setIWidth] = useState(1024);
   const [iHeight, setIHeight] = useState(1024);
   const [iSteps, setISteps] = useState(28);
@@ -450,6 +458,47 @@ export function WorkbenchCard({
   const [iControlScale, setIControlScale] = useState(0.8);
   const [iMaskFile, setIMaskFile] = useState<File | null>(null);
   const [iLoras, setILoras] = useState<LoraAdapterSpec[]>([]);
+  // Qwen-Image 2.1 原生透明通道 / 抠图 / 文字海报
+  const [iTransparentBg, setITransparentBg] = useState(false);
+  const [iQwenLayerMode, setIQwenLayerMode] = useState<QwenLayerMode>("none");
+  const [iPosterText, setIPosterText] = useState("");
+  // FLUX.3 Image Klein 0-1000 坐标框精准排版/改移删
+  const [iBBoxEnabled, setIBBoxEnabled] = useState(false);
+  const [iBoundingBoxes, setIBoundingBoxes] = useState<BBoxRegionSpec[]>([]);
+
+  const isQwenImageModel =
+    imageModel === "image_qwen_21" || imageModel === "image_qwen_21_turbo";
+  const isFlux3ImageModel = imageModel === "image_flux3_klein";
+  const imageMaxRefs = isQwenImageModel || isFlux3ImageModel ? 10 : 16;
+
+  const handleSelectImageModel = (nextModel: ImageModelId) => {
+    setImageModel(nextModel);
+    const meta = IMAGE_MODEL_CATALOG.find((m) => m.id === nextModel);
+    if (meta) {
+      setISteps(meta.defaultSteps);
+      if (typeof meta.defaultCfg === "number") {
+        setICfg(meta.defaultCfg);
+      }
+    }
+    const nextIsQwen =
+      nextModel === "image_qwen_21" || nextModel === "image_qwen_21_turbo";
+    const nextIsFlux3 = nextModel === "image_flux3_klein";
+    if (!nextIsQwen) {
+      setITransparentBg(false);
+      setIQwenLayerMode("none");
+      setIPosterText("");
+    }
+    if (!nextIsFlux3) {
+      setIBBoxEnabled(false);
+    }
+    const maxRefs = nextIsQwen || nextIsFlux3 ? 10 : 16;
+    setIRefImages((prev) => (prev.length > maxRefs ? prev.slice(0, maxRefs) : prev));
+  };
+
+  const handleSelectQwenLayerMode = (mode: QwenLayerMode) => {
+    setIQwenLayerMode(mode);
+    setITransparentBg(mode === "rgba_generate" || mode === "extract_subject");
+  };
 
   const handleSelectVideoModel = (nextModel: VideoModelId) => {
     setVideoModel(nextModel);
@@ -537,9 +586,15 @@ export function WorkbenchCard({
   const effectiveImageFeatureId: FeatureId =
     imageModel === "image_controlnet"
       ? "image_controlnet"
-      : iRefImages.length > 0
-        ? "image_edit"
-        : "image_t2i";
+      : imageModel === "image_qwen_21"
+        ? "image_qwen_21"
+        : imageModel === "image_qwen_21_turbo"
+          ? "image_qwen_21_turbo"
+          : imageModel === "image_flux3_klein"
+            ? "image_flux3_klein"
+            : iRefImages.length > 0
+              ? "image_edit"
+              : "image_t2i";
 
   // 历史缓存产物列表（供 @ 提及引用）
   const cachedAllMentions = useMemo<CachedMentionSource[]>(() => {
@@ -967,12 +1022,12 @@ export function WorkbenchCard({
       }
 
       if (mode === "image") {
-        if (iRefImages.length >= 16) {
-          toast.warning("图片修图最多支持 16 张参考图");
+        if (iRefImages.length >= imageMaxRefs) {
+          toast.warning(`当前图片模型最多支持 ${imageMaxRefs} 张参考图`);
           return null;
         }
         const nextIdx = iRefImages.length + 1;
-        setIRefImages((prev) => [...prev, file].slice(0, 16));
+        setIRefImages((prev) => [...prev, file].slice(0, imageMaxRefs));
         return `<Picture ${nextIdx}>`;
       }
 
@@ -1015,11 +1070,14 @@ export function WorkbenchCard({
         if (
           featureId === "image_t2i" ||
           featureId === "image_edit" ||
-          featureId === "image_controlnet"
+          featureId === "image_controlnet" ||
+          featureId === "image_qwen_21" ||
+          featureId === "image_qwen_21_turbo" ||
+          featureId === "image_flux3_klein"
         ) {
-          setImageModel(
-            featureId === "image_controlnet" ? "image_controlnet" : "image_t2i"
-          );
+          const targetImgModel: ImageModelId =
+            featureId === "image_edit" ? "image_t2i" : featureId;
+          handleSelectImageModel(targetImgModel);
           setActiveTab("image");
         } else {
           setVideoModel(featureId as VideoModelId);
@@ -1043,13 +1101,26 @@ export function WorkbenchCard({
 
         if (isImg) {
           setActiveTab("image");
-          setImageModel(
-            entry.feature_id === "image_controlnet"
-              ? "image_controlnet"
-              : "image_t2i"
-          );
+          const nextImgModel: ImageModelId =
+            entry.feature_id === "image_controlnet" ||
+            entry.feature_id === "image_qwen_21" ||
+            entry.feature_id === "image_qwen_21_turbo" ||
+            entry.feature_id === "image_flux3_klein"
+              ? entry.feature_id
+              : "image_t2i";
+          handleSelectImageModel(nextImgModel);
           if (entry.prompt) setIPrompt(entry.prompt);
           setINegPrompt(p?.negative_prompt ?? "");
+          setIStylePreset(p?.style_preset ?? "");
+          setITransparentBg(Boolean(p?.transparent_background));
+          setIQwenLayerMode(p?.qwen_layer_mode ?? "none");
+          setIPosterText(p?.poster_text ?? "");
+          if (p?.bounding_boxes && p.bounding_boxes.length > 0) {
+            setIBBoxEnabled(true);
+            setIBoundingBoxes([...p.bounding_boxes]);
+          } else {
+            setIBoundingBoxes([]);
+          }
           if (p?.control_mode) setIControlMode(p.control_mode);
           if (typeof p?.control_scale === "number")
             setIControlScale(p.control_scale);
@@ -1170,8 +1241,10 @@ export function WorkbenchCard({
           }
 
           if (target === "image-edit") {
-            setIRefImages((prev) => [...prev, file].slice(0, 16));
-            setImageModel("image_t2i");
+            setIRefImages((prev) => [...prev, file].slice(0, imageMaxRefs));
+            if (imageModel === "image_controlnet") {
+              setImageModel("image_t2i");
+            }
             setActiveTab("image");
             toast.success("已加入图片修图参考");
           } else if (target === "video-viggle-animate") {
@@ -1229,7 +1302,7 @@ export function WorkbenchCard({
         }
       },
     }),
-    [videoModel]
+    [videoModel, imageModel, imageMaxRefs]
   );
 
   const runOrSmartLoad = async (
@@ -1444,12 +1517,21 @@ export function WorkbenchCard({
   };
 
   // =========================================================================
-  // 统一图片提交（0 张参考图 = 文生图，1–16 张 = 自动多图修图，支持 ControlNet）
+  // 统一图片提交（H3-Image / ControlNet / Qwen-Image 2.1 / FLUX.3 Klein）
   // =========================================================================
   const handleImageSubmit = async (evt: React.FormEvent) => {
     evt.preventDefault();
     const prompt = iPrompt.trim();
-    if (!prompt) {
+    const isExtractSubject =
+      isQwenImageModel && iQwenLayerMode === "extract_subject";
+    const activeBoxes =
+      isFlux3ImageModel && iBBoxEnabled ? iBoundingBoxes : [];
+
+    if (isExtractSubject && iRefImages.length === 0) {
+      toast.warning("主体一键抠图模式请先上传至少 1 张需要抠图的原图");
+      return;
+    }
+    if (!prompt && !isExtractSubject && activeBoxes.length === 0) {
       toast.warning("请先描述你想要生成的图片或修改要求");
       return;
     }
@@ -1474,12 +1556,35 @@ export function WorkbenchCard({
             : null;
         const baseSeed = Number(iSeed) || 42;
         const neg = iNegPrompt.trim();
+        const effectiveTransparent =
+          isQwenImageModel &&
+          (iTransparentBg ||
+            iQwenLayerMode === "rgba_generate" ||
+            iQwenLayerMode === "extract_subject");
+        const effectiveLayerMode: QwenLayerMode = isQwenImageModel
+          ? iQwenLayerMode
+          : "none";
+        const effectivePosterText =
+          isQwenImageModel && iQwenLayerMode === "poster_text"
+            ? iPosterText.trim()
+            : "";
+        const stylePresetVal = iStylePreset.trim() || null;
+
         let lastJobId = "";
         for (let i = 0; i < batchCount; i += 1) {
           const seedNum = baseSeed + i;
+          const commonExtra = {
+            model_variant: effectiveImageFeatureId,
+            style_preset: stylePresetVal,
+            transparent_background: effectiveTransparent,
+            qwen_layer_mode: effectiveLayerMode,
+            poster_text: effectivePosterText,
+            bounding_boxes: activeBoxes,
+          };
           const snap =
             refAssetIds.length > 0
               ? await submitImageEdit({
+                  ...commonExtra,
                   prompt,
                   negative_prompt: neg,
                   reference_asset_ids: refAssetIds,
@@ -1497,6 +1602,7 @@ export function WorkbenchCard({
                   quality_preset: qualityPreset,
                 })
               : await submitImageGenerate({
+                  ...commonExtra,
                   prompt,
                   negative_prompt: neg,
                   use_controlnet: useCN,
@@ -1513,27 +1619,44 @@ export function WorkbenchCard({
                   quality_preset: qualityPreset,
                 });
           lastJobId = snap.job_id;
-          onJobSubmitted(snap, prompt, {
-            tab: "image",
-            model_variant: effectiveImageFeatureId,
-            negative_prompt: neg || undefined,
-            control_mode: useCN ? iControlMode : undefined,
-            control_scale: useCN ? iControlScale : undefined,
-            width: iWidth,
-            height: iHeight,
-            steps: iSteps,
-            guidance_scale: iCfg,
-            seed: seedNum,
-            quality_preset: qualityPreset,
-          });
+          onJobSubmitted(
+            snap,
+            prompt ||
+              (isExtractSubject
+                ? "主体一键抠图（RGBA 透明通道）"
+                : "FLUX.3 坐标框精准排版编辑"),
+            {
+              tab: "image",
+              model_variant: effectiveImageFeatureId,
+              negative_prompt: neg || undefined,
+              style_preset: stylePresetVal || undefined,
+              transparent_background: effectiveTransparent || undefined,
+              qwen_layer_mode:
+                effectiveLayerMode !== "none" ? effectiveLayerMode : undefined,
+              poster_text: effectivePosterText || undefined,
+              bounding_boxes:
+                activeBoxes.length > 0 ? activeBoxes : undefined,
+              control_mode: useCN ? iControlMode : undefined,
+              control_scale: useCN ? iControlScale : undefined,
+              width: iWidth,
+              height: iHeight,
+              steps: iSteps,
+              guidance_scale: iCfg,
+              seed: seedNum,
+              quality_preset: qualityPreset,
+            }
+          );
         }
         toast.success(
           batchCount > 1
             ? `已提交 ${batchCount} 张图片创作`
             : refAssetIds.length > 0
-              ? "多图修图已开始"
+              ? "图片编辑已开始"
               : "图片生成已开始",
-          { description: batchCount === 1 ? `作品编号 #${lastJobId.slice(0, 8)}` : undefined }
+          {
+            description:
+              batchCount === 1 ? `作品编号 #${lastJobId.slice(0, 8)}` : undefined,
+          }
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : "提交失败";
@@ -1558,6 +1681,15 @@ export function WorkbenchCard({
   const imageSubmitLabel = (() => {
     const suffix = batchCount > 1 ? ` (${batchCount}张)` : "";
     if (imageModel === "image_controlnet") return `开始结构控图${suffix}`;
+    if (isQwenImageModel && iQwenLayerMode === "extract_subject") {
+      return `开始一键抠图${suffix}`;
+    }
+    if (isQwenImageModel && iTransparentBg) {
+      return `生成透明底 PNG${suffix}`;
+    }
+    if (isFlux3ImageModel && iBBoxEnabled && iBoundingBoxes.length > 0) {
+      return `按坐标框精修出图${suffix}`;
+    }
     if (iRefImages.length > 0) return `开始多图修图${suffix}`;
     return `开始生成图片${suffix}`;
   })();
@@ -2123,13 +2255,13 @@ export function WorkbenchCard({
           </TabsContent>
 
           {/* =============================================================== */}
-          {/* Tab 2: 🖼️ 图片（文生图 + 多图修图合一 + 可选 ControlNet）        */}
+          {/* Tab 2: 🖼️ 图片（H3-Image / Qwen-Image 2.1 / FLUX.3 Klein）       */}
           {/* =============================================================== */}
           <TabsContent value="image" className="space-y-4">
             <ModelSelectorPanel
               models={IMAGE_MODEL_CATALOG}
               selectedId={imageModel}
-              onSelect={setImageModel}
+              onSelect={handleSelectImageModel}
               readinessMap={readinessMap}
               anyPrefetchActive={anyPrefetchActive}
               prefetchBusyId={prefetchBusyId}
@@ -2153,7 +2285,7 @@ export function WorkbenchCard({
               onSubmit={handleImageSubmit}
               className="grid items-start gap-5 lg:grid-cols-[minmax(0,1.22fr)_minmax(310px,0.78fr)]"
             >
-              {/* 左栏：描述 + 智能参考图区 */}
+              {/* 左栏：描述 + 画风预设 + 专属能力控制区 + 智能参考图区 */}
               <div className="min-w-0 space-y-4">
                 <PromptMentionTextarea
                   id="i-prompt-mention"
@@ -2165,12 +2297,19 @@ export function WorkbenchCard({
                   value={iPrompt}
                   onChange={setIPrompt}
                   placeholder={
-                    iRefImages.length > 0
-                      ? "例如：保持 <Picture 1> 人物长相不变，把背景换成日落雪山并增加暖色逆光..."
-                      : "例如：清晨阳光洒进木质咖啡馆窗边，热拿铁冒着轻烟，胶片电影质感，浅景深构图..."
+                    isQwenImageModel && iQwenLayerMode === "extract_subject"
+                      ? "可留空（默认完整抠出主体并透明化背景），也可指定需保留的主体，如：仅保留画面中央的橘猫..."
+                      : isFlux3ImageModel
+                        ? "例如：极简咖啡品牌海报，可开启下方坐标框精准画框排版、局部改写或消除物体..."
+                        : iRefImages.length > 0
+                          ? "例如：保持 <Picture 1> 人物长相不变，把背景换成日落雪山并增加暖色逆光..."
+                          : "例如：清晨阳光洒进木质咖啡馆窗边，热拿铁冒着轻烟，胶片电影质感，浅景深构图..."
                   }
                   rows={4}
-                  required
+                  required={
+                    !(isQwenImageModel && iQwenLayerMode === "extract_subject") &&
+                    !(isFlux3ImageModel && iBBoxEnabled && iBoundingBoxes.length > 0)
+                  }
                   headerAction={renderEnhanceButton(
                     iRefImages.length > 0 ? "image_edit" : "image_t2i",
                     iPrompt,
@@ -2182,6 +2321,138 @@ export function WorkbenchCard({
                     addFileToReferenceAndGetTag(jobId, art, kind, "image")
                   }
                 />
+
+                {/* 通用一键画风预设条 */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <Palette className="size-3" />
+                    画风预设：
+                  </span>
+                  {IMAGE_STYLE_PRESETS.map((preset) => {
+                    const active = iStylePreset === preset.value;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() =>
+                          setIStylePreset(active ? "" : preset.value)
+                        }
+                        title={preset.value}
+                        className={cn(
+                          "rounded-full border px-2.5 py-0.5 text-[11px] transition-colors",
+                          active
+                            ? "border-primary bg-primary/12 font-medium text-primary"
+                            : "border-border bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                        )}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Qwen-Image 2.1 / Turbo 专属：原生 RGBA 透明通道 / 一键抠图 / 文字海报 */}
+                {isQwenImageModel && (
+                  <div className="space-y-3 rounded-xl border border-primary/25 bg-primary/4 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+                        <Sparkles className="size-3.5 text-primary" />
+                        Qwen-Image 2.1 专属能力（原生 RGBA 透明通道 & 精准排版）
+                      </span>
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
+                        <span className="text-muted-foreground">透明底 PNG</span>
+                        <Switch
+                          size="sm"
+                          checked={iTransparentBg}
+                          onCheckedChange={(checked) => {
+                            setITransparentBg(checked);
+                            if (checked && iQwenLayerMode === "none") {
+                              setIQwenLayerMode("rgba_generate");
+                            } else if (
+                              !checked &&
+                              (iQwenLayerMode === "rgba_generate" ||
+                                iQwenLayerMode === "extract_subject")
+                            ) {
+                              setIQwenLayerMode("none");
+                            }
+                          }}
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {QWEN_LAYER_MODE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => handleSelectQwenLayerMode(opt.value)}
+                          title={opt.hint}
+                          className={cn(
+                            "rounded-lg border px-2.5 py-1 text-xs transition-colors",
+                            iQwenLayerMode === opt.value
+                              ? "border-primary bg-primary/12 font-semibold text-primary"
+                              : "border-border bg-background text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {iQwenLayerMode === "poster_text" && (
+                      <div className="space-y-1">
+                        <Label
+                          htmlFor="i-poster-text"
+                          className="text-[11px] text-muted-foreground"
+                        >
+                          画面精准呈现文字（支持中英文标题/标语）
+                        </Label>
+                        <Input
+                          id="i-poster-text"
+                          value={iPosterText}
+                          onChange={(e) => setIPosterText(e.target.value)}
+                          placeholder='例如：夏日冰咖节 SUMMER COFFEE 2026'
+                          className="h-8 bg-background text-xs"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* FLUX.3 Image Klein 专属：交互式 0–1000 坐标框画布 */}
+                {isFlux3ImageModel && (
+                  <div className="space-y-3 rounded-xl border border-primary/25 bg-primary/4 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+                        <SquareDashedMousePointer className="size-3.5 text-primary" />
+                        坐标框精准排版 / 局部改移删（0–1000 归一化）
+                      </span>
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
+                        <span className="text-muted-foreground">
+                          {iBBoxEnabled
+                            ? `已启用（${iBoundingBoxes.length} 个区域）`
+                            : "开启拉框编辑器"}
+                        </span>
+                        <Switch
+                          size="sm"
+                          checked={iBBoxEnabled}
+                          onCheckedChange={setIBBoxEnabled}
+                        />
+                      </label>
+                    </div>
+
+                    {iBBoxEnabled && (
+                      <BBoxLayoutCanvas
+                        width={iWidth}
+                        height={iHeight}
+                        sourceFile={iRefImages[0] ?? null}
+                        refImageCount={iRefImages.length}
+                        boxes={iBoundingBoxes}
+                        onChange={setIBoundingBoxes}
+                      />
+                    )}
+                  </div>
+                )}
 
                 {imageModel === "image_controlnet" && (
                   <div className="space-y-3 rounded-xl border border-border/80 bg-[var(--surface-subtle)] p-3">
@@ -2248,17 +2519,17 @@ export function WorkbenchCard({
                       )}
                     >
                       {iRefImages.length > 0
-                        ? `当前自动模式：多图修图与融合（已选 ${iRefImages.length} 张）`
+                        ? `当前自动模式：多图修图与融合（已选 ${iRefImages.length} / ${imageMaxRefs} 张）`
                         : "当前自动模式：文字生图（上传图片后自动变为修图）"}
                     </Badge>
                   </div>
 
                   <FileDropZone
-                    label="参考图片（可选 · 最多 16 张）"
+                    label={`参考图片（可选 · 最多 ${imageMaxRefs} 张）`}
                     hint="点缩略图插入 <Picture N>，支持左右调序"
                     accept="image/*"
                     multiple
-                    maxFiles={16}
+                    maxFiles={imageMaxRefs}
                     files={iRefImages}
                     onChange={setIRefImages}
                     tagPrefix="Picture"

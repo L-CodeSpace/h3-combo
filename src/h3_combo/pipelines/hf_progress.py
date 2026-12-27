@@ -209,16 +209,19 @@ def download_hf_component_with_progress(
     component_name: str,
     target_tier: StorageTier,
     estimated_total_gb: float,
+    weight_file: str | None = None,
     activity: ServerActivityTracker | None = None,
     on_progress: ProgressEmitFn | None = None,
     stop_event: threading.Event | None = None,
-) -> None:
+) -> Path | None:
     """参考 Wan2GP 的可靠逐文件下载策略：禁用易卡死的 Xet + 逐文件拉取 + 真实磁盘增量监控。
 
     1. 默认设置 HF_HUB_DISABLE_XET=1 规避 hf-xet 在 `Reconstructing (incomplete total...)` 挂起；
-    2. 优先通过 HfApi.repo_info 获取精确文件清单与字节总量，逐文件调用 hf_hub_download，
+    2. 若提供 `weight_file`（如 Unsloth 预量化单文件 `.safetensors`），
+       仅精确拉取该单文件并返回本地路径，绝不下载同仓库内的其他精度冗余文件；
+    3. 否则通过 HfApi.repo_info 获取子目录精确文件清单与字节总量，逐文件调用 hf_hub_download，
        保证每个分片独立续传、详细日志落盘、不因多协程并发卡死；
-    3. 并发运行 1 秒级磁盘字节监控线程，即使底层使用 hf_transfer/Rust 下载也能实时平滑
+    4. 并发运行 1 秒级磁盘字节监控线程，即使底层使用 hf_transfer/Rust 下载也能实时平滑
        汇报真实已下载 GB、网速（MB/s）与剩余耗时。
     """
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -254,6 +257,72 @@ def download_hf_component_with_progress(
                     f"{dl_gb:.2f}/{tot_gb:.2f} GB{spd_txt}）"
                 ),
             )
+
+    # 精确单文件模式（Unsloth 预量化 INT8/FP8 单文件或用户覆写单文件）
+    if weight_file:
+        clean_file = weight_file.lstrip("/")
+        exact_bytes = 0
+        try:
+            api = hf_hub.HfApi(token=token)
+            info = api.repo_info(repo_id=repo_id, files_metadata=True)
+            for sibling in getattr(info, "siblings", None) or ():
+                if str(getattr(sibling, "rfilename", "") or "") == clean_file:
+                    exact_bytes = max(int(getattr(sibling, "size", 0) or 0), 0)
+                    break
+        except Exception as exc:
+            logger.debug("单文件元数据探测跳过（%s/%s）：%s", repo_id, clean_file, exc)
+
+        target_bytes = (
+            exact_bytes if exact_bytes > 0 else max(int(estimated_total_gb * (1024**3)), 1)
+        )
+        total_gb = target_bytes / (1024**3)
+        short_name = f"[1/1] {Path(clean_file).name}"
+        logger.info(
+            "开始精确单文件下载 %s（仓库=%s，文件=%s，总计 %.2f GB，XET已禁用=%s）",
+            component_name,
+            repo_id,
+            clean_file,
+            total_gb,
+            os.environ.get("HF_HUB_DISABLE_XET", "0"),
+        )
+        if stop_event is not None and stop_event.is_set():
+            return None
+
+        watch_stop = threading.Event()
+        repo_root = _repo_cache_dir(cache_dir, repo_id)
+        before_bytes = _scan_dir_bytes(repo_root)
+        file_start = time.monotonic()
+
+        def _watch_single() -> None:
+            while not watch_stop.wait(1.0):
+                now_bytes = _scan_dir_bytes(_repo_cache_dir(cache_dir, repo_id))
+                delta = min(max(now_bytes - before_bytes, 0), target_bytes)
+                elapsed_f = max(time.monotonic() - file_start, 0.1)
+                spd_mb = (delta / (1024**2)) / elapsed_f
+                frac = min(delta / target_bytes, 0.995)
+                rem_mb = max(target_bytes - delta, 0) / (1024**2)
+                eta_s = rem_mb / spd_mb if spd_mb > 0.1 else None
+                _emit(frac, delta / (1024**3), total_gb, spd_mb, eta_s, short_name)
+
+        _emit(0.0, 0.0, total_gb, None, None, short_name)
+        watcher = threading.Thread(target=_watch_single, daemon=True)
+        watcher.start()
+        try:
+            local_file = hf_hub.hf_hub_download(
+                repo_id=repo_id,
+                filename=clean_file,
+                cache_dir=str(cache_dir),
+                token=token,
+            )
+        finally:
+            watch_stop.set()
+            watcher.join(timeout=1.5)
+
+        elapsed_f = max(time.monotonic() - file_start, 0.1)
+        spd_f = (target_bytes / (1024**2)) / elapsed_f
+        logger.info("单文件完成 %s（耗时 %.1fs，均速 %.1f MB/s）", short_name, elapsed_f, spd_f)
+        _emit(1.0, total_gb, total_gb, spd_f, 0.0, short_name)
+        return Path(local_file)
 
     # 尝试枚举目标子目录内的精确文件列表与真实字节大小（Wan2GP 逐文件下载模式）
     file_entries: list[tuple[str, int]] = []
@@ -327,7 +396,7 @@ def download_hf_component_with_progress(
         finally:
             watch_stop.set()
             watcher.join(timeout=1.5)
-        return
+        return None
 
     total_bytes = sum(sz for _, sz in file_entries)
     total_gb = (total_bytes / (1024**3)) if total_bytes > 0 else max(estimated_total_gb, 0.1)
@@ -345,7 +414,7 @@ def download_hf_component_with_progress(
 
     for idx, (rfilename, fsize) in enumerate(file_entries, start=1):
         if stop_event is not None and stop_event.is_set():
-            return
+            return None
         short_name = f"[{idx}/{len(file_entries)}] {Path(rfilename).name}"
         file_gb = fsize / (1024**3)
         logger.info("下载分片 %s（%.2f GB）...", short_name, file_gb)
@@ -418,3 +487,4 @@ def download_hf_component_with_progress(
         rem_mb = max(total_bytes - completed_bytes, 0) / (1024**2)
         eta_done = rem_mb / spd_f if spd_f > 0.1 and rem_mb > 0 else 0.0
         _emit(frac_done, completed_bytes / (1024**3), total_gb, spd_f, eta_done, short_name)
+    return None

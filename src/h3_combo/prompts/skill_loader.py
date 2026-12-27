@@ -210,9 +210,7 @@ class PromptSkillRegistry:
             return ctx.feature_id not in DISTILLED_NO_NEGATIVE_FEATURES
         return True
 
-    def _route_scene(
-        self, ctx: PromptSceneContext
-    ) -> tuple[str, str, tuple[str, ...], str]:
+    def _route_scene(self, ctx: PromptSceneContext) -> tuple[str, str, tuple[str, ...], str]:
         fid = ctx.feature_id
         dur_str = f"{ctx.duration_sec:.2f}" if ctx.duration_sec else "5.00"
         dur_short = f"{ctx.duration_sec}s" if ctx.duration_sec else "5s"
@@ -300,8 +298,10 @@ class PromptSkillRegistry:
             )
 
         # 5. Image Multi-Reference Edit
-        if fid == FeatureId.IMAGE_EDIT or ctx.mode == "image_edit" or (
-            ctx.mode == "image_t2i" and ctx.ref_image_count > 0
+        if (
+            fid == FeatureId.IMAGE_EDIT
+            or ctx.mode == "image_edit"
+            or (ctx.mode == "image_t2i" and ctx.ref_image_count > 0)
         ):
             count_note = f"{ctx.ref_image_count}张参考图" if ctx.ref_image_count > 0 else "多图编辑"
             return (
@@ -421,7 +421,7 @@ class PromptSkillRegistry:
     ) -> str:
         if not supports_neg:
             return (
-                "- `negative_prompt` MUST be `\"\"` (empty string) because the selected "
+                '- `negative_prompt` MUST be `""` (empty string) because the selected '
                 "distilled Flash 14B model runs at CFG=1.0 and does not use negative prompts."
             )
         if has_existing_neg:
@@ -455,9 +455,7 @@ class PromptSkillRegistry:
             lines.append(f"- Video Duration: {ctx.duration_sec}.00 seconds")
         if ctx.generate_audio is not None:
             audio_state = (
-                "ENABLED"
-                if ctx.generate_audio
-                else "DISABLED (set soundscape & music to N/A)"
+                "ENABLED" if ctx.generate_audio else "DISABLED (set soundscape & music to N/A)"
             )
             lines.append(f"- Native Stereo Audio Generation: {audio_state}")
         if ctx.control_mode:

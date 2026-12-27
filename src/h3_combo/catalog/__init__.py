@@ -4,9 +4,12 @@ from h3_combo.catalog.components import (
     ComponentKind,
     ComponentSpec,
     QuantMode,
+    ResolvedComponentSource,
     StorageTier,
+    get_component_download_gb,
     get_component_size_gb,
     get_component_spec,
+    resolve_component_source,
 )
 from h3_combo.catalog.features import (
     FEATURES,
@@ -31,9 +34,12 @@ __all__ = [
     "FeatureSpec",
     "QualityPreset",
     "QuantMode",
+    "ResolvedComponentSource",
     "StorageTier",
     "estimate_peak_activation_vram",
+    "get_component_download_gb",
     "get_component_size_gb",
     "get_component_spec",
     "get_feature_spec",
+    "resolve_component_source",
 ]

@@ -22,12 +22,22 @@ export type ComponentId =
   | "h3_controlnet_union_video"
   | "h3_controlnet_union_image"
   | "h3_viggle_animate_20b"
-  | "h3_viggle_remake_20b";
+  | "h3_viggle_remake_20b"
+  | "qwen_image_21_text_encoder"
+  | "qwen_image_21_vae"
+  | "qwen_image_21_dit_7b"
+  | "qwen_image_21_turbo_dit_7b"
+  | "flux3_klein_text_encoder"
+  | "flux3_klein_vae"
+  | "flux3_klein_dit_5b";
 
 export type FeatureId =
   | "image_t2i"
   | "image_edit"
   | "image_controlnet"
+  | "image_qwen_21"
+  | "image_qwen_21_turbo"
+  | "image_flux3_klein"
   | "video_flash_fl2va"
   | "video_pruned_fl2va"
   | "video_pro_fl2va"
@@ -47,9 +57,28 @@ export type FeatureCategory =
   | "video_edit"
   | "video_viggle"
   | "image_omni"
-  | "image_control";
+  | "image_control"
+  | "image_qwen"
+  | "image_flux3";
 
 export type ControlNetMode = "canny" | "depth" | "pose" | "hed" | "inpaint";
+
+export type QwenLayerMode =
+  | "none"
+  | "rgba_generate"
+  | "extract_subject"
+  | "poster_text";
+
+export type BBoxAction = "place" | "edit" | "move" | "remove";
+
+export interface BBoxRegionSpec {
+  id: string;
+  action: BBoxAction;
+  bbox: [number, number, number, number];
+  source_bbox?: [number, number, number, number] | null;
+  description: string;
+  ref_image_index?: number | null;
+}
 
 export type VideoGenModelId =
   | "video_flash_fl2va"
@@ -67,7 +96,12 @@ export type VideoEditModelId =
 
 export type VideoModelId = VideoGenModelId | VideoEditModelId;
 
-export type ImageModelId = "image_t2i" | "image_controlnet";
+export type ImageModelId =
+  | "image_t2i"
+  | "image_controlnet"
+  | "image_qwen_21"
+  | "image_qwen_21_turbo"
+  | "image_flux3_klein";
 
 export type QualityPreset = "480p" | "720p" | "1080p" | "1k" | "2k" | "4k";
 
@@ -470,6 +504,11 @@ export interface StoredJobParams {
   tab: LegacyWorkbenchTab;
   model_variant?: string;
   negative_prompt?: string;
+  style_preset?: string;
+  transparent_background?: boolean;
+  qwen_layer_mode?: QwenLayerMode;
+  poster_text?: string;
+  bounding_boxes?: BBoxRegionSpec[];
   control_mode?: ControlNetMode;
   control_scale?: number;
   width?: number;
@@ -522,8 +561,14 @@ export interface LoraPresetInfo {
 }
 
 export interface ImageGeneratePayload {
+  model_variant?: FeatureId | null;
   prompt: string;
   negative_prompt?: string;
+  style_preset?: string | null;
+  transparent_background?: boolean;
+  qwen_layer_mode?: QwenLayerMode;
+  poster_text?: string;
+  bounding_boxes?: BBoxRegionSpec[];
   use_controlnet?: boolean;
   control_image_asset_id?: string | null;
   mask_image_asset_id?: string | null;
@@ -539,8 +584,14 @@ export interface ImageGeneratePayload {
 }
 
 export interface ImageEditPayload {
+  model_variant?: FeatureId | null;
   prompt: string;
   negative_prompt?: string;
+  style_preset?: string | null;
+  transparent_background?: boolean;
+  qwen_layer_mode?: QwenLayerMode;
+  poster_text?: string;
+  bounding_boxes?: BBoxRegionSpec[];
   reference_asset_ids: string[];
   use_controlnet?: boolean;
   control_image_asset_id?: string | null;

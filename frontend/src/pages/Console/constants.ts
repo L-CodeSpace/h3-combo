@@ -12,6 +12,7 @@ import type {
   OffloadEngine,
   QualityPreset,
   QuantMode,
+  QwenLayerMode,
   StorageTier,
   VideoModelId,
 } from "./types";
@@ -158,9 +159,12 @@ export const IMAGE_ASPECT_SHORTCUTS: ReadonlyArray<{
 export const BATCH_COUNT_OPTIONS: ReadonlyArray<number> = [1, 2, 3, 4];
 
 export const FEATURE_CREATOR_LABELS: Record<string, string> = {
-  image_t2i: "高清生图",
-  image_edit: "多图修图",
-  image_controlnet: "结构控图",
+  image_t2i: "H3 高清生图",
+  image_edit: "H3 多图修图",
+  image_controlnet: "H3 结构控图",
+  image_qwen_21: "Qwen 2.1",
+  image_qwen_21_turbo: "Qwen 2.1 Turbo",
+  image_flux3_klein: "FLUX.3 Klein",
   video_flash_fl2va: "极速视频 14B",
   video_pruned_fl2va: "均衡视频 20B",
   video_pro_fl2va: "电影旗舰 33B",
@@ -178,9 +182,46 @@ export const CATEGORY_LABELS: Record<FeatureCategory, string> = {
   video_control: "精准控镜头（线稿 / 景深 / 骨架）",
   video_edit: "多参考视频编辑（图 / 视频 / 音频融合）",
   video_viggle: "角色换人与全景重拍（Viggle）",
-  image_omni: "全能生图与多图修图",
-  image_control: "精准结构控图",
+  image_omni: "H3-Image 33B（全能生图与多图修图）",
+  image_control: "H3-Image 结构控图（ControlNet）",
+  image_qwen: "Qwen-Image 2.1（原生透明通道 & 文字排版）",
+  image_flux3: "FLUX.3 Image Klein（0–1000 坐标框精准排版/编辑）",
 };
+
+export const IMAGE_STYLE_PRESETS: ReadonlyArray<{
+  label: string;
+  value: string;
+}> = [
+  { label: "电影实拍", value: "电影级 35mm 实拍质感，自然体积光与胶片色阶" },
+  { label: "电商白底", value: "商业棚拍产品摄影，柔光箱布光，干净纯净质感" },
+  { label: "极简插画", value: "现代极简扁平矢量插画，干净色彩层次与清晰线条" },
+  { label: "赛博霓虹", value: "赛博朋克霓虹夜景，湿润反光与高对比光影氛围" },
+  { label: "建筑摄影", value: "高端建筑杂志摄影，横平竖直透视与自然光影结构" },
+  { label: "水墨国风", value: "新中式水墨工笔意境，留白构图与宣纸宣染质感" },
+];
+
+export const QWEN_LAYER_MODE_OPTIONS: ReadonlyArray<{
+  value: QwenLayerMode;
+  label: string;
+  hint: string;
+}> = [
+  { value: "none", label: "常规生图/修图", hint: "标准全彩不透明画幅" },
+  {
+    value: "rgba_generate",
+    label: "透明底直出",
+    hint: "原生 RGBA 透明通道 PNG，适合贴纸、Logo 与 UI 素材",
+  },
+  {
+    value: "extract_subject",
+    label: "主体一键抠图",
+    hint: "上传普通照片直接提取透明背景主体图层",
+  },
+  {
+    value: "poster_text",
+    label: "精准文字海报",
+    hint: "强化中英文标题与标语的高清晰度排版渲染",
+  },
+];
 
 export const CONTROLNET_MODE_OPTIONS: ReadonlyArray<{
   value: ControlNetMode;
@@ -201,6 +242,7 @@ export interface ModelCatalogEntry<T extends string = string> {
   speedHint: string;
   useCase: string;
   defaultSteps: number;
+  defaultCfg?: number;
   isDistilled: boolean;
 }
 
@@ -307,6 +349,7 @@ export const IMAGE_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<ImageModelId>>
       speedHint: "旗舰 · 28步",
       useCase: "不传图直接出最高 4K 大图；上传 1–16 张参考图自动进入多图修图",
       defaultSteps: 28,
+      defaultCfg: 4.0,
       isDistilled: false,
     },
     {
@@ -314,9 +357,40 @@ export const IMAGE_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<ImageModelId>>
       name: "H3-Image ControlNet-Union 33B",
       category: "image_control",
       speedHint: "控图 · 28步",
-      useCase: "按参考图的线稿、景深、人物骨架或局部重绘精准控制画面构图",
+      useCase: "按参考图的线稿、景深、人物骨架或画笔涂抹局部重绘精准控制构图",
       defaultSteps: 28,
+      defaultCfg: 4.0,
       isDistilled: false,
+    },
+    {
+      id: "image_qwen_21_turbo",
+      name: "Qwen-Image 2.1 Turbo（7B 极速）",
+      category: "image_qwen",
+      speedHint: "极速 · 8步",
+      useCase: "8 步秒出透明底 PNG 贴纸/图标、一键抠图与中英文文字海报（支持 10 图修图）",
+      defaultSteps: 8,
+      defaultCfg: 1.0,
+      isDistilled: true,
+    },
+    {
+      id: "image_qwen_21",
+      name: "Qwen-Image 2.1（7B 高精细）",
+      category: "image_qwen",
+      speedHint: "高精细 · 40步",
+      useCase: "40 步高精细出图，原生 RGBA 透明通道、顶级中英文海报排版与 10 图融合",
+      defaultSteps: 40,
+      defaultCfg: 4.0,
+      isDistilled: false,
+    },
+    {
+      id: "image_flux3_klein",
+      name: "FLUX.3 Image Klein（5.6B）",
+      category: "image_flux3",
+      speedHint: "轻快 · 16步",
+      useCase: "5.6B 超省显存 16 步出片，原生支持 0–1000 坐标框精准排版、改/移/删局部编辑",
+      defaultSteps: 16,
+      defaultCfg: 1.0,
+      isDistilled: true,
     },
   ];
 

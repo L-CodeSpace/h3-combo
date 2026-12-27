@@ -35,13 +35,24 @@ def resolve_quant_mode(
 
 
 def build_quantization_config(quant_mode: QuantMode, hardware: HardwareProfile) -> Any | None:
-    """构造 Diffusers 的 TorchAoConfig，用于加载时动态执行 INT8/FP8 权重量化。"""
+    """构造 Diffusers 的 TorchAoConfig，用于加载时动态执行 INT8/FP8 权重量化。
+
+    优先使用 Diffusers MiniMax-H3 官方推荐的 `Int8WeightOnlyConfig(version=2)`，
+    使量化后张量支持 `pin_memory` 与流式 Group Offload；旧版 torchao 自动回退字符串模式。
+    """
     effective, _ = resolve_quant_mode(quant_mode, hardware)
     match effective:
         case QuantMode.BF16 | QuantMode.INT8_CONVROT:
             return None
         case QuantMode.INT8_WO:
-            quant_type = "int8_weight_only"
+            quant_type: Any = "int8_weight_only"
+            try:
+                tao_q = importlib.import_module("torchao.quantization")
+                int8_cfg_cls = getattr(tao_q, "Int8WeightOnlyConfig", None)
+                if int8_cfg_cls is not None:
+                    quant_type = int8_cfg_cls(version=2)
+            except Exception:
+                quant_type = "int8_weight_only"
         case QuantMode.FP8_WO:
             quant_type = "float8_weight_only"
         case _:

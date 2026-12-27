@@ -944,9 +944,7 @@ class VramPriorityJobQueue:
                         0.99,
                     )
                     prefix = f"[第 {rec.current_segment}/{rec.total_segments} 段] "
-                    rec.message = (
-                        message if message.startswith("[第 ") else f"{prefix}{message}"
-                    )
+                    rec.message = message if message.startswith("[第 ") else f"{prefix}{message}"
                 else:
                     rec.progress = seg_prog
                     rec.message = message
@@ -1170,9 +1168,7 @@ class VramPriorityJobQueue:
                                 ]
                                 rec.status = JobStatus.QUEUED
                                 rec.stage = JobStage.QUEUED
-                                rec.progress = round(
-                                    rec.completed_segments / rec.total_segments, 4
-                                )
+                                rec.progress = round(rec.completed_segments / rec.total_segments, 4)
                                 rec.message = (
                                     f"第 {rec.completed_segments}/{rec.total_segments} "
                                     f"段已出片，高优续排第 {rec.current_segment} 段..."

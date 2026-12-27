@@ -92,64 +92,64 @@ REDOC_V3_JS_URL = "https://cdn.redoc.ly/redoc/v3.x/bundles/redoc.standalone.js"
 
 LORA_PRESETS: tuple[LoraPresetInfo, ...] = (
     LoraPresetInfo(
-        id="h3-cam-push-in",
-        name="电影慢推镜头",
-        category="camera",
-        repo_or_path="kentskooking/MiniMax-H3-Motion-LoRAs",
-        weight_name="camera_dolly_in.safetensors",
-        default_scale=0.85,
-        description="镜头平稳向前推进聚焦主体，适合情绪特写与产品开场。",
+        id="h3-turbo-4step",
+        name="Turbo 4 步极速加速",
+        category="turbo",
+        repo_or_path="lightx2v/Minimax-h3-Turbo",
+        weight_name="minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors",
+        default_scale=1.0,
+        description="LightX2V 官方 4 步蒸馏加速插件，配合 20B/33B FL2VA 大幅提速。",
+        modality="video",
+    ),
+    LoraPresetInfo(
+        id="h3-turbo-8step",
+        name="Turbo 8 步均衡加速",
+        category="turbo",
+        repo_or_path="Comfy-Org/MiniMax-H3",
+        weight_name="loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+        default_scale=1.0,
+        description="8 步均衡加速插件，在提速的同时保留更细腻的动态与光影层次。",
         modality="video",
     ),
     LoraPresetInfo(
         id="h3-cam-orbit",
         name="360° 环绕运镜",
         category="camera",
-        repo_or_path="kentskooking/MiniMax-H3-Motion-LoRAs",
-        weight_name="camera_orbit_left.safetensors",
+        repo_or_path="pablodawson/MiniMax-H3-360-Orbit-LoRA",
+        weight_name="minimax_h3_flf2v_lora_v1.safetensors",
         default_scale=0.85,
-        description="围绕人物或产品流畅环绕旋转，增强空间立体感。",
+        description="围绕人物或产品流畅 360° 环绕旋转，增强空间立体感。",
         modality="video",
     ),
     LoraPresetInfo(
-        id="h3-cam-pull-out",
-        name="大景拉远航拍",
-        category="camera",
-        repo_or_path="kentskooking/MiniMax-H3-Motion-LoRAs",
-        weight_name="camera_zoom_out.safetensors",
-        default_scale=0.8,
-        description="从主体平滑拉远展开宏大场景，适合结尾定场镜头。",
-        modality="video",
-    ),
-    LoraPresetInfo(
-        id="h3-cam-fpv",
-        name="穿越机疾速跟拍",
-        category="camera",
-        repo_or_path="kentskooking/MiniMax-H3-Motion-LoRAs",
-        weight_name="camera_fpv_flythrough.safetensors",
-        default_scale=0.9,
-        description="低空高速穿梭跟拍，适合城市夜景与动作大片。",
-        modality="video",
-    ),
-    LoraPresetInfo(
-        id="h3-turbo-accel",
-        name="Turbo 极速步数加速",
-        category="turbo",
-        repo_or_path="lightx2v/MiniMax-H3-Turbo-LoRA",
-        weight_name="h3_turbo_lora.safetensors",
-        default_scale=1.0,
-        description="配合 20B/33B 模型可减少采样步数约 40%，提速同时保留高画质。",
-        modality="video",
-    ),
-    LoraPresetInfo(
-        id="h3-film-look",
-        name="胶片电影质感",
+        id="h3-realism-people",
+        name="写实人像电影质感",
         category="style",
-        repo_or_path="kentskooking/MiniMax-H3-Motion-LoRAs",
-        weight_name="cinematic_film_grain.safetensors",
-        default_scale=0.7,
-        description="柔和胶片颗粒与暗部层次感，适合人像大片与剧情短片。",
-        modality="both",
+        repo_or_path="fal/MiniMax-H3-Realism-People-LoRA",
+        weight_name="h3-realism-people-t2v-i2v-r2v.safetensors",
+        default_scale=0.75,
+        description="增强自然肤质纹理、柔和电影打光与人物真实神态，适配文生/图生/多参考。",
+        modality="video",
+    ),
+    LoraPresetInfo(
+        id="h3-video-char-swap",
+        name="Ref2VA 视频换角增强",
+        category="style",
+        repo_or_path="akatz-ai/MiniMax-H3-Character-Swap-LoRA",
+        weight_name="h3_character_swap_v1.5.safetensors",
+        default_scale=0.9,
+        description="强化 Ref2VA 视频主体替换时的人脸身份一致性与动作贴合度。",
+        modality="video",
+    ),
+    LoraPresetInfo(
+        id="h3-image-char-swap",
+        name="H3-Image 角色换人增强",
+        category="style",
+        repo_or_path="akatz-ai/MiniMax-H3-Image-Character-Swap-LoRA",
+        weight_name="h3_image_character_swap_v1.safetensors",
+        default_scale=0.9,
+        description="专用于 H3-Image 多图修图的人物身份迁移与服饰自然融合。",
+        modality="image",
     ),
 )
 
@@ -196,6 +196,89 @@ def _resolve_assets_or_404(container: AppContainer, asset_ids: tuple[str, ...]) 
                 detail=f"未找到上传素材 '{aid}'，请先调用 POST /assets/upload 上传。",
             ) from exc
     return paths
+
+
+def _resolve_image_feature_and_validate(
+    body: ImageGenerateRequest | ImageEditRequest,
+    *,
+    is_edit: bool,
+    ref_count: int,
+) -> tuple[FeatureId, str]:
+    """解析图像任务目标功能并校验各模型专属能力边界（RGBA / 坐标框 / ControlNet / 参考数）。"""
+    allowed_image_features = (
+        FeatureId.IMAGE_T2I,
+        FeatureId.IMAGE_EDIT,
+        FeatureId.IMAGE_CONTROLNET,
+        FeatureId.IMAGE_QWEN_21,
+        FeatureId.IMAGE_QWEN_21_TURBO,
+        FeatureId.IMAGE_FLUX3_KLEIN,
+    )
+    if body.model_variant is not None:
+        if body.model_variant not in allowed_image_features:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    "model_variant 必须为有效的图像模型（image_t2i / image_edit / "
+                    "image_controlnet / image_qwen_21 / image_qwen_21_turbo / image_flux3_klein）。"
+                ),
+            )
+        target_feature = body.model_variant
+        if is_edit and target_feature == FeatureId.IMAGE_T2I:
+            target_feature = FeatureId.IMAGE_EDIT
+    elif body.use_controlnet:
+        target_feature = FeatureId.IMAGE_CONTROLNET
+    else:
+        target_feature = FeatureId.IMAGE_EDIT if is_edit else FeatureId.IMAGE_T2I
+
+    is_qwen = target_feature in (FeatureId.IMAGE_QWEN_21, FeatureId.IMAGE_QWEN_21_TURBO)
+    is_flux3 = target_feature == FeatureId.IMAGE_FLUX3_KLEIN
+
+    if body.use_controlnet and target_feature != FeatureId.IMAGE_CONTROLNET:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="ControlNet-Union 仅适用于 H3-Image ControlNet 模型。",
+        )
+
+    if (body.transparent_background or body.qwen_layer_mode != "none") and not is_qwen:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="原生透明通道（RGBA）与图层抠图模式仅适用于 Qwen-Image 2.1 / 2.1 Turbo。",
+        )
+
+    if body.qwen_layer_mode == "extract_subject" and ref_count == 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="主体一键抠图模式请先上传至少 1 张参考图片。",
+        )
+
+    if body.bounding_boxes and not is_flux3:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="0–1000 坐标框精准排版与局部编辑仅适用于 FLUX.3 Image Klein 模型。",
+        )
+
+    if (is_qwen or is_flux3) and ref_count > 10:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Qwen-Image 2.1 与 FLUX.3 Image Klein 最多支持同时传入 10 张参考图片。",
+        )
+
+    prompt_clean = body.prompt.strip()
+    if not prompt_clean:
+        if body.qwen_layer_mode == "extract_subject":
+            prompt_clean = "提取图中的核心主体，完整去除背景并保留清晰透明边缘。"
+        elif body.bounding_boxes:
+            prompt_clean = "按指定坐标框布局精准编辑画面，框外其余区域保持原样不变。"
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="请填写画面或编辑描述提示词。",
+            )
+
+    if body.style_preset and body.style_preset.strip():
+        prompt_clean = f"{prompt_clean}。画面风格：{body.style_preset.strip()}"
+
+    return target_feature, prompt_clean
 
 
 def _resolve_loras_or_404(
@@ -258,7 +341,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：MiniMax H3 视频与图像全能加速套件",
-        version="0.1.1",
+        version="0.1.2",
         description=(
             "面向 Google Colab CUDA 的零鉴权 FastAPI OpenAPI 推理引擎，集成 MiniMax-H3 全家桶"
             "（HyperFlow Flash 14B 极速视频、MiniMax-H3 Pro 33B 旗舰视频+立体声、"
@@ -1092,10 +1175,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         body: ImageGenerateRequest,
         container: ContainerDep,
     ) -> JobProgressSnapshot:
-        """提交文生图或 ControlNet 控图任务；仅当目标模型已载入内存/显存时允许入队。"""
-        target_feature = FeatureId.IMAGE_CONTROLNET if body.use_controlnet else FeatureId.IMAGE_T2I
+        """提交图像生成任务（H3-Image / ControlNet / Qwen-Image 2.1 / FLUX.3 Klein）。"""
+        target_feature, prompt_clean = _resolve_image_feature_and_validate(
+            body, is_edit=False, ref_count=0
+        )
+        spec = FEATURES[target_feature]
         control_img_path: str | None = None
-        if body.use_controlnet:
+        if target_feature == FeatureId.IMAGE_CONTROLNET:
             if not body.control_image_asset_id:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -1108,12 +1194,21 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             else None
         )
         resolved_loras = _resolve_loras_or_404(container, body.loras)
+        effective_transparent = body.transparent_background or body.qwen_layer_mode in (
+            "rgba_generate",
+            "extract_subject",
+        )
         try:
             return container.queue.submit_job(
                 feature_id=target_feature,
                 payload={
-                    "prompt": body.prompt,
+                    "prompt": prompt_clean,
                     "negative_prompt": body.negative_prompt,
+                    "transparent_background": effective_transparent,
+                    "qwen_layer_mode": body.qwen_layer_mode,
+                    "poster_text": body.poster_text.strip(),
+                    "bounding_boxes": [b.model_dump() for b in body.bounding_boxes],
+                    "style_preset": body.style_preset,
                     "control_image_path": control_img_path,
                     "mask_image_path": mask_img_path,
                     "control_mode": body.control_mode.value if body.control_mode else "canny",
@@ -1121,8 +1216,12 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     "loras": resolved_loras,
                     "width": body.width,
                     "height": body.height,
-                    "steps": body.steps,
-                    "guidance_scale": body.guidance_scale,
+                    "steps": body.steps if body.steps is not None else spec.default_steps,
+                    "guidance_scale": (
+                        body.guidance_scale
+                        if body.guidance_scale is not None
+                        else spec.default_guidance_scale
+                    ),
                     "seed": body.seed,
                 },
                 quality_preset=body.quality_preset,
@@ -1135,18 +1234,21 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         response_model=JobProgressSnapshot,
         status_code=status.HTTP_202_ACCEPTED,
         operation_id="submitImageEditJob",
-        summary="提交 H3-Image 多图参考编辑任务",
+        summary="提交多图参考编辑 / 透明抠图 / 坐标框精准编辑任务",
         tags=["任务提交"],
     )
     def submit_image_edit_job(
         body: ImageEditRequest,
         container: ContainerDep,
     ) -> JobProgressSnapshot:
-        """提交单图或多图参考编辑任务；支持可选叠加 ControlNet 结构控制。"""
+        """提交多图参考编辑任务（H3-Image / Qwen-Image 2.1 / FLUX.3 Klein）。"""
         ref_paths = _resolve_assets_or_404(container, body.reference_asset_ids)
-        target_feature = FeatureId.IMAGE_CONTROLNET if body.use_controlnet else FeatureId.IMAGE_EDIT
+        target_feature, prompt_clean = _resolve_image_feature_and_validate(
+            body, is_edit=True, ref_count=len(ref_paths)
+        )
+        spec = FEATURES[target_feature]
         control_img_path: str | None = None
-        if body.use_controlnet and body.control_image_asset_id:
+        if target_feature == FeatureId.IMAGE_CONTROLNET and body.control_image_asset_id:
             control_img_path = _resolve_assets_or_404(container, (body.control_image_asset_id,))[0]
         mask_img_path = (
             _resolve_assets_or_404(container, (body.mask_image_asset_id,))[0]
@@ -1154,13 +1256,22 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             else None
         )
         resolved_loras = _resolve_loras_or_404(container, body.loras)
+        effective_transparent = body.transparent_background or body.qwen_layer_mode in (
+            "rgba_generate",
+            "extract_subject",
+        )
         try:
             return container.queue.submit_job(
                 feature_id=target_feature,
                 payload={
-                    "prompt": body.prompt,
+                    "prompt": prompt_clean,
                     "negative_prompt": body.negative_prompt,
                     "reference_image_paths": ref_paths,
+                    "transparent_background": effective_transparent,
+                    "qwen_layer_mode": body.qwen_layer_mode,
+                    "poster_text": body.poster_text.strip(),
+                    "bounding_boxes": [b.model_dump() for b in body.bounding_boxes],
+                    "style_preset": body.style_preset,
                     "control_image_path": control_img_path,
                     "mask_image_path": mask_img_path,
                     "control_mode": body.control_mode.value if body.control_mode else "canny",
@@ -1168,8 +1279,12 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     "loras": resolved_loras,
                     "width": body.width,
                     "height": body.height,
-                    "steps": body.steps,
-                    "guidance_scale": body.guidance_scale,
+                    "steps": body.steps if body.steps is not None else spec.default_steps,
+                    "guidance_scale": (
+                        body.guidance_scale
+                        if body.guidance_scale is not None
+                        else spec.default_guidance_scale
+                    ),
                     "seed": body.seed,
                 },
                 quality_preset=body.quality_preset,

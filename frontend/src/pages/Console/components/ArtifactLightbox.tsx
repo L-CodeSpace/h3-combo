@@ -45,7 +45,19 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
               </DialogDescription>
             </DialogHeader>
 
-            <div className="flex max-h-[70vh] items-center justify-center overflow-hidden rounded-lg border border-border bg-black/90">
+            <div
+              style={
+                isImage
+                  ? {
+                      backgroundColor: "var(--muted)",
+                      backgroundImage:
+                        "conic-gradient(rgba(148,163,184,0.28) 90deg, transparent 90deg 180deg, rgba(148,163,184,0.28) 180deg 270deg, transparent 270deg)",
+                      backgroundSize: "18px 18px",
+                    }
+                  : undefined
+              }
+              className="flex max-h-[70vh] items-center justify-center overflow-hidden rounded-lg border border-border bg-black/90"
+            >
               {isImage ? (
                 <img
                   src={artifact.download_url}

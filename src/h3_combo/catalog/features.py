@@ -14,6 +14,9 @@ class FeatureId(StrEnum):
     IMAGE_T2I = "image_t2i"
     IMAGE_EDIT = "image_edit"
     IMAGE_CONTROLNET = "image_controlnet"
+    IMAGE_QWEN_21 = "image_qwen_21"
+    IMAGE_QWEN_21_TURBO = "image_qwen_21_turbo"
+    IMAGE_FLUX3_KLEIN = "image_flux3_klein"
     # 视频通用生成（FL2VA）
     VIDEO_FLASH_FL2VA = "video_flash_fl2va"
     VIDEO_PRUNED_FL2VA = "video_pruned_fl2va"
@@ -46,6 +49,8 @@ class FeatureCategory(StrEnum):
     VIDEO_VIGGLE = "video_viggle"
     IMAGE_OMNI = "image_omni"
     IMAGE_CONTROL = "image_control"
+    IMAGE_QWEN = "image_qwen"
+    IMAGE_FLUX3 = "image_flux3"
 
 
 class QualityPreset(StrEnum):
@@ -155,6 +160,78 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description=(
             "在 H3-Image 33B 基础上叠加轻量 2GB ControlNet-Union 控制分支，"
             "支持 Canny/Depth/Pose/HED/局部重绘。"
+        ),
+    ),
+    FeatureId.IMAGE_QWEN_21: FeatureSpec(
+        id=FeatureId.IMAGE_QWEN_21,
+        display_name="Qwen-Image 2.1（7B 全能·透明图）",
+        modality=FeatureModality.IMAGE,
+        category=FeatureCategory.IMAGE_QWEN,
+        primary_component=ComponentId.QWEN_IMAGE_21_DIT_7B,
+        dependencies=(
+            ComponentId.QWEN_IMAGE_21_TEXT_ENCODER,
+            ComponentId.QWEN_IMAGE_21_VAE,
+            ComponentId.QWEN_IMAGE_21_DIT_7B,
+        ),
+        default_steps=40,
+        default_guidance_scale=4.0,
+        is_distilled_flash=False,
+        ephemeral=False,
+        supports_editing=True,
+        use_case="原生 RGBA 透明底直出/抠图、顶级中英文排版与最多 10 图精细融合",
+        speed_hint="高精细 · 40步",
+        recommended_for="透明图 & 文字海报",
+        description=(
+            "通义千问 7B 单流全能生图与编辑模型，原生支持透明通道 PNG 生成/主体抠图、"
+            "精准海报文字渲染及最多 10 张参考图融合。"
+        ),
+    ),
+    FeatureId.IMAGE_QWEN_21_TURBO: FeatureSpec(
+        id=FeatureId.IMAGE_QWEN_21_TURBO,
+        display_name="Qwen-Image 2.1 Turbo（8 步极速·透明图）",
+        modality=FeatureModality.IMAGE,
+        category=FeatureCategory.IMAGE_QWEN,
+        primary_component=ComponentId.QWEN_IMAGE_21_TURBO_DIT_7B,
+        dependencies=(
+            ComponentId.QWEN_IMAGE_21_TEXT_ENCODER,
+            ComponentId.QWEN_IMAGE_21_VAE,
+            ComponentId.QWEN_IMAGE_21_TURBO_DIT_7B,
+        ),
+        default_steps=8,
+        default_guidance_scale=1.0,
+        is_distilled_flash=True,
+        ephemeral=False,
+        supports_editing=True,
+        use_case="8 步秒出透明底贴纸/图标与多图修图，与 2.1 标准版共享编码器与 RGBA VAE",
+        speed_hint="极速 · 8步",
+        recommended_for="秒出透明图",
+        description=(
+            "Qwen-Image 2.1 官方 8 步极速加速版（CFG=1.0），同样完整支持原生透明通道、"
+            "主体抠图与 10 图融合编辑。"
+        ),
+    ),
+    FeatureId.IMAGE_FLUX3_KLEIN: FeatureSpec(
+        id=FeatureId.IMAGE_FLUX3_KLEIN,
+        display_name="FLUX.3 Image Klein（5.6B · 坐标框精修）",
+        modality=FeatureModality.IMAGE,
+        category=FeatureCategory.IMAGE_FLUX3,
+        primary_component=ComponentId.FLUX3_KLEIN_DIT_5B,
+        dependencies=(
+            ComponentId.FLUX3_KLEIN_TEXT_ENCODER,
+            ComponentId.FLUX3_KLEIN_VAE,
+            ComponentId.FLUX3_KLEIN_DIT_5B,
+        ),
+        default_steps=16,
+        default_guidance_scale=1.0,
+        is_distilled_flash=True,
+        ephemeral=False,
+        supports_editing=True,
+        use_case="5.6B 超省显存 16 步出片，原生支持 0–1000 坐标框精准排版/改移删与 10 图合成",
+        speed_hint="轻快 · 16步",
+        recommended_for="坐标框精准编辑",
+        description=(
+            "Black Forest Labs 5.6B 开源图像生成与精修模型，支持画框指定物体位置、"
+            "框内局部改写、移动物体或一键消除，轻松与视频模型共存。"
         ),
     ),
     # ------------------------------------------------------------------
@@ -412,13 +489,19 @@ def estimate_peak_activation_vram(
     cn_extra = 1.5 if spec.uses_controlnet else 0.0
 
     if spec.modality == FeatureModality.IMAGE:
+        is_lightweight_image = spec.primary_component in (
+            ComponentId.QWEN_IMAGE_21_DIT_7B,
+            ComponentId.QWEN_IMAGE_21_TURBO_DIT_7B,
+            ComponentId.FLUX3_KLEIN_DIT_5B,
+        )
+        scale = 0.65 if is_lightweight_image else 1.0
         match quality:
             case QualityPreset.IMG_1K | QualityPreset.P480:
-                return round(3.0 + cn_extra, 2)
+                return round(3.0 * scale + cn_extra, 2)
             case QualityPreset.IMG_2K | QualityPreset.P720:
-                return round(4.5 + cn_extra, 2)
+                return round(4.5 * scale + cn_extra, 2)
             case QualityPreset.IMG_4K | QualityPreset.P1080:
-                return round(7.0 + cn_extra, 2)
+                return round(7.0 * scale + cn_extra, 2)
 
     duration_scale = max(0.7, min(duration_sec / 5.0, 2.2))
     base_video_act: float

@@ -12,6 +12,7 @@ from h3_combo.catalog import (
     COMPONENTS,
     FEATURES,
     ComponentId,
+    FeatureId,
     FeatureModality,
     QuantMode,
     StorageTier,
@@ -173,6 +174,93 @@ class H3MockEngine:
             ref_count = len(ctx.payload.get("reference_image_paths", ()))
             has_mask = bool(ctx.payload.get("mask_image_path"))
             mask_tag = "+Mask" if has_mask else ""
+            transparent = bool(ctx.payload.get("transparent_background", False))
+            bboxes = ctx.payload.get("bounding_boxes", ())
+
+            if ctx.feature_id in (FeatureId.IMAGE_QWEN_21, FeatureId.IMAGE_QWEN_21_TURBO):
+                qwen_name = (
+                    "Qwen-Image 2.1 Turbo"
+                    if ctx.feature_id == FeatureId.IMAGE_QWEN_21_TURBO
+                    else "Qwen-Image 2.1"
+                )
+                layer_mode = str(ctx.payload.get("qwen_layer_mode", "none"))
+                out_png = ctx.output_dir / "output.png"
+                if transparent:
+                    rgba = Image.new("RGBA", (w, h), color=(0, 0, 0, 0))
+                    draw = ImageDraw.Draw(rgba)
+                    pad_x = max(24, w // 6)
+                    pad_y = max(24, h // 6)
+                    draw.rounded_rectangle(
+                        [pad_x, pad_y, w - pad_x, h - pad_y],
+                        radius=28,
+                        fill=(56, 132, 244, 245),
+                        outline=(255, 255, 255, 255),
+                        width=4,
+                    )
+                    draw.text(
+                        (pad_x + 20, pad_y + 24),
+                        f"{qwen_name} RGBA ({layer_mode}){lora_tag}",
+                        fill=(255, 255, 255, 255),
+                    )
+                    draw.text(
+                        (pad_x + 20, pad_y + 52),
+                        f"job={ctx.job_id} | refs={ref_count}",
+                        fill=(220, 240, 255, 255),
+                    )
+                    poster_text = str(ctx.payload.get("poster_text", "")).strip()
+                    sub = poster_text or prompt
+                    draw.text((pad_x + 20, pad_y + 84), sub[:60], fill=(255, 250, 210, 255))
+                    rgba.save(out_png, format="PNG")
+                    return [out_png]
+
+                mode_label = (
+                    f"{qwen_name} Edit({ref_count} refs){lora_tag}"
+                    if ref_count
+                    else f"{qwen_name} ({layer_mode}){lora_tag}"
+                )
+                img = self._render_frame(
+                    width=w,
+                    height=h,
+                    title=f"{mode_label} | job={ctx.job_id}",
+                    subtitle=f"prompt={prompt}",
+                    step_fraction=0.45,
+                )
+                img.save(out_png, format="PNG")
+                return [out_png]
+
+            if ctx.feature_id == FeatureId.IMAGE_FLUX3_KLEIN:
+                box_tag = f" | BBoxx{len(bboxes)}" if bboxes else ""
+                mode_label = f"FLUX.3 Klein ({ref_count} refs){box_tag}{lora_tag}"
+                img = self._render_frame(
+                    width=w,
+                    height=h,
+                    title=f"{mode_label} | job={ctx.job_id}",
+                    subtitle=f"prompt={prompt}",
+                    step_fraction=0.78,
+                )
+                if bboxes:
+                    draw = ImageDraw.Draw(img)
+                    palette = [
+                        (59, 130, 246),
+                        (16, 185, 129),
+                        (245, 158, 11),
+                        (236, 72, 153),
+                    ]
+                    for idx, box in enumerate(bboxes):
+                        coords = box.get("bbox", (100, 100, 900, 900))
+                        ymin, xmin, ymax, xmax = (int(c) for c in coords)
+                        x0 = int(xmin * w / 1000)
+                        y0 = int(ymin * h / 1000)
+                        x1 = int(xmax * w / 1000)
+                        y1 = int(ymax * h / 1000)
+                        color = palette[idx % len(palette)]
+                        draw.rectangle([x0, y0, x1, y1], outline=color, width=3)
+                        label_txt = f"{box.get('id', f'R{idx + 1}')}:{box.get('action', 'place')}"
+                        draw.text((x0 + 6, y0 + 6), label_txt, fill=(255, 255, 255))
+                out_png = ctx.output_dir / "output.png"
+                img.save(out_png, format="PNG")
+                return [out_png]
+
             if spec.uses_controlnet:
                 cmode = ctx.payload.get("control_mode", "canny")
                 cscale = ctx.payload.get("control_scale", 0.8)
