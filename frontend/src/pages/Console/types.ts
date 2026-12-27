@@ -222,6 +222,13 @@ export interface FeatureReadinessItem {
   supports_editing: boolean;
   supported?: boolean;
   unsupported_reason?: string | null;
+  benchmark_spec?: string;
+  benchmark_base_seconds?: number;
+  offload_penalty_pct?: number;
+  estimated_gen_seconds?: number;
+  gen_estimate_label?: string;
+  upgrade_recommended?: boolean;
+  upgrade_hint?: string | null;
 }
 
 export interface FeaturesReadinessSnapshot {

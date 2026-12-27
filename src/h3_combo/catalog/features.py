@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict
@@ -83,6 +82,8 @@ class FeatureSpec(BaseModel):
     unsupported_reason: str | None = None
     min_recommended_vram_gb: float = 16.0
     min_recommended_ram_gb: float = 24.0
+    benchmark_h100_seconds: int = 20
+    benchmark_spec_label: str = "1024×1024 · 默认步数"
 
 
 FEATURES: dict[FeatureId, FeatureSpec] = {
@@ -111,6 +112,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description="基于 MiniMax-H3-Image 的原生高清文生图，最高直出 4K（16MP）。",
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
+        benchmark_h100_seconds=22,
+        benchmark_spec_label="1024×1024 · 6步",
     ),
     FeatureId.IMAGE_EDIT: FeatureSpec(
         id=FeatureId.IMAGE_EDIT,
@@ -137,6 +140,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ),
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
+        benchmark_h100_seconds=25,
+        benchmark_spec_label="1024×1024 · 6步",
     ),
     FeatureId.IMAGE_QWEN_21: FeatureSpec(
         id=FeatureId.IMAGE_QWEN_21,
@@ -161,6 +166,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
             "通义千问 7B 单流全能生图与编辑模型，原生支持透明通道 PNG 生成/主体抠图、"
             "精准海报文字渲染及最多 10 张参考图融合。"
         ),
+        benchmark_h100_seconds=28,
+        benchmark_spec_label="1024×1024 · 40步",
     ),
     FeatureId.IMAGE_QWEN_21_TURBO: FeatureSpec(
         id=FeatureId.IMAGE_QWEN_21_TURBO,
@@ -185,6 +192,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
             "Qwen-Image 2.1 官方 8 步极速加速版（CFG=1.0），同样完整支持原生透明通道、"
             "主体抠图与 10 图融合编辑。"
         ),
+        benchmark_h100_seconds=12,
+        benchmark_spec_label="1024×1024 · 8步",
     ),
     FeatureId.IMAGE_FLUX3_KLEIN: FeatureSpec(
         id=FeatureId.IMAGE_FLUX3_KLEIN,
@@ -209,6 +218,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
             "Black Forest Labs 5.6B 开源图像生成与精修模型，支持画框指定物体位置、"
             "框内局部改写、移动物体或一键消除，轻松与视频模型共存。"
         ),
+        benchmark_h100_seconds=14,
+        benchmark_spec_label="1024×1024 · 16步",
     ),
     # ------------------------------------------------------------------
     # 视频通用生成（FL2VA）
@@ -238,6 +249,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ),
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
+        benchmark_h100_seconds=38,
+        benchmark_spec_label="5s 720p · 6步",
     ),
     FeatureId.VIDEO_PRUNED_FL2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRUNED_FL2VA,
@@ -261,6 +274,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description="20B 剪枝均衡版文生/图生/首尾帧视频+立体声模型，兼顾速度与电影质感。",
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
+        benchmark_h100_seconds=95,
+        benchmark_spec_label="5s 720p · 20步",
     ),
     FeatureId.VIDEO_PRO_FL2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRO_FL2VA,
@@ -286,6 +301,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ),
         min_recommended_vram_gb=40.0,
         min_recommended_ram_gb=80.0,
+        benchmark_h100_seconds=180,
+        benchmark_spec_label="5s 720p · 28步",
     ),
     # ------------------------------------------------------------------
     # 视频多参考编辑（Ref2VA）
@@ -312,6 +329,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description="4-8 步极速全能多参考视频生成与指令视频编辑，支持上传参考图片、视频与音频。",
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
+        benchmark_h100_seconds=42,
+        benchmark_spec_label="5s 720p · 6步",
     ),
     FeatureId.VIDEO_PRUNED_REF2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRUNED_REF2VA,
@@ -335,6 +354,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description="20B 剪枝多参考视频生成与编辑模型，支持多图、参考视频与音频融合。",
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
+        benchmark_h100_seconds=105,
+        benchmark_spec_label="5s 720p · 20步",
     ),
     FeatureId.VIDEO_PRO_REF2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRO_REF2VA,
@@ -360,6 +381,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ),
         min_recommended_vram_gb=40.0,
         min_recommended_ram_gb=80.0,
+        benchmark_h100_seconds=195,
+        benchmark_spec_label="5s 720p · 28步",
     ),
     # ------------------------------------------------------------------
     # 角色换人与全景重拍（Viggle）
@@ -386,6 +409,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description="基于 MiniMax-H3 的 DMD 少步角色替换模型，保留原镜头动作精准替换人物。",
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
+        benchmark_h100_seconds=48,
+        benchmark_spec_label="5s 720p · 6步",
     ),
     FeatureId.VIDEO_VIGGLE_REMAKE: FeatureSpec(
         id=FeatureId.VIDEO_VIGGLE_REMAKE,
@@ -409,6 +434,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description="Viggle 全景重拍模型，支持多角色替换、道具增删、天气光影与整体风格重制。",
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
+        benchmark_h100_seconds=50,
+        benchmark_spec_label="5s 720p · 6步",
     ),
 }
 
@@ -459,47 +486,108 @@ def estimate_peak_activation_vram(
     return round(min(base_video_act * duration_scale * backbone_factor, 23.5), 2)
 
 
-def check_feature_hardware_support(
+class GenerationTimeEstimate(BaseModel):
+    """基于社区公开基准数据与当前显卡/内存换页开销估算的单次生成耗时。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    benchmark_spec: str
+    base_seconds: int
+    offload_penalty_pct: int
+    estimated_seconds: int
+    label: str
+    upgrade_recommended: bool = False
+    upgrade_hint: str | None = None
+
+
+def estimate_feature_generation_time(
     feature_id: FeatureId,
     *,
     total_vram_gb: float,
     total_ram_gb: float,
     device_name: str,
-    cuda_mode: bool,
-) -> tuple[bool, str | None]:
-    """校验当前真实 CUDA 设备显存与内存是否达到该模型的流畅运行门槛。
+    sm_major: int = 8,
+    uses_offload_stream: bool = False,
+) -> GenerationTimeEstimate:
+    """结合社区基准耗时与当前 GPU 算力、显存/内存换页倍率估算单次生成耗时（绝不禁用模型）。
 
-    当设备配置低于门槛（例如 L4 22GB 显存 / 53GB 内存运行依赖 32B 文本编码器的 MiniMax-H3）时，
-    强行换页会导致生成效率降低 50% 以上，默认直接拦截并明确提示更换至 A100 / H100。
-    高级用户若坚持降级运行，可设置环境变量 `H3_ALLOW_LOW_SPEC_FALLBACK=1` 放行。
+    - 全常驻显存（无换页）：显示如 `预估 30s`
+    - 轻中度换页（115%~149%）：显示如 `预估 70s×130%`
+    - 重度换页/双阶段重载（≥150%）：显示如 `预估 55s×550% · 建议升级机器`
     """
     spec = FEATURES[feature_id]
-    if not spec.cuda_supported:
-        return False, spec.unsupported_reason or f"功能 '{spec.display_name}' 暂未支持。"
+    name_upper = device_name.upper()
 
-    if not cuda_mode:
-        return True, None
+    if any(k in name_upper for k in ("H100", "H200", "B200", "B300")) or sm_major >= 9:
+        compute_factor = 1.0
+    elif "A100" in name_upper or total_vram_gb >= 38.0:
+        compute_factor = 1.35
+    elif "L4" in name_upper or total_vram_gb >= 20.0:
+        compute_factor = 2.4
+    else:
+        compute_factor = 3.2
 
-    if os.environ.get("H3_ALLOW_LOW_SPEC_FALLBACK", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    ):
-        return True, None
+    base_sec = max(5, round(spec.benchmark_h100_seconds * compute_factor))
 
-    if total_vram_gb < spec.min_recommended_vram_gb or total_ram_gb < spec.min_recommended_ram_gb:
+    needs_32b_te = ComponentId.H3_TEXT_ENCODER in spec.dependencies
+    if not needs_32b_te:
+        if total_vram_gb >= 16.0 and not uses_offload_stream:
+            penalty_pct = 100
+        elif total_vram_gb >= 12.0:
+            penalty_pct = 135
+        else:
+            penalty_pct = 220
+    else:
+        is_33b_pro_video = spec.min_recommended_ram_gb >= 80.0
+        if total_vram_gb >= 76.0 and total_ram_gb >= 100.0 and not uses_offload_stream:
+            penalty_pct = 100
+        elif total_vram_gb >= 36.0 and total_ram_gb >= 64.0:
+            if is_33b_pro_video:
+                penalty_pct = 180
+            elif uses_offload_stream or total_vram_gb < 48.0:
+                penalty_pct = 130
+            else:
+                penalty_pct = 100
+        elif total_ram_gb >= 64.0:
+            penalty_pct = 280 if is_33b_pro_video else 220
+        else:
+            if spec.modality == FeatureModality.IMAGE:
+                penalty_pct = 550
+            elif is_33b_pro_video:
+                penalty_pct = 530
+            else:
+                penalty_pct = 400
+
+    est_total = max(base_sec, round(base_sec * penalty_pct / 100.0))
+    upgrade_recommended = penalty_pct >= 150
+
+    if penalty_pct <= 105:
+        label = f"预估 {base_sec}s"
+    elif upgrade_recommended:
+        label = f"预估 {base_sec}s×{penalty_pct}% · 建议升级机器"
+    else:
+        label = f"预估 {base_sec}s×{penalty_pct}%"
+
+    upgrade_hint: str | None = None
+    if upgrade_recommended:
         rec_gpu = (
             "A100 (80G) 或 H100"
             if spec.min_recommended_ram_gb >= 80.0
             else "A100 (40G/80G) 或 H100"
         )
-        reason = (
-            f"当前设备（{device_name} · {total_vram_gb:.1f} GB 显存 / {total_ram_gb:.1f} GB 内存）"
-            f"配置不足：流畅运行该模型需 ≥{int(spec.min_recommended_vram_gb)} GB 显存与 "
-            f"≥{int(spec.min_recommended_ram_gb)} GB 内存，强行换页会导致生成效率降低 50% 以上，"
-            f"请更换为 {rec_gpu} 设备。"
+        upgrade_hint = (
+            f"当前设备（{device_name} · {total_vram_gb:.1f} GB 显存 / "
+            f"{total_ram_gb:.1f} GB 内存）运行该模型需频繁换页，按基准（"
+            f"{spec.benchmark_spec_label}）预估耗时 {base_sec}s×{penalty_pct}%"
+            f"（约 {est_total}s），建议升级至 {rec_gpu}（当前仍可正常使用）。"
         )
-        return False, reason
 
-    return True, None
+    return GenerationTimeEstimate(
+        benchmark_spec=spec.benchmark_spec_label,
+        base_seconds=base_sec,
+        offload_penalty_pct=penalty_pct,
+        estimated_seconds=est_total,
+        label=label,
+        upgrade_recommended=upgrade_recommended,
+        upgrade_hint=upgrade_hint,
+    )

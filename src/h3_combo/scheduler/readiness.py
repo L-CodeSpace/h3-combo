@@ -12,10 +12,10 @@ from h3_combo.catalog import (
     FeatureCategory,
     FeatureId,
     FeatureModality,
-    check_feature_hardware_support,
+    StorageTier,
+    estimate_feature_generation_time,
     get_component_size_gb,
 )
-from h3_combo.config import EngineMode
 from h3_combo.scheduler.budget import FeatureLifecycleState
 from h3_combo.scheduler.manager import ModelManager
 from h3_combo.scheduler.prefetch import BackgroundPrefetchManager, PrefetchStatus
@@ -78,6 +78,31 @@ class FeatureReadinessItem(BaseModel):
     supported: bool = Field(default=True, description="当前 CUDA 引擎是否已支持此功能。")
     unsupported_reason: str | None = Field(
         default=None, description="暂未支持时的原因说明（支持时为 null）。"
+    )
+    benchmark_spec: str = Field(
+        default="", description="预估生成耗时的固定基准参数（如 1024×1024 · 6步 / 5s 720p · 6步）。"
+    )
+    benchmark_base_seconds: int = Field(
+        default=0, description="当前 GPU 算力在无换页时的单次生成基准耗时（秒）。"
+    )
+    offload_penalty_pct: int = Field(
+        default=100, description="当前设备显存/内存换页导致的耗时倍率百分比（100 表示无换页）。"
+    )
+    estimated_gen_seconds: int = Field(
+        default=0, description="计入换页倍率后的单次生成总预估耗时（秒）。"
+    )
+    gen_estimate_label: str = Field(
+        default="",
+        description=(
+            "面向创作者的预估耗时文案"
+            "（如 预估 30s / 预估 70s×130% / 预估 55s×550% · 建议升级机器）。"
+        ),
+    )
+    upgrade_recommended: bool = Field(
+        default=False, description="是否因换页严重降速而建议升级设备（仍可正常使用）。"
+    )
+    upgrade_hint: str | None = Field(
+        default=None, description="建议升级设备时的中文详细提示（无须升级时为 null）。"
     )
 
 
@@ -185,18 +210,23 @@ def build_features_readiness(
         est_load_s = _estimate_post_download_seconds(plan, loaded_components)
         evict_summary = _build_evict_summary(plan)
 
-        hw_supported, hw_reason = check_feature_hardware_support(
+        uses_offload_stream = (
+            info.primary_tier == StorageTier.OFFLOAD_STREAM
+            or plan.resolved_target_tier == StorageTier.OFFLOAD_STREAM
+        )
+        gen_est = estimate_feature_generation_time(
             fid,
             total_vram_gb=manager.hardware.total_vram_gb,
             total_ram_gb=manager.hardware.total_ram_gb,
             device_name=manager.hardware.device_name,
-            cuda_mode=manager.hardware.effective_engine == EngineMode.CUDA,
+            sm_major=manager.hardware.sm_major,
+            uses_offload_stream=uses_offload_stream,
         )
 
-        if not hw_supported:
+        if not spec.cuda_supported:
             readiness = FeatureReadinessKind.NEEDS_DOWNLOAD
-            headline = hw_reason or "当前设备配置不足，请更换更高配置设备"
-            short_badge = "需换更高配置" if spec.cuda_supported else "暂未支持"
+            headline = spec.unsupported_reason or "暂未支持"
+            short_badge = "暂未支持"
             can_use_now = False
             est_load_s = 0
         elif info.state == FeatureLifecycleState.LOADED_VRAM:
@@ -277,12 +307,19 @@ def build_features_readiness(
                 evict_summary=evict_summary,
                 headline=headline,
                 short_badge=short_badge,
-                requires_confirmation=False if not hw_supported else plan.requires_confirmation,
+                requires_confirmation=plan.requires_confirmation,
                 pending_jobs=info.pending_jobs,
                 running_jobs=info.running_jobs,
                 supports_editing=spec.supports_editing,
-                supported=hw_supported,
-                unsupported_reason=hw_reason,
+                supported=spec.cuda_supported,
+                unsupported_reason=spec.unsupported_reason,
+                benchmark_spec=gen_est.benchmark_spec,
+                benchmark_base_seconds=gen_est.base_seconds,
+                offload_penalty_pct=gen_est.offload_penalty_pct,
+                estimated_gen_seconds=gen_est.estimated_seconds,
+                gen_estimate_label=gen_est.label,
+                upgrade_recommended=gen_est.upgrade_recommended,
+                upgrade_hint=gen_est.upgrade_hint,
             )
         )
 

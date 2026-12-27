@@ -209,7 +209,6 @@ export function WorkbenchCard({
   const cardRef = useRef<HTMLDivElement>(null);
   const serverAssetMapRef = useRef<WeakMap<File, string>>(new WeakMap());
   const pendingArtifactRefsRef = useRef<Set<string>>(new Set());
-  const didAutoSelectTabRef = useRef(false);
 
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("video");
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -384,41 +383,6 @@ export function WorkbenchCard({
 
   const featureMap = new Map(features.map((f) => [f.feature_id, f]));
   const readinessMap = new Map(readinessItems.map((r) => [r.feature_id, r]));
-
-  const hasAnySupportedVideo = VIDEO_MODEL_CATALOG.some(
-    (m) => readinessMap.get(m.id)?.supported !== false
-  );
-  const firstSupportedImageModel = IMAGE_MODEL_CATALOG.find(
-    (m) => readinessMap.get(m.id)?.supported !== false
-  )?.id;
-  const isCurrentVideoUnsupported =
-    readinessMap.get(videoModel)?.supported === false;
-  const isCurrentImageUnsupported =
-    readinessMap.get(imageModel)?.supported === false;
-
-  // 首次拿到硬件就绪清单时：若当前设备（如 Colab L4）不支持重型 32B H3 模型，
-  // 自动切到当前设备可流畅运行的轻量模型，避免默认停留在被拦截的高配模型上。
-  useEffect(() => {
-    if (readinessItems.length === 0) return;
-    if (
-      readinessMap.get(imageModel)?.supported === false &&
-      firstSupportedImageModel &&
-      firstSupportedImageModel !== imageModel
-    ) {
-      handleSelectImageModel(firstSupportedImageModel);
-    }
-    if (!didAutoSelectTabRef.current) {
-      didAutoSelectTabRef.current = true;
-      if (!hasAnySupportedVideo && firstSupportedImageModel) {
-        setActiveTab("image");
-      }
-    }
-  }, [
-    readinessItems,
-    imageModel,
-    hasAnySupportedVideo,
-    firstSupportedImageModel,
-  ]);
 
   const selectedVideoSpec =
     VIDEO_MODEL_CATALOG.find((m) => m.id === videoModel) ??
@@ -1454,7 +1418,6 @@ export function WorkbenchCard({
   };
 
   const videoSubmitLabel = (() => {
-    if (isCurrentVideoUnsupported) return "当前设备配置不足（请换 A100 / H100）";
     const suffix = batchCount > 1 ? ` (${batchCount}条)` : "";
     if (lipSyncMode) return `开始对口型拍片${suffix}`;
     if (videoModel === "video_viggle_animate") return `开始一键换角${suffix}`;
@@ -1464,7 +1427,6 @@ export function WorkbenchCard({
   })();
 
   const imageSubmitLabel = (() => {
-    if (isCurrentImageUnsupported) return "当前设备配置不足（请换 A100 / H100）";
     const suffix = batchCount > 1 ? ` (${batchCount}张)` : "";
     if (isQwenImageModel && iQwenLayerMode === "extract_subject") {
       return `开始一键抠图${suffix}`;
@@ -1618,26 +1580,6 @@ export function WorkbenchCard({
                 </button>
               )}
             </div>
-
-            {!hasAnySupportedVideo && firstSupportedImageModel && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/45 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
-                <span>
-                  MiniMax-H3 视频系列共享 32B 编码器，当前设备强行换页会导致效率降低 50% 以上，建议更换至 A100 (40G/80G) 或 H100；当前设备可流畅使用 Qwen-Image 2.1 / FLUX.3 图像创作。
-                </span>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={() => {
-                    handleSelectImageModel(firstSupportedImageModel);
-                    setActiveTab("image");
-                  }}
-                  className="shrink-0 border-amber-500/50 bg-background text-amber-900 hover:bg-amber-500/15 dark:text-amber-200"
-                >
-                  切到图片区流畅创作
-                </Button>
-              </div>
-            )}
 
             <ModelReadinessBanner
               feature={featureMap.get(videoModel)}
@@ -1980,7 +1922,7 @@ export function WorkbenchCard({
 
                 <Button
                   type="submit"
-                  disabled={isSubmitting || isCurrentVideoUnsupported}
+                  disabled={isSubmitting}
                   className="h-10 w-full gap-2 text-sm font-medium"
                 >
                   {isSubmitting ? (
@@ -2187,7 +2129,7 @@ export function WorkbenchCard({
 
                 <Button
                   type="submit"
-                  disabled={isSubmitting || isCurrentImageUnsupported}
+                  disabled={isSubmitting}
                   className="h-10 w-full gap-2 text-sm font-medium"
                 >
                   {isSubmitting ? (

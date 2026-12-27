@@ -126,6 +126,35 @@ function MiniReadinessTag({ item }: { item?: FeatureReadinessItem }) {
   );
 }
 
+function GenEstimateBadge({ item }: { item?: FeatureReadinessItem }) {
+  if (!item?.gen_estimate_label) return null;
+  const penalty = item.offload_penalty_pct ?? 100;
+  const isUpgrade = Boolean(item.upgrade_recommended);
+  const isMildOffload = !isUpgrade && penalty > 105;
+  const tooltip =
+    item.upgrade_hint ||
+    (item.benchmark_spec
+      ? `基准参数：${item.benchmark_spec}${penalty > 105 ? `（换页倍率 ${penalty}%，约 ${item.estimated_gen_seconds ?? item.benchmark_base_seconds}s）` : ""}`
+      : undefined);
+
+  return (
+    <Badge
+      variant="outline"
+      title={tooltip}
+      className={cn(
+        "h-5 px-1.5 font-mono text-[10px] font-medium",
+        isUpgrade
+          ? "border-amber-500/45 bg-amber-500/12 text-amber-800 dark:text-amber-300"
+          : isMildOffload
+            ? "border-sky-500/35 bg-sky-500/8 text-sky-700 dark:text-sky-300"
+            : "border-border/80 bg-muted/40 text-muted-foreground"
+      )}
+    >
+      {item.gen_estimate_label}
+    </Badge>
+  );
+}
+
 export function ModelSelectorPanel<T extends FeatureId>({
   models,
   selectedId,
@@ -250,6 +279,7 @@ export function ModelSelectorPanel<T extends FeatureId>({
             >
               {selectedReadiness?.speed_hint || selectedModel.speedHint}
             </Badge>
+            <GenEstimateBadge item={selectedReadiness} />
             <MiniReadinessTag item={selectedReadiness} />
           </div>
 
@@ -352,6 +382,7 @@ export function ModelSelectorPanel<T extends FeatureId>({
                         <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
                           {speedText}
                         </span>
+                        <GenEstimateBadge item={rItem} />
                         <MiniReadinessTag item={rItem} />
                       </div>
 

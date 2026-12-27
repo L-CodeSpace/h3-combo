@@ -383,6 +383,26 @@ export function ModelResourceModal({
                           </span>
                         )}
                         <ReadinessBadge item={item} />
+                        {item.gen_estimate_label && (
+                          <span
+                            title={
+                              item.upgrade_hint ||
+                              (item.benchmark_spec
+                                ? `按基准参数（${item.benchmark_spec}）结合当前机器算力与换页倍率预估`
+                                : "结合当前机器算力与换页倍率预估")
+                            }
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                              item.upgrade_recommended
+                                ? "border-amber-500/40 bg-amber-500/12 text-amber-800 dark:text-amber-200"
+                                : (item.offload_penalty_pct ?? 100) > 105
+                                  ? "border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                                  : "border-border bg-muted/60 text-muted-foreground"
+                            )}
+                          >
+                            {item.gen_estimate_label}
+                          </span>
+                        )}
                         {item.is_downloaded && !item.can_use_immediately && (
                           <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 dark:text-emerald-400">
                             <HardDrive className="size-3" />
@@ -402,6 +422,12 @@ export function ModelResourceModal({
                           ? `正在后台预下载（${livePct}%，不影响当前生成）· 下载后载入约 ${item.estimated_load_seconds}s`
                           : item.headline}
                       </p>
+
+                      {item.upgrade_recommended && item.upgrade_hint && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                          {item.upgrade_hint}
+                        </p>
+                      )}
 
                       {item.evict_summary && !item.can_use_immediately && (
                         <p className="text-[11px] text-amber-700 dark:text-amber-300">

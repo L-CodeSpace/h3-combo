@@ -31,7 +31,6 @@ from h3_combo.catalog import (
     QuantMode,
     ResolvedComponentSource,
     StorageTier,
-    check_feature_hardware_support,
     resolve_component_source,
 )
 from h3_combo.config import AppSettings, HardwareProfile
@@ -1197,15 +1196,8 @@ class H3CudaEngine:
         torch_mod = importlib.import_module("torch")
 
         spec = FEATURES[ctx.feature_id]
-        hw_supported, hw_reason = check_feature_hardware_support(
-            ctx.feature_id,
-            total_vram_gb=self.hardware.total_vram_gb,
-            total_ram_gb=self.hardware.total_ram_gb,
-            device_name=self.hardware.device_name,
-            cuda_mode=self.hardware.cuda_available,
-        )
-        if not hw_supported:
-            msg = hw_reason or f"当前设备暂不适合运行 '{spec.display_name}'。"
+        if not spec.cuda_supported:
+            msg = spec.unsupported_reason or f"功能 '{spec.display_name}' 暂未支持真实 CUDA 推理。"
             raise RuntimeError(msg)
         plan = resolve_acceleration_plan(
             accel_config,
