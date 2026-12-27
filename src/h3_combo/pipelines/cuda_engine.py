@@ -33,7 +33,10 @@ from h3_combo.catalog import (
     resolve_component_source,
 )
 from h3_combo.config import AppSettings, HardwareProfile
-from h3_combo.pipelines.hf_progress import download_hf_component_with_progress
+from h3_combo.pipelines.hf_progress import (
+    DownloadCancelledError,
+    download_hf_component_with_progress,
+)
 from h3_combo.pipelines.media_io import (
     align_dimension,
     align_h3_num_frames,
@@ -466,8 +469,13 @@ class H3CudaEngine:
         component_id: ComponentId,
         tier: StorageTier,
         quant_mode: QuantMode,
+        *,
+        stop_event: threading.Event | None = None,
     ) -> Any:
         """从 Hugging Face Hub 加载单个组件权重（支持预量化单文件与目录）并放置到指定层级。"""
+        if stop_event is not None and stop_event.is_set():
+            raise DownloadCancelledError(f"组件 {component_id.value} 加载已取消。")
+
         torch_mod = importlib.import_module("torch")
         diffusers_mod = importlib.import_module("diffusers")
         spec = COMPONENTS[component_id]
@@ -500,7 +508,7 @@ class H3CudaEngine:
             source.is_prequantized,
         )
 
-        # 步骤 1：参考 Wan2GP 逐文件/精确单文件下载 + 禁用 Xet + 实时磁盘增量进度播报
+        # 步骤 1：参考 Wan2GP 逐文件/精确单文件下载 + 禁用 Xet + 断流自动重连 + 实时瞬时网速
         downloaded_single_file: Path | None = None
         if self._activity is not None:
             try:
@@ -515,9 +523,15 @@ class H3CudaEngine:
                     target_tier=tier,
                     estimated_total_gb=source.download_gb,
                     activity=self._activity,
+                    stop_event=stop_event,
                 )
+            except DownloadCancelledError:
+                raise
             except Exception as exc:
                 logger.warning("预下载进度捕获跳过（%s），将由加载器直接拉取。", exc)
+
+            if stop_event is not None and stop_event.is_set():
+                raise DownloadCancelledError(f"组件 {component_id.value} 加载已取消。")
 
             self._activity.update_loader(
                 phase=ActivityPhase.LOADING,
@@ -527,6 +541,9 @@ class H3CudaEngine:
                 progress=0.85,
                 message=f"正在载入权重到 {tier.value}：{spec.display_name}",
             )
+
+        if stop_event is not None and stop_event.is_set():
+            raise DownloadCancelledError(f"组件 {component_id.value} 加载已取消。")
 
         # 单文件预量化通道（Unsloth TorchAO INT8/FP8 单文件或用户覆写单文件）
         if source.weight_file:

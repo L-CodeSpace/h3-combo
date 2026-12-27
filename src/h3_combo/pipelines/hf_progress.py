@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,10 @@ from h3_combo.scheduler.activity import ActivityPhase, ServerActivityTracker
 logger = logging.getLogger(__name__)
 
 _TQDM_LOCK = threading.RLock()
+
+
+class DownloadCancelledError(RuntimeError):
+    """下载过程被用户切换模型或取消请求主动中断时抛出。"""
 
 
 def make_hf_tqdm_class(
@@ -199,6 +204,148 @@ def _repo_cache_dir(cache_dir: Path, repo_id: str) -> Path:
 ProgressEmitFn = Callable[[float, float, float, float | None, float | None, str], None]
 
 
+def _download_one_file_resilient(
+    *,
+    hf_hub: Any,
+    repo_id: str,
+    rfilename: str,
+    cache_dir: Path,
+    token: str | None,
+    short_name: str,
+    file_size_bytes: int,
+    base_completed_bytes: int,
+    total_bytes: int,
+    total_gb: float,
+    emit: ProgressEmitFn,
+    stop_event: threading.Event | None = None,
+    stall_timeout_s: float = 35.0,
+    max_retries: int = 5,
+    poll_interval_s: float = 0.5,
+) -> Path:
+    """带断流停滞检测 + 自动断点续传重连 + 瞬时 3 秒滑动网速 + 立即响应取消的单文件下载器。"""
+    before_bytes = _scan_dir_bytes(_repo_cache_dir(cache_dir, repo_id))
+    last_err: Exception | None = None
+
+    for attempt in range(1, max_retries + 1):
+        if stop_event is not None and stop_event.is_set():
+            raise DownloadCancelledError(f"下载已取消：{short_name}")
+
+        done_event = threading.Event()
+        result_box: list[str] = []
+        error_box: list[Exception] = []
+
+        def _worker(
+            _res: list[str] = result_box,
+            _err: list[Exception] = error_box,
+            _done: threading.Event = done_event,
+        ) -> None:
+            try:
+                path_str = hf_hub.hf_hub_download(
+                    repo_id=repo_id,
+                    filename=rfilename,
+                    cache_dir=str(cache_dir),
+                    token=token,
+                )
+                _res.append(str(path_str))
+            except Exception as exc:  # pragma: no cover - verified via retry test
+                _err.append(exc)
+            finally:
+                _done.set()
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+
+        now0 = time.monotonic()
+        last_growth_ts = now0
+        last_emit_ts = 0.0
+        last_seen_bytes = _scan_dir_bytes(_repo_cache_dir(cache_dir, repo_id))
+        # 近 ~3 秒滑动窗口样本，用于计算真实瞬时网速（停滞时立即归零，不再缓慢衰减误导）
+        samples: deque[tuple[float, int]] = deque([(now0, last_seen_bytes)], maxlen=8)
+        stalled = False
+
+        while not done_event.wait(poll_interval_s):
+            if stop_event is not None and stop_event.is_set():
+                raise DownloadCancelledError(f"下载已取消：{short_name}")
+
+            now = time.monotonic()
+            cur_dir_bytes = _scan_dir_bytes(_repo_cache_dir(cache_dir, repo_id))
+            if cur_dir_bytes > last_seen_bytes:
+                last_seen_bytes = cur_dir_bytes
+                last_growth_ts = now
+
+            samples.append((now, cur_dir_bytes))
+            while len(samples) > 2 and (now - samples[0][0]) > 4.0:
+                samples.popleft()
+
+            stalled_for = now - last_growth_ts
+            delta_file = max(cur_dir_bytes - before_bytes, 0)
+            if file_size_bytes > 0:
+                delta_file = min(delta_file, file_size_bytes)
+            cur_done = base_completed_bytes + delta_file
+
+            win_dt = max(now - samples[0][0], 0.001)
+            win_db = max(cur_dir_bytes - samples[0][1], 0)
+            inst_speed_mb = (win_db / (1024**2)) / win_dt if win_dt >= 0.4 else 0.0
+
+            if stalled_for >= stall_timeout_s:
+                stalled = True
+                logger.warning(
+                    "分片 %s 连续 %.0fs 无字节增长（卡在 %.2f GB），"
+                    "将自动发起第 %d/%d 次断点续传重连...",
+                    short_name,
+                    stalled_for,
+                    delta_file / (1024**3),
+                    attempt + 1,
+                    max_retries,
+                )
+                break
+
+            if (now - last_emit_ts) >= 1.0:
+                last_emit_ts = now
+                frac = min(cur_done / total_bytes, 0.995) if total_bytes > 0 else 0.0
+                rem_mb = max(total_bytes - cur_done, 0) / (1024**2)
+                eta_s = rem_mb / inst_speed_mb if inst_speed_mb > 0.1 else None
+                display_name = (
+                    f"{short_name} · 停滞 {int(stalled_for)}s"
+                    if stalled_for >= 8.0
+                    else (
+                        f"{short_name} · 重试 {attempt}/{max_retries}"
+                        if attempt > 1
+                        else short_name
+                    )
+                )
+                emit(frac, cur_done / (1024**3), total_gb, inst_speed_mb, eta_s, display_name)
+
+        if stop_event is not None and stop_event.is_set():
+            raise DownloadCancelledError(f"下载已取消：{short_name}")
+
+        if not stalled and result_box:
+            return Path(result_box[0])
+
+        if stalled:
+            last_err = TimeoutError(f"分片 {short_name} 连续 {stall_timeout_s:.0f}s 断流停滞")
+        elif error_box:
+            last_err = error_box[0]
+            logger.warning(
+                "分片 %s 下载异常（第 %d/%d 次）：%s",
+                short_name,
+                attempt,
+                max_retries,
+                last_err,
+            )
+
+        if attempt < max_retries:
+            backoff_s = min(1.5 * attempt, 5.0)
+            deadline = time.monotonic() + backoff_s
+            while time.monotonic() < deadline:
+                if stop_event is not None and stop_event.is_set():
+                    raise DownloadCancelledError(f"下载已取消：{short_name}")
+                time.sleep(min(0.2, max(deadline - time.monotonic(), 0.0)))
+
+    assert last_err is not None
+    raise last_err
+
+
 def download_hf_component_with_progress(
     *,
     repo_id: str,
@@ -213,18 +360,20 @@ def download_hf_component_with_progress(
     activity: ServerActivityTracker | None = None,
     on_progress: ProgressEmitFn | None = None,
     stop_event: threading.Event | None = None,
+    stall_timeout_s: float = 35.0,
+    max_retries: int = 5,
 ) -> Path | None:
-    """参考 Wan2GP 的可靠逐文件下载策略：禁用易卡死的 Xet + 逐文件拉取 + 真实磁盘增量监控。
+    """参考 Wan2GP 的可靠逐文件下载策略：禁用易卡死的 Xet + 断流自动续传重连 + 实时瞬时网速。
 
-    1. 默认设置 HF_HUB_DISABLE_XET=1 规避 hf-xet 在 `Reconstructing (incomplete total...)` 挂起；
+    1. 默认设置 HF_HUB_DISABLE_XET=1 与 HF_HUB_DOWNLOAD_TIMEOUT=30 规避长连接僵死；
     2. 若提供 `weight_file`（如 Unsloth 预量化单文件 `.safetensors`），
        仅精确拉取该单文件并返回本地路径，绝不下载同仓库内的其他精度冗余文件；
-    3. 否则通过 HfApi.repo_info 获取子目录精确文件清单与字节总量，逐文件调用 hf_hub_download，
-       保证每个分片独立续传、详细日志落盘、不因多协程并发卡死；
-    4. 并发运行 1 秒级磁盘字节监控线程，即使底层使用 hf_transfer/Rust 下载也能实时平滑
-       汇报真实已下载 GB、网速（MB/s）与剩余耗时。
+    3. 每个分片内置 35s 无字节增长自动断点续传重试（最多 5 次）与近 3 秒滑动窗口瞬时网速，
+       并在收到 `stop_event` 取消信号后 0.5 秒内立即中断返回。
     """
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "30")
+    os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "20")
     hf_hub = importlib.import_module("huggingface_hub")
 
     def _emit(
@@ -258,6 +407,9 @@ def download_hf_component_with_progress(
                 ),
             )
 
+    if stop_event is not None and stop_event.is_set():
+        raise DownloadCancelledError(f"下载已取消：{component_name}")
+
     # 精确单文件模式（Unsloth 预量化 INT8/FP8 单文件或用户覆写单文件）
     if weight_file:
         clean_file = weight_file.lstrip("/")
@@ -285,44 +437,29 @@ def download_hf_component_with_progress(
             total_gb,
             os.environ.get("HF_HUB_DISABLE_XET", "0"),
         )
-        if stop_event is not None and stop_event.is_set():
-            return None
-
-        watch_stop = threading.Event()
-        repo_root = _repo_cache_dir(cache_dir, repo_id)
-        before_bytes = _scan_dir_bytes(repo_root)
-        file_start = time.monotonic()
-
-        def _watch_single() -> None:
-            while not watch_stop.wait(1.0):
-                now_bytes = _scan_dir_bytes(_repo_cache_dir(cache_dir, repo_id))
-                delta = min(max(now_bytes - before_bytes, 0), target_bytes)
-                elapsed_f = max(time.monotonic() - file_start, 0.1)
-                spd_mb = (delta / (1024**2)) / elapsed_f
-                frac = min(delta / target_bytes, 0.995)
-                rem_mb = max(target_bytes - delta, 0) / (1024**2)
-                eta_s = rem_mb / spd_mb if spd_mb > 0.1 else None
-                _emit(frac, delta / (1024**3), total_gb, spd_mb, eta_s, short_name)
-
         _emit(0.0, 0.0, total_gb, None, None, short_name)
-        watcher = threading.Thread(target=_watch_single, daemon=True)
-        watcher.start()
-        try:
-            local_file = hf_hub.hf_hub_download(
-                repo_id=repo_id,
-                filename=clean_file,
-                cache_dir=str(cache_dir),
-                token=token,
-            )
-        finally:
-            watch_stop.set()
-            watcher.join(timeout=1.5)
-
+        file_start = time.monotonic()
+        local_path = _download_one_file_resilient(
+            hf_hub=hf_hub,
+            repo_id=repo_id,
+            rfilename=clean_file,
+            cache_dir=cache_dir,
+            token=token,
+            short_name=short_name,
+            file_size_bytes=target_bytes,
+            base_completed_bytes=0,
+            total_bytes=target_bytes,
+            total_gb=total_gb,
+            emit=_emit,
+            stop_event=stop_event,
+            stall_timeout_s=stall_timeout_s,
+            max_retries=max_retries,
+        )
         elapsed_f = max(time.monotonic() - file_start, 0.1)
         spd_f = (target_bytes / (1024**2)) / elapsed_f
         logger.info("单文件完成 %s（耗时 %.1fs，均速 %.1f MB/s）", short_name, elapsed_f, spd_f)
         _emit(1.0, total_gb, total_gb, spd_f, 0.0, short_name)
-        return Path(local_file)
+        return local_path
 
     # 尝试枚举目标子目录内的精确文件列表与真实字节大小（Wan2GP 逐文件下载模式）
     file_entries: list[tuple[str, int]] = []
@@ -410,50 +547,12 @@ def download_hf_component_with_progress(
     )
 
     completed_bytes = 0
-    started_all = time.monotonic()
-
     for idx, (rfilename, fsize) in enumerate(file_entries, start=1):
         if stop_event is not None and stop_event.is_set():
-            return None
+            raise DownloadCancelledError(f"下载已取消：{component_name}")
         short_name = f"[{idx}/{len(file_entries)}] {Path(rfilename).name}"
         file_gb = fsize / (1024**3)
         logger.info("下载分片 %s（%.2f GB）...", short_name, file_gb)
-
-        # 启动实时磁盘字节监控：无论 hf_transfer 还是普通 HTTP，每秒平滑更新真实网速与进度
-        watch_stop = threading.Event()
-        repo_root = _repo_cache_dir(cache_dir, repo_id)
-        before_bytes = _scan_dir_bytes(repo_root)
-        file_start = time.monotonic()
-
-        def _watch_file(
-            _short: str = short_name,
-            _fsize: int = fsize,
-            _base_done: int = completed_bytes,
-            _before: int = before_bytes,
-            _fstart: float = file_start,
-            _stop: threading.Event = watch_stop,
-            _idx: int = idx,
-        ) -> None:
-            while not _stop.wait(1.0):
-                now_bytes = _scan_dir_bytes(_repo_cache_dir(cache_dir, repo_id))
-                delta = max(now_bytes - _before, 0)
-                if _fsize > 0:
-                    delta = min(delta, _fsize)
-                cur_done = _base_done + delta
-                elapsed_f = max(time.monotonic() - _fstart, 0.1)
-                spd_mb = (delta / (1024**2)) / elapsed_f
-                if spd_mb < 0.05:
-                    elapsed_all = max(time.monotonic() - started_all, 0.1)
-                    spd_mb = (cur_done / (1024**2)) / elapsed_all
-                frac = (
-                    min(cur_done / total_bytes, 0.995)
-                    if total_bytes > 0
-                    else min((_idx - 1) / max(len(file_entries), 1), 0.99)
-                )
-                rem_mb = max(total_bytes - cur_done, 0) / (1024**2)
-                eta_s = rem_mb / spd_mb if spd_mb > 0.1 else None
-                _emit(frac, cur_done / (1024**3), total_gb, spd_mb, eta_s, _short)
-
         _emit(
             completed_bytes / total_bytes if total_bytes > 0 else 0.0,
             completed_bytes / (1024**3),
@@ -462,19 +561,23 @@ def download_hf_component_with_progress(
             None,
             short_name,
         )
-        watcher = threading.Thread(target=_watch_file, daemon=True)
-        watcher.start()
-        try:
-            hf_hub.hf_hub_download(
-                repo_id=repo_id,
-                filename=rfilename,
-                cache_dir=str(cache_dir),
-                token=token,
-            )
-        finally:
-            watch_stop.set()
-            watcher.join(timeout=1.5)
-
+        file_start = time.monotonic()
+        _download_one_file_resilient(
+            hf_hub=hf_hub,
+            repo_id=repo_id,
+            rfilename=rfilename,
+            cache_dir=cache_dir,
+            token=token,
+            short_name=short_name,
+            file_size_bytes=fsize,
+            base_completed_bytes=completed_bytes,
+            total_bytes=total_bytes,
+            total_gb=total_gb,
+            emit=_emit,
+            stop_event=stop_event,
+            stall_timeout_s=stall_timeout_s,
+            max_retries=max_retries,
+        )
         completed_bytes += fsize
         elapsed_f = max(time.monotonic() - file_start, 0.1)
         spd_f = (fsize / (1024**2)) / elapsed_f if fsize > 0 else 0.0

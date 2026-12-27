@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import importlib
+import inspect
 import threading
 import time
 from collections.abc import Callable
@@ -39,6 +40,7 @@ from h3_combo.scheduler.errors import (
     BudgetExceededError,
     FeatureBusyError,
     FeatureDrainingError,
+    LoadCancelledError,
 )
 
 
@@ -169,10 +171,11 @@ class ModelManager:
             fid: FeatureLifecycleState.UNLOADED for fid in FeatureId
         }
         self._components: dict[ComponentId, ComponentRuntimeEntry] = {}
-        # 异步 LOADING 期间的预留层级/量化与回滚状态记录
+        # 异步 LOADING 期间的预留层级/量化、取消信号与回滚状态记录
         self._reserved_tiers: dict[ComponentId, StorageTier] = {}
         self._reserved_quants: dict[ComponentId, QuantMode] = {}
         self._pre_loading_states: dict[FeatureId, FeatureLifecycleState] = {}
+        self._load_cancel_events: dict[FeatureId, threading.Event] = {}
         # 记录每个功能的最近一次使用时间（单调时钟 + UTC 时间），用于 LRU 智能淘汰
         self._feature_last_used_mono: dict[FeatureId, float] = {}
         self._feature_last_used_utc: dict[FeatureId, datetime] = {}
@@ -418,6 +421,7 @@ class ModelManager:
             )
             self._pre_loading_states[feature_id] = self._feature_states[feature_id]
             self._feature_states[feature_id] = FeatureLifecycleState.LOADING
+            self._load_cancel_events[feature_id] = threading.Event()
 
             feat_spec = FEATURES[feature_id]
             for comp_id in feat_spec.dependencies:
@@ -439,6 +443,41 @@ class ModelManager:
                     self._reserved_tiers[comp_id] = target_tier
             return self.get_feature_info(feature_id)
 
+    def cancel_feature_loading(self, feature_id: FeatureId) -> bool:
+        """立即中止正在后台 LOADING 的功能，触发下载取消信号并回滚释放预留显存/内存。"""
+        with self.lock:
+            if self._feature_states[feature_id] != FeatureLifecycleState.LOADING:
+                return False
+            cancel_evt = self._load_cancel_events.get(feature_id)
+            if cancel_evt is not None:
+                cancel_evt.set()
+            self.rollback_feature_loading(feature_id)
+            if self._activity is not None:
+                self._activity.record_event(
+                    level=ActivityEventLevel.INFO,
+                    phase=ActivityPhase.UNLOADING,
+                    feature_id=feature_id,
+                    message=(
+                        f"已中止加载中的【{FEATURES[feature_id].display_name}】并释放预留空间"
+                    ),
+                )
+            return True
+
+    def _invoke_loader(
+        self,
+        comp_id: ComponentId,
+        tier: StorageTier,
+        quant: QuantMode,
+        cancel_event: threading.Event | None,
+    ) -> Any:
+        try:
+            params = inspect.signature(self._loader).parameters
+            if "stop_event" in params:
+                return self._loader(comp_id, tier, quant, stop_event=cancel_event)  # type: ignore[call-arg]
+        except (TypeError, ValueError):
+            pass
+        return self._loader(comp_id, tier, quant)
+
     def complete_reserved_load(
         self,
         feature_id: FeatureId,
@@ -454,8 +493,16 @@ class ModelManager:
         feat_spec = FEATURES[feature_id]
         deps = feat_spec.dependencies
         total_deps = max(len(deps), 1)
+        with self.lock:
+            cancel_event = self._load_cancel_events.get(feature_id)
+
+        def _is_cancelled() -> bool:
+            return cancel_event is not None and cancel_event.is_set()
 
         for idx, comp_id in enumerate(deps):
+            if _is_cancelled():
+                raise LoadCancelledError(feature_id)
+
             comp_spec = COMPONENTS[comp_id]
             desired_tier = (
                 target_tier
@@ -487,9 +534,25 @@ class ModelManager:
                         ),
                     )
                 # 耗时下载/量化/载入不持全局锁，允许 GPU 继续推理其他已加载模型
-                handle = self._loader(comp_id, desired_tier, desired_quant)
+                try:
+                    handle = self._invoke_loader(comp_id, desired_tier, desired_quant, cancel_event)
+                except Exception:
+                    if _is_cancelled():
+                        raise LoadCancelledError(feature_id) from None
+                    raise
+                if _is_cancelled():
+                    self._unloader(comp_id, handle)
+                    _default_release_cuda_cache()
+                    raise LoadCancelledError(feature_id)
+
                 now = time.monotonic()
                 with self.lock:
+                    if _is_cancelled() or (
+                        self._feature_states[feature_id] != FeatureLifecycleState.LOADING
+                    ):
+                        self._unloader(comp_id, handle)
+                        _default_release_cuda_cache()
+                        raise LoadCancelledError(feature_id)
                     self._components[comp_id] = ComponentRuntimeEntry(
                         component_id=comp_id,
                         tier=desired_tier,
@@ -532,7 +595,10 @@ class ModelManager:
                             _default_release_cuda_cache()
 
         with self.lock:
+            if _is_cancelled() or self._feature_states[feature_id] != FeatureLifecycleState.LOADING:
+                raise LoadCancelledError(feature_id)
             self._pre_loading_states.pop(feature_id, None)
+            self._load_cancel_events.pop(feature_id, None)
             primary_entry = self._components[feat_spec.primary_component]
             if primary_entry.tier in (StorageTier.VRAM, StorageTier.OFFLOAD_STREAM):
                 self._feature_states[feature_id] = FeatureLifecycleState.LOADED_VRAM
@@ -543,7 +609,7 @@ class ModelManager:
             return self.get_feature_info(feature_id)
 
     def rollback_feature_loading(self, feature_id: FeatureId) -> None:
-        """异步加载失败时自动回滚至 UNLOADED，并清理所有无引用的半截组件与预留项。"""
+        """异步加载失败或被中止时自动回滚至 UNLOADED，并清理无引用组件与预留项。"""
         with self.lock:
             self._pre_loading_states.pop(feature_id, None)
             self._feature_states[feature_id] = FeatureLifecycleState.UNLOADED

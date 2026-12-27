@@ -95,3 +95,11 @@ class PrefetchBusyError(SchedulerError):
         super().__init__(
             f"当前正在后台预下载 '{active_feature.value}'，请等待本次预下载完成后再下载其他模型。"
         )
+
+
+class LoadCancelledError(SchedulerError):
+    """后台加载中的模型被用户切换或主动中止时抛出。"""
+
+    def __init__(self, feature_id: FeatureId) -> None:
+        self.feature_id = feature_id
+        super().__init__(f"模型 '{feature_id.value}' 的后台加载已中止并释放预留空间。")

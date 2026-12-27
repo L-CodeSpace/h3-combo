@@ -20,7 +20,11 @@ from h3_combo.scheduler.activity import (
     ServerActivityTracker,
 )
 from h3_combo.scheduler.budget import FeatureLifecycleState
-from h3_combo.scheduler.errors import BudgetExceededError, FeatureDrainingError
+from h3_combo.scheduler.errors import (
+    BudgetExceededError,
+    FeatureDrainingError,
+    LoadCancelledError,
+)
 from h3_combo.scheduler.manager import FeatureRuntimeInfo, ModelManager
 from h3_combo.scheduler.queue import VramPriorityJobQueue
 from h3_combo.scheduler.smart_load import SmartActionKind, SmartLoadPlan
@@ -194,15 +198,29 @@ class AsyncModelLoader:
                         fid
                         for fid in FeatureId
                         if FEATURES[fid].primary_component == act.component_id
-                        and self._manager.get_feature_state(fid)
-                        not in (FeatureLifecycleState.UNLOADED, FeatureLifecycleState.LOADING)
+                        and self._manager.get_feature_state(fid) != FeatureLifecycleState.UNLOADED
                     ]
                     for gf in group_fids:
+                        if self._manager.get_feature_state(gf) == FeatureLifecycleState.LOADING:
+                            self._queue = deque(t for t in self._queue if t.feature_id != gf)
+                            self._manager.cancel_feature_loading(gf)
+                            continue
                         res = queue.request_unload_feature(gf, release_pinned=False)
                         if res.state == FeatureLifecycleState.DRAINING:
                             wait_drain.append(gf)
                 elif act.kind == SmartActionKind.DEMOTE_TO_RAM:
-                    demote_components.append(act.component_id)
+                    loading_fids = [
+                        fid
+                        for fid in FeatureId
+                        if FEATURES[fid].primary_component == act.component_id
+                        and self._manager.get_feature_state(fid) == FeatureLifecycleState.LOADING
+                    ]
+                    if loading_fids:
+                        for lf in loading_fids:
+                            self._queue = deque(t for t in self._queue if t.feature_id != lf)
+                            self._manager.cancel_feature_loading(lf)
+                    else:
+                        demote_components.append(act.component_id)
 
             # 2. 若无需等待排空，则立刻完成空闲显存底模的 RAM 降级，并原子预留目标 LOADING 状态
             if not wait_drain:
@@ -390,6 +408,14 @@ class AsyncModelLoader:
                         f"加载完成：{spec.display_name} 已就绪"
                         f"（状态：{info.state.value}，主干层级：{info.primary_tier.value}）"
                     ),
+                    feature_id=task.feature_id,
+                )
+            except LoadCancelledError:
+                # 已被用户切换模型主动中止，状态和预留空间已在 cancel_feature_loading 中释放
+                self._activity.record_event(
+                    level=ActivityEventLevel.INFO,
+                    phase=ActivityPhase.UNLOADING,
+                    message=f"已中止旧模型后台加载：{spec.display_name}",
                     feature_id=task.feature_id,
                 )
             except Exception as exc:
