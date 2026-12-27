@@ -24,7 +24,7 @@
 
 ## Google Colab CUDA 一键部署
 
-点击顶部 **Open in Colab** 徽章或打开 [colab/H3_Combo_Colab.ipynb](colab/H3_Combo_Colab.ipynb)，依次运行 Cell 1–4，即可通过 Cloudflare Tunnel 公网 HTTPS 打开单文件创作台 `/` 与 `/docs`。
+点击顶部 **Open in Colab** 徽章或打开 [colab/H3_Combo_Colab.ipynb](colab/H3_Combo_Colab.ipynb)，依次运行 Cell 1–4 即可（Cell 2 会直接从 GitHub `latest` Release 拉取预打包的 `.whl` 产物，内置单文件 HTML 创作台与全部 MiniMax 官方 Prompt Skills，**无需拉取源码或 Node.js**），通过 Cloudflare Tunnel 公网 HTTPS 打开 `/` 与 `/docs`。
 
 > **首次实测建议**：
 > 1. 在 Cell 1 填入已同意 MiniMax-H3 协议的 `HF_TOKEN`；默认使用 Colab 本地高速盘（若挂载 Google Drive 缓存请确保剩余空间 ≥ 200 GB）。
