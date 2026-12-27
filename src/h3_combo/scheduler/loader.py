@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import deque
@@ -28,6 +29,8 @@ from h3_combo.scheduler.errors import (
 from h3_combo.scheduler.manager import FeatureRuntimeInfo, ModelManager
 from h3_combo.scheduler.queue import VramPriorityJobQueue
 from h3_combo.scheduler.smart_load import SmartActionKind, SmartLoadPlan
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -419,6 +422,7 @@ class AsyncModelLoader:
                     feature_id=task.feature_id,
                 )
             except Exception as exc:
+                logger.exception("后台加载 %s 失败", spec.display_name)
                 if reserved_ok:
                     self._manager.rollback_feature_loading(task.feature_id)
                 err_msg = f"加载 {spec.display_name} 失败（已回滚为 UNLOADED）：{exc}"

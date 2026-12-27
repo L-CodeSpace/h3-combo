@@ -442,10 +442,26 @@ class H3CudaEngine:
                     "unflatten_tensor_state_dict 支持，请升级 torchao。"
                 )
                 raise RuntimeError(msg)
-            state_dict = unflatten_fn(raw_sd, metadata)
+            unflattened = unflatten_fn(raw_sd, metadata)
+            if isinstance(unflattened, tuple):
+                reconstructed = unflattened[0]
+                leftover = (
+                    unflattened[1]
+                    if len(unflattened) > 1 and isinstance(unflattened[1], dict)
+                    else {}
+                )
+                state_dict = {**leftover, **reconstructed}
+            elif isinstance(unflattened, dict):
+                state_dict = unflattened
+            else:
+                msg = f"TorchAO unflatten_tensor_state_dict 返回了未知类型：{type(unflattened)}"
+                raise TypeError(msg)
 
         # 3. 按 assign=True 原地注入预量化张量，保留 Float8Tensor/Int8Tensor 子类语义
         missing, unexpected = model.load_state_dict(state_dict, assign=True, strict=False)
+        if hasattr(model, "tie_weights"):
+            with contextlib.suppress(Exception):
+                model.tie_weights()
         if missing:
             logger.debug(
                 "单文件预量化模型 %s 存在 %d 个未匹配键（首项：%s）",

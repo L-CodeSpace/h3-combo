@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== [1/4] 检查并安装 uv ==="
+echo "=== [1/4] 检查并安装 uv 与 aria2c 多线程下载器 ==="
+if ! command -v aria2c >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+  apt-get update -qq && apt-get install -y -qq aria2 || true
+fi
 if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
   export PATH="$HOME/.local/bin:$PATH"
