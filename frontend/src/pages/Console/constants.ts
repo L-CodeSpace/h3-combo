@@ -1,0 +1,450 @@
+import type {
+  ActivityPhase,
+  AttentionBackend,
+  CacheStrategy,
+  CompileMode,
+  ControlNetMode,
+  FeatureCategory,
+  FeatureLifecycleState,
+  ImageModelId,
+  JobStage,
+  JobStatus,
+  OffloadEngine,
+  QualityPreset,
+  QuantMode,
+  StorageTier,
+  VideoModelId,
+} from "./types";
+
+export const QUALITY_PRESET_OPTIONS: ReadonlyArray<{
+  value: QualityPreset;
+  label: string;
+}> = [
+  { value: "480p", label: "480p" },
+  { value: "720p", label: "720p" },
+  { value: "1080p", label: "1080p" },
+  { value: "1k", label: "1K" },
+  { value: "2k", label: "2K" },
+  { value: "4k", label: "4K" },
+];
+
+export const VIDEO_DURATION_BUDGET_OPTIONS: ReadonlyArray<{
+  value: string;
+  label: string;
+}> = [
+  { value: "5", label: "5s" },
+  { value: "10", label: "10s" },
+  { value: "15", label: "15s" },
+];
+
+export const ATTENTION_OPTIONS: ReadonlyArray<{
+  value: AttentionBackend;
+  label: string;
+}> = [
+  { value: "auto", label: "auto" },
+  { value: "sage_hub", label: "sage_hub" },
+  { value: "sage_blackwell_hub", label: "sage_blackwell_hub" },
+  { value: "flash_4_hub", label: "flash_4_hub" },
+  { value: "_flash_3_hub", label: "_flash_3_hub" },
+  { value: "flash_hub", label: "flash_hub" },
+  { value: "native", label: "native (SDPA)" },
+];
+
+export const OFFLOAD_OPTIONS: ReadonlyArray<{
+  value: OffloadEngine;
+  label: string;
+}> = [
+  { value: "auto", label: "auto" },
+  { value: "none_resident", label: "none_resident" },
+  { value: "mmgp", label: "mmgp" },
+  { value: "diffusers_group_stream", label: "diffusers_group_stream" },
+  { value: "diffusers_auto_cpu", label: "diffusers_auto_cpu" },
+];
+
+export const DIT_QUANT_OPTIONS: ReadonlyArray<{
+  value: QuantMode;
+  label: string;
+}> = [
+  { value: "int8_weight_only", label: "int8_weight_only" },
+  { value: "fp8_weight_only", label: "fp8_weight_only" },
+  { value: "bf16", label: "bf16" },
+];
+
+export const TEXT_ENCODER_QUANT_OPTIONS: ReadonlyArray<{
+  value: QuantMode;
+  label: string;
+}> = [
+  { value: "fp8_weight_only", label: "fp8_weight_only (18 GB)" },
+  { value: "int8_weight_only", label: "int8_weight_only (20 GB)" },
+  { value: "bf16", label: "bf16 (62 GB)" },
+];
+
+export const CACHE_OPTIONS: ReadonlyArray<{
+  value: CacheStrategy;
+  label: string;
+}> = [
+  { value: "none", label: "关闭" },
+  { value: "first_block_cache", label: "first_block_cache" },
+  { value: "mag_cache", label: "mag_cache" },
+];
+
+export const COMPILE_OPTIONS: ReadonlyArray<{
+  value: CompileMode;
+  label: string;
+}> = [
+  { value: "off", label: "关闭" },
+  {
+    value: "max-autotune-no-cudagraphs",
+    label: "max-autotune-no-cudagraphs",
+  },
+  { value: "reduce-overhead", label: "reduce-overhead" },
+];
+
+export const DIMENSION_STEP = 32;
+export const IMAGE_DIM_MIN = 256;
+export const IMAGE_DIM_MAX = 4736;
+export const VIDEO_DIM_MIN = 256;
+export const VIDEO_DIM_MAX = 1920;
+export const IMAGE_NATIVE_MAX_PIXELS = 16_800_000;
+
+export const VIDEO_RESOLUTION_OPTIONS: ReadonlyArray<{
+  value: string;
+  label: string;
+}> = [
+  { value: "832x480", label: "832×480 (16:9)" },
+  { value: "480x832", label: "480×832 (9:16)" },
+  { value: "1280x768", label: "1280×768 (16:9)" },
+  { value: "768x1280", label: "768×1280 (9:16)" },
+  { value: "1024x1024", label: "1024×1024 (1:1)" },
+  { value: "1440x1440", label: "1440×1440 (1:1)" },
+  { value: "1920x1088", label: "1920×1088 (16:9)" },
+  { value: "1920x832", label: "1920×832 (21:9)" },
+];
+
+export const IMAGE_RESOLUTION_OPTIONS: ReadonlyArray<{
+  value: string;
+  label: string;
+}> = [
+  { value: "1024x1024", label: "1024×1024 (1:1)" },
+  { value: "1344x768", label: "1344×768 (16:9)" },
+  { value: "768x1344", label: "768×1344 (9:16)" },
+  { value: "1536x640", label: "1536×640 (21:9)" },
+  { value: "2048x2048", label: "2048×2048 (1:1)" },
+  { value: "2560x1440", label: "2560×1440 (16:9)" },
+  { value: "3552x4736", label: "3552×4736 (3:4)" },
+  { value: "4096x4096", label: "4096×4096 (1:1)" },
+];
+
+export const VIDEO_ASPECT_SHORTCUTS: ReadonlyArray<{
+  label: string;
+  value: string;
+}> = [
+  { label: "16:9", value: "1280x768" },
+  { label: "9:16", value: "768x1280" },
+  { label: "1:1", value: "1024x1024" },
+  { label: "21:9", value: "1920x832" },
+];
+
+export const IMAGE_ASPECT_SHORTCUTS: ReadonlyArray<{
+  label: string;
+  value: string;
+}> = [
+  { label: "1:1", value: "1024x1024" },
+  { label: "16:9", value: "1344x768" },
+  { label: "9:16", value: "768x1344" },
+  { label: "21:9", value: "1536x640" },
+];
+
+export const BATCH_COUNT_OPTIONS: ReadonlyArray<number> = [1, 2, 3, 4];
+
+export const FEATURE_CREATOR_LABELS: Record<string, string> = {
+  image_t2i: "高清生图",
+  image_edit: "多图修图",
+  image_controlnet: "结构控图",
+  video_flash_fl2va: "极速视频 14B",
+  video_pruned_fl2va: "均衡视频 20B",
+  video_pro_fl2va: "电影旗舰 33B",
+  video_controlnet_pruned: "精准控镜 20B",
+  video_controlnet_pro: "旗舰控镜 33B",
+  video_flash_ref2va: "极速视频编辑 14B",
+  video_pruned_ref2va: "均衡视频编辑 20B",
+  video_pro_ref2va: "旗舰视频编辑 33B",
+  video_viggle_animate: "Viggle 一键换角",
+  video_viggle_remake: "Viggle 全景重拍",
+};
+
+export const CATEGORY_LABELS: Record<FeatureCategory, string> = {
+  video_gen: "通用视频生成（文字 / 首尾帧）",
+  video_control: "精准控镜头（线稿 / 景深 / 骨架）",
+  video_edit: "多参考视频编辑（图 / 视频 / 音频融合）",
+  video_viggle: "角色换人与全景重拍（Viggle）",
+  image_omni: "全能生图与多图修图",
+  image_control: "精准结构控图",
+};
+
+export const CONTROLNET_MODE_OPTIONS: ReadonlyArray<{
+  value: ControlNetMode;
+  label: string;
+  hint: string;
+}> = [
+  { value: "canny", label: "线稿边缘", hint: "锁定画面轮廓线条" },
+  { value: "depth", label: "空间景深", hint: "锁定镜头透视与远近层次" },
+  { value: "pose", label: "人物骨架", hint: "精准复刻人物动作姿态" },
+  { value: "hed", label: "柔和边界", hint: "保留自然构图、更适合风格重绘" },
+  { value: "inpaint", label: "局部重绘", hint: "保持周边不变，重绘局部画面" },
+];
+
+export interface ModelCatalogEntry<T extends string = string> {
+  id: T;
+  name: string;
+  category: FeatureCategory;
+  speedHint: string;
+  useCase: string;
+  defaultSteps: number;
+  isDistilled: boolean;
+}
+
+export const VIDEO_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<VideoModelId>> =
+  [
+    {
+      id: "video_flash_fl2va",
+      name: "FL2VA HyperFlow Flash 14B",
+      category: "video_gen",
+      speedHint: "极速 · 6步",
+      useCase: "4–8 步极速出片，适合文字/首尾帧快速试画面与批量抽卡",
+      defaultSteps: 6,
+      isDistilled: true,
+    },
+    {
+      id: "video_pruned_fl2va",
+      name: "FL2VA Pruned 20B",
+      category: "video_gen",
+      speedHint: "均衡 · 20步",
+      useCase: "画质接近旗舰且显存更省，文生/首尾帧日常主力首选",
+      defaultSteps: 20,
+      isDistilled: false,
+    },
+    {
+      id: "video_pro_fl2va",
+      name: "FL2VA 33B",
+      category: "video_gen",
+      speedHint: "旗舰 · 28步",
+      useCase: "33B 满血电影级画质与物理动态，适合最终成片与首尾帧大片",
+      defaultSteps: 28,
+      isDistilled: false,
+    },
+    {
+      id: "video_controlnet_pruned",
+      name: "FL2VA ControlNet-Union Pruned 20B",
+      category: "video_control",
+      speedHint: "控镜 · 20步",
+      useCase: "轻量精准控镜头：按参考视频的线稿/景深/骨架重绘，省显存",
+      defaultSteps: 20,
+      isDistilled: false,
+    },
+    {
+      id: "video_controlnet_pro",
+      name: "FL2VA ControlNet-Union 33B",
+      category: "video_control",
+      speedHint: "旗舰控镜 · 28步",
+      useCase: "旗舰精准控镜头：33B 满血按边缘/景深/人物骨架高质量重绘视频",
+      defaultSteps: 28,
+      isDistilled: false,
+    },
+    {
+      id: "video_flash_ref2va",
+      name: "Ref2VA HyperFlow Flash 14B",
+      category: "video_edit",
+      speedHint: "极速 · 6步",
+      useCase: "极速多参考改片：用人物图、动作视频与音频 6 步快速融合编辑",
+      defaultSteps: 6,
+      isDistilled: true,
+    },
+    {
+      id: "video_pruned_ref2va",
+      name: "Ref2VA Pruned 20B",
+      category: "video_edit",
+      speedHint: "均衡 · 20步",
+      useCase: "均衡多参考改片：高主体一致性、保留参考人物与声音且更省显存",
+      defaultSteps: 20,
+      isDistilled: false,
+    },
+    {
+      id: "video_pro_ref2va",
+      name: "Ref2VA 33B",
+      category: "video_edit",
+      speedHint: "旗舰 · 28步",
+      useCase: "旗舰多参考改片：33B 电影级多图/多视频/音频综合重制",
+      defaultSteps: 28,
+      isDistilled: false,
+    },
+    {
+      id: "video_viggle_animate",
+      name: "Viggle Animate Pruned 20B",
+      category: "video_viggle",
+      speedHint: "极速换角 · 6步",
+      useCase: "角色一键换人：传原动作视频 + 新角色图，免骨架、免文字无缝换角",
+      defaultSteps: 6,
+      isDistilled: true,
+    },
+    {
+      id: "video_viggle_remake",
+      name: "Viggle Remake Pruned 20B",
+      category: "video_viggle",
+      speedHint: "极速重拍 · 6步",
+      useCase: "视频全景重拍：保留原动作与镜头，替换角色、道具、天气或整片背景",
+      defaultSteps: 6,
+      isDistilled: true,
+    },
+  ];
+
+export const IMAGE_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<ImageModelId>> =
+  [
+    {
+      id: "image_t2i",
+      name: "H3-Image 33B（生图 & 多图修图）",
+      category: "image_omni",
+      speedHint: "旗舰 · 28步",
+      useCase: "不传图直接出最高 4K 大图；上传 1–16 张参考图自动进入多图修图",
+      defaultSteps: 28,
+      isDistilled: false,
+    },
+    {
+      id: "image_controlnet",
+      name: "H3-Image ControlNet-Union 33B",
+      category: "image_control",
+      speedHint: "控图 · 28步",
+      useCase: "按参考图的线稿、景深、人物骨架或局部重绘精准控制画面构图",
+      defaultSteps: 28,
+      isDistilled: false,
+    },
+  ];
+
+export const ACTIVITY_PHASE_LABELS: Record<ActivityPhase, string> = {
+  idle: "就绪",
+  downloading: "下载模型中",
+  loading: "准备模型中",
+  moving: "切换模型中",
+  inferencing: "正在创作中",
+  unloading: "释放空间中",
+  error: "出现异常",
+};
+
+export const LIFECYCLE_LABELS: Record<FeatureLifecycleState, string> = {
+  LOADED_VRAM: "VRAM 常驻",
+  LOADED_RAM: "RAM 热待命",
+  LOADING: "后台加载中",
+  DRAINING: "排空卸载中",
+  UNLOADED: "未加载",
+};
+
+export const TIER_LABELS: Record<StorageTier, string> = {
+  VRAM: "VRAM 显存",
+  RAM: "RAM 内存",
+  OFFLOAD_STREAM: "异步换页",
+  DISK: "磁盘",
+};
+
+export const JOB_STATUS_LABELS: Record<JobStatus, string> = {
+  queued: "排队中",
+  running: "创作中",
+  completed: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
+export const JOB_STAGE_LABELS: Record<JobStage, string> = {
+  queued: "等待开始",
+  encode: "理解画面与素材",
+  denoise: "正在绘制画面",
+  decode: "精修成片画质",
+  mux: "合成音画成片",
+  done: "成片已就绪",
+  failed: "创作中断",
+  cancelled: "已取消",
+};
+
+export function findLabel<T extends string>(
+  options: ReadonlyArray<{ value: T; label: string }>,
+  value: T | string
+): string {
+  return options.find((item) => item.value === value)?.label ?? String(value);
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "-";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function snapToStep(
+  value: number,
+  step: number,
+  min: number,
+  max: number
+): number {
+  const clamped = Math.min(max, Math.max(min, value));
+  const snapped = Math.round(clamped / step) * step;
+  return Math.min(max, Math.max(min, snapped));
+}
+
+function gcd(a: number, b: number): number {
+  let x = Math.abs(Math.round(a));
+  let y = Math.abs(Math.round(b));
+  while (y !== 0) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x || 1;
+}
+
+export function formatAspectRatio(width: number, height: number): string {
+  const d = gcd(width, height);
+  const rw = Math.round(width / d);
+  const rh = Math.round(height / d);
+  if (rw <= 21 && rh <= 21) {
+    return `${rw}:${rh}`;
+  }
+  const ratio = width / Math.max(height, 1);
+  if (ratio >= 1) {
+    return `${ratio.toFixed(2)}:1`;
+  }
+  return `1:${(1 / ratio).toFixed(2)}`;
+}
+
+export function inferImageQualityPreset(
+  width: number,
+  height: number
+): QualityPreset {
+  const pixels = width * height;
+  const longSide = Math.max(width, height);
+  if (pixels >= 9_000_000 || longSide >= 3072) return "4k";
+  if (pixels >= 2_500_000 || longSide >= 1600) return "2k";
+  return "1k";
+}
+
+export function inferVideoQualityPreset(
+  width: number,
+  height: number
+): QualityPreset {
+  const pixels = width * height;
+  const longSide = Math.max(width, height);
+  if (pixels >= 1_400_000 || longSide >= 1440) return "1080p";
+  if (pixels >= 600_000 || longSide >= 1024) return "720p";
+  return "480p";
+}
+
+export function parseResolution(value: string): {
+  width: number;
+  height: number;
+} {
+  const parts = value.split("x");
+  const width = Number.parseInt(parts[0] ?? "1024", 10);
+  const height = Number.parseInt(parts[1] ?? "1024", 10);
+  return {
+    width: Number.isFinite(width) && width > 0 ? width : 1024,
+    height: Number.isFinite(height) && height > 0 ? height : 1024,
+  };
+}

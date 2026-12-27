@@ -1,0 +1,277 @@
+from __future__ import annotations
+
+import math
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from h3_combo.catalog import (
+    COMPONENTS,
+    FEATURES,
+    ComponentId,
+    FeatureCategory,
+    FeatureId,
+    FeatureModality,
+    get_component_size_gb,
+)
+from h3_combo.scheduler.budget import FeatureLifecycleState
+from h3_combo.scheduler.manager import ModelManager
+from h3_combo.scheduler.prefetch import BackgroundPrefetchManager, PrefetchStatus
+from h3_combo.scheduler.smart_load import SmartActionKind, SmartLoadPlan, plan_smart_load
+
+# 仅估算“下载完成后”的本地载入/切换吞吐速率（GB/s），网络下载耗时另算
+_VRAM_TO_RAM_GB_S = 6.0
+_RAM_TO_VRAM_GB_S = 4.0
+_DISK_TO_MEM_GB_S = 1.8
+
+
+class FeatureReadinessKind(StrEnum):
+    """面向普通用户的人话模型就绪状态分类。"""
+
+    READY_NOW = "READY_NOW"
+    LOADING = "LOADING"
+    PREFETCHING = "PREFETCHING"
+    SWITCH_FAST = "SWITCH_FAST"
+    NEEDS_DOWNLOAD = "NEEDS_DOWNLOAD"
+    DRAINING = "DRAINING"
+
+
+class FeatureReadinessItem(BaseModel):
+    """单个功能的人话可用状态、下载状态与下载后预计就绪耗时。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    feature_id: FeatureId = Field(description="功能 ID。")
+    display_name: str = Field(description="功能中文名称。")
+    modality: FeatureModality = Field(description="所属模态（image/video/utility）。")
+    category: FeatureCategory = Field(description="面向创作者 UI 的模型分组类别。")
+    use_case: str = Field(description="展示在模型右侧的一句话人话用处说明。")
+    speed_hint: str = Field(description="速度与步数简述（如 极速 · 6步 / 均衡 · 20步）。")
+    recommended_for: str = Field(default="", description="适用场景推荐标签。")
+    uses_controlnet: bool = Field(default=False, description="是否需要结构控制参考图/视频。")
+    state: FeatureLifecycleState = Field(description="底层生命周期状态。")
+    readiness: FeatureReadinessKind = Field(description="人话就绪分类。")
+    can_use_immediately: bool = Field(description="是否已在显存中、0 秒立即使用。")
+    is_downloaded: bool = Field(description="全部依赖权重是否已下载到本地或已驻留内存/显存。")
+    is_downloading: bool = Field(description="当前是否正在后台预下载此功能。")
+    download_progress: float | None = Field(
+        default=None, description="正在后台预下载时的进度（0.0~1.0）。"
+    )
+    missing_download_gb: float = Field(
+        default=0.0, description="尚未下载到本地缓存的预计体积（GB；已下载则为 0）。"
+    )
+    estimated_load_seconds: int = Field(
+        default=0,
+        description="仅估算下载完成后的本地载入/切换耗时（秒，不含网络下载时间）。",
+    )
+    evict_summary: str | None = Field(
+        default=None,
+        description="切换到本模型时将自动降级或卸载的旧模型简述（无影响则为 null）。",
+    )
+    headline: str = Field(description="面向普通用户的一句话状态与耗时说明。")
+    short_badge: str = Field(description="用于工作台标签/按钮旁的精简状态徽章文案。")
+    requires_confirmation: bool = Field(description="切换启用前是否需要弹出腾挪确认。")
+    pending_jobs: int = Field(default=0, description="排队中的任务数。")
+    running_jobs: int = Field(default=0, description="正在执行的任务数。")
+    supports_editing: bool = Field(default=False, description="是否支持参考图/视频编辑。")
+
+
+class FeaturesReadinessSnapshot(BaseModel):
+    """全量 H3 功能的人话就绪总览与后台预下载状态快照。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ready_now_count: int = Field(description="当前可直接立即使用（显存就绪）的功能数量。")
+    total_count: int = Field(description="总功能数量。")
+    prefetch: PrefetchStatus = Field(description="当前单任务后台预下载通道状态。")
+    features: tuple[FeatureReadinessItem, ...] = Field(description="各功能人话就绪清单。")
+
+
+def _estimate_post_download_seconds(
+    plan: SmartLoadPlan,
+    loaded_components: set[ComponentId],
+) -> int:
+    """仅估算权重已在本地硬盘/内存后的载入与腾挪耗时（不含网络下载时间）。"""
+    if plan.already_ready:
+        return 0
+
+    total_sec = 0.0
+    for act in plan.actions:
+        spec = COMPONENTS[act.component_id]
+        size_gb = get_component_size_gb(spec, spec.default_quant)
+        if act.kind == SmartActionKind.DEMOTE_TO_RAM:
+            total_sec += max(1.0, size_gb / _VRAM_TO_RAM_GB_S)
+        elif act.kind in (SmartActionKind.UNLOAD_TO_DISK, SmartActionKind.DRAIN_AND_UNLOAD):
+            total_sec += 1.5
+        elif act.kind == SmartActionKind.PROMOTE_TO_VRAM:
+            total_sec += max(1.5, size_gb / _RAM_TO_VRAM_GB_S)
+        elif act.kind in (SmartActionKind.LOAD_TO_VRAM, SmartActionKind.LOAD_TO_OFFLOAD):
+            # 统计目标功能尚未载入内存/显存的所有依赖组件（按从磁盘读入估算）
+            deps = FEATURES[act.feature_id].dependencies
+            disk_read_gb = sum(
+                get_component_size_gb(COMPONENTS[cid], COMPONENTS[cid].default_quant)
+                for cid in deps
+                if cid not in loaded_components
+            )
+            if disk_read_gb <= 0.0:
+                total_sec += 1.0
+            else:
+                total_sec += max(3.0, disk_read_gb / _DISK_TO_MEM_GB_S + 2.0)
+
+    return max(1, math.ceil(total_sec))
+
+
+def _build_evict_summary(plan: SmartLoadPlan) -> str | None:
+    demoted = [
+        act.feature_name for act in plan.actions if act.kind == SmartActionKind.DEMOTE_TO_RAM
+    ]
+    unloaded = [
+        act.feature_name
+        for act in plan.actions
+        if act.kind in (SmartActionKind.UNLOAD_TO_DISK, SmartActionKind.DRAIN_AND_UNLOAD)
+    ]
+    parts: list[str] = []
+    if demoted:
+        parts.append(f"降级 {'、'.join(demoted)} 到内存")
+    if unloaded:
+        parts.append(f"卸载 {'、'.join(unloaded)} 到硬盘")
+    return "，并".join(parts) if parts else None
+
+
+def build_features_readiness(
+    manager: ModelManager,
+    prefetcher: BackgroundPrefetchManager,
+    *,
+    pending_by_feature: dict[FeatureId, int],
+    running_by_feature: dict[FeatureId, int],
+) -> FeaturesReadinessSnapshot:
+    """为所有 H3 功能生成通俗易懂的就绪状态、切换耗时（下载另算）与预下载信息。"""
+    budget_snap = manager.get_budget_snapshot(
+        pending_by_feature=pending_by_feature,
+        running_by_feature=running_by_feature,
+    )
+    loaded_components = {c.component_id for c in budget_snap.budget.components}
+    prefetch_status = prefetcher.get_status()
+
+    items: list[FeatureReadinessItem] = []
+    ready_now_count = 0
+
+    for info in budget_snap.features:
+        fid = info.feature_id
+        spec = FEATURES[fid]
+        missing_cids = prefetcher.get_missing_components(
+            fid,
+            loaded_components=loaded_components,
+        )
+        missing_gb = round(
+            sum(
+                get_component_size_gb(COMPONENTS[cid], COMPONENTS[cid].default_quant)
+                for cid in missing_cids
+            ),
+            1,
+        )
+        is_downloaded = len(missing_cids) == 0
+        is_downloading = prefetch_status.active and prefetch_status.feature_id == fid
+        dl_progress = prefetch_status.progress if is_downloading else None
+
+        plan = plan_smart_load(
+            manager,
+            fid,
+            pending_by_feature=pending_by_feature,
+            running_by_feature=running_by_feature,
+        )
+        est_load_s = _estimate_post_download_seconds(plan, loaded_components)
+        evict_summary = _build_evict_summary(plan)
+
+        if info.state == FeatureLifecycleState.LOADED_VRAM:
+            ready_now_count += 1
+            readiness = FeatureReadinessKind.READY_NOW
+            headline = "立即使用（已在显存就绪，无需等待）"
+            short_badge = "立即使用"
+            can_use_now = True
+            est_load_s = 0
+        elif info.state == FeatureLifecycleState.LOADING:
+            readiness = FeatureReadinessKind.LOADING
+            headline = "正在后台载入显存，完成后立即可用..."
+            short_badge = "加载中..."
+            can_use_now = False
+        elif info.state == FeatureLifecycleState.DRAINING:
+            readiness = FeatureReadinessKind.DRAINING
+            rem = info.pending_jobs + info.running_jobs
+            headline = f"正在等待剩余 {rem} 个任务完成后释放"
+            short_badge = "排空卸载中"
+            can_use_now = False
+        elif is_downloading:
+            readiness = FeatureReadinessKind.PREFETCHING
+            pct = round((dl_progress or 0.0) * 100)
+            spd = (
+                f" · {prefetch_status.speed_mb_s:.0f} MB/s"
+                if prefetch_status.speed_mb_s is not None
+                else ""
+            )
+            headline = f"正在后台预下载（{pct}%{spd}，不影响当前生成）· 下载后载入约 {est_load_s}s"
+            short_badge = f"下载中 {pct}%"
+            can_use_now = False
+        elif is_downloaded:
+            readiness = FeatureReadinessKind.SWITCH_FAST
+            if evict_summary:
+                headline = f"载入本模型 + {evict_summary} · 约 {est_load_s}s"
+                short_badge = f"切换约 {est_load_s}s"
+            elif info.state == FeatureLifecycleState.LOADED_RAM:
+                headline = f"已在内存热待命 · 移入显存约 {est_load_s}s"
+                short_badge = f"热切约 {est_load_s}s"
+            elif all(cid in loaded_components for cid in spec.dependencies):
+                headline = f"共享权重已在显存 · 秒开启用约 {est_load_s}s（0 额外显存）"
+                short_badge = f"秒开约 {est_load_s}s"
+            else:
+                headline = f"本地已下载 · 载入就绪约 {est_load_s}s"
+                short_badge = f"加载约 {est_load_s}s"
+            can_use_now = False
+        else:
+            readiness = FeatureReadinessKind.NEEDS_DOWNLOAD
+            if evict_summary:
+                headline = (
+                    f"需先下载约 {missing_gb:.1f} GB（下载耗时另计）· "
+                    f"下载后载入+{evict_summary}约 {est_load_s}s"
+                )
+            else:
+                headline = (
+                    f"需先下载约 {missing_gb:.1f} GB（下载耗时另计）· 下载后载入约 {est_load_s}s"
+                )
+            short_badge = f"需下载 {missing_gb:.1f}G"
+            can_use_now = False
+
+        items.append(
+            FeatureReadinessItem(
+                feature_id=fid,
+                display_name=spec.display_name,
+                modality=spec.modality,
+                category=spec.category,
+                use_case=spec.use_case,
+                speed_hint=spec.speed_hint,
+                recommended_for=spec.recommended_for,
+                uses_controlnet=spec.uses_controlnet,
+                state=info.state,
+                readiness=readiness,
+                can_use_immediately=can_use_now,
+                is_downloaded=is_downloaded,
+                is_downloading=is_downloading,
+                download_progress=dl_progress,
+                missing_download_gb=missing_gb,
+                estimated_load_seconds=est_load_s,
+                evict_summary=evict_summary,
+                headline=headline,
+                short_badge=short_badge,
+                requires_confirmation=plan.requires_confirmation,
+                pending_jobs=info.pending_jobs,
+                running_jobs=info.running_jobs,
+                supports_editing=spec.supports_editing,
+            )
+        )
+
+    return FeaturesReadinessSnapshot(
+        ready_now_count=ready_now_count,
+        total_count=len(items),
+        prefetch=prefetch_status,
+        features=tuple(items),
+    )

@@ -1,0 +1,230 @@
+import type {
+  CachedArtifactSummary,
+  ControlNetMode,
+  LegacyWorkbenchTab,
+  QualityPreset,
+  StoredJobEntry,
+  StoredJobParams,
+} from "../types";
+
+export const STORAGE_KEY = "h3_combo_recent_jobs_v1";
+export const MAX_STORED_JOBS = 50;
+export const RECENT_FETCH_LIMIT = 5;
+
+const VALID_TABS = new Set<LegacyWorkbenchTab>([
+  "video",
+  "image",
+  "video-gen",
+  "video-edit",
+  "image-gen",
+  "image-edit",
+]);
+
+const VALID_CONTROL_MODES = new Set<ControlNetMode>([
+  "canny",
+  "depth",
+  "pose",
+  "hed",
+  "inpaint",
+]);
+
+const VALID_PRESETS = new Set<QualityPreset>([
+  "480p",
+  "720p",
+  "1080p",
+  "1k",
+  "2k",
+  "4k",
+]);
+
+function parseParams(value: unknown): StoredJobParams | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const r = value as Record<string, unknown>;
+  if (typeof r.tab !== "string" || !VALID_TABS.has(r.tab as LegacyWorkbenchTab)) {
+    return undefined;
+  }
+  const params: StoredJobParams = { tab: r.tab as LegacyWorkbenchTab };
+  if (typeof r.model_variant === "string") params.model_variant = r.model_variant;
+  if (typeof r.negative_prompt === "string") params.negative_prompt = r.negative_prompt;
+  if (
+    typeof r.control_mode === "string" &&
+    VALID_CONTROL_MODES.has(r.control_mode as ControlNetMode)
+  ) {
+    params.control_mode = r.control_mode as ControlNetMode;
+  }
+  if (typeof r.control_scale === "number" && Number.isFinite(r.control_scale)) {
+    params.control_scale = r.control_scale;
+  }
+  if (typeof r.width === "number" && Number.isFinite(r.width)) params.width = r.width;
+  if (typeof r.height === "number" && Number.isFinite(r.height)) params.height = r.height;
+  if (typeof r.duration_sec === "number" && Number.isFinite(r.duration_sec)) {
+    params.duration_sec = r.duration_sec;
+  }
+  if (typeof r.steps === "number" && Number.isFinite(r.steps)) {
+    params.steps = r.steps;
+  } else if (r.steps === null) {
+    params.steps = null;
+  }
+  if (typeof r.guidance_scale === "number" && Number.isFinite(r.guidance_scale)) {
+    params.guidance_scale = r.guidance_scale;
+  } else if (r.guidance_scale === null) {
+    params.guidance_scale = null;
+  }
+  if (typeof r.generate_audio === "boolean") params.generate_audio = r.generate_audio;
+  if (typeof r.seed === "number" && Number.isFinite(r.seed)) params.seed = r.seed;
+  if (
+    typeof r.quality_preset === "string" &&
+    VALID_PRESETS.has(r.quality_preset as QualityPreset)
+  ) {
+    params.quality_preset = r.quality_preset as QualityPreset;
+  }
+  return params;
+}
+
+function parseArtifacts(value: unknown): CachedArtifactSummary[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const result: CachedArtifactSummary[] = [];
+  for (const item of value) {
+    if (typeof item !== "object" || item === null) continue;
+    const r = item as Record<string, unknown>;
+    if (
+      typeof r.filename !== "string" ||
+      typeof r.download_url !== "string"
+    ) {
+      continue;
+    }
+    result.push({
+      filename: r.filename,
+      content_type:
+        typeof r.content_type === "string"
+          ? r.content_type
+          : "application/octet-stream",
+      size_bytes:
+        typeof r.size_bytes === "number" && Number.isFinite(r.size_bytes)
+          ? r.size_bytes
+          : 0,
+      download_url: r.download_url,
+      thumbnail_data_url:
+        typeof r.thumbnail_data_url === "string"
+          ? r.thumbnail_data_url
+          : undefined,
+    });
+  }
+  return result.length > 0 ? result : undefined;
+}
+
+function parseStoredEntry(value: unknown): StoredJobEntry | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.job_id !== "string" || !record.job_id.trim()) return null;
+  return {
+    job_id: record.job_id,
+    feature_id: typeof record.feature_id === "string" ? record.feature_id : "",
+    prompt: typeof record.prompt === "string" ? record.prompt : "",
+    source: record.source === "manual" ? "manual" : "local",
+    saved_at:
+      typeof record.saved_at === "string"
+        ? record.saved_at
+        : new Date().toISOString(),
+    params: parseParams(record.params),
+    artifacts: parseArtifacts(record.artifacts),
+  };
+}
+
+export function readStoredJobs(): StoredJobEntry[] {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const entries: StoredJobEntry[] = [];
+    for (const item of parsed) {
+      const valid = parseStoredEntry(item);
+      if (valid) entries.push(valid);
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+export function writeStoredJobs(list: StoredJobEntry[]): void {
+  const capped = list.slice(0, MAX_STORED_JOBS);
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(capped));
+    return;
+  } catch {
+    // 本地配额紧张时，从最旧记录起逐步淘汰缩略图 DataURL，保留提示词和参数
+  }
+
+  const trimmed = capped.map((entry) => ({
+    ...entry,
+    artifacts: entry.artifacts?.map((a) => ({ ...a })),
+  }));
+  for (let i = trimmed.length - 1; i >= 0; i--) {
+    const item = trimmed[i];
+    if (!item?.artifacts) continue;
+    let stripped = false;
+    for (const art of item.artifacts) {
+      if (art.thumbnail_data_url) {
+        art.thumbnail_data_url = undefined;
+        stripped = true;
+      }
+    }
+    if (!stripped) continue;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
+      return;
+    } catch {
+      // 继续清理更靠前的缩略图
+    }
+  }
+}
+
+export function upsertStoredJob(
+  current: StoredJobEntry[],
+  entry: Omit<StoredJobEntry, "saved_at">
+): StoredJobEntry[] {
+  const existing = current.find((item) => item.job_id === entry.job_id);
+  const filtered = current.filter((item) => item.job_id !== entry.job_id);
+  const next: StoredJobEntry[] = [
+    {
+      ...existing,
+      ...entry,
+      prompt: entry.prompt.slice(0, 1000),
+      params: entry.params ?? existing?.params,
+      artifacts: entry.artifacts ?? existing?.artifacts,
+      saved_at: new Date().toISOString(),
+    },
+    ...filtered,
+  ].slice(0, MAX_STORED_JOBS);
+  writeStoredJobs(next);
+  return next;
+}
+
+export function mergeStoredJobArtifacts(
+  current: StoredJobEntry[],
+  jobId: string,
+  artifacts: CachedArtifactSummary[]
+): StoredJobEntry[] {
+  let changed = false;
+  const next = current.map((item) => {
+    if (item.job_id !== jobId) return item;
+    changed = true;
+    const prevByFile = new Map(
+      (item.artifacts ?? []).map((a) => [a.filename, a])
+    );
+    const merged = artifacts.map((art) => {
+      const prev = prevByFile.get(art.filename);
+      return {
+        ...art,
+        thumbnail_data_url: art.thumbnail_data_url ?? prev?.thumbnail_data_url,
+      };
+    });
+    return { ...item, artifacts: merged };
+  });
+  if (changed) {
+    writeStoredJobs(next);
+  }
+  return changed ? next : current;
+}

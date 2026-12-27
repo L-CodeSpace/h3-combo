@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import importlib
+import logging
+from typing import Any, assert_never
+
+from h3_combo.acceleration.attention import (
+    probe_available_attention_backends,
+    resolve_attention_backend,
+)
+from h3_combo.acceleration.config import (
+    AccelerationConfig,
+    AttentionBackend,
+    CacheStrategy,
+    CompileMode,
+    OffloadEngine,
+    ResolvedAccelerationPlan,
+)
+from h3_combo.acceleration.offload import resolve_offload_engine
+from h3_combo.acceleration.quantization import resolve_quant_mode
+from h3_combo.catalog import StorageTier
+from h3_combo.config import HardwareProfile
+
+logger = logging.getLogger(__name__)
+
+
+def resolve_cache_strategy(
+    requested: CacheStrategy,
+    *,
+    is_distilled_flash: bool,
+) -> tuple[CacheStrategy, str | None]:
+    """安全护栏：对 4-8 步少步蒸馏的 Flash 模型强制禁用跳步缓存，避免画质与动作崩坏。"""
+    if is_distilled_flash and requested != CacheStrategy.NONE:
+        return (
+            CacheStrategy.NONE,
+            (
+                f"已自动禁用 '{requested.value}' 跳步缓存，"
+                "以保证 4-8 步 HyperFlow H3 Flash 的画质与音画同步。"
+            ),
+        )
+    return requested, None
+
+
+def resolve_compile_mode(
+    requested: CompileMode,
+    *,
+    offload_engine: OffloadEngine,
+) -> tuple[CompileMode, str | None]:
+    """安全护栏：动态显存卸载时禁止混用 CUDA Graphs（reduce-overhead），防止非法访存崩溃。"""
+    if requested == CompileMode.REDUCE_OVERHEAD and offload_engine != OffloadEngine.NONE_RESIDENT:
+        return (
+            CompileMode.SAFE_NO_CUDAGRAPHS,
+            "当前已启用动态显存卸载，已将 torch.compile 从 'reduce-overhead'（CUDA Graphs）"
+            "自动降级为 'max-autotune-no-cudagraphs'。",
+        )
+    return requested, None
+
+
+def resolve_acceleration_plan(
+    config: AccelerationConfig,
+    hardware: HardwareProfile,
+    *,
+    is_distilled_flash: bool,
+    execution_tier: StorageTier,
+    available_attention: tuple[AttentionBackend, ...] | None = None,
+    mmgp_installed: bool | None = None,
+) -> ResolvedAccelerationPlan:
+    """结合硬件能力与安全护栏生成最终可执行的加速方案。"""
+    notes: list[str] = []
+    avail_attn = (
+        probe_available_attention_backends(hardware)
+        if available_attention is None
+        else available_attention
+    )
+    eff_attn, attn_note = resolve_attention_backend(config.attention_backend, hardware, avail_attn)
+    if attn_note:
+        notes.append(attn_note)
+
+    eff_te_quant, te_note = resolve_quant_mode(
+        config.text_encoder_quant, hardware, is_distilled_flash=False
+    )
+    if te_note:
+        notes.append(te_note)
+
+    eff_dit_quant, dit_note = resolve_quant_mode(
+        config.dit_quant, hardware, is_distilled_flash=is_distilled_flash
+    )
+    if dit_note:
+        notes.append(dit_note)
+
+    eff_offload, off_note = resolve_offload_engine(
+        config.offload_engine, execution_tier, mmgp_installed=mmgp_installed
+    )
+    if off_note:
+        notes.append(off_note)
+
+    eff_cache, cache_note = resolve_cache_strategy(
+        config.cache_strategy, is_distilled_flash=is_distilled_flash
+    )
+    if cache_note:
+        notes.append(cache_note)
+
+    eff_compile, compile_note = resolve_compile_mode(
+        config.compile_mode, offload_engine=eff_offload
+    )
+    if compile_note:
+        notes.append(compile_note)
+
+    if config.use_light_vae:
+        notes.append("已开启 LightVAE 极速视频解码（未检测到轻量权重时自动安全回退标准 VAE）。")
+
+    return ResolvedAccelerationPlan(
+        attention_backend=eff_attn,
+        text_encoder_quant=eff_te_quant,
+        dit_quant=eff_dit_quant,
+        offload_engine=eff_offload,
+        cache_strategy=eff_cache,
+        cache_threshold=config.cache_threshold,
+        compile_mode=eff_compile,
+        enable_tf32=config.enable_tf32,
+        enable_tiled_vae=config.enable_tiled_vae,
+        use_light_vae=config.use_light_vae,
+        available_attention_backends=avail_attn,
+        guardrail_notes=tuple(notes),
+    )
+
+
+def configure_cuda_global_flags(enable_tf32: bool) -> None:
+    """配置全局 CUDA TF32 矩阵加速与 cuDNN 自动调优开关。"""
+    try:
+        torch_mod = importlib.import_module("torch")
+        if not torch_mod.cuda.is_available():
+            return
+        torch_mod.backends.cuda.matmul.allow_tf32 = enable_tf32
+        torch_mod.backends.cudnn.allow_tf32 = enable_tf32
+        torch_mod.backends.cudnn.benchmark = enable_tf32
+    except ImportError:
+        pass
+
+
+def apply_cache_and_compile(
+    transformer: Any,
+    *,
+    cache_strategy: CacheStrategy,
+    cache_threshold: float,
+    compile_mode: CompileMode,
+) -> tuple[Any, list[str]]:
+    """为 DiT 主干网络注入残差跳步缓存钩子与安全 torch.compile 图编译。"""
+    applied: list[str] = []
+    if transformer is None:
+        return transformer, applied
+
+    match cache_strategy:
+        case CacheStrategy.NONE:
+            pass
+        case CacheStrategy.FIRST_BLOCK_CACHE:
+            try:
+                hooks_mod = importlib.import_module("diffusers.hooks")
+                cfg = hooks_mod.FirstBlockCacheConfig(threshold=cache_threshold)
+                hooks_mod.apply_first_block_cache(transformer, cfg)
+                applied.append(f"first_block_cache(threshold={cache_threshold})")
+            except Exception as exc:
+                logger.warning("FirstBlockCache 不可用（%s），将以无缓存模式运行。", exc)
+        case CacheStrategy.MAG_CACHE:
+            try:
+                diffusers_mod = importlib.import_module("diffusers")
+                cfg = diffusers_mod.MagCacheConfig(
+                    threshold=cache_threshold,
+                    max_skip_steps=3,
+                    retention_ratio=0.2,
+                )
+                transformer.enable_cache(cfg)
+                applied.append(f"mag_cache(threshold={cache_threshold})")
+            except Exception as exc:
+                logger.warning("MagCache 不可用（%s），将以无缓存模式运行。", exc)
+        case _:
+            assert_never(cache_strategy)
+
+    match compile_mode:
+        case CompileMode.OFF:
+            pass
+        case CompileMode.SAFE_NO_CUDAGRAPHS | CompileMode.REDUCE_OVERHEAD:
+            try:
+                torch_mod = importlib.import_module("torch")
+                transformer = torch_mod.compile(transformer, mode=compile_mode.value)
+                applied.append(f"torch.compile(mode={compile_mode.value})")
+            except Exception as exc:
+                logger.warning("torch.compile 编译失败（%s），将回退为即时模式执行。", exc)
+        case _:
+            assert_never(compile_mode)
+
+    return transformer, applied

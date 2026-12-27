@@ -1,0 +1,246 @@
+from __future__ import annotations
+
+import math
+import time
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw
+
+from h3_combo.acceleration import AccelerationConfig, resolve_acceleration_plan
+from h3_combo.catalog import (
+    COMPONENTS,
+    FEATURES,
+    ComponentId,
+    FeatureModality,
+    QuantMode,
+    StorageTier,
+    get_component_size_gb,
+)
+from h3_combo.config import AppSettings, HardwareProfile
+from h3_combo.pipelines.media_io import (
+    align_dimension,
+    align_h3_num_frames,
+    mux_video_and_audio_mp4,
+    save_thumbnail_webp,
+)
+from h3_combo.scheduler.activity import ActivityPhase, ServerActivityTracker
+from h3_combo.scheduler.queue import JobContext, JobStage, ProgressReporter
+
+
+class H3MockEngine:
+    """本地无卡开发与自动化测试使用的仿真引擎，真实生成按 job_id 隔离的 PNG/MP4 产物。"""
+
+    def __init__(
+        self,
+        hardware: HardwareProfile,
+        settings: AppSettings,
+        activity: ServerActivityTracker | None = None,
+    ) -> None:
+        self.hardware = hardware
+        self.settings = settings
+        self._activity = activity
+
+    def load_component(
+        self,
+        component_id: ComponentId,
+        tier: StorageTier,
+        quant_mode: QuantMode,
+    ) -> dict[str, str]:
+        """仿真下载分片并载入权重的实时进度，便于本地预览 WanGP 风格状态条。"""
+        spec = COMPONENTS[component_id]
+        size_gb = get_component_size_gb(spec, quant_mode)
+        delay = min(self.settings.mock_step_delay_s, 0.25)
+
+        if self._activity is not None:
+            for frac in (0.35, 0.72, 1.0):
+                dl_gb = size_gb * frac
+                pct = frac * 100.0
+                self._activity.update_loader(
+                    phase=ActivityPhase.DOWNLOADING,
+                    component_id=component_id,
+                    component_name=spec.display_name,
+                    filename=f"{component_id.value}.safetensors",
+                    progress=frac * 0.8,
+                    downloaded_gb=dl_gb,
+                    total_gb=size_gb,
+                    speed_mb_s=420.0,
+                    eta_seconds=round((1.0 - frac) * 3.0, 1),
+                    target_tier=tier,
+                    message=(
+                        f"正在下载 {spec.display_name}（{component_id.value}.safetensors · "
+                        f"{pct:.0f}% · {dl_gb:.2f}/{size_gb:.2f} GB · 420.0 MB/s）"
+                    ),
+                )
+                if delay > 0:
+                    time.sleep(delay)
+
+            self._activity.update_loader(
+                phase=ActivityPhase.LOADING,
+                component_id=component_id,
+                component_name=spec.display_name,
+                progress=0.92,
+                target_tier=tier,
+                message=f"正在将权重载入 {tier.value}：{spec.display_name}",
+            )
+            if delay > 0:
+                time.sleep(delay)
+
+        return {
+            "component_id": component_id.value,
+            "tier": tier.value,
+            "quant_mode": quant_mode.value,
+            "kind": "mock",
+        }
+
+    def _render_frame(
+        self,
+        *,
+        width: int,
+        height: int,
+        title: str,
+        subtitle: str,
+        step_fraction: float,
+    ) -> Image.Image:
+        r = int(28 + 80 * step_fraction)
+        g = int(42 + 95 * (1.0 - step_fraction))
+        b = int(88 + 110 * math.sin(step_fraction * math.pi))
+        img = Image.new("RGB", (width, height), color=(r, g, b))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([12, 12, width - 12, height - 12], outline=(220, 235, 255), width=2)
+        draw.text((24, 24), title, fill=(255, 255, 255))
+        draw.text((24, 52), subtitle[:110], fill=(210, 230, 250))
+        return img
+
+    def execute(
+        self,
+        ctx: JobContext,
+        report: ProgressReporter,
+        accel_config: AccelerationConfig,
+    ) -> list[Path]:
+        spec = FEATURES[ctx.feature_id]
+        plan = resolve_acceleration_plan(
+            accel_config,
+            self.hardware,
+            is_distilled_flash=spec.is_distilled_flash,
+            execution_tier=ctx.execution_tier,
+        )
+        steps = int(ctx.payload.get("steps", spec.default_steps))
+        delay = float(ctx.payload.get("mock_step_delay_s", self.settings.mock_step_delay_s))
+
+        # 阶段 1：使用 Pinned 共享 Qwen3-VL 编码提示词与参考素材
+        report(
+            JobStage.ENCODE,
+            0,
+            max(steps, 1),
+            f"正在使用共享 Qwen3-VL 编码提示词（{plan.text_encoder_quant.value}）",
+        )
+        if delay > 0:
+            time.sleep(delay)
+        if ctx.cancel_event.is_set():
+            return []
+
+        # 阶段 2：主干 DiT 去噪循环
+        for step in range(1, max(steps, 1) + 1):
+            if ctx.cancel_event.is_set():
+                return []
+            report(
+                JobStage.DENOISE,
+                step,
+                max(steps, 1),
+                (
+                    f"正在去噪 {step}/{steps} 步 | attn={plan.attention_backend.value} "
+                    f"| offload={plan.offload_engine.value} | tier={ctx.execution_tier.value}"
+                ),
+            )
+            if delay > 0:
+                time.sleep(delay)
+
+        if ctx.cancel_event.is_set():
+            return []
+
+        # 阶段 3：VAE 解码并输出至 job_id 隔离目录
+        vae_label = "LightVAE 极速解码" if plan.use_light_vae else "标准 VAE 解码"
+        report(JobStage.DECODE, max(steps, 1), max(steps, 1), f"正在通过 {vae_label} 输出...")
+        prompt = str(ctx.payload.get("prompt", ""))
+        lora_count = len(ctx.payload.get("loras", ()))
+        lora_tag = f" | LoRAx{lora_count}" if lora_count else ""
+        ctx.output_dir.mkdir(parents=True, exist_ok=True)
+
+        if spec.modality == FeatureModality.IMAGE:
+            w = align_dimension(min(int(ctx.payload.get("width", 1024)), 1024))
+            h = align_dimension(min(int(ctx.payload.get("height", 1024)), 1024))
+            ref_count = len(ctx.payload.get("reference_image_paths", ()))
+            has_mask = bool(ctx.payload.get("mask_image_path"))
+            mask_tag = "+Mask" if has_mask else ""
+            if spec.uses_controlnet:
+                cmode = ctx.payload.get("control_mode", "canny")
+                cscale = ctx.payload.get("control_scale", 0.8)
+                mode_label = f"H3-Image ControlNet({cmode}{mask_tag}, {cscale}){lora_tag}"
+            elif ref_count:
+                mode_label = f"H3-Image Edit ({ref_count} refs{mask_tag}){lora_tag}"
+            else:
+                mode_label = f"H3-Image T2I{lora_tag}"
+            img = self._render_frame(
+                width=w,
+                height=h,
+                title=f"{mode_label} | job={ctx.job_id}",
+                subtitle=f"prompt={prompt}",
+                step_fraction=0.65,
+            )
+            out_png = ctx.output_dir / "output.png"
+            img.save(out_png, format="PNG")
+            return [out_png]
+
+        # 视频 + 原生 32kHz 立体声音轨封装
+        report(JobStage.MUX, max(steps, 1), max(steps, 1), "正在混流 24fps 视频与 32kHz 立体声...")
+        duration_sec = float(ctx.payload.get("duration_sec", 5.0))
+        num_frames = align_h3_num_frames(duration_sec)
+        tags: list[str] = []
+        if spec.uses_controlnet:
+            tags.append(f"CN:{ctx.payload.get('control_mode', 'canny')}")
+        if ctx.payload.get("lip_sync_mode"):
+            tags.append("LipSync")
+        if ctx.payload.get("upscale_source_video_path"):
+            tags.append(f"Upscale({ctx.payload.get('denoise_strength', 0.35)})")
+        if lora_count:
+            tags.append(f"LoRAx{lora_count}")
+        if plan.use_light_vae:
+            tags.append("LightVAE")
+        extra_tag = f" | {' '.join(tags)}" if tags else ""
+        preview_frames = [
+            self._render_frame(
+                width=320,
+                height=192,
+                title=f"{ctx.feature_id.value}{extra_tag} | f={i + 1}/{num_frames}",
+                subtitle=prompt or f"job={ctx.job_id}",
+                step_fraction=i / 7.0,
+            )
+            for i in range(8)
+        ]
+        out_mp4 = ctx.output_dir / "output.mp4"
+        generate_audio = bool(ctx.payload.get("generate_audio", True))
+        audio_marker: Any | None = "synthetic_stereo" if generate_audio else None
+        meta_parts = [
+            f"job={ctx.job_id}",
+            f"feature={ctx.feature_id.value}",
+            f"frames={num_frames}",
+            f"light_vae={int(plan.use_light_vae)}",
+        ]
+        if ctx.payload.get("lip_sync_mode"):
+            meta_parts.append("lip_sync=1")
+        if ctx.payload.get("upscale_source_video_path"):
+            meta_parts.append("upscale=1")
+        if lora_count:
+            meta_parts.append(f"loras={lora_count}")
+        mux_video_and_audio_mp4(
+            preview_frames,
+            audio_marker,
+            32000,
+            out_mp4,
+            fps=24,
+            metadata_tag=";".join(meta_parts),
+        )
+        out_thumb = ctx.output_dir / "thumb.webp"
+        save_thumbnail_webp(preview_frames[0], out_thumb)
+        return [out_mp4, out_thumb]

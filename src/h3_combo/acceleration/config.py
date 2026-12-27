@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from h3_combo.catalog import QuantMode
+
+
+class AttentionBackend(StrEnum):
+    """可选的注意力计算后端（默认优先零编译预编译 Hub 内核）。"""
+
+    AUTO = "auto"
+    SAGE_BLACKWELL_HUB = "sage_blackwell_hub"
+    SAGE_HUB = "sage_hub"
+    FLASH4_HUB = "flash_4_hub"
+    FLASH3_HUB = "_flash_3_hub"
+    FLASH2_HUB = "flash_hub"
+    SAGE = "sage"
+    FLASH2 = "flash"
+    NATIVE_SDPA = "native"
+
+
+class OffloadEngine(StrEnum):
+    """显存换页与异步卸载策略。"""
+
+    AUTO = "auto"
+    NONE_RESIDENT = "none_resident"
+    MMGP = "mmgp"
+    DIFFUSERS_GROUP_STREAM = "diffusers_group_stream"
+    DIFFUSERS_AUTO_CPU = "diffusers_auto_cpu"
+
+
+class CacheStrategy(StrEnum):
+    """残差特征跳步缓存策略（仅适用于 20-30 步完整版模型）。"""
+
+    NONE = "none"
+    FIRST_BLOCK_CACHE = "first_block_cache"
+    MAG_CACHE = "mag_cache"
+
+
+class CompileMode(StrEnum):
+    """安全的 torch.compile 图编译模式。"""
+
+    OFF = "off"
+    SAFE_NO_CUDAGRAPHS = "max-autotune-no-cudagraphs"
+    REDUCE_OVERHEAD = "reduce-overhead"
+
+
+class AccelerationConfig(BaseModel):
+    """用户可热更新的 CUDA 加速配置项。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    attention_backend: AttentionBackend = Field(
+        default=AttentionBackend.AUTO,
+        description=(
+            "注意力内核：auto 优先选用零编译预编译 Hub 内核"
+            "（sage_blackwell_hub / sage_hub / flash_4_hub / _flash_3_hub / flash_hub）。"
+        ),
+    )
+    text_encoder_quant: QuantMode = Field(
+        default=QuantMode.FP8_WO,
+        description="共享 32B Qwen3-VL 文本编码器量化精度（FP8 相比 BF16 约省 44 GB 内存）。",
+    )
+    dit_quant: QuantMode = Field(
+        default=QuantMode.INT8_WO,
+        description="33B DiT 主干量化精度（Flash 14B 原生使用 W8A8 INT8 ConvRot）。",
+    )
+    offload_engine: OffloadEngine = Field(
+        default=OffloadEngine.AUTO,
+        description=(
+            "显存换页引擎：none_resident（0 换页）/ mmgp（双流异步预取）/ diffusers_group_stream。"
+        ),
+    )
+    cache_strategy: CacheStrategy = Field(
+        default=CacheStrategy.NONE,
+        description="残差跳步缓存策略（对 4-8 步 Flash 蒸馏模型自动禁用护栏）。",
+    )
+    cache_threshold: float = Field(
+        default=0.08,
+        ge=0.01,
+        le=0.35,
+        description="FirstBlockCache / MagCache 的残差变化跳过阈值。",
+    )
+    compile_mode: CompileMode = Field(
+        default=CompileMode.OFF,
+        description="torch.compile 模式（启用动态换页时自动禁用 CUDA Graphs 防崩溃）。",
+    )
+    enable_tf32: bool = Field(
+        default=True,
+        description="在 Ampere/Ada/Hopper GPU 上开启 TF32 矩阵核与 cuDNN benchmark。",
+    )
+    enable_tiled_vae: bool = Field(
+        default=True,
+        description="开启 Tiled VAE 分块解码，防止高分辨率或长视频解码爆显存。",
+    )
+    use_light_vae: bool = Field(
+        default=False,
+        description="开启 LightVAE 极速视频解码（大幅缩短视频解码耗时，画质接近原版）。",
+    )
+
+
+class ResolvedAccelerationPlan(BaseModel):
+    """经过硬件探测与安全护栏修正后的实际生效加速方案。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    attention_backend: AttentionBackend = Field(description="实际生效的 Attention 后端。")
+    text_encoder_quant: QuantMode = Field(description="实际生效的文本编码器量化精度。")
+    dit_quant: QuantMode = Field(description="实际生效的主干 DiT 量化精度。")
+    offload_engine: OffloadEngine = Field(description="实际生效的显存换页引擎。")
+    cache_strategy: CacheStrategy = Field(description="实际生效的跳步缓存策略。")
+    cache_threshold: float = Field(description="实际生效的缓存阈值。")
+    compile_mode: CompileMode = Field(description="实际生效的 torch.compile 编译模式。")
+    enable_tf32: bool = Field(description="是否启用 TF32 与 cuDNN benchmark。")
+    enable_tiled_vae: bool = Field(description="是否启用 Tiled VAE 分块解码。")
+    use_light_vae: bool = Field(default=False, description="是否启用 LightVAE 极速视频解码。")
+    available_attention_backends: tuple[AttentionBackend, ...] = Field(
+        description="当前硬件与环境探测到的全部可用 Attention 后端。"
+    )
+    guardrail_notes: tuple[str, ...] = Field(description="自动触发的安全护栏与回退说明列表。")

@@ -1,0 +1,29 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments & lockfiles
+.venv
+uv.lock
+
+# Tests & static-check caches (kept local per repo policy)
+tests/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime caches, model weights, uploads, outputs & persisted API keys
+cache/
+outputs/
+uploads/
+colab/cache/
+colab/outputs/
+colab/uploads/
+
+# Frontend dependencies (compiled single-file HTML in src/h3_combo/web/index.html is tracked)
+frontend/node_modules/
+frontend/pnpm-lock.yaml

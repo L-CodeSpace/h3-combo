@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import logging
+from typing import Any, assert_never
+
+from h3_combo.acceleration.config import OffloadEngine
+from h3_combo.catalog import StorageTier
+from h3_combo.config import HardwareProfile
+
+logger = logging.getLogger(__name__)
+
+
+def is_mmgp_installed() -> bool:
+    return importlib.util.find_spec("mmgp") is not None
+
+
+def resolve_offload_engine(
+    requested: OffloadEngine,
+    execution_tier: StorageTier,
+    *,
+    mmgp_installed: bool | None = None,
+) -> tuple[OffloadEngine, str | None]:
+    """根据当前执行存储层级选择最优显存换页/常驻引擎。"""
+    has_mmgp = is_mmgp_installed() if mmgp_installed is None else mmgp_installed
+
+    if execution_tier == StorageTier.VRAM and requested in (
+        OffloadEngine.AUTO,
+        OffloadEngine.NONE_RESIDENT,
+    ):
+        return OffloadEngine.NONE_RESIDENT, None
+
+    if requested == OffloadEngine.AUTO:
+        if execution_tier == StorageTier.OFFLOAD_STREAM:
+            if has_mmgp:
+                return OffloadEngine.MMGP, None
+            return (
+                OffloadEngine.DIFFUSERS_GROUP_STREAM,
+                "未安装 mmgp，已自动切换为 Diffusers 分块双流异步卸载。",
+            )
+        return OffloadEngine.NONE_RESIDENT, None
+
+    if requested == OffloadEngine.MMGP and not has_mmgp:
+        return (
+            OffloadEngine.DIFFUSERS_GROUP_STREAM,
+            "已指定 offload_engine='mmgp' 但环境未安装，已自动回退为 Diffusers 异步分组卸载。",
+        )
+
+    if requested == OffloadEngine.NONE_RESIDENT and execution_tier == StorageTier.OFFLOAD_STREAM:
+        fallback = OffloadEngine.MMGP if has_mmgp else OffloadEngine.DIFFUSERS_GROUP_STREAM
+        return (
+            fallback,
+            (
+                "当前显卡需启用 OFFLOAD_STREAM 防 OOM，"
+                f"已自动将 none_resident 切换为 '{fallback.value}'。"
+            ),
+        )
+
+    return requested, None
+
+
+def apply_offload_engine(
+    pipe: Any,
+    transformer: Any | None,
+    engine: OffloadEngine,
+    hardware: HardwareProfile,
+) -> str:
+    """将选定的显存换页引擎挂载到 Diffusers 推理流水线或 DiT 主干上。"""
+    match engine:
+        case OffloadEngine.NONE_RESIDENT:
+            if transformer is not None and hasattr(transformer, "to"):
+                transformer.to("cuda")
+            return engine.value
+        case OffloadEngine.MMGP:
+            try:
+                mmgp_mod = importlib.import_module("mmgp")
+                offload = mmgp_mod.offload
+                profile_type = mmgp_mod.profile_type
+                profile = (
+                    profile_type.HighRAM_HighVRAM_Fastest
+                    if hardware.total_vram_gb >= 38.0
+                    else profile_type.HighRAM_LowVRAM_Fast
+                )
+                offload.profile(pipe, profile, quantizeTransformer=False)
+            except Exception as exc:
+                logger.warning(
+                    "mmgp.offload.profile 挂载失败（%s），自动回退到 Diffusers 分组异步卸载。",
+                    exc,
+                )
+                return apply_offload_engine(
+                    pipe, transformer, OffloadEngine.DIFFUSERS_GROUP_STREAM, hardware
+                )
+            else:
+                return f"mmgp:{profile}"
+        case OffloadEngine.DIFFUSERS_GROUP_STREAM:
+            try:
+                torch_mod = importlib.import_module("torch")
+                target = transformer if transformer is not None else pipe
+                if hasattr(target, "enable_group_offload"):
+                    target.enable_group_offload(
+                        onload_device=torch_mod.device("cuda"),
+                        offload_device=torch_mod.device("cpu"),
+                        offload_type="block_level",
+                        use_stream=True,
+                    )
+                    return engine.value
+            except Exception as exc:
+                logger.warning("分组异步卸载启用失败（%s），自动回退到自动 CPU 卸载。", exc)
+            return apply_offload_engine(
+                pipe, transformer, OffloadEngine.DIFFUSERS_AUTO_CPU, hardware
+            )
+        case OffloadEngine.DIFFUSERS_AUTO_CPU:
+            if hasattr(pipe, "components_manager") and pipe.components_manager is not None:
+                pipe.components_manager.enable_auto_cpu_offload(device="cuda")
+                return "diffusers_components_manager"
+            if hasattr(pipe, "enable_model_cpu_offload"):
+                pipe.enable_model_cpu_offload()
+                return engine.value
+            return "noop"
+        case OffloadEngine.AUTO:
+            return engine.value
+        case _:
+            assert_never(engine)
