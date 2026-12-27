@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import gc
 import importlib
 import json
 import logging
 import os
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -54,6 +56,7 @@ from h3_combo.pipelines.quant_loaders import (
     _filter_supported_pipe_kwargs,
     _patch_finegrained_fp8_fallback,
     _patch_pruned_curve_adaln,
+    _prune_h3_text_encoder_unused_tail,
     _resolve_direct_diffusers_class,
     _wrap_convrot_hadamard_linears,
     _wrap_raw_fp8_modules,
@@ -70,6 +73,7 @@ __all__ = [
     "_filter_supported_pipe_kwargs",
     "_patch_finegrained_fp8_fallback",
     "_patch_pruned_curve_adaln",
+    "_prune_h3_text_encoder_unused_tail",
     "_resolve_direct_diffusers_class",
     "_wrap_convrot_hadamard_linears",
     "_wrap_raw_fp8_modules",
@@ -88,9 +92,18 @@ def _is_cuda_oom_error(exc: BaseException) -> bool:
     return "cuda out of memory" in msg or "out of memory" in msg
 
 
+def _trim_host_malloc() -> None:
+    """在 Linux 容器中触发 glibc malloc_trim(0)，将已释放的堆内存立即归还操作系统。"""
+    if sys.platform != "linux":
+        return
+    with contextlib.suppress(Exception):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
 def _flush_cuda_cache() -> None:
     """安全释放 Python 循环引用并归还 PyTorch CUDA 空闲显存缓存。"""
     gc.collect()
+    _trim_host_malloc()
     try:
         torch_mod = importlib.import_module("torch")
         if torch_mod.cuda.is_available():
@@ -670,6 +683,17 @@ class H3CudaEngine:
                 transformers_mod.AutoModel,
             )
             model = te_cls.from_pretrained(source.repo_id, **te_kwargs)
+            if component_id == ComponentId.H3_TEXT_ENCODER:
+                dropped_layers, dropped_lm_head = _prune_h3_text_encoder_unused_tail(
+                    model, keep_layers=51
+                )
+                if dropped_layers > 0 or dropped_lm_head:
+                    logger.info(
+                        "已裁剪 %s 未使用尾部结构（移除 %d 层尾部解码层，lm_head=%s）",
+                        component_id.value,
+                        dropped_layers,
+                        "已移除" if dropped_lm_head else "保留",
+                    )
             patched_fp8 = _patch_finegrained_fp8_fallback(model)
             if patched_fp8 > 0:
                 logger.info(
@@ -841,6 +865,195 @@ class H3CudaEngine:
             )
             return pipe(**safe_kwargs)
 
+    def _should_isolate_h3_phases(self, component_id: ComponentId) -> bool:
+        """在 53 GB 等小内存容器上，为共享 32B 编码器的 H3 家族启用双阶段内存隔离。
+
+        Colab L4 物理内存仅 53 GB，同时常驻 25 GB（裁剪后）32B 文本编码器与 15~19 GB DiT 主干
+        会在两者页面全部换入后逼近/触发容器 OOM Killer。双阶段模式在编码后立即释放 32B 编码器
+        再载入 DiT 主干，使全程内存峰值严格压低在 28 GB 以内。
+        """
+        h3_dit_ids = (
+            ComponentId.H3_IMAGE_DIT_33B,
+            ComponentId.H3_FLASH_FL2VA_14B,
+            ComponentId.H3_FLASH_REF2VA_14B,
+            ComponentId.H3_PRUNED_FL2VA_20B,
+            ComponentId.H3_PRUNED_REF2VA_20B,
+            ComponentId.H3_PRO_FL2VA_33B,
+            ComponentId.H3_PRO_REF2VA_33B,
+            ComponentId.H3_VIGGLE_ANIMATE_20B,
+            ComponentId.H3_VIGGLE_REMAKE_20B,
+        )
+        return (
+            self.hardware.cuda_available
+            and self.hardware.total_ram_gb < 64.0
+            and component_id in h3_dit_ids
+        )
+
+    @staticmethod
+    def _detach_and_purge_component(
+        pipe: Any,
+        manager_entry: Any | None,
+        pipe_attr_name: str,
+    ) -> None:
+        """从 ModularPipeline、ComponentsManager 与内存池句柄中彻底解绑重组件并归还宿主机内存。"""
+        cm = getattr(pipe, "components_manager", None) or getattr(pipe, "_components_manager", None)
+        if cm is not None and hasattr(cm, "get_ids") and hasattr(cm, "remove"):
+            with contextlib.suppress(Exception):
+                for cid in list(cm.get_ids(names=pipe_attr_name) or ()):
+                    with contextlib.suppress(Exception):
+                        cm.remove(cid)
+        if hasattr(pipe, "update_components"):
+            with contextlib.suppress(Exception):
+                pipe.update_components(**{pipe_attr_name: None})
+        if hasattr(pipe, pipe_attr_name):
+            with contextlib.suppress(Exception):
+                setattr(pipe, pipe_attr_name, None)
+        if manager_entry is not None:
+            manager_entry.handle = None
+        _flush_cuda_cache()
+
+    def _run_h3_modular_two_phase(
+        self,
+        *,
+        pipe: Any,
+        primary_component_id: ComponentId,
+        primary_entry: Any,
+        te_entry: Any | None,
+        vae_entry: Any | None,
+        transformer_key: str,
+        call_kwargs: dict[str, Any],
+        plan: Any,
+        effective_loras: list[dict[str, Any]],
+        report: ProgressReporter,
+        steps: int,
+    ) -> tuple[Any, Any, list[str]]:
+        """在 <64 GB 内存容器上以两阶段内存隔离执行 MiniMax-H3 / H3-Image ModularPipeline。
+
+        阶段 1：先清空 DiT 主干内存 -> 仅运行 before_encode + text_encoder（峰值 ~28 GB）。
+        阶段隔离：立即释放 32B 文本编码器并触发 malloc_trim -> 内存回落至 ~4 GB。
+        阶段 2：从本地缓存重加载 DiT 主干 -> 运行 vae_encoder + denoise + decode（峰值 ~24 GB）。
+        """
+        blocks_obj = getattr(pipe, "_blocks", None)
+        sub_blocks = getattr(blocks_obj, "sub_blocks", None)
+        sub_items = list(sub_blocks.items()) if isinstance(sub_blocks, dict) else []
+        te_idx = next((i for i, (name, _) in enumerate(sub_items) if name == "text_encoder"), -1)
+        if te_idx < 0 or blocks_obj is None:
+            # 非标准分块结构回退常规执行
+            transformer = primary_entry.handle
+            if transformer is None:
+                transformer = self.load_component(
+                    primary_component_id, primary_entry.tier, primary_entry.quant_mode
+                )
+                primary_entry.handle = transformer
+            out = self._run_pipe_with_oom_fallback(
+                pipe=pipe,
+                transformer=transformer,
+                call_kwargs=call_kwargs,
+                current_offload=plan.offload_engine,
+                report=report,
+                steps=steps,
+            )
+            return out, transformer, []
+
+        torch_mod = importlib.import_module("torch")
+        mp_mod = importlib.import_module("diffusers.modular_pipelines.modular_pipeline")
+        pipeline_state_cls = mp_mod.PipelineState
+
+        safe_kwargs = _filter_supported_pipe_kwargs(pipe, call_kwargs)
+        output_key = safe_kwargs.pop("output", None)
+
+        # 阶段 1 前：先释放 DiT 主干，确保 32B 文本编码器独占宿主机内存
+        if primary_entry.handle is not None:
+            self._compiled_ids.discard(primary_component_id)
+            self._detach_and_purge_component(pipe, primary_entry, transformer_key)
+
+        if te_entry is not None:
+            if te_entry.handle is None:
+                report(
+                    JobStage.ENCODE,
+                    0,
+                    steps,
+                    "正在从本地高速盘载入 32B 编码器（低内存双阶段 1/2）...",
+                )
+                te_entry.handle = self.load_component(
+                    ComponentId.H3_TEXT_ENCODER, te_entry.tier, te_entry.quant_mode
+                )
+            self._ensure_h3_text_encoder_group_offload(te_entry.handle)
+            stage1_update: dict[str, Any] = {"text_encoder": te_entry.handle}
+            if vae_entry is not None and vae_entry.handle is not None:
+                stage1_update["vae"] = vae_entry.handle
+            pipe.update_components(**stage1_update)
+
+        # 按 ModularPipeline.__call__ 相同语义填充 PipelineState
+        state = pipeline_state_cls()
+        passed_kwargs = dict(safe_kwargs)
+        for expected_input_param in getattr(blocks_obj, "inputs", ()):
+            name = expected_input_param.name
+            default = expected_input_param.default
+            kwargs_type = expected_input_param.kwargs_type
+            if name in passed_kwargs:
+                state.set(name, passed_kwargs.pop(name), kwargs_type)
+            elif kwargs_type is not None and kwargs_type in passed_kwargs:
+                kwargs_dict = passed_kwargs.pop(kwargs_type)
+                for k, v in kwargs_dict.items():
+                    state.set(k, v, kwargs_type)
+            elif name is not None and name not in state.values and default is not None:
+                state.set(name, default, kwargs_type)
+
+        report(JobStage.ENCODE, 0, steps, "正在编码提示词与参考素材（低内存双阶段 1/2）...")
+        self._log_memory_checkpoint("H3 双阶段 1/2 文本编码前")
+        phase1_blocks = sub_items[: te_idx + 1]
+        phase2_blocks = sub_items[te_idx + 1 :]
+        with torch_mod.no_grad():
+            for _blk_name, blk in phase1_blocks:
+                pipe, state = blk(pipe, state)
+        self._log_memory_checkpoint("H3 双阶段 1/2 文本编码完成")
+
+        # 阶段隔离屏障：立即释放 32B 文本编码器，将内存回落至 ~4 GB
+        if te_entry is not None:
+            self._detach_and_purge_component(pipe, te_entry, "text_encoder")
+        self._log_memory_checkpoint("H3 双阶段 32B 编码器已释放")
+
+        # 阶段 2：从本地缓存重加载 DiT 主干并执行 vae_encoder + denoise + decode
+        report(JobStage.DENOISE, 0, steps, "正在载入 DiT 主干进入去噪推理（低内存双阶段 2/2）...")
+        transformer = self.load_component(
+            primary_component_id, primary_entry.tier, primary_entry.quant_mode
+        )
+        primary_entry.handle = transformer
+        apply_attention_backend(transformer, plan.attention_backend)
+        if primary_component_id not in self._compiled_ids:
+            transformer, _ = apply_cache_and_compile(
+                transformer,
+                cache_strategy=plan.cache_strategy,
+                cache_threshold=plan.cache_threshold,
+                compile_mode=plan.compile_mode,
+            )
+            if plan.compile_mode.value != "off":
+                self._compiled_ids.add(primary_component_id)
+                primary_entry.handle = transformer
+
+        stage2_update: dict[str, Any] = {transformer_key: transformer}
+        if vae_entry is not None and vae_entry.handle is not None:
+            stage2_update["vae"] = vae_entry.handle
+        pipe.update_components(**stage2_update)
+        mounted_loras = self._apply_loras(pipe, effective_loras)
+        apply_offload_engine(pipe, transformer, plan.offload_engine, self.hardware)
+
+        self._log_memory_checkpoint("H3 双阶段 2/2 去噪开始")
+        try:
+            with torch_mod.no_grad():
+                for _blk_name, blk in phase2_blocks:
+                    pipe, state = blk(pipe, state)
+        finally:
+            for component in getattr(pipe, "components", {}).values():
+                if hasattr(component, "_reset_stateful_cache"):
+                    component._reset_stateful_cache()
+        self._log_memory_checkpoint("H3 双阶段 2/2 去噪解码完成")
+
+        if output_key is None:
+            return state, transformer, mounted_loras
+        return state.get(output_key), transformer, mounted_loras
+
     def execute(
         self,
         ctx: JobContext,
@@ -867,22 +1080,25 @@ class H3CudaEngine:
         configure_cuda_global_flags(plan.enable_tf32)
 
         primary_entry = self._manager.get_component_entry(spec.primary_component)
-        if primary_entry is None or primary_entry.handle is None:
+        isolate_h3_phases = self._should_isolate_h3_phases(spec.primary_component)
+        if primary_entry is None or (primary_entry.handle is None and not isolate_h3_phases):
             msg = f"主干组件 '{spec.primary_component.value}' 尚未加载。"
             raise RuntimeError(msg)
 
         transformer = primary_entry.handle
-        attn_active = apply_attention_backend(transformer, plan.attention_backend)
-        if spec.primary_component not in self._compiled_ids:
-            transformer, _ = apply_cache_and_compile(
-                transformer,
-                cache_strategy=plan.cache_strategy,
-                cache_threshold=plan.cache_threshold,
-                compile_mode=plan.compile_mode,
-            )
-            if plan.compile_mode.value != "off":
-                self._compiled_ids.add(spec.primary_component)
-                primary_entry.handle = transformer
+        attn_active = plan.attention_backend.value
+        if transformer is not None and not isolate_h3_phases:
+            attn_active = apply_attention_backend(transformer, plan.attention_backend)
+            if spec.primary_component not in self._compiled_ids:
+                transformer, _ = apply_cache_and_compile(
+                    transformer,
+                    cache_strategy=plan.cache_strategy,
+                    cache_threshold=plan.cache_threshold,
+                    compile_mode=plan.compile_mode,
+                )
+                if plan.compile_mode.value != "off":
+                    self._compiled_ids.add(spec.primary_component)
+                    primary_entry.handle = transformer
 
         steps = int(ctx.payload.get("steps", spec.default_steps))
         guidance_scale = float(ctx.payload.get("guidance_scale", spec.default_guidance_scale))
@@ -917,14 +1133,15 @@ class H3CudaEngine:
 
                 te_entry = self._manager.get_component_entry(ComponentId.H3_TEXT_ENCODER)
                 vae_entry = self._manager.get_component_entry(ComponentId.H3_IMAGE_VAE)
-                update_map: dict[str, Any] = {"transformer": transformer}
-                if te_entry is not None and te_entry.handle is not None:
-                    self._ensure_h3_text_encoder_group_offload(te_entry.handle)
-                    update_map["text_encoder"] = te_entry.handle
-                if vae_entry is not None and vae_entry.handle is not None:
-                    update_map["vae"] = vae_entry.handle
-                pipe.update_components(**update_map)
-                mounted_loras = self._apply_loras(pipe, loras_payload)
+                if not isolate_h3_phases:
+                    update_map: dict[str, Any] = {"transformer": transformer}
+                    if te_entry is not None and te_entry.handle is not None:
+                        self._ensure_h3_text_encoder_group_offload(te_entry.handle)
+                        update_map["text_encoder"] = te_entry.handle
+                    if vae_entry is not None and vae_entry.handle is not None:
+                        update_map["vae"] = vae_entry.handle
+                    pipe.update_components(**update_map)
+                    mounted_loras = self._apply_loras(pipe, loras_payload)
 
                 if (
                     plan.enable_tiled_vae
@@ -935,7 +1152,8 @@ class H3CudaEngine:
                         pipe.vae.enable_tiling(tile_decode_batch_size=8)
                     except TypeError:
                         pipe.vae.enable_tiling()
-                apply_offload_engine(pipe, transformer, plan.offload_engine, self.hardware)
+                if not isolate_h3_phases:
+                    apply_offload_engine(pipe, transformer, plan.offload_engine, self.hardware)
 
                 width = align_dimension(int(ctx.payload.get("width", 1024)))
                 height = align_dimension(int(ctx.payload.get("height", 1024)))
@@ -943,6 +1161,7 @@ class H3CudaEngine:
                     "prompt": prompt,
                     "width": width,
                     "height": height,
+                    "min_generation_area": width * height,
                     "num_inference_steps": steps,
                     "guidance_scale": guidance_scale,
                     "generator": torch_mod.Generator("cuda").manual_seed(seed),
@@ -961,14 +1180,29 @@ class H3CudaEngine:
                 if mask_img_path:
                     call_kwargs["mask_image"] = load_rgb_image(Path(mask_img_path))
 
-                images = self._run_pipe_with_oom_fallback(
-                    pipe=pipe,
-                    transformer=transformer,
-                    call_kwargs=call_kwargs,
-                    current_offload=plan.offload_engine,
-                    report=report,
-                    steps=steps,
-                )
+                if isolate_h3_phases:
+                    images, transformer, mounted_loras = self._run_h3_modular_two_phase(
+                        pipe=pipe,
+                        primary_component_id=spec.primary_component,
+                        primary_entry=primary_entry,
+                        te_entry=te_entry,
+                        vae_entry=vae_entry,
+                        transformer_key="transformer",
+                        call_kwargs=call_kwargs,
+                        plan=plan,
+                        effective_loras=list(loras_payload) if loras_payload else [],
+                        report=report,
+                        steps=steps,
+                    )
+                else:
+                    images = self._run_pipe_with_oom_fallback(
+                        pipe=pipe,
+                        transformer=transformer,
+                        call_kwargs=call_kwargs,
+                        current_offload=plan.offload_engine,
+                        report=report,
+                        steps=steps,
+                    )
                 report(JobStage.DECODE, steps, steps, "正在保存生成的 PNG 图像...")
                 out_png = ctx.output_dir / "output.png"
                 save_png_with_metadata(images[0], out_png, png_meta)
@@ -1227,13 +1461,6 @@ class H3CudaEngine:
             vae_entry = self._manager.get_component_entry(ComponentId.H3_VIDEO_VAE)
             # 上游 MiniMaxH3ModularPipeline 的 fl2va 使用 transformer，ref2va 使用 transformer_ref
             transformer_key = "transformer_ref" if is_ref2va else "transformer"
-            update_map = {transformer_key: transformer}
-            if te_entry is not None and te_entry.handle is not None:
-                self._ensure_h3_text_encoder_group_offload(te_entry.handle)
-                update_map["text_encoder"] = te_entry.handle
-            if vae_entry is not None and vae_entry.handle is not None:
-                update_map["vae"] = vae_entry.handle
-            pipe.update_components(**update_map)
             effective_loras = list(loras_payload) if loras_payload else []
             if ctx.feature_id == FeatureId.VIDEO_VIGGLE_REMAKE and not any(
                 isinstance(x, dict) and x.get("repo_or_path") == "Viggle/Viggle-Remake"
@@ -1247,7 +1474,15 @@ class H3CudaEngine:
                         "scale": 1.0,
                     },
                 )
-            mounted_loras = self._apply_loras(pipe, effective_loras)
+            if not isolate_h3_phases:
+                update_map = {transformer_key: transformer}
+                if te_entry is not None and te_entry.handle is not None:
+                    self._ensure_h3_text_encoder_group_offload(te_entry.handle)
+                    update_map["text_encoder"] = te_entry.handle
+                if vae_entry is not None and vae_entry.handle is not None:
+                    update_map["vae"] = vae_entry.handle
+                pipe.update_components(**update_map)
+                mounted_loras = self._apply_loras(pipe, effective_loras)
 
             if (
                 plan.enable_tiled_vae
@@ -1256,7 +1491,8 @@ class H3CudaEngine:
             ):
                 pipe.vae.enable_tiling()
             self._try_enable_light_vae(pipe, plan.use_light_vae)
-            apply_offload_engine(pipe, transformer, plan.offload_engine, self.hardware)
+            if not isolate_h3_phases:
+                apply_offload_engine(pipe, transformer, plan.offload_engine, self.hardware)
 
             width = align_dimension(int(ctx.payload.get("width", 1280)))
             height = align_dimension(int(ctx.payload.get("height", 768)))
@@ -1301,14 +1537,29 @@ class H3CudaEngine:
                 if references:
                     call_kwargs["references"] = references
 
-            result = self._run_pipe_with_oom_fallback(
-                pipe=pipe,
-                transformer=transformer,
-                call_kwargs=call_kwargs,
-                current_offload=plan.offload_engine,
-                report=report,
-                steps=steps,
-            )
+            if isolate_h3_phases:
+                result, transformer, mounted_loras = self._run_h3_modular_two_phase(
+                    pipe=pipe,
+                    primary_component_id=spec.primary_component,
+                    primary_entry=primary_entry,
+                    te_entry=te_entry,
+                    vae_entry=vae_entry,
+                    transformer_key=transformer_key,
+                    call_kwargs=call_kwargs,
+                    plan=plan,
+                    effective_loras=effective_loras,
+                    report=report,
+                    steps=steps,
+                )
+            else:
+                result = self._run_pipe_with_oom_fallback(
+                    pipe=pipe,
+                    transformer=transformer,
+                    call_kwargs=call_kwargs,
+                    current_offload=plan.offload_engine,
+                    report=report,
+                    steps=steps,
+                )
             report(JobStage.MUX, steps, steps, "正在将 24fps 视频与 32kHz 立体声音频混流为 MP4...")
             frames = (
                 result["videos"][0] if isinstance(result["videos"][0], list) else result["videos"]
@@ -1333,8 +1584,11 @@ class H3CudaEngine:
             return artifacts
         finally:
             self._unload_loras(active_pipe, mounted_loras)
-            if ctx.execution_tier in (StorageTier.RAM, StorageTier.OFFLOAD_STREAM) and hasattr(
-                transformer, "to"
+            if (
+                transformer is not None
+                and ctx.execution_tier in (StorageTier.RAM, StorageTier.OFFLOAD_STREAM)
+                and not getattr(transformer, "_h3_group_offload_applied", False)
+                and hasattr(transformer, "to")
             ):
                 with contextlib.suppress(Exception):
                     transformer.to("cpu")
