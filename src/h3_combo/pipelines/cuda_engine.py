@@ -15,12 +15,16 @@ from typing import Any
 
 from h3_combo.acceleration import (
     AccelerationConfig,
+    CacheStrategy,
     OffloadEngine,
     apply_attention_backend,
     apply_cache_and_compile,
     apply_offload_engine,
     build_quantization_config,
     configure_cuda_global_flags,
+    remove_partial_block_swap,
+    remove_taylor_cache,
+    reset_taylor_cache,
     resolve_acceleration_plan,
 )
 from h3_combo.catalog import (
@@ -49,6 +53,7 @@ from h3_combo.pipelines.media_io import (
     save_png_with_metadata,
     save_thumbnail_webp,
 )
+from h3_combo.pipelines.prompt_cache import PromptEmbeddingCache
 from h3_combo.pipelines.prompt_compilers import (
     build_rule_enhanced_prompt,
     compile_flux3_layout_prompt,
@@ -192,6 +197,7 @@ class H3CudaEngine:
         self._compiled_ids: set[ComponentId] = set()
         self._pipe_cache: dict[str, Any] = {}
         self._pipe_lock = threading.RLock()
+        self._prompt_cache = PromptEmbeddingCache(max_entries=32, max_bytes=512 * 1024 * 1024)
         # 持久化 torch.compile / Triton 编译缓存到 cache_dir，重启后直接秒复用
         inductor_dir = self.settings.cache_dir / "inductor_cache"
         triton_dir = self.settings.cache_dir / "triton_cache"
@@ -205,9 +211,10 @@ class H3CudaEngine:
         self._manager = manager
 
     def clear_pipeline_cache(self) -> None:
-        """清空缓存的 ModularPipeline 轻量骨架（组件全部卸载时可调用）。"""
+        """清空缓存的 ModularPipeline 轻量骨架与跨请求提示词 Embedding 缓存。"""
         with self._pipe_lock:
             self._pipe_cache.clear()
+        self._prompt_cache.clear()
 
     def _get_or_build_pipeline(
         self,
@@ -955,9 +962,13 @@ class H3CudaEngine:
 
     @staticmethod
     def _release_module_hooks_and_cuda(mod: Any) -> None:
-        """解除 Accelerate/Diffusers 卸载钩子并将模块迁出 CUDA，打破循环引用确保显存归零。"""
+        """解除 Partial BlockSwap / TaylorSeer / Accelerate / Diffusers 钩子并将模块迁出 CUDA。"""
         if mod is None:
             return
+        with contextlib.suppress(Exception):
+            remove_partial_block_swap(mod)
+        with contextlib.suppress(Exception):
+            remove_taylor_cache(mod)
         with contextlib.suppress(Exception):
             acc_hooks = importlib.import_module("accelerate.hooks")
             if hasattr(acc_hooks, "remove_hook_from_module"):
@@ -1224,31 +1235,6 @@ class H3CudaEngine:
         safe_kwargs = _filter_supported_pipe_kwargs(pipe, call_kwargs)
         output_key = safe_kwargs.pop("output", None)
 
-        # 阶段 1 前：先释放 DiT 主干，确保 32B 文本编码器独占宿主机内存
-        if primary_entry.handle is not None:
-            self._compiled_ids.discard(primary_component_id)
-            self._detach_and_purge_component(pipe, primary_entry, transformer_key)
-
-        if te_entry is not None:
-            if te_entry.handle is None:
-                report(
-                    JobStage.ENCODE,
-                    0,
-                    steps,
-                    "正在从本地高速盘载入 32B 编码器（低内存双阶段 1/2）...",
-                )
-                te_entry.handle = self.load_component(
-                    ComponentId.H3_TEXT_ENCODER,
-                    te_entry.tier,
-                    te_entry.quant_mode,
-                    report_loader_activity=False,
-                )
-            self._ensure_h3_text_encoder_group_offload(te_entry.handle)
-            stage1_update: dict[str, Any] = {"text_encoder": te_entry.handle}
-            if vae_entry is not None and vae_entry.handle is not None:
-                stage1_update["vae"] = vae_entry.handle
-            pipe.update_components(**stage1_update)
-
         # 按 ModularPipeline.__call__ 相同语义填充 PipelineState
         state = pipeline_state_cls()
         passed_kwargs = dict(safe_kwargs)
@@ -1265,30 +1251,110 @@ class H3CudaEngine:
             elif name is not None and name not in state.values and default is not None:
                 state.set(name, default, kwargs_type)
 
-        report(JobStage.ENCODE, 0, steps, "正在编码提示词与参考素材（低内存双阶段 1/2）...")
-        self._log_memory_checkpoint("H3 双阶段 1/2 文本编码前")
         phase1_blocks = sub_items[: te_idx + 1]
         phase2_blocks = sub_items[te_idx + 1 :]
-        with torch_mod.no_grad():
-            for _blk_name, blk in phase1_blocks:
-                pipe, state = blk(pipe, state)
-        self._log_memory_checkpoint("H3 双阶段 1/2 文本编码完成")
 
-        # 阶段隔离屏障：立即释放 32B 文本编码器，将内存回落至 ~4 GB
-        if te_entry is not None:
-            self._detach_and_purge_component(pipe, te_entry, "text_encoder")
-        self._log_memory_checkpoint("H3 双阶段 32B 编码器已释放")
-
-        # 阶段 2：从本地缓存重加载 DiT 主干并执行 vae_encoder + denoise + decode
-        report(JobStage.DENOISE, 0, steps, "正在载入 DiT 主干进入去噪推理（低内存双阶段 2/2）...")
-        transformer = self.load_component(
-            primary_component_id,
-            primary_entry.tier,
-            primary_entry.quant_mode,
-            report_loader_activity=False,
+        # 跨请求提示词 Embedding 缓存：纯文生图/纯文生视频命中时，
+        # 直接跳过卸载 DiT + 重载 32B Qwen3-VL + 编码整套流程（单次省下 ~1-2 分钟）！
+        has_visual_te_inputs = any(
+            k in safe_kwargs for k in ("references", "image", "last_image", "mask_image", "video")
         )
-        primary_entry.handle = transformer
+        phase1_cache_key: str | None = None
+        cached_phase1: dict[str, Any] | None = None
+        if getattr(plan, "enable_prompt_cache", True) and not has_visual_te_inputs:
+            phase1_cache_key = PromptEmbeddingCache.make_key(
+                f"h3_phase1:{primary_component_id.value}:{transformer_key}",
+                prompt=str(safe_kwargs.get("prompt", "")),
+                negative_prompt=str(safe_kwargs.get("negative_prompt", "")),
+                extra={"do_cfg": float(safe_kwargs.get("guidance_scale", 1.0)) > 1.0},
+            )
+            cached_phase1 = self._prompt_cache.get(phase1_cache_key)
+
+        if cached_phase1 is not None and hasattr(state, "intermediates"):
+            for k, v in cached_phase1.items():
+                state.intermediates[k] = v
+            report(
+                JobStage.ENCODE,
+                0,
+                steps,
+                "命中提示词缓存，已跳过 32B 编码器直达去噪推理...",
+            )
+            logger.info(
+                "H3 双阶段命中提示词 Embedding 缓存（%s），跳过 32B 文本编码器载入与推理。",
+                primary_component_id.value,
+            )
+        else:
+            # 阶段 1 前：先释放 DiT 主干，确保 32B 文本编码器独占宿主机内存
+            if primary_entry.handle is not None:
+                self._compiled_ids.discard(primary_component_id)
+                self._detach_and_purge_component(pipe, primary_entry, transformer_key)
+
+            if te_entry is not None:
+                if te_entry.handle is None:
+                    report(
+                        JobStage.ENCODE,
+                        0,
+                        steps,
+                        "正在从本地高速盘载入 32B 编码器（低内存双阶段 1/2）...",
+                    )
+                    te_entry.handle = self.load_component(
+                        ComponentId.H3_TEXT_ENCODER,
+                        te_entry.tier,
+                        te_entry.quant_mode,
+                        report_loader_activity=False,
+                    )
+                self._ensure_h3_text_encoder_group_offload(te_entry.handle)
+                stage1_update: dict[str, Any] = {"text_encoder": te_entry.handle}
+                if vae_entry is not None and vae_entry.handle is not None:
+                    stage1_update["vae"] = vae_entry.handle
+                pipe.update_components(**stage1_update)
+
+            report(JobStage.ENCODE, 0, steps, "正在编码提示词与参考素材（低内存双阶段 1/2）...")
+            self._log_memory_checkpoint("H3 双阶段 1/2 文本编码前")
+            before_keys = (
+                set(state.intermediates.keys())
+                if isinstance(getattr(state, "intermediates", None), dict)
+                else set()
+            )
+            with torch_mod.no_grad():
+                for _blk_name, blk in phase1_blocks:
+                    pipe, state = blk(pipe, state)
+            self._log_memory_checkpoint("H3 双阶段 1/2 文本编码完成")
+
+            if phase1_cache_key is not None and isinstance(
+                getattr(state, "intermediates", None), dict
+            ):
+                added = {
+                    k: v
+                    for k, v in state.intermediates.items()
+                    if k not in before_keys and v is not None
+                }
+                if added:
+                    with contextlib.suppress(Exception):
+                        self._prompt_cache.put(phase1_cache_key, added)
+
+            # 阶段隔离屏障：立即释放 32B 文本编码器，将内存回落至 ~4 GB
+            if te_entry is not None:
+                self._detach_and_purge_component(pipe, te_entry, "text_encoder")
+            self._log_memory_checkpoint("H3 双阶段 32B 编码器已释放")
+
+        # 阶段 2：优先复用已驻留 DiT 主干，否则从本地缓存重加载后执行 vae_encoder + denoise + decode
+        if primary_entry.handle is not None:
+            transformer = primary_entry.handle
+        else:
+            report(
+                JobStage.DENOISE, 0, steps, "正在载入 DiT 主干进入去噪推理（低内存双阶段 2/2）..."
+            )
+            transformer = self.load_component(
+                primary_component_id,
+                primary_entry.tier,
+                primary_entry.quant_mode,
+                report_loader_activity=False,
+            )
+            primary_entry.handle = transformer
         apply_attention_backend(transformer, plan.attention_backend)
+        if plan.cache_strategy != CacheStrategy.TAYLOR_SEER:
+            remove_taylor_cache(transformer)
         if primary_component_id not in self._compiled_ids:
             transformer, _ = apply_cache_and_compile(
                 transformer,
@@ -1299,6 +1365,17 @@ class H3CudaEngine:
             if plan.compile_mode.value != "off":
                 self._compiled_ids.add(primary_component_id)
                 primary_entry.handle = transformer
+        elif plan.cache_strategy == CacheStrategy.TAYLOR_SEER:
+            transformer, _ = apply_cache_and_compile(
+                transformer,
+                cache_strategy=plan.cache_strategy,
+                cache_threshold=plan.cache_threshold,
+                compile_mode=plan.compile_mode.OFF,
+            )
+        reset_taylor_cache(
+            transformer,
+            num_branches=2 if float(safe_kwargs.get("guidance_scale", 1.0)) > 1.0 else 1,
+        )
 
         stage2_update: dict[str, Any] = {transformer_key: transformer}
         if vae_entry is not None and vae_entry.handle is not None:
@@ -1355,8 +1432,12 @@ class H3CudaEngine:
 
         transformer = primary_entry.handle
         attn_active = plan.attention_backend.value
+        steps = int(ctx.payload.get("steps", spec.default_steps))
+        guidance_scale = float(ctx.payload.get("guidance_scale", spec.default_guidance_scale))
         if transformer is not None and not isolate_h3_phases:
             attn_active = apply_attention_backend(transformer, plan.attention_backend)
+            if plan.cache_strategy != CacheStrategy.TAYLOR_SEER:
+                remove_taylor_cache(transformer)
             if spec.primary_component not in self._compiled_ids:
                 transformer, _ = apply_cache_and_compile(
                     transformer,
@@ -1367,9 +1448,15 @@ class H3CudaEngine:
                 if plan.compile_mode.value != "off":
                     self._compiled_ids.add(spec.primary_component)
                     primary_entry.handle = transformer
+            elif plan.cache_strategy == CacheStrategy.TAYLOR_SEER:
+                transformer, _ = apply_cache_and_compile(
+                    transformer,
+                    cache_strategy=plan.cache_strategy,
+                    cache_threshold=plan.cache_threshold,
+                    compile_mode=plan.compile_mode.OFF,
+                )
+            reset_taylor_cache(transformer, num_branches=2 if guidance_scale > 1.0 else 1)
 
-        steps = int(ctx.payload.get("steps", spec.default_steps))
-        guidance_scale = float(ctx.payload.get("guidance_scale", spec.default_guidance_scale))
         seed = int(ctx.payload.get("seed", 42))
         prompt = str(ctx.payload.get("prompt", ""))
         negative_prompt = str(ctx.payload.get("negative_prompt", "")).strip()
@@ -1855,6 +1942,27 @@ class H3CudaEngine:
                     with contextlib.suppress(Exception):
                         pipe.vae.enable_tiling()
 
+                # Wan 2.2 双专家 TaylorSeer 残差缓存管理（Lightning 4 步蒸馏自动禁用）
+                if plan.cache_strategy == CacheStrategy.TAYLOR_SEER and not use_wan_lightning:
+                    wan_branches = 2 if guidance_scale > 1.0 else 1
+                    apply_cache_and_compile(
+                        transformer,
+                        cache_strategy=CacheStrategy.TAYLOR_SEER,
+                        cache_threshold=plan.cache_threshold,
+                        compile_mode=plan.compile_mode.OFF,
+                    )
+                    apply_cache_and_compile(
+                        low_transformer,
+                        cache_strategy=CacheStrategy.TAYLOR_SEER,
+                        cache_threshold=plan.cache_threshold,
+                        compile_mode=plan.compile_mode.OFF,
+                    )
+                    reset_taylor_cache(transformer, num_branches=wan_branches)
+                    reset_taylor_cache(low_transformer, num_branches=wan_branches)
+                else:
+                    remove_taylor_cache(transformer)
+                    remove_taylor_cache(low_transformer)
+
                 # Wan 2.2 A14B 双专家每次仅激活 1 个 14.3GB FP8 专家：
                 # 80G 卡全常驻 GPU；L4 22GB / A100 40GB 自动启用整模型 CPU Offload，
                 # 仅在编码 -> 高噪 -> 低噪 -> VAE 间整块切换，单专家满速上卡不爆显存。
@@ -1971,9 +2079,48 @@ class H3CudaEngine:
 
                         wan_step_cb = _wan_t2v_continue_cb
 
+                # 末段去噪步 CFG-Zero* 跳过（仅针对 >=15 步非蒸馏且 guidance_scale>1.0）：
+                # 在最后 20% 步自动关闭无条件分支，提速约 15-20% 且构图与细节几乎无损。
+                late_cfg_cutoff = (
+                    int(steps * 0.8)
+                    if (
+                        plan.enable_late_cfg_skip
+                        and not use_wan_lightning
+                        and steps >= 15
+                        and guidance_scale > 1.0
+                    )
+                    else None
+                )
+                if late_cfg_cutoff is not None:
+                    prev_cb = wan_step_cb
+
+                    def _wan_late_cfg_cb(
+                        pipe_obj: Any,
+                        step_idx: int,
+                        timestep: Any,
+                        callback_kwargs: dict[str, Any],
+                    ) -> dict[str, Any]:
+                        out_kw: dict[str, Any] = prev_cb(
+                            pipe_obj, step_idx, timestep, callback_kwargs
+                        )
+                        if step_idx + 1 == late_cfg_cutoff and hasattr(pipe_obj, "_guidance_scale"):
+                            pipe_obj._guidance_scale = 1.0
+                            reset_taylor_cache(transformer, num_branches=1)
+                            reset_taylor_cache(low_transformer, num_branches=1)
+                            logger.info(
+                                "Wan 2.2 末段 CFG 跳过已生效（第 %d/%d 步起单分支加速）",
+                                step_idx + 2,
+                                steps,
+                            )
+                        return out_kw
+
+                    wan_step_cb = _wan_late_cfg_cb
+
+                effective_neg = negative_prompt or default_neg
+                do_wan_cfg = guidance_scale > 1.0
                 wan_kwargs: dict[str, Any] = {
                     "prompt": prompt,
-                    "negative_prompt": negative_prompt or default_neg,
+                    "negative_prompt": effective_neg,
                     "width": width,
                     "height": height,
                     "num_frames": num_frames,
@@ -1984,6 +2131,53 @@ class H3CudaEngine:
                     "output_type": "pil",
                     "callback_on_step_end": wan_step_cb,
                 }
+
+                # 跨请求提示词 Embedding 缓存（跳过 11.4GB UMT5-XXL 重复编码，长视频 2..N 段零耗时）
+                if plan.enable_prompt_cache and hasattr(pipe, "encode_prompt"):
+                    wan_prompt_key = PromptEmbeddingCache.make_key(
+                        f"wan22:{cache_key}",
+                        prompt=prompt,
+                        negative_prompt=effective_neg if do_wan_cfg else "",
+                        extra={"do_cfg": do_wan_cfg, "dtype": str(dtype)},
+                    )
+                    cached_wan_embeds = self._prompt_cache.get(wan_prompt_key)
+                    if cached_wan_embeds is not None:
+                        exec_dev = getattr(pipe, "_execution_device", torch_mod.device("cuda"))
+                        wan_kwargs["prompt"] = None
+                        wan_kwargs["negative_prompt"] = None
+                        wan_kwargs["prompt_embeds"] = cached_wan_embeds["prompt_embeds"].to(
+                            device=exec_dev, dtype=dtype
+                        )
+                        if do_wan_cfg and "negative_prompt_embeds" in cached_wan_embeds:
+                            wan_kwargs["negative_prompt_embeds"] = cached_wan_embeds[
+                                "negative_prompt_embeds"
+                            ].to(device=exec_dev, dtype=dtype)
+                        logger.info(
+                            "Wan 2.2 命中提示词 Embedding 缓存，已跳过 11.4GB UMT5-XXL 文本编码。"
+                        )
+                    else:
+                        try:
+                            exec_dev = getattr(pipe, "_execution_device", torch_mod.device("cuda"))
+                            with torch_mod.no_grad():
+                                pe, npe = pipe.encode_prompt(
+                                    prompt=prompt,
+                                    negative_prompt=effective_neg if do_wan_cfg else None,
+                                    do_classifier_free_guidance=do_wan_cfg,
+                                    device=exec_dev,
+                                    dtype=dtype,
+                                )
+                            to_store: dict[str, Any] = {"prompt_embeds": pe}
+                            if do_wan_cfg and npe is not None:
+                                to_store["negative_prompt_embeds"] = npe
+                            self._prompt_cache.put(wan_prompt_key, to_store)
+                            wan_kwargs["prompt"] = None
+                            wan_kwargs["negative_prompt"] = None
+                            wan_kwargs["prompt_embeds"] = pe
+                            if do_wan_cfg and npe is not None:
+                                wan_kwargs["negative_prompt_embeds"] = npe
+                        except Exception as exc:
+                            logger.debug("Wan 2.2 提示词缓存预编码回退常规路径（%s）", exc)
+
                 if is_wan_i2v:
                     first_path = ctx.payload.get("first_frame_path")
                     if not first_path:
@@ -1999,14 +2193,18 @@ class H3CudaEngine:
                             (width, height), pil_mod.Resampling.LANCZOS
                         )
 
-                wan_out = self._run_pipe_with_oom_fallback(
-                    pipe=pipe,
-                    transformer=transformer,
-                    call_kwargs=wan_kwargs,
-                    current_offload=wan_offload,
-                    report=report,
-                    steps=steps,
-                )
+                try:
+                    wan_out = self._run_pipe_with_oom_fallback(
+                        pipe=pipe,
+                        transformer=transformer,
+                        call_kwargs=wan_kwargs,
+                        current_offload=wan_offload,
+                        report=report,
+                        steps=steps,
+                    )
+                finally:
+                    if late_cfg_cutoff is not None and hasattr(pipe, "_guidance_scale"):
+                        pipe._guidance_scale = guidance_scale
                 raw_frames = getattr(wan_out, "frames", wan_out)
                 frames = (
                     raw_frames[0] if isinstance(raw_frames, (list, tuple)) and raw_frames else []

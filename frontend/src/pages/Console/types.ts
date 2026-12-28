@@ -268,11 +268,16 @@ export type AttentionBackend =
 export type OffloadEngine =
   | "auto"
   | "none_resident"
+  | "partial_block_swap"
   | "mmgp"
   | "diffusers_group_stream"
   | "diffusers_auto_cpu";
 
-export type CacheStrategy = "none" | "first_block_cache" | "mag_cache";
+export type CacheStrategy =
+  | "none"
+  | "taylor_seer"
+  | "first_block_cache"
+  | "mag_cache";
 
 export type CompileMode =
   | "off"
@@ -425,6 +430,8 @@ export interface AccelerationConfig {
   enable_tf32: boolean;
   enable_tiled_vae: boolean;
   use_light_vae: boolean;
+  enable_prompt_cache: boolean;
+  enable_late_cfg_skip: boolean;
 }
 
 export interface ResolvedAccelerationPlan {
@@ -438,6 +445,8 @@ export interface ResolvedAccelerationPlan {
   enable_tf32: boolean;
   enable_tiled_vae: boolean;
   use_light_vae: boolean;
+  enable_prompt_cache: boolean;
+  enable_late_cfg_skip: boolean;
   available_attention_backends: AttentionBackend[];
   guardrail_notes: string[];
 }

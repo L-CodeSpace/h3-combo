@@ -54,6 +54,8 @@ const DEFAULT_CONFIG: AccelerationConfig = {
   enable_tf32: true,
   enable_tiled_vae: true,
   use_light_vae: false,
+  enable_prompt_cache: true,
+  enable_late_cfg_skip: true,
 };
 
 export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
@@ -220,7 +222,7 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
 
             <div className="space-y-1.5">
               <Label className="text-xs text-muted-foreground">
-                跳步缓存（仅 33B）
+                跳步缓存（多步非蒸馏）
               </Label>
               <Select
                 value={draft.cache_strategy}
@@ -328,6 +330,31 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
                 }
               />
               <span>极速解码（LightVAE）</span>
+            </label>
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs">
+              <Switch
+                size="sm"
+                checked={draft.enable_prompt_cache}
+                onCheckedChange={(checked) =>
+                  setDraft((prev) => ({ ...prev, enable_prompt_cache: checked }))
+                }
+              />
+              <span>提示词 Embedding 缓存</span>
+            </label>
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs">
+              <Switch
+                size="sm"
+                checked={draft.enable_late_cfg_skip}
+                onCheckedChange={(checked) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    enable_late_cfg_skip: checked,
+                  }))
+                }
+              />
+              <span>末段 CFG 跳过</span>
             </label>
           </div>
 

@@ -13,6 +13,7 @@ from h3_combo.pipelines.media_io import (
     save_thumbnail_webp,
 )
 from h3_combo.pipelines.mock_engine import H3MockEngine
+from h3_combo.pipelines.prompt_cache import PromptEmbeddingCache
 from h3_combo.pipelines.prompt_compilers import build_rule_enhanced_prompt
 from h3_combo.pipelines.prompt_llm import (
     PromptLlmConfigPublic,
@@ -27,6 +28,7 @@ __all__ = [
     "H3CudaEngine",
     "H3MockEngine",
     "H3PipelineService",
+    "PromptEmbeddingCache",
     "PromptLlmConfigPublic",
     "PromptLlmError",
     "PromptLlmService",

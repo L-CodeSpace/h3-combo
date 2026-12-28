@@ -3,6 +3,13 @@ from h3_combo.acceleration.attention import (
     probe_available_attention_backends,
     resolve_attention_backend,
 )
+from h3_combo.acceleration.block_swap import (
+    PartialBlockSwapPlan,
+    apply_partial_block_swap,
+    compute_partial_block_swap_plan,
+    find_transformer_blocks,
+    remove_partial_block_swap,
+)
 from h3_combo.acceleration.cache_compile import (
     apply_cache_and_compile,
     configure_cuda_global_flags,
@@ -24,6 +31,12 @@ from h3_combo.acceleration.offload import (
     resolve_offload_engine,
 )
 from h3_combo.acceleration.quantization import build_quantization_config, resolve_quant_mode
+from h3_combo.acceleration.taylor_cache import (
+    apply_taylor_residual_cache,
+    get_taylor_cache_stats,
+    remove_taylor_cache,
+    reset_taylor_cache,
+)
 
 __all__ = [
     "AccelerationConfig",
@@ -31,14 +44,23 @@ __all__ = [
     "CacheStrategy",
     "CompileMode",
     "OffloadEngine",
+    "PartialBlockSwapPlan",
     "ResolvedAccelerationPlan",
     "apply_attention_backend",
     "apply_cache_and_compile",
     "apply_offload_engine",
+    "apply_partial_block_swap",
+    "apply_taylor_residual_cache",
     "build_quantization_config",
+    "compute_partial_block_swap_plan",
     "configure_cuda_global_flags",
+    "find_transformer_blocks",
+    "get_taylor_cache_stats",
     "is_mmgp_installed",
     "probe_available_attention_backends",
+    "remove_partial_block_swap",
+    "remove_taylor_cache",
+    "reset_taylor_cache",
     "resolve_acceleration_plan",
     "resolve_attention_backend",
     "resolve_cache_strategy",

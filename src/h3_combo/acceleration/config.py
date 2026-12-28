@@ -26,6 +26,7 @@ class OffloadEngine(StrEnum):
 
     AUTO = "auto"
     NONE_RESIDENT = "none_resident"
+    PARTIAL_BLOCK_SWAP = "partial_block_swap"
     MMGP = "mmgp"
     DIFFUSERS_GROUP_STREAM = "diffusers_group_stream"
     DIFFUSERS_AUTO_CPU = "diffusers_auto_cpu"
@@ -35,6 +36,7 @@ class CacheStrategy(StrEnum):
     """残差特征跳步缓存策略（仅适用于 20-30 步完整版模型）。"""
 
     NONE = "none"
+    TAYLOR_SEER = "taylor_seer"
     FIRST_BLOCK_CACHE = "first_block_cache"
     MAG_CACHE = "mag_cache"
 
@@ -70,7 +72,9 @@ class AccelerationConfig(BaseModel):
     offload_engine: OffloadEngine = Field(
         default=OffloadEngine.AUTO,
         description=(
-            "显存换页引擎：none_resident（0 换页）/ mmgp（双流异步预取）/ diffusers_group_stream。"
+            "显存换页引擎：none_resident（0 换页）/"
+            " partial_block_swap（前 M 块常驻+尾部双流预取）"
+            " / mmgp / diffusers_group_stream。"
         ),
     )
     cache_strategy: CacheStrategy = Field(
@@ -99,6 +103,18 @@ class AccelerationConfig(BaseModel):
         default=False,
         description="开启 LightVAE 极速视频解码（大幅缩短视频解码耗时，画质接近原版）。",
     )
+    enable_prompt_cache: bool = Field(
+        default=True,
+        description=(
+            "开启跨请求提示词 Embedding LRU 缓存（换种子/批量抽卡/长视频续写跳过重复文本编码）。"
+        ),
+    )
+    enable_late_cfg_skip: bool = Field(
+        default=True,
+        description=(
+            "开启去噪末段 20% 步 CFG-Zero* 跳过（多步非蒸馏模型提速约 15%-20%，画质几乎无损）。"
+        ),
+    )
 
 
 class ResolvedAccelerationPlan(BaseModel):
@@ -116,6 +132,12 @@ class ResolvedAccelerationPlan(BaseModel):
     enable_tf32: bool = Field(description="是否启用 TF32 与 cuDNN benchmark。")
     enable_tiled_vae: bool = Field(description="是否启用 Tiled VAE 分块解码。")
     use_light_vae: bool = Field(default=False, description="是否启用 LightVAE 极速视频解码。")
+    enable_prompt_cache: bool = Field(
+        default=True, description="是否启用跨请求提示词 Embedding 缓存。"
+    )
+    enable_late_cfg_skip: bool = Field(
+        default=True, description="是否启用末段去噪步 CFG 跳过优化。"
+    )
     available_attention_backends: tuple[AttentionBackend, ...] = Field(
         description="当前硬件与环境探测到的全部可用 Attention 后端。"
     )

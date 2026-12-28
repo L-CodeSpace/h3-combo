@@ -18,6 +18,7 @@ from h3_combo.acceleration.config import (
 )
 from h3_combo.acceleration.offload import resolve_offload_engine
 from h3_combo.acceleration.quantization import resolve_quant_mode
+from h3_combo.acceleration.taylor_cache import apply_taylor_residual_cache
 from h3_combo.catalog import StorageTier
 from h3_combo.config import HardwareProfile
 
@@ -120,6 +121,8 @@ def resolve_acceleration_plan(
         enable_tf32=config.enable_tf32,
         enable_tiled_vae=config.enable_tiled_vae,
         use_light_vae=config.use_light_vae,
+        enable_prompt_cache=config.enable_prompt_cache,
+        enable_late_cfg_skip=config.enable_late_cfg_skip,
         available_attention_backends=avail_attn,
         guardrail_notes=tuple(notes),
     )
@@ -153,6 +156,12 @@ def apply_cache_and_compile(
     match cache_strategy:
         case CacheStrategy.NONE:
             pass
+        case CacheStrategy.TAYLOR_SEER:
+            try:
+                if apply_taylor_residual_cache(transformer, threshold=cache_threshold):
+                    applied.append(f"taylor_seer(threshold={cache_threshold})")
+            except Exception as exc:
+                logger.warning("TaylorSeer 跳步缓存挂载失败（%s），将以无缓存模式运行。", exc)
         case CacheStrategy.FIRST_BLOCK_CACHE:
             try:
                 hooks_mod = importlib.import_module("diffusers.hooks")

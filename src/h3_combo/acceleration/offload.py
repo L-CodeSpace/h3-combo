@@ -5,6 +5,7 @@ import importlib.util
 import logging
 from typing import Any, assert_never
 
+from h3_combo.acceleration.block_swap import apply_partial_block_swap
 from h3_combo.acceleration.config import OffloadEngine
 from h3_combo.catalog import StorageTier
 from h3_combo.config import HardwareProfile
@@ -36,19 +37,19 @@ def resolve_offload_engine(
             if has_mmgp:
                 return OffloadEngine.MMGP, None
             return (
-                OffloadEngine.DIFFUSERS_GROUP_STREAM,
-                "未安装 mmgp，已自动切换为 Diffusers 分块双流异步卸载。",
+                OffloadEngine.PARTIAL_BLOCK_SWAP,
+                "已自动启用 Partial BlockSwap（前 M 块常驻显存 + 尾部双流异步换页，零 D2H 写回）。",
             )
         return OffloadEngine.NONE_RESIDENT, None
 
     if requested == OffloadEngine.MMGP and not has_mmgp:
         return (
-            OffloadEngine.DIFFUSERS_GROUP_STREAM,
-            "已指定 offload_engine='mmgp' 但环境未安装，已自动回退为 Diffusers 异步分组卸载。",
+            OffloadEngine.PARTIAL_BLOCK_SWAP,
+            "已指定 offload_engine='mmgp' 但环境未安装，已自动切换为 Partial BlockSwap 异步换页。",
         )
 
     if requested == OffloadEngine.NONE_RESIDENT and execution_tier == StorageTier.OFFLOAD_STREAM:
-        fallback = OffloadEngine.MMGP if has_mmgp else OffloadEngine.DIFFUSERS_GROUP_STREAM
+        fallback = OffloadEngine.MMGP if has_mmgp else OffloadEngine.PARTIAL_BLOCK_SWAP
         return (
             fallback,
             (
@@ -84,11 +85,27 @@ def apply_offload_engine(
             if transformer is not None and hasattr(transformer, "to"):
                 transformer.to("cuda")
             return engine.value
+        case OffloadEngine.PARTIAL_BLOCK_SWAP:
+            target = transformer if transformer is not None else pipe
+            try:
+                swap_plan = apply_partial_block_swap(target, hardware)
+                if swap_plan is not None:
+                    return (
+                        f"partial_block_swap:{swap_plan.resident_blocks}/{swap_plan.total_blocks}"
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Partial BlockSwap 挂载失败（%s），自动回退到 Diffusers 分组异步卸载。",
+                    exc,
+                )
+            return apply_offload_engine(
+                pipe, transformer, OffloadEngine.DIFFUSERS_GROUP_STREAM, hardware
+            )
         case OffloadEngine.MMGP:
-            # ModularPipeline 使用 ComponentsManager 托管组件，直接交由 Diffusers 原生分组卸载
+            # ModularPipeline 由 ComponentsManager 托管，优先走 Partial BlockSwap
             if _is_modular_pipeline(pipe):
                 return apply_offload_engine(
-                    pipe, transformer, OffloadEngine.DIFFUSERS_GROUP_STREAM, hardware
+                    pipe, transformer, OffloadEngine.PARTIAL_BLOCK_SWAP, hardware
                 )
             try:
                 offload_mod = importlib.import_module("mmgp.offload")
@@ -106,11 +123,11 @@ def apply_offload_engine(
                 offload_mod.profile(pipe, profile, quantizeTransformer=False)
             except Exception as exc:
                 logger.warning(
-                    "mmgp.offload.profile 挂载失败（%s），自动回退到 Diffusers 分组异步卸载。",
+                    "mmgp.offload.profile 挂载失败（%s），自动回退到 Partial BlockSwap 异步换页。",
                     exc,
                 )
                 return apply_offload_engine(
-                    pipe, transformer, OffloadEngine.DIFFUSERS_GROUP_STREAM, hardware
+                    pipe, transformer, OffloadEngine.PARTIAL_BLOCK_SWAP, hardware
                 )
             else:
                 return f"mmgp:{profile}"

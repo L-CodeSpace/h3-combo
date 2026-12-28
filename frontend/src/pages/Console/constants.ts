@@ -56,6 +56,7 @@ export const OFFLOAD_OPTIONS: ReadonlyArray<{
 }> = [
   { value: "auto", label: "auto" },
   { value: "none_resident", label: "none_resident" },
+  { value: "partial_block_swap", label: "partial_block_swap (前块常驻+双流换页)" },
   { value: "mmgp", label: "mmgp" },
   { value: "diffusers_group_stream", label: "diffusers_group_stream" },
   { value: "diffusers_auto_cpu", label: "diffusers_auto_cpu" },
@@ -84,6 +85,7 @@ export const CACHE_OPTIONS: ReadonlyArray<{
   label: string;
 }> = [
   { value: "none", label: "关闭" },
+  { value: "taylor_seer", label: "taylor_seer (泰勒残差预测)" },
   { value: "first_block_cache", label: "first_block_cache" },
   { value: "mag_cache", label: "mag_cache" },
 ];
