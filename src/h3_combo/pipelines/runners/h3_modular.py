@@ -710,15 +710,26 @@ def run_h3_modular_two_phase(
             engine._compiled_ids.add(primary_component_id)
             primary_entry.handle = transformer
 
+    decode_idx = next(
+        (i for i, (name, _) in enumerate(phase2_blocks) if "decode" in name.lower()),
+        -1,
+    )
+    if decode_idx > 0:
+        denoise_blocks = phase2_blocks[:decode_idx]
+        decode_blocks = phase2_blocks[decode_idx:]
+    else:
+        denoise_blocks = phase2_blocks
+        decode_blocks = []
+
     saved_vals, saved_inters = _snapshot_pipeline_state(state)
     report(JobStage.DENOISE, 0, steps, f"正在绘制画面（第 0/{steps} 步）...")
     engine._log_memory_checkpoint("H3 双阶段 2/2 去噪开始")
 
-    def _run_phase2_once(cur_state: Any) -> Any:
+    def _run_blocks_once(blocks_seq: list[tuple[str, Any]], cur_state: Any) -> Any:
         nonlocal pipe
         try:
             with torch_mod.no_grad(), track_scheduler_step_progress(pipe, step_callback):
-                for _blk_name, blk in phase2_blocks:
+                for _blk_name, blk in blocks_seq:
                     pipe, cur_state = blk(pipe, cur_state)
             return cur_state
         finally:
@@ -727,7 +738,7 @@ def run_h3_modular_two_phase(
                     component._reset_stateful_cache()
 
     try:
-        state = _run_phase2_once(state)
+        state = _run_blocks_once(denoise_blocks, state)
     except Exception as p2_exc:
         if not is_cuda_oom_error(p2_exc):
             raise
@@ -773,7 +784,24 @@ def run_h3_modular_two_phase(
             f"H3 双阶段 2/2 OOM 自愈重试开始（预留 {retry_reserve:.1f} GB）"
         )
         retry_state = _restore_pipeline_state(pipeline_state_cls, saved_vals, saved_inters)
-        state = _run_phase2_once(retry_state)
+        state = _run_blocks_once(denoise_blocks, retry_state)
+
+    if decode_blocks:
+        # 去噪完毕立即将 DiT 零写回迁出显存（~0.3s 归还 ~14 GB VRAM），
+        # 让 Sol-H3-VAE / 标准 3D VAE 与立体声 audio_vae 独享整卡显存，杜绝解码 OOM！
+        fast_flush = getattr(engine, "_flush_cuda_cache_fast", engine._flush_cache)
+        demote_component_to_ram(
+            pipe,
+            primary_entry,
+            transformer_key,
+            flush_cuda_cache=fast_flush,
+        )
+        report(JobStage.DECODE, steps, steps, "去噪完成，正在进行视频/音频 VAE 高速解码...")
+        engine._log_memory_checkpoint("H3 双阶段 2/2 DiT 已迁出显存，进入 VAE 解码")
+        with torch_mod.no_grad():
+            for _blk_name, blk in decode_blocks:
+                pipe, state = blk(pipe, state)
+
     engine._log_memory_checkpoint("H3 双阶段 2/2 去噪解码完成")
 
     if output_key is None:

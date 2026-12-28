@@ -130,6 +130,8 @@ def _wrap_vae_decode_with_sol_h3(vae: Any, sol_decoder: Any) -> None:
 
         sol_model = getattr(sol_decoder, "model", None)
         orig_decoder_mod = getattr(vae, "decoder", None)
+        decoded: Any = None
+        fallback_to_orig = False
         try:
             # 先迁出原版 36 层 decoder（~6-7 GB），防止与 6.5 GB Sol-H3-VAE 叠加爆显存
             if orig_decoder_mod is not None and hasattr(orig_decoder_mod, "to"):
@@ -148,6 +150,17 @@ def _wrap_vae_decode_with_sol_h3(vae: Any, sol_decoder: Any) -> None:
                 if len(decoded_batches) == 1
                 else torch_mod.cat(decoded_batches, dim=0)
             )
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}".lower()
+            if "out of memory" in err_msg or "outofmemory" in err_msg:
+                logger.warning(
+                    "Sol-H3-VAE 整帧解码显存不足（%s），"
+                    "自动回退标准分块 VAE 解码（复用已去噪潜变量）。",
+                    exc,
+                )
+                fallback_to_orig = True
+            else:
+                raise
         finally:
             if sol_model is not None and hasattr(sol_model, "to"):
                 with contextlib.suppress(Exception):
@@ -155,6 +168,12 @@ def _wrap_vae_decode_with_sol_h3(vae: Any, sol_decoder: Any) -> None:
             if getattr(target_dev, "type", "") == "cuda" and torch_mod.cuda.is_available():
                 with contextlib.suppress(Exception):
                     torch_mod.cuda.empty_cache()
+
+        if fallback_to_orig:
+            if orig_decoder_mod is not None and hasattr(orig_decoder_mod, "to"):
+                with contextlib.suppress(Exception):
+                    orig_decoder_mod.to(target_dev)
+            return orig_decode(z, return_dict=return_dict)
 
         if not return_dict:
             return (decoded,)
