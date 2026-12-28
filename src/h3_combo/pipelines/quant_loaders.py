@@ -455,6 +455,7 @@ def _promote_torchao_int8_dit_to_sm89_fp8(
     compute_dtype: Any,
     *,
     min_weight_elems: int = 262_144,
+    keep_bf16_names: tuple[str, ...] = ("context_embedder", "x_embedder", "img_in", "txt_in"),
 ) -> int:
     """在 SM89+（L4 / 4090 / H100）上将 TorchAO Int8WeightOnly DiT 线性层原地转写为硬件 FP8-Scaled。
 
@@ -493,8 +494,10 @@ def _promote_torchao_int8_dit_to_sm89_fp8(
                 and type(weight.data) is not torch_mod.Tensor
                 and hasattr(weight.data, "dequantize")
             ):
+                is_input_embedder = child_name in keep_bf16_names or fqn in keep_bf16_names
                 if (
-                    (child.in_features % 16 == 0)
+                    not is_input_embedder
+                    and (child.in_features % 16 == 0)
                     and (child.out_features % 16 == 0)
                     and (child.in_features * child.out_features >= min_weight_elems)
                 ):
@@ -798,6 +801,15 @@ def _wrap_convrot_hadamard_linears(
     nn_mod = torch_mod.nn
     f_mod = torch_mod.nn.functional
 
+    fp8_dtypes = tuple(
+        dt
+        for dt in (
+            getattr(torch_mod, "float8_e4m3fn", None),
+            getattr(torch_mod, "float8_e5m2", None),
+        )
+        if dt is not None
+    )
+
     class _ConvRotHadamardLinear(nn_mod.Linear):  # type: ignore[misc, name-defined]
         _h3_convrot_wrapped = True
 
@@ -806,6 +818,7 @@ def _wrap_convrot_hadamard_linears(
             self.in_features = orig.in_features
             self.out_features = orig.out_features
             self._convrot_group_size = grp_size
+            self._compute_dtype = getattr(orig, "_h3_compute_dtype", torch_mod.bfloat16)
             if getattr(orig, "_h3_fp8_cast_wrapped", False):
                 # 嵌套已提升的 SM89 FP8-Scaled 线性层：先做 Hadamard 旋转再走硬件 _scaled_mm
                 self._inner_linear: Any = orig
@@ -817,6 +830,8 @@ def _wrap_convrot_hadamard_linears(
                 self.bias = orig.bias
 
         def forward(self, x: Any) -> Any:
+            if x.dtype in fp8_dtypes:
+                x = x.to(dtype=self._compute_dtype)
             shape = x.shape
             grp = self._convrot_group_size
             mat = _get_convrot_hadamard(torch_mod, grp, x.device, x.dtype)

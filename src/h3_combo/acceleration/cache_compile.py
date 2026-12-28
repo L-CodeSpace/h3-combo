@@ -283,9 +283,14 @@ def apply_cache_and_compile(
             try:
                 if hasattr(transformer, "compile_repeated_blocks"):
                     try:
-                        transformer.compile_repeated_blocks(mode="default", fullgraph=False)
+                        transformer.compile_repeated_blocks(
+                            mode="default", fullgraph=False, dynamic=True
+                        )
                     except TypeError:
-                        transformer.compile_repeated_blocks(fullgraph=False)
+                        try:
+                            transformer.compile_repeated_blocks(mode="default", fullgraph=False)
+                        except TypeError:
+                            transformer.compile_repeated_blocks(fullgraph=False)
                     applied.append("regional_compile(compile_repeated_blocks)")
                     logger.info(
                         "已为 %s 启用 Diffusers 区域编译（compile_repeated_blocks, mode=default）",

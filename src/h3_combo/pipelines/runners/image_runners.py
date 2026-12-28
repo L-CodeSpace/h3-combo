@@ -205,9 +205,23 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
             and hasattr(pipe, "encode_prompt")
             and not getattr(pipe, "_h3_model_cpu_offload_applied", False)
         ):
-            # 22-24 GB 卡（L4 / 4090）：仅让 6.8 GB DiT + 0.63 GB VAE 永久常驻 CUDA
-            # （保留区域编译 0.85s/步 + 免分块 VAE 解码 14 GB 充裕余量），
-            # 8.8 GB text_encoder 仅在编码瞬间上卡、编完立即迁回 CPU，杜绝 VAE 解码 OOM。
+            # 22-24 GB 卡（L4 / 4090）：仅让当前 6.8 GB DiT + 0.63 GB VAE 永久常驻 CUDA
+            # （保留区域编译 0.8s/步 + 免分块 VAE 解码 14 GB 充裕余量），
+            # 若显存里还并存另一款闲置 DiT（例如 Turbo 与标准版同时驻留），先将其迁回 CPU RAM
+            # 腾出空间，避免 8.8 GB text_encoder 临时上卡时差几十 MB 触发 OOM。
+            other_dit_id = (
+                ComponentId.QWEN_IMAGE_21_DIT_7B
+                if is_turbo
+                else ComponentId.QWEN_IMAGE_21_TURBO_DIT_7B
+            )
+            other_entry = engine._manager.get_component_entry(other_dit_id)
+            if (
+                other_entry is not None
+                and other_entry.handle is not None
+                and hasattr(other_entry.handle, "to")
+            ):
+                with contextlib.suppress(Exception):
+                    other_entry.handle.to("cpu")
             if te_mod is not None and hasattr(te_mod, "to"):
                 with contextlib.suppress(Exception):
                     te_mod.to("cpu")
@@ -385,6 +399,8 @@ def _apply_qwen_prompt_cache(
         return True
 
     te_mod = getattr(pipe, "text_encoder", None)
+    tr_mod = getattr(pipe, "transformer", None)
+    tr_temporarily_offloaded = False
     try:
         exec_dev = (
             torch_mod.device("cuda")
@@ -392,6 +408,13 @@ def _apply_qwen_prompt_cache(
             else getattr(pipe, "_execution_device", torch_mod.device("cpu"))
         )
         if stage_text_encoder_on_cuda and te_mod is not None and hasattr(te_mod, "to"):
+            if torch_mod.cuda.is_available():
+                with contextlib.suppress(Exception):
+                    free_gb = torch_mod.cuda.mem_get_info()[0] / (1024**3)
+                    if free_gb < 10.5 and tr_mod is not None and hasattr(tr_mod, "to"):
+                        tr_mod.to("cpu")
+                        torch_mod.cuda.empty_cache()
+                        tr_temporarily_offloaded = True
             te_mod.to(exec_dev)
         enc_extra: dict[str, Any] = {}
         if "image" in qwen_kwargs:
@@ -441,6 +464,9 @@ def _apply_qwen_prompt_cache(
             if torch_mod.cuda.is_available():
                 with contextlib.suppress(Exception):
                     torch_mod.cuda.empty_cache()
+        if tr_temporarily_offloaded and tr_mod is not None and hasattr(tr_mod, "to"):
+            with contextlib.suppress(Exception):
+                tr_mod.to("cuda")
 
 
 def run_flux3_klein(engine: Any, rc: RunnerContext) -> RunnerResult:
