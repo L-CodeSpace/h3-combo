@@ -235,7 +235,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
     # ------------------------------------------------------------------
     FeatureId.VIDEO_FLASH_FL2VA: FeatureSpec(
         id=FeatureId.VIDEO_FLASH_FL2VA,
-        display_name="FL2VA HyperFlow Flash 14B",
+        display_name="H3 FL2VA HyperFlow Flash 14B",
         modality=FeatureModality.VIDEO,
         category=FeatureCategory.VIDEO_GEN,
         primary_component=ComponentId.H3_FLASH_FL2VA_14B,
@@ -268,7 +268,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
     ),
     FeatureId.VIDEO_PRUNED_FL2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRUNED_FL2VA,
-        display_name="FL2VA Pruned 20B",
+        display_name="H3 FL2VA Pruned 20B",
         modality=FeatureModality.VIDEO,
         category=FeatureCategory.VIDEO_GEN,
         primary_component=ComponentId.H3_PRUNED_FL2VA_20B,
@@ -298,7 +298,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
     ),
     FeatureId.VIDEO_PRO_FL2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRO_FL2VA,
-        display_name="FL2VA 33B",
+        display_name="H3 FL2VA 33B",
         modality=FeatureModality.VIDEO,
         category=FeatureCategory.VIDEO_GEN,
         primary_component=ComponentId.H3_PRO_FL2VA_33B,
@@ -404,7 +404,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
     # ------------------------------------------------------------------
     FeatureId.VIDEO_FLASH_REF2VA: FeatureSpec(
         id=FeatureId.VIDEO_FLASH_REF2VA,
-        display_name="Ref2VA HyperFlow Flash 14B",
+        display_name="H3 Ref2VA HyperFlow Flash 14B",
         modality=FeatureModality.VIDEO,
         category=FeatureCategory.VIDEO_EDIT,
         primary_component=ComponentId.H3_FLASH_REF2VA_14B,
@@ -429,7 +429,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
     ),
     FeatureId.VIDEO_PRUNED_REF2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRUNED_REF2VA,
-        display_name="Ref2VA Pruned 20B",
+        display_name="H3 Ref2VA Pruned 20B",
         modality=FeatureModality.VIDEO,
         category=FeatureCategory.VIDEO_EDIT,
         primary_component=ComponentId.H3_PRUNED_REF2VA_20B,
@@ -454,7 +454,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
     ),
     FeatureId.VIDEO_PRO_REF2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRO_REF2VA,
-        display_name="Ref2VA 33B",
+        display_name="H3 Ref2VA 33B",
         modality=FeatureModality.VIDEO,
         category=FeatureCategory.VIDEO_EDIT,
         primary_component=ComponentId.H3_PRO_REF2VA_33B,
@@ -484,7 +484,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
     # ------------------------------------------------------------------
     FeatureId.VIDEO_VIGGLE_ANIMATE: FeatureSpec(
         id=FeatureId.VIDEO_VIGGLE_ANIMATE,
-        display_name="Viggle Animate Pruned 20B",
+        display_name="H3 Viggle Animate Pruned 20B",
         modality=FeatureModality.VIDEO,
         category=FeatureCategory.VIDEO_VIGGLE,
         primary_component=ComponentId.H3_VIGGLE_ANIMATE_20B,
@@ -509,7 +509,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
     ),
     FeatureId.VIDEO_VIGGLE_REMAKE: FeatureSpec(
         id=FeatureId.VIDEO_VIGGLE_REMAKE,
-        display_name="Viggle Remake Pruned 20B",
+        display_name="H3 Viggle Remake Pruned 20B",
         modality=FeatureModality.VIDEO,
         category=FeatureCategory.VIDEO_VIGGLE,
         primary_component=ComponentId.H3_VIGGLE_REMAKE_20B,

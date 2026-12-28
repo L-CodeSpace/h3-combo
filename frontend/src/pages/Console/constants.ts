@@ -163,23 +163,23 @@ export const FEATURE_CREATOR_LABELS: Record<string, string> = {
   image_qwen_21: "Qwen 2.1",
   image_qwen_21_turbo: "Qwen 2.1 Turbo",
   image_flux3_klein: "FLUX.3 Klein",
-  video_flash_fl2va: "极速视频 14B",
-  video_pruned_fl2va: "均衡视频 20B",
-  video_pro_fl2va: "电影旗舰 33B",
+  video_flash_fl2va: "H3 极速视频 14B",
+  video_pruned_fl2va: "H3 均衡视频 20B",
+  video_pro_fl2va: "H3 电影旗舰 33B",
   video_wan22_t2v_a14b: "Wan 2.2 T2V A14B",
   video_wan22_i2v_a14b: "Wan 2.2 I2V A14B",
-  video_flash_ref2va: "极速视频编辑 14B",
-  video_pruned_ref2va: "均衡视频编辑 20B",
-  video_pro_ref2va: "旗舰视频编辑 33B",
-  video_viggle_animate: "Viggle 一键换角",
-  video_viggle_remake: "Viggle 全景重拍",
+  video_flash_ref2va: "H3 视频编辑 14B",
+  video_pruned_ref2va: "H3 视频编辑 20B",
+  video_pro_ref2va: "H3 视频编辑 33B",
+  video_viggle_animate: "H3 Viggle 换角",
+  video_viggle_remake: "H3 Viggle 重拍",
 };
 
 export const CATEGORY_LABELS: Record<FeatureCategory, string> = {
-  video_gen: "通用视频生成（文字 / 首尾帧）",
+  video_gen: "H3 通用视频（文字 / 首尾帧）",
   video_wan: "Wan 2.2 A14B（阿里通义 MoE · 16fps）",
-  video_edit: "多参考视频编辑（图 / 视频 / 音频融合）",
-  video_viggle: "角色换人与全景重拍（Viggle）",
+  video_edit: "H3 多参考编辑（图 / 视频 / 音频融合）",
+  video_viggle: "H3 换角与重拍（Viggle）",
   image_omni: "H3-Image 33B（全能生图与多图修图）",
   image_qwen: "Qwen-Image 2.1（原生透明通道 & 文字排版）",
   image_flux3: "FLUX.3 Image Klein（0–1000 坐标框精准排版/编辑）",
@@ -235,7 +235,7 @@ export const VIDEO_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<VideoModelId>>
   [
     {
       id: "video_flash_fl2va",
-      name: "FL2VA HyperFlow Flash 14B",
+      name: "H3 FL2VA HyperFlow Flash 14B",
       category: "video_gen",
       speedHint: "极速 · 6步",
       useCase: "4–8 步极速出片，适合文字/首尾帧快速试画面与批量抽卡",
@@ -244,7 +244,7 @@ export const VIDEO_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<VideoModelId>>
     },
     {
       id: "video_pruned_fl2va",
-      name: "FL2VA Pruned 20B",
+      name: "H3 FL2VA Pruned 20B",
       category: "video_gen",
       speedHint: "均衡 · 20步",
       useCase: "画质接近旗舰且显存更省，文生/首尾帧日常主力首选",
@@ -253,7 +253,7 @@ export const VIDEO_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<VideoModelId>>
     },
     {
       id: "video_pro_fl2va",
-      name: "FL2VA 33B",
+      name: "H3 FL2VA 33B",
       category: "video_gen",
       speedHint: "旗舰 · 28步",
       useCase: "33B 满血电影级画质与物理动态，适合最终成片与首尾帧大片",
@@ -282,7 +282,7 @@ export const VIDEO_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<VideoModelId>>
     },
     {
       id: "video_flash_ref2va",
-      name: "Ref2VA HyperFlow Flash 14B",
+      name: "H3 Ref2VA HyperFlow Flash 14B",
       category: "video_edit",
       speedHint: "极速 · 6步",
       useCase: "极速多参考改片：用人物图、动作视频与音频 6 步快速融合编辑",
@@ -291,7 +291,7 @@ export const VIDEO_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<VideoModelId>>
     },
     {
       id: "video_pruned_ref2va",
-      name: "Ref2VA Pruned 20B",
+      name: "H3 Ref2VA Pruned 20B",
       category: "video_edit",
       speedHint: "均衡 · 20步",
       useCase: "均衡多参考改片：高主体一致性、保留参考人物与声音且更省显存",
@@ -300,7 +300,7 @@ export const VIDEO_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<VideoModelId>>
     },
     {
       id: "video_pro_ref2va",
-      name: "Ref2VA 33B",
+      name: "H3 Ref2VA 33B",
       category: "video_edit",
       speedHint: "旗舰 · 28步",
       useCase: "旗舰多参考改片：33B 电影级多图/多视频/音频综合重制",
@@ -309,7 +309,7 @@ export const VIDEO_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<VideoModelId>>
     },
     {
       id: "video_viggle_animate",
-      name: "Viggle Animate Pruned 20B",
+      name: "H3 Viggle Animate Pruned 20B",
       category: "video_viggle",
       speedHint: "极速换角 · 6步",
       useCase: "角色一键换人：传原动作视频 + 新角色图，免骨架、免文字无缝换角",
@@ -318,7 +318,7 @@ export const VIDEO_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<VideoModelId>>
     },
     {
       id: "video_viggle_remake",
-      name: "Viggle Remake Pruned 20B",
+      name: "H3 Viggle Remake Pruned 20B",
       category: "video_viggle",
       speedHint: "极速重拍 · 6步",
       useCase: "视频全景重拍：保留原动作与镜头，替换角色、道具、天气或整片背景",
