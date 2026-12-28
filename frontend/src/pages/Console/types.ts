@@ -635,6 +635,7 @@ export interface VideoGeneratePayload {
   steps: number | null;
   guidance_scale: number | null;
   generate_audio: boolean;
+  wan_lightning?: boolean;
   seed: number;
   quality_preset: QualityPreset;
 }
@@ -654,6 +655,7 @@ export interface VideoEditPayload {
   steps: number | null;
   guidance_scale: number | null;
   generate_audio: boolean;
+  wan_lightning?: boolean;
   seed: number;
   quality_preset: QualityPreset;
 }

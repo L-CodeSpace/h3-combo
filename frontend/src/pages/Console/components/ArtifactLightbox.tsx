@@ -1,4 +1,4 @@
-import { Download } from "lucide-react";
+import { Download, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -8,7 +8,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { formatBytes } from "../constants";
+import { buildArtifactDownloadUrl, formatBytes } from "../constants";
 import type { ArtifactMeta } from "../types";
 
 interface ArtifactLightboxProps {
@@ -81,6 +81,17 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
             <DialogFooter>
               <a
                 href={artifact.download_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex"
+              >
+                <Button type="button" size="sm" variant="outline" className="gap-1.5">
+                  <ExternalLink className="size-3.5" />
+                  新标签页打开
+                </Button>
+              </a>
+              <a
+                href={buildArtifactDownloadUrl(artifact.download_url)}
                 download={artifact.filename}
                 className="inline-flex"
               >

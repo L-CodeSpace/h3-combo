@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,8 @@ from h3_combo.pipelines.quant_loaders import (
     _wrap_convrot_hadamard_linears,
     _wrap_raw_fp8_modules,
     _wrap_scaled_fp8_modules,
+    attach_wan_lightning_lora,
+    clear_wan_lightning_lora,
 )
 from h3_combo.scheduler.activity import ActivityPhase, ServerActivityTracker
 from h3_combo.scheduler.manager import ModelManager
@@ -146,6 +149,32 @@ def _ensure_wan_ftfy_available() -> None:
                 mod.ftfy = shim
 
 
+def _prewarm_file_page_cache(path: Path, *, min_bytes: int = 1024**3) -> None:
+    """对 >= 1 GB 的 safetensors 执行多线程顺序预读，吃满 SSD 带宽避免单线程慢缺页。"""
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return
+    if file_size < min_bytes:
+        return
+    chunk_size = 64 * 1024 * 1024
+    offsets = list(range(0, file_size, chunk_size))
+    workers = min(8, max(2, len(offsets)))
+
+    def _read_slice(offset: int) -> None:
+        with path.open("rb") as f:
+            f.seek(offset)
+            remaining = min(chunk_size, file_size - offset)
+            while remaining > 0:
+                buf = f.read(min(8 * 1024 * 1024, remaining))
+                if not buf:
+                    break
+                remaining -= len(buf)
+
+    with contextlib.suppress(Exception), ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(_read_slice, offsets))
+
+
 class H3CudaEngine:
     """真实 CUDA 推理引擎，覆盖 MiniMax-H3 视频、HyperFlow H3 Flash 与 H3-Image 全家桶。"""
 
@@ -163,6 +192,14 @@ class H3CudaEngine:
         self._compiled_ids: set[ComponentId] = set()
         self._pipe_cache: dict[str, Any] = {}
         self._pipe_lock = threading.RLock()
+        # 持久化 torch.compile / Triton 编译缓存到 cache_dir，重启后直接秒复用
+        inductor_dir = self.settings.cache_dir / "inductor_cache"
+        triton_dir = self.settings.cache_dir / "triton_cache"
+        with contextlib.suppress(OSError):
+            inductor_dir.mkdir(parents=True, exist_ok=True)
+            triton_dir.mkdir(parents=True, exist_ok=True)
+            os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(inductor_dir))
+            os.environ.setdefault("TRITON_CACHE_DIR", str(triton_dir))
 
     def attach_manager(self, manager: ModelManager) -> None:
         self._manager = manager
@@ -343,8 +380,15 @@ class H3CudaEngine:
         try:
             for param in handle.parameters():
                 dev = getattr(param, "device", None)
-                if dev is not None and dev.type == "cpu" and not param.is_pinned():
-                    param.data = param.data.pin_memory()
+                if dev is None or dev.type != "cpu" or param.is_pinned():
+                    continue
+                if (
+                    hasattr(param, "numel")
+                    and hasattr(param, "element_size")
+                    and param.numel() * param.element_size() < 1_048_576
+                ):
+                    continue
+                param.data = param.data.pin_memory()
         except Exception as exc:
             logger.debug("锁页内存（pin_memory）跳过：%s", exc)
 
@@ -449,6 +493,7 @@ class H3CudaEngine:
         cfg_sub = source.config_subfolder
 
         # 0. 先读取单文件权重与元数据（需提前获知 adaln_form / curve_dim 才能构建正确骨架）
+        _prewarm_file_page_cache(local_weight_path)
         raw_sd: dict[str, Any] = {}
         metadata: dict[str, str] = {}
         with safetensors_mod.safe_open(
@@ -760,7 +805,16 @@ class H3CudaEngine:
                 local_weight_path=downloaded_single_file,
                 dtype=dtype,
             )
-            return self.move_component(component_id, model, tier)
+            # Wan 2.2 双专家在可用显存 < 45 GB（如 L4 / A100 40G）上推理阶段必走 model_cpu_offload，
+            # 加载期保留在 CPU 内存可避免先拷 14.3 GB 上卡再被 offload 踢回 CPU 的冗余往返。
+            effective_load_tier = tier
+            if (
+                component_id in (ComponentId.WAN22_T2V_HIGH_14B, ComponentId.WAN22_I2V_HIGH_14B)
+                and tier == StorageTier.VRAM
+                and self.hardware.usable_vram_gb < 45.0
+            ):
+                effective_load_tier = StorageTier.RAM
+            return self.move_component(component_id, model, effective_load_tier)
 
         if component_id in (ComponentId.H3_FLASH_FL2VA_14B, ComponentId.H3_FLASH_REF2VA_14B):
             model = diffusers_mod.AutoModel.from_pretrained(
@@ -1473,13 +1527,15 @@ class H3CudaEngine:
                 # 会在编码/解码阶段触发 CPU vs CUDA 设备不匹配。启用一次 model_cpu_offload
                 # 可按阶段自动将 text_encoder / transformer / vae 切入 CUDA 并显著降低显存峰值。
                 qwen_offload = plan.offload_engine
-                if qwen_offload == OffloadEngine.NONE_RESIDENT and hasattr(
-                    pipe, "enable_model_cpu_offload"
-                ):
-                    if not getattr(pipe, "_h3_model_cpu_offload_applied", False):
-                        pipe.enable_model_cpu_offload()
-                        pipe._h3_model_cpu_offload_applied = True
-                    qwen_offload = OffloadEngine.DIFFUSERS_AUTO_CPU
+                if qwen_offload == OffloadEngine.NONE_RESIDENT:
+                    if self.hardware.usable_vram_gb >= 22.0:
+                        # 显存 >= 22 GB 可用时将 Qwen 2.1 全组件（~17.7 GB）直接全常驻 CUDA，零换页
+                        pipe.to("cuda")
+                    elif hasattr(pipe, "enable_model_cpu_offload"):
+                        if not getattr(pipe, "_h3_model_cpu_offload_applied", False):
+                            pipe.enable_model_cpu_offload()
+                            pipe._h3_model_cpu_offload_applied = True
+                        qwen_offload = OffloadEngine.DIFFUSERS_AUTO_CPU
                 else:
                     apply_offload_engine(pipe, transformer, qwen_offload, self.hardware)
 
@@ -1544,7 +1600,10 @@ class H3CudaEngine:
                         diffusers_mod = importlib.import_module("diffusers")
                         transformers_mod = importlib.import_module("transformers")
                         components_manager = diffusers_mod.ComponentsManager()
-                        components_manager.enable_auto_cpu_offload(device="cuda")
+                        # FLUX.3 Klein 全组件总计仅 ~11.3 GB：可用显存 >= 16 GB（含 L4/A100/H100）
+                        # 直接全常驻显存，省去每轮推理 CPU<->GPU 反复搬运。
+                        if self.hardware.usable_vram_gb < 16.0:
+                            components_manager.enable_auto_cpu_offload(device="cuda")
                         logger.info("FLUX.3 Klein：正在初始化免门禁 ModularPipeline 骨架...")
                         pipe = diffusers_mod.ModularPipeline.from_pretrained(
                             flux_repo,
@@ -1612,6 +1671,14 @@ class H3CudaEngine:
                 # NONE_RESIDENT 时不再强行 transformer.to("cuda") 破坏自动换页钩子与显存峰值控制。
                 flux_offload = plan.offload_engine
                 if (
+                    flux_offload == OffloadEngine.NONE_RESIDENT
+                    and self.hardware.usable_vram_gb >= 16.0
+                ):
+                    for comp_name in ("text_encoder", "transformer", "vae"):
+                        comp_obj = getattr(pipe, comp_name, None)
+                        if comp_obj is not None and hasattr(comp_obj, "to"):
+                            comp_obj.to("cuda")
+                elif (
                     flux_offload == OffloadEngine.NONE_RESIDENT
                     and getattr(pipe, "components_manager", None) is not None
                 ):
@@ -1709,6 +1776,76 @@ class H3CudaEngine:
                         self._pipe_cache[cache_key] = pipe
                 active_pipe = pipe
                 mounted_loras = self._apply_loras(pipe, loras_payload)
+
+                # Wan 2.2 Lightning 4 步极速蒸馏 LoRA（lightx2v 官方双专家权重，10x 提速免 CFG）
+                use_wan_lightning = bool(ctx.payload.get("wan_lightning", False))
+                lightning_tag = "i2v_v1" if is_wan_i2v else "t2v_v2"
+                if use_wan_lightning and transformer is not None:
+                    if getattr(transformer, "_wan_lightning_tag", None) != lightning_tag:
+                        lora_repo = "lightx2v/Wan2.2-Lightning"
+                        lora_dir = (
+                            "Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1"
+                            if is_wan_i2v
+                            else "Wan2.2-T2V-A14B-4steps-lora-rank64-Seko-V2.0"
+                        )
+                        report(
+                            JobStage.ENCODE,
+                            0,
+                            steps,
+                            "正在准备 Wan 2.2 Lightning 4 步蒸馏加速 LoRA（首次约 2.4 GB）...",
+                        )
+                        high_lora_path = download_hf_component_with_progress(
+                            repo_id=lora_repo,
+                            subfolder=None,
+                            weight_file=f"{lora_dir}/high_noise_model.safetensors",
+                            cache_dir=self.settings.cache_dir,
+                            token=self.settings.hf_token,
+                            component_id=spec.primary_component,
+                            component_name="Wan 2.2 Lightning 高噪 4 步 LoRA",
+                            target_tier=StorageTier.RAM,
+                            estimated_total_gb=1.2,
+                            activity=self._activity,
+                        )
+                        low_lora_path = download_hf_component_with_progress(
+                            repo_id=lora_repo,
+                            subfolder=None,
+                            weight_file=f"{lora_dir}/low_noise_model.safetensors",
+                            cache_dir=self.settings.cache_dir,
+                            token=self.settings.hf_token,
+                            component_id=low_cid,
+                            component_name="Wan 2.2 Lightning 低噪 4 步 LoRA",
+                            target_tier=StorageTier.RAM,
+                            estimated_total_gb=1.2,
+                            activity=self._activity,
+                        )
+                        if high_lora_path is not None and low_lora_path is not None:
+                            n_hi = attach_wan_lightning_lora(transformer, high_lora_path)
+                            n_lo = attach_wan_lightning_lora(low_transformer, low_lora_path)
+                            transformer._wan_lightning_tag = lightning_tag
+                            low_transformer._wan_lightning_tag = lightning_tag
+                            logger.info(
+                                "已启用 Wan 2.2 Lightning 4 步蒸馏加速（高噪 %d 层 / 低噪 %d 层）",
+                                n_hi,
+                                n_lo,
+                            )
+                    guidance_scale = 1.0
+                    sched = getattr(pipe, "scheduler", None)
+                    if sched is not None and hasattr(sched, "config"):
+                        with contextlib.suppress(Exception):
+                            sched.config["flow_shift"] = 5.0
+                else:
+                    if (
+                        transformer is not None
+                        and getattr(transformer, "_wan_lightning_tag", None) is not None
+                    ):
+                        clear_wan_lightning_lora(transformer)
+                        clear_wan_lightning_lora(low_transformer)
+                        transformer._wan_lightning_tag = None
+                        low_transformer._wan_lightning_tag = None
+                    sched = getattr(pipe, "scheduler", None)
+                    if sched is not None and hasattr(sched, "config"):
+                        with contextlib.suppress(Exception):
+                            sched.config["flow_shift"] = 3.0
 
                 if (
                     plan.enable_tiled_vae

@@ -32,6 +32,7 @@ import {
   FEATURE_CREATOR_LABELS,
   JOB_STAGE_LABELS,
   JOB_STATUS_LABELS,
+  buildArtifactDownloadUrl,
   formatBytes,
 } from "../constants";
 import type {
@@ -844,7 +845,7 @@ export function JobCard({
                 <span>{formatClipLabel(clip.filename)}</span>
               </button>
               <a
-                href={clip.download_url}
+                href={buildArtifactDownloadUrl(clip.download_url)}
                 download={clip.filename}
                 aria-label={`下载 ${formatClipLabel(clip.filename)}`}
                 title={`下载 ${clip.filename}`}
@@ -1007,7 +1008,7 @@ export function JobCard({
               {displayArtifacts.slice(1).map((extra) => (
                 <a
                   key={extra.filename}
-                  href={extra.download_url}
+                  href={buildArtifactDownloadUrl(extra.download_url)}
                   download={extra.filename}
                   className="inline-flex items-center gap-1 rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:text-foreground"
                 >
@@ -1070,7 +1071,7 @@ export function JobCard({
               {primaryArtifact && (
                 <>
                   <a
-                    href={primaryArtifact.download_url}
+                    href={buildArtifactDownloadUrl(primaryArtifact.download_url)}
                     download={primaryArtifact.filename}
                     title={`下载 ${primaryArtifact.filename} (${formatBytes(primaryArtifact.size_bytes)})`}
                     className="inline-flex h-6.5 items-center gap-1 rounded-md border border-border bg-secondary px-2 text-[11px] font-medium text-secondary-foreground transition-colors hover:bg-muted"
@@ -1190,7 +1191,7 @@ export function JobCard({
                 </Button>
               )}
               <a
-                href={primaryArtifact.download_url}
+                href={buildArtifactDownloadUrl(primaryArtifact.download_url)}
                 download={primaryArtifact.filename}
                 aria-label={`下载 ${primaryArtifact.filename}`}
                 title="下载产物"
@@ -1398,7 +1399,7 @@ export function JobCard({
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
             {renderReuseActions(primaryArtifact, false)}
             <a
-              href={primaryArtifact.download_url}
+              href={buildArtifactDownloadUrl(primaryArtifact.download_url)}
               download={primaryArtifact.filename}
               className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-secondary px-2 text-[11px] font-medium text-secondary-foreground transition-colors hover:bg-muted"
             >

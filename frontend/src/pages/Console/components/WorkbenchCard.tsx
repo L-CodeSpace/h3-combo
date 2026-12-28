@@ -269,6 +269,8 @@ export function WorkbenchCard({
   const [vSteps, setVSteps] = useState<number | null>(null);
   const [vSeed, setVSeed] = useState("42");
   const [vAudio, setVAudio] = useState(true);
+  // Wan 2.2 4 步极速蒸馏 LoRA（LightX2V 官方双专家，免 CFG 提速 10 倍，默认开启）
+  const [vWanLightning, setVWanLightning] = useState(true);
   // FL2VA 输入模式：默认纯文字生视频（隐藏首尾帧区域），切换为首尾帧时才展开
   const [vGenInputMode, setVGenInputMode] = useState<"text" | "frames">("text");
   // FL2VA 首尾帧
@@ -1191,6 +1193,8 @@ export function WorkbenchCard({
             Math.max(minSec, vDuration)
           );
           const effectiveAudio = isWan22Model(videoModel) ? false : vAudio;
+          const useWanLightning = isWan22Model(videoModel) && vWanLightning;
+          const effectiveSteps = vSteps ?? (useWanLightning ? 4 : null);
           const baseSeed = Number(vSeed) || 42;
           const neg = vNegPrompt.trim();
           let lastJobId = "";
@@ -1206,9 +1210,10 @@ export function WorkbenchCard({
               width: vWidth,
               height: vHeight,
               duration_sec: effectiveDuration,
-              steps: vSteps,
+              steps: effectiveSteps,
               guidance_scale: null,
               generate_audio: effectiveAudio,
+              wan_lightning: useWanLightning,
               seed: seedNum,
               quality_preset: qualityPreset,
             });
@@ -1220,7 +1225,7 @@ export function WorkbenchCard({
               width: vWidth,
               height: vHeight,
               duration_sec: effectiveDuration,
-              steps: vSteps,
+              steps: effectiveSteps,
               generate_audio: effectiveAudio,
               seed: seedNum,
               quality_preset: qualityPreset,
@@ -1942,6 +1947,28 @@ export function WorkbenchCard({
                     />
                   );
                 })()}
+
+                {isWan22Model(videoModel) && (
+                  <label
+                    title="开启后自动挂载官方 lightx2v 4 步蒸馏 LoRA（免 CFG，速度提升约 10 倍；首次使用自动下载约 2.4 GB）"
+                    className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-primary/35 bg-primary/[0.06] px-3 py-2 text-xs"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Zap className="size-3.5 text-primary" />
+                      <span>极速 4 步蒸馏（Lightning · 10× 提速）</span>
+                    </span>
+                    <Switch
+                      size="sm"
+                      checked={vWanLightning}
+                      onCheckedChange={(checked) => {
+                        setVWanLightning(checked);
+                        if (checked && vSteps !== null && vSteps > 8) {
+                          setVSteps(4);
+                        }
+                      }}
+                    />
+                  </label>
+                )}
 
                 {!isWan22Model(videoModel) && (
                   <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-3 py-2 text-xs">

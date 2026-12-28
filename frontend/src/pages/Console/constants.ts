@@ -499,3 +499,8 @@ export function parseResolution(value: string): {
     height: Number.isFinite(height) && height > 0 ? height : 1024,
   };
 }
+
+export function buildArtifactDownloadUrl(url: string): string {
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}download=1`;
+}

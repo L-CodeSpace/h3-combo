@@ -39,16 +39,28 @@ from h3_combo.scheduler.manager import BudgetSnapshot, ModelManager, UnloadResul
 logger = logging.getLogger(__name__)
 
 
+_EXPLICIT_MIME_MAP: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+
 def _guess_mime(filename: str) -> str:
     ext = Path(filename).suffix.lower()
-    if ext == ".webp":
-        return "image/webp"
-    if ext == ".mp4":
-        return "video/mp4"
-    if ext == ".png":
-        return "image/png"
-    if ext == ".txt":
-        return "text/plain; charset=utf-8"
+    if ext in _EXPLICIT_MIME_MAP:
+        return _EXPLICIT_MIME_MAP[ext]
     return mimetypes.guess_type(filename)[0] or "application/octet-stream"
 
 

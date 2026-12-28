@@ -333,7 +333,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：MiniMax H3 视频与图像全能加速套件",
-        version="0.1.24",
+        version="0.1.25",
         description=(
             "面向 Google Colab CUDA 的零鉴权 FastAPI OpenAPI 推理引擎，集成 MiniMax-H3 全家桶"
             "（HyperFlow Flash 14B 极速视频、MiniMax-H3 Pro 33B 旗舰视频+立体声、"
@@ -1342,6 +1342,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             if spec.supports_long_video and body.duration_sec > spec.native_max_duration_sec
             else ()
         )
+        is_wan22 = body.model_variant in (
+            FeatureId.VIDEO_WAN22_T2V_A14B,
+            FeatureId.VIDEO_WAN22_I2V_A14B,
+        )
+        use_wan_lightning = bool(body.wan_lightning) and is_wan22
+        default_steps = 4 if use_wan_lightning else spec.default_steps
+        default_cfg = 1.0 if use_wan_lightning else spec.default_guidance_scale
         budget_dur = segments[0] if segments else body.duration_sec
         effective_audio = body.generate_audio and spec.supports_audio
         try:
@@ -1356,13 +1363,16 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     "width": body.width,
                     "height": body.height,
                     "duration_sec": body.duration_sec,
-                    "steps": body.steps if body.steps is not None else spec.default_steps,
+                    "steps": body.steps if body.steps is not None else default_steps,
                     "guidance_scale": (
-                        body.guidance_scale
-                        if body.guidance_scale is not None
-                        else spec.default_guidance_scale
+                        1.0
+                        if use_wan_lightning
+                        else (
+                            body.guidance_scale if body.guidance_scale is not None else default_cfg
+                        )
                     ),
                     "generate_audio": effective_audio,
+                    "wan_lightning": use_wan_lightning,
                     "seed": body.seed,
                 },
                 quality_preset=body.quality_preset,
@@ -1703,18 +1713,31 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     @app.get(
         "/jobs/{job_id}/artifacts/{filename}",
         operation_id="downloadJobArtifact",
-        summary="按 job_id 下载指定产物文件（PNG / MP4）",
+        summary="按 job_id 获取或下载指定产物文件（PNG / MP4）",
         tags=["产物获取"],
     )
     def download_job_artifact(
         job_id: str,
         filename: str,
         container: ContainerDep,
+        download: bool = Query(
+            default=False,
+            description=(
+                "为 true 时返回 Content-Disposition: attachment 强制触发浏览器下载；"
+                "默认 false 返回 inline，便于在新标签页直接预览图片与视频。"
+            ),
+        ),
     ) -> FileResponse:
-        """严格按 job_id 与文件名下载对应产物文件，禁止跨任务访问。"""
+        """严格按 job_id 与文件名返回对应产物文件，禁止跨任务访问。"""
         try:
             path, content_type = container.queue.resolve_artifact_path(job_id, filename)
-            return FileResponse(path=path, media_type=content_type, filename=path.name)
+            disposition = "attachment" if download else "inline"
+            return FileResponse(
+                path=path,
+                media_type=content_type,
+                filename=path.name,
+                content_disposition_type=disposition,
+            )
         except (JobNotFoundError, ArtifactNotFoundError) as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
