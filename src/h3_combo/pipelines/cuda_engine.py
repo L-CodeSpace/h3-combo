@@ -716,6 +716,18 @@ class H3CudaEngine:
                             component_id.value,
                             orig_layers,
                         )
+                    # Unsloth 4-bit config.json 默认 llm_int8_enable_fp32_cpu_offload=False，
+                    # 若 device_map 将 lm_head / model.visual 放 CPU 必须显式打开该开关。
+                    if is_bnb_4bit_te:
+                        q_cfg_obj = getattr(te_cfg, "quantization_config", None)
+                        if isinstance(q_cfg_obj, dict):
+                            q_cfg_obj["llm_int8_enable_fp32_cpu_offload"] = True
+                            te_kwargs["config"] = te_cfg
+                        elif q_cfg_obj is not None and hasattr(
+                            q_cfg_obj, "llm_int8_enable_fp32_cpu_offload"
+                        ):
+                            q_cfg_obj.llm_int8_enable_fp32_cpu_offload = True
+                            te_kwargs["config"] = te_cfg
                 except Exception as cfg_exc:
                     logger.warning(
                         "预裁剪 %s 层数配置失败（%s），将继续按默认配置加载。",
@@ -731,6 +743,12 @@ class H3CudaEngine:
                 except Exception as local_exc:
                     if _is_cuda_oom_error(local_exc):
                         raise
+                    local_msg = str(local_exc).lower()
+                    if (
+                        "dispatched on the cpu" in local_msg
+                        or "llm_int8_enable_fp32_cpu_offload" in local_msg
+                    ):
+                        raise
                     return te_cls.from_pretrained(source.repo_id, **kwargs_in)
 
             try:
@@ -742,11 +760,12 @@ class H3CudaEngine:
                     traceback.clear_frames(load_exc.__traceback__)
                 del load_exc
                 _flush_cuda_cache()
+                dm_cur = te_kwargs.get("device_map")
                 if (
                     is_oom
                     and is_bnb_4bit_te
-                    and isinstance(te_kwargs.get("device_map"), dict)
-                    and te_kwargs["device_map"].get("model.visual") != "cpu"
+                    and isinstance(dm_cur, dict)
+                    and dm_cur.get("model.visual") != "cpu"
                 ):
                     logger.warning(
                         "32B 4-bit 编码器含视觉塔直载显存不足（%s），"
@@ -770,6 +789,32 @@ class H3CudaEngine:
                         del retry_exc
                         _flush_cuda_cache()
                         msg = f"32B 4-bit 编码器显存不足（已彻底释放残留显存）：{retry_summary}"
+                        raise RuntimeError(msg) from None
+                elif (
+                    not is_oom
+                    and is_bnb_4bit_te
+                    and isinstance(dm_cur, dict)
+                    and dm_cur.get("model.visual") == "cpu"
+                ):
+                    # 若 4-bit model.visual 不允许放 CPU，退回仅卸载白名单 BF16 lm_head
+                    logger.warning(
+                        "32B 4-bit 编码器将 model.visual 放 CPU 失败（%s），"
+                        "自动改为仅将 BF16 lm_head 放 CPU（model 整块直载 CUDA）重试...",
+                        err_summary,
+                    )
+                    retry_model_gpu = {
+                        **te_kwargs,
+                        "device_map": {"model": 0, "lm_head": "cpu"},
+                    }
+                    try:
+                        model = _load_te_from_pretrained(retry_model_gpu)
+                    except Exception as retry_exc2:
+                        retry_summary2 = f"{type(retry_exc2).__name__}: {retry_exc2}"
+                        if retry_exc2.__traceback__ is not None:
+                            traceback.clear_frames(retry_exc2.__traceback__)
+                        del retry_exc2
+                        _flush_cuda_cache()
+                        msg = f"32B 4-bit 编码器加载失败（已彻底释放残留显存）：{retry_summary2}"
                         raise RuntimeError(msg) from None
                 elif is_oom:
                     msg = f"32B 文本编码器载入显存不足（已彻底释放残留显存）：{err_summary}"
