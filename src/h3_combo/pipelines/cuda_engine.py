@@ -629,6 +629,59 @@ class H3CudaEngine:
         if stop_event is not None and stop_event.is_set():
             raise DownloadCancelledError("H3 ClipProj 文本编码器加载已取消。")
 
+        # 在 <64 GB 内存容器的初始 load_feature 期，先确保投影层与底座权重完成落盘，
+        # 推迟到首个任务阶段 1 再载入内存（~4.8s）并常驻复用，避免与 18.9 GB DiT 反序列化叠峰。
+        defer_clipproj_ram = (
+            self.hardware.cuda_available
+            and report_loader_activity
+            and tier != StorageTier.VRAM
+            and self.hardware.total_ram_gb < 64.0
+        )
+        if defer_clipproj_ram:
+            if mode == H3TextEncoderMode.CLIPPROJ_8B:
+                q_spec = COMPONENTS[ComponentId.QWEN_IMAGE_21_TEXT_ENCODER]
+                q_src = resolve_component_source(
+                    q_spec,
+                    quant=QuantMode.FP8_WO,
+                    supports_fp8=self.hardware.supports_fp8,
+                    total_vram_gb=self.hardware.total_vram_gb,
+                    supports_bnb_4bit=_has_bitsandbytes(),
+                    repo_overrides=self.settings.component_repo_overrides,
+                )
+                download_hf_component_with_progress(
+                    repo_id=q_src.repo_id,
+                    subfolder=q_src.subfolder,
+                    weight_file=q_src.weight_file,
+                    cache_dir=self.settings.cache_dir,
+                    token=self.settings.hf_token,
+                    component_id=ComponentId.QWEN_IMAGE_21_TEXT_ENCODER,
+                    component_name=q_spec.display_name,
+                    target_tier=StorageTier.DISK,
+                    estimated_total_gb=q_src.download_gb,
+                    activity=self._activity,
+                    stop_event=stop_event,
+                )
+            else:
+                download_hf_component_with_progress(
+                    repo_id=QWEN3_VL_4B_REPO_ID,
+                    subfolder=None,
+                    weight_file=None,
+                    cache_dir=self.settings.cache_dir,
+                    token=self.settings.hf_token,
+                    component_id=ComponentId.H3_TEXT_ENCODER,
+                    component_name="Qwen3-VL-4B FP8（H3 4B ClipProj 底座）",
+                    target_tier=StorageTier.DISK,
+                    estimated_total_gb=QWEN3_VL_4B_SIZE_GB,
+                    activity=self._activity,
+                    stop_event=stop_event,
+                )
+            logger.info(
+                "H3 %s 权重已完成本地落盘，将在首个任务阶段 1 载入内存并常驻复用"
+                "（避开 DiT 载入峰值）。",
+                mode_label,
+            )
+            return None
+
         # 2. 复用或加载底层 Qwen3-VL-8B / 4B 编码器（常驻 CPU RAM，编码时快速上卡）
         shared_with_qwen = False
         base_encoder: Any = None

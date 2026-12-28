@@ -248,6 +248,19 @@ def create_clipproj_h3_text_encoder(
     tap_layer = int(loaded["tap_layer"])
     mlp = build_clipproj_mlp(tensors, torch_mod=torch_mod)
 
+    # 提前抽出小缓冲并清空原始 tensors 字典，避免 604 MB mlp 原始权重滞留在闭包中
+    mean_in_f32 = tensors["mean_in"].float()
+    std_in_f32 = tensors["std_in"].float()
+    mean_out_f32 = tensors["mean_out"].float()
+    std_out_f32 = tensors["std_out"].float()
+    w_raw = tensors.get("W")
+    w_linear_f32 = w_raw.float() if w_raw is not None else None
+    sink_raw = tensors.get("sink_out")
+    sink_out_f32 = sink_raw.float() if sink_raw is not None else None
+    tensors.clear()
+    loaded.clear()
+    del tensors, loaded, w_raw, sink_raw
+
     class _ClipProjH3TextEncoder(torch_mod.nn.Module):  # type: ignore[misc, name-defined]
         _is_clipproj_h3_encoder = True
         mean_in: Any
@@ -270,23 +283,12 @@ def create_clipproj_h3_text_encoder(
                 num_hidden_layers=H3_REQUIRED_NUM_LAYERS,
             )
 
-            self.register_buffer("mean_in", tensors["mean_in"].float(), persistent=False)
-            self.register_buffer("std_in", tensors["std_in"].float(), persistent=False)
-            self.register_buffer("mean_out", tensors["mean_out"].float(), persistent=False)
-            self.register_buffer("std_out", tensors["std_out"].float(), persistent=False)
-
-            w_tensor = tensors.get("W")
-            self.register_buffer(
-                "w_linear",
-                w_tensor.float() if w_tensor is not None else None,
-                persistent=False,
-            )
-            sink_tensor = tensors.get("sink_out")
-            self.register_buffer(
-                "sink_out",
-                sink_tensor.float() if sink_tensor is not None else None,
-                persistent=False,
-            )
+            self.register_buffer("mean_in", mean_in_f32, persistent=False)
+            self.register_buffer("std_in", std_in_f32, persistent=False)
+            self.register_buffer("mean_out", mean_out_f32, persistent=False)
+            self.register_buffer("std_out", std_out_f32, persistent=False)
+            self.register_buffer("w_linear", w_linear_f32, persistent=False)
+            self.register_buffer("sink_out", sink_out_f32, persistent=False)
             self.mlp = mlp
             self._sub_model_proxy = _ClipProjSubModelProxy(self)
             self.requires_grad_(False)

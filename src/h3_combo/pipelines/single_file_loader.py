@@ -78,8 +78,13 @@ def load_torchao_single_file_model(
     cfg_repo = source.config_repo_id or source.repo_id
     cfg_sub = source.config_subfolder
 
-    # 0. 先读取单文件权重与元数据；全显存目标且实时空闲显存足够时直载 CUDA
-    prewarm_file_page_cache(local_weight_path)
+    # 0. 先读取单文件权重与元数据；全显存目标且实时空闲显存足够时直载 CUDA。
+    # 在 <64 GB 内存容器上对 >=10 GB 超大单文件跳过预读整文件进页缓存，避免推高 cgroup 峰值。
+    file_size_bytes = 0
+    with contextlib.suppress(OSError):
+        file_size_bytes = local_weight_path.stat().st_size
+    if hardware.total_ram_gb >= 64.0 or file_size_bytes < 10 * (1024**3):
+        prewarm_file_page_cache(local_weight_path)
     load_device = "cpu"
     if (
         target_tier == StorageTier.VRAM
@@ -234,6 +239,9 @@ def load_torchao_single_file_model(
         else:
             msg = f"TorchAO unflatten_tensor_state_dict 返回了未知类型：{type(unflattened)}"
             raise TypeError(msg)
+        if state_dict is not raw_sd:
+            raw_sd.clear()
+        del unflattened
 
     # 2.5 Comfy-Org Wan 2.2 原生键名映射 + FP8-Scaled 缩放因子分离
     fp8_weight_scales: dict[str, Any] = {}
@@ -266,6 +274,9 @@ def load_torchao_single_file_model(
 
     # 3. 按 assign=True 原地注入预量化张量，保留 Float8Tensor/Int8Tensor 子类语义
     missing, unexpected = model.load_state_dict(state_dict, assign=True, strict=False)
+    state_dict.clear()
+    raw_sd.clear()
+    del state_dict, raw_sd
     if hasattr(model, "tie_weights"):
         with contextlib.suppress(Exception):
             model.tie_weights()
@@ -334,4 +345,6 @@ def load_torchao_single_file_model(
             unexpected[0],
         )
     model.requires_grad_(False)
+    if flush_cuda_cache is not None and hardware.cuda_available:
+        flush_cuda_cache()
     return model
