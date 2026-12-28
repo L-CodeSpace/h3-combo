@@ -877,18 +877,38 @@ def apply_partial_block_swap(
                     subclass_sample = f"{type(param).__name__}/{type(param.data).__name__}"
 
     if plan.swapped_blocks == 0:
-        if has_custom_subclass:
-            for sub in model.modules():
-                for p_name, param in list(sub._parameters.items()):
-                    if param is not None and getattr(param.device, "type", "") != dev_obj.type:
-                        sub._parameters[p_name] = _move_param_preserve_type(
-                            torch_mod, param, dev_obj
+        resident_cpu_refs_all: list[_SubclassTensorRef] = []
+        for sub in model.modules():
+            for p_name, param in list(sub._parameters.items()):
+                if param is not None and getattr(param.device, "type", "") != dev_obj.type:
+                    if getattr(param.device, "type", "") == "cpu":
+                        resident_cpu_refs_all.append(
+                            _SubclassTensorRef(
+                                submodule=sub,
+                                attr_name=p_name,
+                                is_param=True,
+                                cpu_ref=param,
+                            )
                         )
-                for b_name, buf in list(sub._buffers.items()):
-                    if buf is not None and getattr(buf.device, "type", "") != dev_obj.type:
-                        sub._buffers[b_name] = buf.detach().to(dev_obj)
-        elif hasattr(model, "to"):
-            model.to(dev_obj)
+                    sub._parameters[p_name] = _move_param_preserve_type(
+                        torch_mod, param, dev_obj, non_blocking=use_cuda
+                    )
+            for b_name, buf in list(sub._buffers.items()):
+                if buf is not None and getattr(buf.device, "type", "") != dev_obj.type:
+                    if getattr(buf.device, "type", "") == "cpu":
+                        resident_cpu_refs_all.append(
+                            _SubclassTensorRef(
+                                submodule=sub,
+                                attr_name=b_name,
+                                is_param=False,
+                                cpu_ref=buf,
+                            )
+                        )
+                    sub._buffers[b_name] = buf.detach().to(dev_obj, non_blocking=use_cuda)
+        if use_cuda and target_device.startswith("cuda"):
+            with contextlib.suppress(Exception):
+                torch_mod.cuda.synchronize()
+        model._h3_resident_cpu_refs = resident_cpu_refs_all
         model._h3_partial_block_swap_plan = plan
         model._h3_group_offload_applied = True
         logger.info(
@@ -909,16 +929,41 @@ def apply_partial_block_swap(
         for sub in blk.modules():
             swapped_submodules.add(id(sub))
 
-    # 1) 非块层与前 M 个常驻块直接常驻目标设备（GPU）
+    # 1) 非块层与前 M 个常驻块异步拷入 GPU，并保留只读 CPU 影子引用（迁出显存时 0 D2H 瞬切回 CPU）
+    resident_cpu_refs: list[_SubclassTensorRef] = []
     for sub in model.modules():
         if id(sub) in swapped_submodules or id(sub) in swapped_set:
             continue
         for p_name, param in list(sub._parameters.items()):
             if param is not None and getattr(param.device, "type", "") != dev_obj.type:
-                sub._parameters[p_name] = _move_param_preserve_type(torch_mod, param, dev_obj)
+                if getattr(param.device, "type", "") == "cpu":
+                    resident_cpu_refs.append(
+                        _SubclassTensorRef(
+                            submodule=sub,
+                            attr_name=p_name,
+                            is_param=True,
+                            cpu_ref=param,
+                        )
+                    )
+                sub._parameters[p_name] = _move_param_preserve_type(
+                    torch_mod, param, dev_obj, non_blocking=use_cuda
+                )
         for b_name, buf in list(sub._buffers.items()):
             if buf is not None and getattr(buf.device, "type", "") != dev_obj.type:
-                sub._buffers[b_name] = buf.detach().to(dev_obj)
+                if getattr(buf.device, "type", "") == "cpu":
+                    resident_cpu_refs.append(
+                        _SubclassTensorRef(
+                            submodule=sub,
+                            attr_name=b_name,
+                            is_param=False,
+                            cpu_ref=buf,
+                        )
+                    )
+                sub._buffers[b_name] = buf.detach().to(dev_obj, non_blocking=use_cuda)
+    if use_cuda and target_device.startswith("cuda"):
+        with contextlib.suppress(Exception):
+            torch_mod.cuda.synchronize()
+    model._h3_resident_cpu_refs = resident_cpu_refs
 
     trigger_blk = resident_blocks[-1] if resident_blocks else None
 
@@ -992,18 +1037,30 @@ def apply_partial_block_swap(
 
 
 def remove_partial_block_swap(model: Any) -> bool:
-    """彻底移除模块上的 Partial BlockSwap 钩子与双槽显存/锁页缓冲池，归还全部显存引用。"""
+    """彻底移除模块上的 Partial BlockSwap 钩子、恢复只读 CPU 影子引用并释放显存。"""
     if model is None:
         return False
     ctrl = getattr(model, "_h3_partial_block_swap_ctrl", None)
-    if ctrl is None:
+    resident_refs: list[_SubclassTensorRef] | None = getattr(model, "_h3_resident_cpu_refs", None)
+    if ctrl is None and not resident_refs:
         return False
-    with contextlib.suppress(Exception):
-        ctrl.remove()
-    with contextlib.suppress(Exception):
-        delattr(model, "_h3_partial_block_swap_ctrl")
-    with contextlib.suppress(Exception):
-        delattr(model, "_h3_partial_block_swap_plan")
+    if ctrl is not None:
+        with contextlib.suppress(Exception):
+            ctrl.remove()
+        with contextlib.suppress(Exception):
+            delattr(model, "_h3_partial_block_swap_ctrl")
+    if resident_refs:
+        for item in resident_refs:
+            if item.is_param:
+                item.submodule._parameters[item.attr_name] = item.cpu_ref
+            else:
+                item.submodule._buffers[item.attr_name] = item.cpu_ref
+        resident_refs.clear()
+        with contextlib.suppress(Exception):
+            delattr(model, "_h3_resident_cpu_refs")
+    if hasattr(model, "_h3_partial_block_swap_plan"):
+        with contextlib.suppress(Exception):
+            delattr(model, "_h3_partial_block_swap_plan")
     with contextlib.suppress(Exception):
         model._h3_group_offload_applied = False
     return True

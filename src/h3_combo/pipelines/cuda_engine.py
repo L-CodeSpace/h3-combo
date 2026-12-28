@@ -77,6 +77,7 @@ from h3_combo.pipelines.runners.h3_modular import (
     detach_and_purge_component,
     run_h3_modular_two_phase,
     should_isolate_h3_phases,
+    track_scheduler_step_progress,
 )
 from h3_combo.pipelines.single_file_loader import load_torchao_single_file_model
 from h3_combo.scheduler.activity import ActivityPhase, ServerActivityTracker
@@ -240,6 +241,16 @@ class H3CudaEngine:
     @staticmethod
     def _flush_cache() -> None:
         _flush_cuda_cache()
+
+    @staticmethod
+    def _flush_cuda_cache_fast() -> None:
+        """热轮换专用轻量显存归还：跳过耗时的双遍全堆 GC 与 malloc_trim，仅清空 CUDA 缓存。"""
+        try:
+            torch_mod = importlib.import_module("torch")
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+        except ImportError:
+            pass
 
     def _get_or_build_pipeline(
         self,
@@ -1411,6 +1422,8 @@ class H3CudaEngine:
         total_steps: int,
         plan_summary: str,
     ) -> Any:
+        last_reported_idx = [-1]
+
         def _callback(
             _pipe: Any,
             step_idx: int,
@@ -1420,11 +1433,15 @@ class H3CudaEngine:
             if ctx.cancel_event.is_set():
                 msg = "任务已被用户取消。"
                 raise RuntimeError(msg)
+            if step_idx <= last_reported_idx[0]:
+                return callback_kwargs
+            last_reported_idx[0] = step_idx
+            clamped = min(step_idx + 1, max(total_steps, 1))
             report(
                 JobStage.DENOISE,
-                step_idx + 1,
+                clamped,
                 total_steps,
-                f"正在去噪 {step_idx + 1}/{total_steps} 步（{plan_summary}）",
+                f"正在去噪 {clamped}/{total_steps} 步（{plan_summary}）",
             )
             return callback_kwargs
 
@@ -1441,9 +1458,11 @@ class H3CudaEngine:
         steps: int,
     ) -> Any:
         """执行推理，自动过滤流水线不支持的多余参数，并在 CUDA OOM 时降级换页重试一次。"""
+        step_callback = call_kwargs.get("callback_on_step_end")
         safe_kwargs = _filter_supported_pipe_kwargs(pipe, call_kwargs)
         try:
-            return pipe(**safe_kwargs)
+            with track_scheduler_step_progress(pipe, step_callback):
+                return pipe(**safe_kwargs)
         except Exception as exc:
             if not _is_cuda_oom_error(exc):
                 raise
@@ -1468,7 +1487,8 @@ class H3CudaEngine:
                 OffloadEngine.DIFFUSERS_GROUP_STREAM,
                 self.hardware,
             )
-            return pipe(**safe_kwargs)
+            with track_scheduler_step_progress(pipe, step_callback):
+                return pipe(**safe_kwargs)
 
     def _h3_text_encoder_uses_bnb_4bit(self) -> bool:
         """判断当前硬件与配置下共享 32B 文本编码器是否分流至 bitsandbytes 4-bit 仓库。"""

@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import logging
+from collections.abc import Iterator
 from typing import Any
 
 from h3_combo.acceleration import (
@@ -123,6 +124,56 @@ def _clear_pipe_component_slot(pipe: Any, pipe_attr_name: str) -> None:
             setattr(pipe, pipe_attr_name, None)
 
 
+@contextlib.contextmanager
+def track_scheduler_step_progress(
+    pipe: Any,
+    step_callback: Any | None,
+) -> Iterator[None]:
+    """为不支持 callback_on_step_end 的 ModularPipeline 注入逐歩进度上报与取消拦截。
+
+    MiniMax-H3-Image、MiniMax-H3 视频、HyperFlow Flash 与 FLUX.3 Klein 等 ModularPipeline
+    在每个去噪步结束时均严格调用一次 `pipe.scheduler.step(...)`。拦截此方法可实时推送
+    `第 1/N → 2/N → … → N/N 步` 与每步 ETA，并支持中途立即取消；退出时自动还原。
+    """
+    scheduler = getattr(pipe, "scheduler", None)
+    orig_step = getattr(scheduler, "step", None)
+    if step_callback is None or scheduler is None or not callable(orig_step):
+        yield
+        return
+
+    step_counter = [0]
+
+    def _wrapped_step(*args: Any, **kwargs: Any) -> Any:
+        out = orig_step(*args, **kwargs)
+        idx = step_counter[0]
+        step_counter[0] += 1
+        step_callback(pipe, idx, None, {})
+        return out
+
+    scheduler.step = _wrapped_step
+    try:
+        yield
+    finally:
+        scheduler.step = orig_step
+
+
+def _module_has_cuda_tensors(module: Any) -> bool:
+    """快速检查模块是否仍残留任意 CUDA 参数或缓冲区。"""
+    if module is None:
+        return False
+    if hasattr(module, "parameters"):
+        with contextlib.suppress(Exception):
+            for p in module.parameters():
+                if getattr(getattr(p, "device", None), "type", "") == "cuda":
+                    return True
+    if hasattr(module, "buffers"):
+        with contextlib.suppress(Exception):
+            for b in module.buffers():
+                if getattr(getattr(b, "device", None), "type", "") == "cuda":
+                    return True
+    return False
+
+
 def demote_component_to_ram(
     pipe: Any,
     manager_entry: Any | None,
@@ -130,7 +181,7 @@ def demote_component_to_ram(
     *,
     flush_cuda_cache: Any,
 ) -> None:
-    """摘除换页钩子并将组件从 CUDA 显存迁移至宿主机 CPU RAM，保留句柄免除磁盘重载。"""
+    """摘除换页钩子并将组件从 CUDA 显存迁回 CPU RAM，优先走零 D2H 影子恢复。"""
     target = (
         manager_entry.handle
         if manager_entry is not None and manager_entry.handle is not None
@@ -141,7 +192,15 @@ def demote_component_to_ram(
         if hasattr(target, "move_to_device"):
             with contextlib.suppress(Exception):
                 target.move_to_device("cpu")
-        elif hasattr(target, "to") and not _is_bnb_quantized(target):
+        elif (
+            hasattr(target, "to")
+            and not _is_bnb_quantized(target)
+            and (
+                # 若 remove_partial_block_swap 已通过只读 CPU 影子引用零写回恢复完毕，
+                # 直接跳过耗时 ~10s 的整模型 .to("cpu") D2H 拷贝！
+                not hasattr(target, "parameters") or _module_has_cuda_tensors(target)
+            )
+        ):
             with contextlib.suppress(Exception):
                 target.to("cpu")
     _clear_pipe_component_slot(pipe, pipe_attr_name)
@@ -225,6 +284,7 @@ def run_h3_modular_two_phase(
     mp_mod = importlib.import_module("diffusers.modular_pipelines.modular_pipeline")
     pipeline_state_cls = mp_mod.PipelineState
 
+    step_callback = call_kwargs.get("callback_on_step_end")
     safe_kwargs = _filter_supported_pipe_kwargs(pipe, call_kwargs)
     output_key = safe_kwargs.pop("output", None)
 
@@ -313,11 +373,12 @@ def run_h3_modular_two_phase(
         )
         if primary_entry.handle is not None:
             if keep_dit_in_ram:
+                fast_flush = getattr(engine, "_flush_cuda_cache_fast", engine._flush_cache)
                 demote_component_to_ram(
                     pipe,
                     primary_entry,
                     transformer_key,
-                    flush_cuda_cache=engine._flush_cache,
+                    flush_cuda_cache=fast_flush,
                 )
             else:
                 engine._compiled_ids.discard(primary_component_id)
@@ -446,11 +507,12 @@ def run_h3_modular_two_phase(
             # - 32B 原版编码器：彻底卸载并归还宿主机 RAM 与 CUDA 显存。
             if te_entry is not None:
                 if is_clipproj_encoder(te_entry.handle):
+                    fast_flush = getattr(engine, "_flush_cuda_cache_fast", engine._flush_cache)
                     demote_component_to_ram(
                         pipe,
                         te_entry,
                         "text_encoder",
-                        flush_cuda_cache=engine._flush_cache,
+                        flush_cuda_cache=fast_flush,
                     )
                 else:
                     engine._detach_and_purge_component(pipe, te_entry, "text_encoder")
@@ -515,9 +577,10 @@ def run_h3_modular_two_phase(
         pipe, transformer, plan.offload_engine, engine.hardware, reserve_vram_gb=h3_reserve_gb
     )
 
+    report(JobStage.DENOISE, 0, steps, f"正在绘制画面（第 0/{steps} 步）...")
     engine._log_memory_checkpoint("H3 双阶段 2/2 去噪开始")
     try:
-        with torch_mod.no_grad():
+        with torch_mod.no_grad(), track_scheduler_step_progress(pipe, step_callback):
             for _blk_name, blk in phase2_blocks:
                 pipe, state = blk(pipe, state)
     finally:
