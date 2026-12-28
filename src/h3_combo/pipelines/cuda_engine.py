@@ -735,6 +735,10 @@ class H3CudaEngine:
                     component_id.value,
                     promoted_fp8,
                 )
+            if load_device.startswith("cuda"):
+                # 直载 GPU + 原地 FP8 转写会产生临时 FP32 显存碎片，立即归还 CachingAllocator，
+                # 确保后续 mem_get_info() 读到真实空闲显存（如 Qwen 2.1 全常驻判断）。
+                _flush_cuda_cache()
         # Unsloth INT8-ConvRot 权重已对指定线性层烘焙 Hadamard 旋转（W <- W @ H），
         # 需在输入端挂载对称 Hadamard 旋转包装器以保证数值严格等价。
         if unsloth_meta.get("activation_rotation") == "convrot_hadamard_v1":
@@ -1686,6 +1690,7 @@ class H3CudaEngine:
                     free_vram_gb = 0.0
                     if torch_mod.cuda.is_available():
                         with contextlib.suppress(Exception):
+                            torch_mod.cuda.empty_cache()
                             free_vram_gb = torch_mod.cuda.mem_get_info()[0] / (1024**3)
                     can_full_vram = self.hardware.usable_vram_gb >= 19.0 and (
                         te_on_cuda or free_vram_gb >= 10.0
