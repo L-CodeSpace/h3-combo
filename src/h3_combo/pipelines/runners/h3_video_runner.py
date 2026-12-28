@@ -105,6 +105,7 @@ def run_h3_video(
     num_frames = align_h3_num_frames(duration_sec)
     generate_audio = bool(ctx.payload.get("generate_audio", True))
 
+    vae_handle = vae_entry.handle if vae_entry is not None else None
     configure_smart_tiled_vae(
         pipe,
         enable_tiled_vae=rc.plan.enable_tiled_vae,
@@ -113,8 +114,9 @@ def run_h3_video(
         height=height,
         duration_sec=duration_sec,
         usable_vram_gb=engine.hardware.usable_vram_gb,
+        vae=vae_handle,
     )
-    engine._try_enable_light_vae(pipe, rc.plan.use_light_vae)
+    engine._try_enable_light_vae(pipe, rc.plan.use_light_vae, vae=vae_handle)
     if not rc.isolate_h3_phases:
         audio_vae = getattr(pipe, "audio_vae", None)
         if audio_vae is not None and hasattr(audio_vae, "set_attention_backend"):

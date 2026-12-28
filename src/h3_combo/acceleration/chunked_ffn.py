@@ -285,10 +285,11 @@ def configure_smart_tiled_vae(
     duration_sec: float = 5.0,
     usable_vram_gb: float = 20.0,
     tile_decode_batch_size: int | None = None,
+    vae: Any | None = None,
 ) -> bool:
     """按画幅与显存动态开关 Tiled VAE：1K/480p 显存充裕时直通解码提速，高分/长视频开启防 OOM。"""
-    vae = getattr(pipe, "vae", None)
-    if vae is None:
+    target_vae = vae if vae is not None else getattr(pipe, "vae", None)
+    if target_vae is None:
         return False
 
     pixels = max(width, 64) * max(height, 64)
@@ -302,20 +303,20 @@ def configure_smart_tiled_vae(
             should_tile = False
 
     if should_tile:
-        if hasattr(vae, "enable_tiling"):
+        if hasattr(target_vae, "enable_tiling"):
             if tile_decode_batch_size is not None:
                 try:
-                    vae.enable_tiling(tile_decode_batch_size=tile_decode_batch_size)
+                    target_vae.enable_tiling(tile_decode_batch_size=tile_decode_batch_size)
                 except TypeError:
-                    vae.enable_tiling()
+                    target_vae.enable_tiling()
             else:
-                vae.enable_tiling()
+                target_vae.enable_tiling()
             return True
         return False
 
-    if hasattr(vae, "disable_tiling"):
+    if hasattr(target_vae, "disable_tiling"):
         with contextlib.suppress(Exception):
-            vae.disable_tiling()
+            target_vae.disable_tiling()
     return False
 
 

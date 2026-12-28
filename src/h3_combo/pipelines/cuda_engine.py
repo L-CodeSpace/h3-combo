@@ -516,18 +516,20 @@ class H3CudaEngine:
             with contextlib.suppress(Exception):
                 pipe.unload_lora_weights()
 
-    def _try_enable_light_vae(self, pipe: Any, use_light_vae: bool) -> bool:
+    def _try_enable_light_vae(
+        self, pipe: Any, use_light_vae: bool, *, vae: Any | None = None
+    ) -> bool:
         """按开关挂载或还原真实快速视频解码器（Sol-H3-VAE 24层主力 + LightVAE 26层回退）。"""
-        if pipe is None or not hasattr(pipe, "vae"):
+        target_vae = vae if vae is not None else getattr(pipe, "vae", None)
+        if target_vae is None:
             return False
         if not use_light_vae:
-            detach_light_video_vae_decoder(pipe)
+            detach_light_video_vae_decoder(pipe, vae=target_vae)
             return False
 
-        vae = pipe.vae
-        if hasattr(vae, "enable_light_decode"):
+        if hasattr(target_vae, "enable_light_decode"):
             with contextlib.suppress(Exception):
-                vae.enable_light_decode()
+                target_vae.enable_light_decode()
                 return True
 
         decoder_cache: dict[str, Any] = getattr(self, "_light_vae_cache", {})
@@ -538,12 +540,13 @@ class H3CudaEngine:
             cache_dir=self.settings.cache_dir,
             hf_token=self.settings.hf_token,
             decoder_cache=decoder_cache,
+            vae=target_vae,
         )
         if active_mode is not None:
             return True
-        if hasattr(vae, "enable_slicing"):
+        if hasattr(target_vae, "enable_slicing"):
             with contextlib.suppress(Exception):
-                vae.enable_slicing()
+                target_vae.enable_slicing()
                 return True
         logger.info("当前视频 VAE 未能加载快速解码器，已自动保持标准 36 层 VAE 解码。")
         return False

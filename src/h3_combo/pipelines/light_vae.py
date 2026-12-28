@@ -129,7 +129,15 @@ def _wrap_vae_decode_with_sol_h3(vae: Any, sol_decoder: Any) -> None:
         z_norm = ((z.float() - mean_t) / std_t).permute(0, 2, 1, 3, 4).contiguous()
 
         sol_model = getattr(sol_decoder, "model", None)
+        orig_decoder_mod = getattr(vae, "decoder", None)
         try:
+            # 先迁出原版 36 层 decoder（~6-7 GB），防止与 6.5 GB Sol-H3-VAE 叠加爆显存
+            if orig_decoder_mod is not None and hasattr(orig_decoder_mod, "to"):
+                with contextlib.suppress(Exception):
+                    orig_decoder_mod.to("cpu")
+                if getattr(target_dev, "type", "") == "cuda" and torch_mod.cuda.is_available():
+                    with contextlib.suppress(Exception):
+                        torch_mod.cuda.empty_cache()
             if sol_model is not None and hasattr(sol_model, "to"):
                 sol_model.to(target_dev)
             decoded_batches = [
@@ -235,12 +243,13 @@ def attach_light_video_vae_decoder(
     cache_dir: Path,
     hf_token: str | None = None,
     decoder_cache: dict[str, Any] | None = None,
+    vae: Any | None = None,
 ) -> str | None:
     """挂载 MiniMax-H3 快速视频解码器（优先 Sol-H3-VAE 24 层，失败自动回退 26 层 LightVAE）。"""
-    vae = getattr(pipe, "vae", None)
-    if vae is None:
+    target_vae = vae if vae is not None else getattr(pipe, "vae", None)
+    if target_vae is None:
         return None
-    existing_mode = getattr(vae, "_h3_light_vae_mode", None)
+    existing_mode = getattr(target_vae, "_h3_light_vae_mode", None)
     if existing_mode is not None:
         return str(existing_mode)
 
@@ -256,7 +265,7 @@ def attach_light_video_vae_decoder(
                 engine="ref",
             )
             cache["sol_h3_vae"] = sol_dec
-        _wrap_vae_decode_with_sol_h3(vae, sol_dec)
+        _wrap_vae_decode_with_sol_h3(target_vae, sol_dec)
     except Exception as exc:
         logger.warning(
             "加载 Sol-H3-VAE 失败（%s），将自动尝试回退至 26 层 MiniMax-H3-LightVAE...",
@@ -271,7 +280,7 @@ def attach_light_video_vae_decoder(
 
     # 通道 2：回退 corechan/MiniMax-H3-LightVAE（26/36 层，3.3 GB 纯 diffusers 权重）
     try:
-        if _attach_26l_light_vae_fallback(vae, cache_dir=cache_dir, hf_token=hf_token):
+        if _attach_26l_light_vae_fallback(target_vae, cache_dir=cache_dir, hf_token=hf_token):
             logger.info(
                 "已启用 MiniMax-H3-LightVAE 26 层轻量视频解码器（较原版 36 层约提速 1.4×）。"
             )
@@ -282,32 +291,32 @@ def attach_light_video_vae_decoder(
     return None
 
 
-def detach_light_video_vae_decoder(pipe: Any) -> bool:
+def detach_light_video_vae_decoder(pipe: Any, *, vae: Any | None = None) -> bool:
     """卸载快速视频解码器并无损恢复标准 36 层 AutoencoderKLMiniMaxH3 解码器。"""
-    vae = getattr(pipe, "vae", None)
-    if vae is None:
+    target_vae = vae if vae is not None else getattr(pipe, "vae", None)
+    if target_vae is None:
         return False
-    mode = getattr(vae, "_h3_light_vae_mode", None)
+    mode = getattr(target_vae, "_h3_light_vae_mode", None)
     if mode is None:
         return False
 
-    if mode == "sol_h3_vae" and hasattr(vae, "_h3_orig_decode"):
-        vae.decode = vae._h3_orig_decode
+    if mode == "sol_h3_vae" and hasattr(target_vae, "_h3_orig_decode"):
+        target_vae.decode = target_vae._h3_orig_decode
         with contextlib.suppress(Exception):
-            delattr(vae, "_h3_orig_decode")
+            delattr(target_vae, "_h3_orig_decode")
         with contextlib.suppress(Exception):
-            delattr(vae, "_h3_sol_decoder")
+            delattr(target_vae, "_h3_sol_decoder")
     elif mode == "light_vae_26l":
-        if hasattr(vae, "_h3_orig_decoder"):
-            vae.decoder = vae._h3_orig_decoder
+        if hasattr(target_vae, "_h3_orig_decoder"):
+            target_vae.decoder = target_vae._h3_orig_decoder
             with contextlib.suppress(Exception):
-                delattr(vae, "_h3_orig_decoder")
-        if hasattr(vae, "_h3_orig_post_quant_conv"):
-            vae.post_quant_conv = vae._h3_orig_post_quant_conv
+                delattr(target_vae, "_h3_orig_decoder")
+        if hasattr(target_vae, "_h3_orig_post_quant_conv"):
+            target_vae.post_quant_conv = target_vae._h3_orig_post_quant_conv
             with contextlib.suppress(Exception):
-                delattr(vae, "_h3_orig_post_quant_conv")
+                delattr(target_vae, "_h3_orig_post_quant_conv")
 
     with contextlib.suppress(Exception):
-        delattr(vae, "_h3_light_vae_mode")
+        delattr(target_vae, "_h3_light_vae_mode")
     logger.info("已切换回标准 36 层 MiniMax-H3 视频 VAE 解码器。")
     return True

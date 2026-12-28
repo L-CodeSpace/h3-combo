@@ -73,6 +73,7 @@ def run_h3_image(engine: Any, rc: RunnerContext) -> RunnerResult:
         height=height,
         usable_vram_gb=engine.hardware.usable_vram_gb,
         tile_decode_batch_size=8,
+        vae=vae_entry.handle if vae_entry is not None else None,
     )
     if not rc.isolate_h3_phases:
         apply_offload_engine(pipe, transformer, rc.plan.offload_engine, engine.hardware)
@@ -446,6 +447,7 @@ def run_flux3_klein(engine: Any, rc: RunnerContext) -> RunnerResult:
         height=height,
         usable_vram_gb=engine.hardware.usable_vram_gb,
         tile_decode_batch_size=8,
+        vae=vae_entry.handle if vae_entry is not None else None,
     )
 
     flux_offload = rc.plan.offload_engine
