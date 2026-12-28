@@ -9,7 +9,7 @@ from typing import Any
 from h3_combo.acceleration import OffloadEngine, apply_offload_engine
 from h3_combo.catalog import ComponentId, FeatureId
 from h3_combo.pipelines.media_io import align_dimension, load_rgb_image, save_png_with_metadata
-from h3_combo.pipelines.prompt_cache import PromptEmbeddingCache
+from h3_combo.pipelines.prompt_cache import PromptEmbeddingCache, fingerprint_media_paths
 from h3_combo.pipelines.prompt_compilers import compile_flux3_layout_prompt, compile_qwen21_prompt
 from h3_combo.pipelines.runners.context import RunnerContext, RunnerResult
 from h3_combo.scheduler.queue import JobStage
@@ -69,12 +69,18 @@ def run_h3_image(engine: Any, rc: RunnerContext) -> RunnerResult:
     if rc.negative_prompt and rc.guidance_scale > 1.0:
         call_kwargs["negative_prompt"] = rc.negative_prompt
     ref_paths = [Path(p) for p in ctx.payload.get("reference_image_paths", ())]
+    media_fp_items: list[tuple[str, Path]] = []
     if ref_paths:
         loaded_refs = [load_rgb_image(p) for p in ref_paths]
         call_kwargs["image"] = loaded_refs[0] if len(loaded_refs) == 1 else loaded_refs
+        for idx, rp in enumerate(ref_paths):
+            media_fp_items.append((f"ref_img_{idx}", rp))
     mask_img_path = ctx.payload.get("mask_image_path")
     if mask_img_path:
-        call_kwargs["mask_image"] = load_rgb_image(Path(mask_img_path))
+        mask_p = Path(mask_img_path)
+        call_kwargs["mask_image"] = load_rgb_image(mask_p)
+        media_fp_items.append(("mask_img", mask_p))
+    visual_fp = fingerprint_media_paths(media_fp_items) if media_fp_items else None
 
     if rc.isolate_h3_phases:
         images, transformer, mounted_loras = engine._run_h3_modular_two_phase(
@@ -89,6 +95,7 @@ def run_h3_image(engine: Any, rc: RunnerContext) -> RunnerResult:
             effective_loras=list(rc.loras_payload) if rc.loras_payload else [],
             report=rc.report,
             steps=rc.steps,
+            visual_fingerprint=visual_fp,
         )
     else:
         images = engine._run_pipe_with_oom_fallback(

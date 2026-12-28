@@ -9,6 +9,7 @@ from h3_combo.catalog.components import (
     get_component_download_gb,
     get_component_size_gb,
     resolve_component_source,
+    should_use_hardware_fallback,
 )
 from h3_combo.catalog.features import (
     FEATURES,
@@ -42,4 +43,5 @@ __all__ = [
     "get_component_download_gb",
     "get_component_size_gb",
     "resolve_component_source",
+    "should_use_hardware_fallback",
 ]

@@ -89,6 +89,8 @@ class ComponentSpec(BaseModel):
     hardware_fallback_repo_id: str | None = None
     hardware_fallback_subfolder: str | None = None
     hardware_fallback_download_gb: float | None = None
+    hardware_fallback_min_vram_gb: float | None = None
+    hardware_fallback_max_vram_gb: float | None = None
     pinned: bool = False
     ephemeral: bool = False
     offload_vram_window_gb: float = 0.0
@@ -133,13 +135,16 @@ COMPONENTS: dict[ComponentId, ComponentSpec] = {
         is_prequantized=True,
         hardware_fallback_repo_id="unsloth/Qwen3-VL-32B-Instruct-unsloth-bnb-4bit",
         hardware_fallback_subfolder=None,
-        hardware_fallback_download_gb=30.1,
+        hardware_fallback_download_gb=24.0,
+        hardware_fallback_min_vram_gb=20.0,
+        hardware_fallback_max_vram_gb=48.0,
         pinned=True,
         offload_vram_window_gb=4.0,
         description=(
             "MiniMax-H3 视频家族与 H3-Image 图像家族 100% 共享。"
-            "FP8 显卡直拉 Qwen 官方 FP8（33.1 GB），A100 自动拉取 Unsloth 4-bit NF4（30.1 GB），"
-            "较原版 62.1 GB BF16 节省约 30 GB 下载量。"
+            "按显卡自动分流：H100/B200（80G+ 原生 FP8）直拉 Qwen 官方 FP8（33.1 GB），"
+            "L4/4090/A100（20–48G 或无原生 FP8）自动拉取 Unsloth 4-bit NF4"
+            "（约 24 GB，裁剪后 ~15 GB 直载显存）。"
         ),
     ),
     ComponentId.H3_VIDEO_VAE: ComponentSpec(
@@ -819,17 +824,62 @@ def get_component_size_gb(spec: ComponentSpec, quant: QuantMode | None = None) -
     return spec.size_gb_by_quant[spec.default_quant]
 
 
+def should_use_hardware_fallback(
+    spec: ComponentSpec,
+    *,
+    effective_quant: QuantMode,
+    supports_fp8: bool = True,
+    total_vram_gb: float | None = None,
+    supports_bnb_4bit: bool = True,
+) -> bool:
+    """判断组件是否应按硬件显存与 FP8 算力自动切换到 4-bit 回退仓库。
+
+    分流策略：
+    - H100/H200/B200（`supports_fp8=True` 且 `total_vram_gb >= 48`）：走原生 FP8 吃满硬件算力；
+    - L4 22G / RTX 3090·4090 24G / A100 40G·80G（`total_vram_gb >= 20` 且无 FP8 或 `< 48 GB`）：
+      走 Unsloth 4-bit NF4（裁剪 51 层后约 15 GB，可直接整块上卡计算，提速 ~10×）；
+    - T4 16G 等过小显存（`< 20 GB`）或缺少 `bitsandbytes`：
+      回退 FP8 + `leaf_level` 低显存卸载防 OOM。
+    """
+    if (
+        effective_quant == QuantMode.BF16
+        or spec.hardware_fallback_repo_id is None
+        or not supports_bnb_4bit
+    ):
+        return False
+    if (
+        total_vram_gb is not None
+        and spec.hardware_fallback_min_vram_gb is not None
+        and total_vram_gb < spec.hardware_fallback_min_vram_gb
+    ):
+        return False
+    if not supports_fp8:
+        return True
+    return (
+        total_vram_gb is not None
+        and spec.hardware_fallback_max_vram_gb is not None
+        and total_vram_gb < spec.hardware_fallback_max_vram_gb
+    )
+
+
 def get_component_download_gb(
     spec: ComponentSpec,
     quant: QuantMode | None = None,
     *,
     supports_fp8: bool = True,
+    total_vram_gb: float | None = None,
+    supports_bnb_4bit: bool = True,
 ) -> float:
     """返回指定组件在磁盘上实际需要下载的体积估算（单位：GB）。"""
     target_quant = quant or spec.default_quant
     if (
-        not supports_fp8
-        and target_quant != QuantMode.BF16
+        should_use_hardware_fallback(
+            spec,
+            effective_quant=target_quant,
+            supports_fp8=supports_fp8,
+            total_vram_gb=total_vram_gb,
+            supports_bnb_4bit=supports_bnb_4bit,
+        )
         and spec.hardware_fallback_download_gb is not None
     ):
         return spec.hardware_fallback_download_gb
@@ -867,9 +917,11 @@ def resolve_component_source(
     *,
     quant: QuantMode | None = None,
     supports_fp8: bool = True,
+    total_vram_gb: float | None = None,
+    supports_bnb_4bit: bool = True,
     repo_overrides: Mapping[str, str] | None = None,
 ) -> ResolvedComponentSource:
-    """结合量化模式、显卡 FP8 支持度与用户自定义仓库覆写，解析最终下载/加载源。"""
+    """结合量化模式、显卡显存与 FP8 支持度、用户自定义仓库覆写，解析最终下载/加载源。"""
     effective_quant = quant or spec.default_quant
     if effective_quant == QuantMode.FP8_WO and not supports_fp8:
         effective_quant = QuantMode.INT8_WO
@@ -879,7 +931,13 @@ def resolve_component_source(
         override_val = repo_overrides[spec.id.value].strip()
         if override_val:
             ov_repo, ov_sub, ov_file = _parse_override_spec(override_val, spec.subfolder)
-            dl_gb = get_component_download_gb(spec, effective_quant, supports_fp8=supports_fp8)
+            dl_gb = get_component_download_gb(
+                spec,
+                effective_quant,
+                supports_fp8=supports_fp8,
+                total_vram_gb=total_vram_gb,
+                supports_bnb_4bit=supports_bnb_4bit,
+            )
             return ResolvedComponentSource(
                 repo_id=ov_repo,
                 subfolder=ov_sub,
@@ -892,10 +950,15 @@ def resolve_component_source(
                 overridden=True,
             )
 
-    # 2. 硬件自适应回退（例如 A100 SM80 不支持硬件 FP8 时，文本编码器自动切换 Unsloth 4-bit NF4）
+    # 2. 硬件自适应分流（如 L4/4090/A100 40G·80G 文本编码器自动切换 Unsloth 4-bit NF4）
     if (
-        not supports_fp8
-        and effective_quant != QuantMode.BF16
+        should_use_hardware_fallback(
+            spec,
+            effective_quant=effective_quant,
+            supports_fp8=supports_fp8,
+            total_vram_gb=total_vram_gb,
+            supports_bnb_4bit=supports_bnb_4bit,
+        )
         and spec.hardware_fallback_repo_id is not None
     ):
         return ResolvedComponentSource(
@@ -906,7 +969,13 @@ def resolve_component_source(
             config_subfolder=None,
             is_prequantized=True,
             effective_quant=effective_quant,
-            download_gb=get_component_download_gb(spec, effective_quant, supports_fp8=False),
+            download_gb=get_component_download_gb(
+                spec,
+                effective_quant,
+                supports_fp8=supports_fp8,
+                total_vram_gb=total_vram_gb,
+                supports_bnb_4bit=supports_bnb_4bit,
+            ),
             overridden=False,
         )
 
@@ -920,7 +989,13 @@ def resolve_component_source(
             config_subfolder=None,
             is_prequantized=False,
             effective_quant=effective_quant,
-            download_gb=get_component_download_gb(spec, effective_quant, supports_fp8=supports_fp8),
+            download_gb=get_component_download_gb(
+                spec,
+                effective_quant,
+                supports_fp8=supports_fp8,
+                total_vram_gb=total_vram_gb,
+                supports_bnb_4bit=supports_bnb_4bit,
+            ),
             overridden=False,
         )
 
@@ -934,6 +1009,12 @@ def resolve_component_source(
         config_subfolder=spec.config_subfolder if chosen_file else None,
         is_prequantized=spec.is_prequantized,
         effective_quant=effective_quant,
-        download_gb=get_component_download_gb(spec, effective_quant, supports_fp8=supports_fp8),
+        download_gb=get_component_download_gb(
+            spec,
+            effective_quant,
+            supports_fp8=supports_fp8,
+            total_vram_gb=total_vram_gb,
+            supports_bnb_4bit=supports_bnb_4bit,
+        ),
         overridden=False,
     )

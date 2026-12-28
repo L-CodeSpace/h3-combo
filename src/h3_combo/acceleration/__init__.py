@@ -18,6 +18,10 @@ from h3_combo.acceleration.cache_compile import (
     resolve_cache_strategy,
     resolve_compile_mode,
 )
+from h3_combo.acceleration.chunked_ffn import (
+    apply_chunked_feed_forward,
+    remove_chunked_feed_forward,
+)
 from h3_combo.acceleration.config import (
     AccelerationConfig,
     AttentionBackend,
@@ -33,6 +37,7 @@ from h3_combo.acceleration.offload import (
 )
 from h3_combo.acceleration.quantization import build_quantization_config, resolve_quant_mode
 from h3_combo.acceleration.taylor_cache import (
+    apply_mag_residual_cache,
     apply_taylor_residual_cache,
     get_taylor_cache_stats,
     remove_taylor_cache,
@@ -49,6 +54,8 @@ __all__ = [
     "ResolvedAccelerationPlan",
     "apply_attention_backend",
     "apply_cache_and_compile",
+    "apply_chunked_feed_forward",
+    "apply_mag_residual_cache",
     "apply_offload_engine",
     "apply_partial_block_swap",
     "apply_taylor_residual_cache",
@@ -60,6 +67,7 @@ __all__ = [
     "get_taylor_cache_stats",
     "is_mmgp_installed",
     "probe_available_attention_backends",
+    "remove_chunked_feed_forward",
     "remove_partial_block_swap",
     "remove_taylor_cache",
     "reset_taylor_cache",

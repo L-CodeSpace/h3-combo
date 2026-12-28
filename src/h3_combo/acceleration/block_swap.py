@@ -51,13 +51,18 @@ def compute_dynamic_vram_reserve_gb(
     height: int = 1024,
     width: int = 1024,
     duration_sec: float = 5.0,
+    chunked_ffn: bool = False,
 ) -> float:
-    """按任务分辨率与时长动态计算激活显存预留水位（生图/480p 预留 4.0 GB，高分/长视频 6.0 GB）。"""
+    """按任务分辨率与时长动态计算激活显存预留水位（生图/480p 预留 4.0 GB，高分/长视频 6.0 GB）。
+
+    启用 Chunked FeedForward 时 FFN 峰值激活显存显著下降，高分/长视频预留可安全下调约 0.8 GB，
+    让 Partial BlockSwap 在 22–24 GB 卡上多常驻 2–3 个主干块。
+    """
     if is_video and (max(height, width) >= 960 or duration_sec > 10.0):
-        return 6.0
+        return 5.2 if chunked_ffn else 6.0
     if not is_video and (height * width >= 2_500_000):
-        return 6.0
-    return 4.0
+        return 5.2 if chunked_ffn else 6.0
+    return 3.6 if chunked_ffn else 4.0
 
 
 def _tensor_nbytes(tensor: Any) -> int:
@@ -123,6 +128,74 @@ def _move_param_preserve_type(
     if isinstance(param, torch_mod.nn.Parameter) and not isinstance(moved, torch_mod.nn.Parameter):
         return torch_mod.nn.Parameter(moved, requires_grad=False)
     return moved
+
+
+def _pin_tensor_preserve_type(torch_mod: Any, tensor: Any) -> Any:
+    """借鉴 WanGP mmgp：为普通 CPU 张量或 TorchAO Int8Tensor 内部 qdata/scale 锁页以激活 DMA。
+
+    仅对尾部少量换页块调用；若张量不在 CPU 或锁页失败，安全原样返回绝不抛错。
+    """
+    if tensor is None:
+        return tensor
+    if getattr(getattr(tensor, "device", None), "type", "cpu") != "cpu":
+        return tensor
+    is_param = isinstance(tensor, torch_mod.nn.Parameter)
+    raw = tensor.data if is_param else tensor
+    flatten_fn = getattr(raw, "__tensor_flatten__", None)
+    unflatten_fn = getattr(type(raw), "__tensor_unflatten__", None)
+    if callable(flatten_fn) and callable(unflatten_fn):
+        try:
+            inner_names, ctx = flatten_fn()
+            if inner_names:
+                pinned_inner: dict[str, Any] = {}
+                changed = False
+                for name in inner_names:
+                    inner = getattr(raw, name, None)
+                    if (
+                        inner is not None
+                        and getattr(getattr(inner, "device", None), "type", "cpu") == "cpu"
+                        and hasattr(inner, "pin_memory")
+                    ):
+                        pinned_t = inner.pin_memory()
+                        pinned_inner[name] = pinned_t
+                        changed = True
+                    else:
+                        pinned_inner[name] = inner
+                if changed:
+                    rebuilt = unflatten_fn(pinned_inner, ctx, raw.size(), raw.stride())
+                    if is_param and not isinstance(rebuilt, torch_mod.nn.Parameter):
+                        return torch_mod.nn.Parameter(rebuilt, requires_grad=False)
+                    return rebuilt
+        except Exception:
+            return tensor
+    if hasattr(raw, "pin_memory"):
+        with contextlib.suppress(Exception):
+            pinned = raw.pin_memory()
+            if is_param and not isinstance(pinned, torch_mod.nn.Parameter):
+                return torch_mod.nn.Parameter(pinned, requires_grad=False)
+            return pinned
+    return tensor
+
+
+def _can_pin_swapped_blocks(
+    swapped_blocks_gb: float,
+    total_ram_gb: float,
+    *,
+    max_pin_gb: float = 8.0,
+    min_free_ram_gb: float = 16.0,
+) -> bool:
+    """安全护栏：仅当换页块总量 ≤ 8 GB 且宿主机可用内存充裕时才允许局部锁页，防 OOM。"""
+    if swapped_blocks_gb <= 0.0 or swapped_blocks_gb > max_pin_gb:
+        return False
+    if total_ram_gb < 32.0:
+        return False
+    try:
+        psutil_mod = importlib.import_module("psutil")
+        avail_gb = float(psutil_mod.virtual_memory().available) / (1024**3)
+    except Exception:
+        return total_ram_gb >= 48.0
+    else:
+        return avail_gb >= max(min_free_ram_gb, swapped_blocks_gb + 12.0)
 
 
 def _is_bitsandbytes_tensor(tensor: Any) -> bool:
@@ -539,6 +612,7 @@ class _SubclassBlockSwapController:
         plan: PartialBlockSwapPlan,
         swapped_blocks: list[Any],
         device: Any,
+        pin_swapped_cpu: bool = False,
     ) -> None:
         self.torch = torch_mod
         self.model = model
@@ -547,6 +621,7 @@ class _SubclassBlockSwapController:
         self.device = device
         self.use_cuda = str(device).startswith("cuda") and torch_mod.cuda.is_available()
         self.copy_stream = torch_mod.cuda.Stream(device=device) if self.use_cuda else None
+        self.pinned_swapped_cpu = False
 
         self._block_items: list[list[_SubclassTensorRef]] = []
         for blk in swapped_blocks:
@@ -560,6 +635,11 @@ class _SubclassBlockSwapController:
                         if getattr(param.device, "type", "cpu") == "cpu"
                         else _move_param_preserve_type(torch_mod, param, "cpu")
                     )
+                    if pin_swapped_cpu:
+                        pinned_p = _pin_tensor_preserve_type(torch_mod, cpu_p)
+                        if pinned_p is not cpu_p:
+                            self.pinned_swapped_cpu = True
+                        cpu_p = pinned_p
                     sub._parameters[p_name] = cpu_p
                     items.append(
                         _SubclassTensorRef(
@@ -577,6 +657,11 @@ class _SubclassBlockSwapController:
                         if getattr(buf.device, "type", "cpu") == "cpu"
                         else buf.detach().to("cpu")
                     )
+                    if pin_swapped_cpu:
+                        pinned_b = _pin_tensor_preserve_type(torch_mod, cpu_b)
+                        if pinned_b is not cpu_b:
+                            self.pinned_swapped_cpu = True
+                        cpu_b = pinned_b
                     sub._buffers[b_name] = cpu_b
                     items.append(
                         _SubclassTensorRef(
@@ -838,13 +923,18 @@ def apply_partial_block_swap(
 
     if has_custom_subclass:
         # TorchAO Int8Tensor/Float8Tensor 等自定义张量子类：走异步双流零写回控制器
+        # 仅在尾部换页量 <= 8 GB 且可用内存充裕时对换页块启用局部 pin_memory DMA 重叠
         plan = replace(plan, coalesced_slots=False)
+        enable_pin = target_device.startswith("cuda") and _can_pin_swapped_blocks(
+            plan.swapped_blocks_gb, hardware.total_ram_gb
+        )
         sub_ctrl = _SubclassBlockSwapController(
             torch_mod=torch_mod,
             model=model,
             plan=plan,
             swapped_blocks=swapped_blocks,
             device=dev_obj,
+            pin_swapped_cpu=enable_pin,
         )
         sub_ctrl.install_hooks(trigger_blk)
         model._h3_partial_block_swap_ctrl = sub_ctrl
@@ -853,7 +943,7 @@ def apply_partial_block_swap(
         logger.info(
             "已启用 TorchAO 子类 Partial BlockSwap（%s）：前 %d/%d 块常驻 %s"
             "（%.2f GB + 非块 %.2f GB），后 %d 块（%.2f GB）双流异步预取"
-            "（激活预留 %.1f GB，零 D2H 写回）",
+            "（局部锁页DMA=%s，激活预留 %.1f GB，零 D2H 写回）",
             subclass_sample,
             plan.resident_blocks,
             plan.total_blocks,
@@ -862,6 +952,7 @@ def apply_partial_block_swap(
             plan.non_block_gb,
             plan.swapped_blocks,
             plan.swapped_blocks_gb,
+            "已启用" if sub_ctrl.pinned_swapped_cpu else "未启用",
             reserve_vram_gb,
         )
         return plan

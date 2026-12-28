@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import logging
 import threading
 import time
@@ -136,12 +137,19 @@ class BackgroundPrefetchManager:
         return found
 
     def resolve_source(self, component_id: ComponentId) -> ResolvedComponentSource:
-        """结合当前显卡能力与用户仓库覆写配置解析组件的真实下载来源与体积。"""
+        """结合当前显卡显存、FP8 算力与用户仓库覆写配置解析组件的真实下载来源与体积。"""
         spec = COMPONENTS[component_id]
+        supports_bnb = (
+            importlib.util.find_spec("bitsandbytes") is not None
+            if self._hardware.cuda_available
+            else True
+        )
         return resolve_component_source(
             spec,
             quant=spec.default_quant,
             supports_fp8=self._hardware.supports_fp8,
+            total_vram_gb=self._hardware.total_vram_gb,
+            supports_bnb_4bit=supports_bnb,
             repo_overrides=self._settings.component_repo_overrides,
         )
 

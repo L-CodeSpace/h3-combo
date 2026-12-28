@@ -9,13 +9,15 @@ from h3_combo.acceleration import (
     CacheStrategy,
     apply_attention_backend,
     apply_cache_and_compile,
+    apply_chunked_feed_forward,
     apply_offload_engine,
     compute_dynamic_vram_reserve_gb,
+    remove_chunked_feed_forward,
     remove_partial_block_swap,
     remove_taylor_cache,
     reset_taylor_cache,
 )
-from h3_combo.catalog import ComponentId
+from h3_combo.catalog import ComponentId, StorageTier
 from h3_combo.config import HardwareProfile
 from h3_combo.pipelines.prompt_cache import PromptEmbeddingCache
 from h3_combo.pipelines.quant_loaders import _filter_supported_pipe_kwargs
@@ -36,22 +38,45 @@ _H3_DIT_IDS = (
 )
 
 
-def should_isolate_h3_phases(hardware: HardwareProfile, component_id: ComponentId) -> bool:
-    """在 53 GB 等小内存容器上，为共享 32B 编码器的 H3 家族启用双阶段内存隔离。
+def should_isolate_h3_phases(
+    hardware: HardwareProfile,
+    component_id: ComponentId,
+    *,
+    te_uses_bnb_4bit: bool = False,
+) -> bool:
+    """在低内存容器（< 64 GB RAM）或使用 4-bit 编码器的 < 48 GB 显存卡上启用双阶段隔离。
 
-    Colab L4 物理内存仅 53 GB，同时常驻 25 GB（裁剪后）32B 文本编码器与 15~19 GB DiT 主干
-    会在两者页面全部换入后逼近/触发容器 OOM Killer。双阶段模式在编码后立即释放 32B 编码器
-    再载入 DiT 主干，使全程内存峰值严格压低在 28 GB 以内。
+    - Colab L4 53 GB RAM 无法同时容纳 32B 编码器与 15~19 GB DiT 主干；
+    - RTX 4090 24 GB / A100 40 GB 上 4-bit 编码器独占 ~15 GB 显存且不支持 .to('cpu')，
+      双阶段隔离在阶段 1 编码后立即释放显存再载入 DiT，彻底规避 15+19+6 GB 并发 OOM；
+    - A100 80 GB 与 H100 80 GB 显存充裕，保持单阶段全常驻显存。
     """
-    return hardware.cuda_available and hardware.total_ram_gb < 64.0 and component_id in _H3_DIT_IDS
+    if not hardware.cuda_available or component_id not in _H3_DIT_IDS:
+        return False
+    if hardware.total_ram_gb < 64.0:
+        return True
+    return te_uses_bnb_4bit and hardware.total_vram_gb < 48.0
+
+
+def _is_bnb_quantized(mod: Any) -> bool:
+    if mod is None:
+        return False
+    if bool(getattr(mod, "is_loaded_in_4bit", False)) or bool(
+        getattr(mod, "is_loaded_in_8bit", False)
+    ):
+        return True
+    q_method = str(getattr(mod, "quantization_method", "") or "").lower()
+    return "bitsandbytes" in q_method or "bnb" in q_method
 
 
 def _strip_offload_hooks(module: Any) -> None:
-    """递归摘除 Partial BlockSwap / diffusers group_offloading / accelerate 钩子，打破循环引用。"""
+    """递归摘除 Partial BlockSwap / Chunked FFN / diffusers group_offloading / accelerate 钩子。"""
     if module is None:
         return
     with contextlib.suppress(Exception):
         remove_partial_block_swap(module)
+    with contextlib.suppress(Exception):
+        remove_chunked_feed_forward(module)
     with contextlib.suppress(Exception):
         hooks_mod = importlib.import_module("diffusers.hooks")
         remove_fn = getattr(hooks_mod, "remove_group_offloading", None)
@@ -125,6 +150,7 @@ def run_h3_modular_two_phase(
     effective_loras: list[dict[str, Any]],
     report: ProgressReporter,
     steps: int,
+    visual_fingerprint: str | None = None,
 ) -> tuple[Any, Any, list[str]]:
     """在 <64 GB 内存容器上以两阶段内存隔离执行 MiniMax-H3 / H3-Image ModularPipeline。
 
@@ -180,19 +206,28 @@ def run_h3_modular_two_phase(
     phase1_blocks = sub_items[: te_idx + 1]
     phase2_blocks = sub_items[te_idx + 1 :]
 
-    # 跨请求提示词 Embedding 缓存：纯文生图/纯文生视频命中时，
-    # 直接跳过卸载 DiT + 重载 32B Qwen3-VL + 编码整套流程（单次省下 ~1-2 分钟）！
+    # 跨请求图 + 文多模态 Embedding 缓存（借鉴 ComfyUI 节点缓存）：
+    # 纯文生图/文生视频以及已提供文件内容 SHA-256 指纹的多图修图/图生视频/首尾帧/Ref2VA，
+    # 换 Seed 或调分辨率/步数命中时直接 0 秒跳过 32B 编码器！
     has_visual_te_inputs = any(
         k in safe_kwargs for k in ("references", "image", "last_image", "mask_image", "video")
     )
+    can_use_phase1_cache = getattr(plan, "enable_prompt_cache", True) and (
+        (not has_visual_te_inputs) or bool(visual_fingerprint)
+    )
     phase1_cache_key: str | None = None
     cached_phase1: dict[str, Any] | None = None
-    if getattr(plan, "enable_prompt_cache", True) and not has_visual_te_inputs:
+    if can_use_phase1_cache:
+        cache_extra: dict[str, Any] = {
+            "do_cfg": float(safe_kwargs.get("guidance_scale", 1.0)) > 1.0,
+        }
+        if visual_fingerprint:
+            cache_extra["visual_fp"] = visual_fingerprint
         phase1_cache_key = PromptEmbeddingCache.make_key(
             f"h3_phase1:{primary_component_id.value}:{transformer_key}",
             prompt=str(safe_kwargs.get("prompt", "")),
             negative_prompt=str(safe_kwargs.get("negative_prompt", "")),
-            extra={"do_cfg": float(safe_kwargs.get("guidance_scale", 1.0)) > 1.0},
+            extra=cache_extra,
         )
         cached_phase1 = engine._prompt_cache.get(phase1_cache_key)
 
@@ -203,43 +238,62 @@ def run_h3_modular_two_phase(
             JobStage.ENCODE,
             0,
             steps,
-            "命中提示词缓存，已跳过 32B 编码器直达去噪推理...",
+            "命中多模态提示词缓存，已跳过 32B 编码器直达去噪推理...",
         )
         logger.info(
-            "H3 双阶段命中提示词 Embedding 缓存（%s），跳过 32B 文本编码器载入与推理。",
+            "H3 双阶段命中多模态 Embedding 缓存（%s，含参考素材=%s），跳过 32B 编码器载入与推理。",
             primary_component_id.value,
+            bool(visual_fingerprint),
         )
     else:
-        # 阶段 1 前：先释放 DiT 主干，确保 32B 文本编码器独占宿主机内存
+        # 阶段 1 前：先释放 DiT 主干，确保 32B 文本编码器独占显存与宿主机内存
         if primary_entry.handle is not None:
             engine._compiled_ids.discard(primary_component_id)
             engine._detach_and_purge_component(pipe, primary_entry, transformer_key)
 
+        te_uses_bnb_4bit = bool(getattr(engine, "_h3_text_encoder_uses_bnb_4bit", lambda: False)())
+        cm = getattr(pipe, "components_manager", None) or getattr(pipe, "_components_manager", None)
+        disabled_auto_offload_for_bnb = False
+
         try:
             if te_entry is not None:
                 if te_entry.handle is None:
+                    load_tier = StorageTier.VRAM if te_uses_bnb_4bit else te_entry.tier
                     report(
                         JobStage.ENCODE,
                         0,
                         steps,
-                        "正在从本地高速盘载入 32B 编码器（低内存双阶段 1/2）...",
+                        (
+                            "正在直载 32B 4-bit 编码器到显存（双阶段 1/2）..."
+                            if te_uses_bnb_4bit
+                            else "正在从本地高速盘载入 32B 编码器（低内存双阶段 1/2）..."
+                        ),
                     )
                     te_entry.handle = engine.load_component(
                         ComponentId.H3_TEXT_ENCODER,
-                        te_entry.tier,
+                        load_tier,
                         te_entry.quant_mode,
                         report_loader_activity=False,
                     )
-                engine._ensure_h3_text_encoder_group_offload(te_entry.handle)
+                is_bnb_handle = _is_bnb_quantized(te_entry.handle)
+                if is_bnb_handle:
+                    # 4-bit 模型已单卡直载 cuda:0，暂停 ComponentsManager 自动 CPU 卸载，
+                    # 防止其在 phase1_blocks 前后调用 .to("cuda")/.to("cpu") 抛出 ValueError。
+                    if cm is not None and hasattr(cm, "disable_auto_cpu_offload"):
+                        with contextlib.suppress(Exception):
+                            cm.disable_auto_cpu_offload()
+                            disabled_auto_offload_for_bnb = True
+                else:
+                    engine._ensure_h3_text_encoder_group_offload(te_entry.handle)
                 stage1_update: dict[str, Any] = {"text_encoder": te_entry.handle}
                 if vae_entry is not None and vae_entry.handle is not None:
                     stage1_update["vae"] = vae_entry.handle
                 pipe.update_components(**stage1_update)
-                # 立即清空局部字典强引用，避免滞留到阶段 2 阻止 25 GB 32B 编码器被 GC 回收
+                # 立即清空局部字典强引用，避免滞留到阶段 2 阻止 32B 编码器被 GC 回收
                 stage1_update.clear()
                 del stage1_update
 
-            report(JobStage.ENCODE, 0, steps, "正在编码提示词与参考素材（低内存双阶段 1/2）...")
+            report(JobStage.ENCODE, 0, steps, "正在编码提示词与参考素材（双阶段 1/2）...")
             engine._log_memory_checkpoint("H3 双阶段 1/2 文本编码前")
             before_keys = (
                 set(state.intermediates.keys())
@@ -263,9 +317,16 @@ def run_h3_modular_two_phase(
                     with contextlib.suppress(Exception):
                         engine._prompt_cache.put(phase1_cache_key, added)
         finally:
-            # 阶段隔离屏障：无论编码成功或异常，均立即释放 32B 文本编码器，将内存回落至 ~4 GB
+            # 阶段隔离屏障：无论编码成功或异常，均立即释放 32B 文本编码器，清空显存与内存
             if te_entry is not None:
                 engine._detach_and_purge_component(pipe, te_entry, "text_encoder")
+            if (
+                disabled_auto_offload_for_bnb
+                and cm is not None
+                and hasattr(cm, "enable_auto_cpu_offload")
+            ):
+                with contextlib.suppress(Exception):
+                    cm.enable_auto_cpu_offload(device="cuda")
             engine._log_memory_checkpoint("H3 双阶段 32B 编码器已释放")
 
     # 阶段 2：优先复用已驻留 DiT 主干，否则从本地缓存重加载后执行 vae_encoder + denoise + decode
@@ -281,7 +342,7 @@ def run_h3_modular_two_phase(
         )
         primary_entry.handle = transformer
     apply_attention_backend(transformer, plan.attention_backend)
-    if plan.cache_strategy != CacheStrategy.TAYLOR_SEER:
+    if plan.cache_strategy not in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
         remove_taylor_cache(transformer)
     if primary_component_id not in engine._compiled_ids:
         transformer, _ = apply_cache_and_compile(
@@ -293,7 +354,7 @@ def run_h3_modular_two_phase(
         if plan.compile_mode.value != "off":
             engine._compiled_ids.add(primary_component_id)
             primary_entry.handle = transformer
-    elif plan.cache_strategy == CacheStrategy.TAYLOR_SEER:
+    elif plan.cache_strategy in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
         transformer, _ = apply_cache_and_compile(
             transformer,
             cache_strategy=plan.cache_strategy,
@@ -304,6 +365,7 @@ def run_h3_modular_two_phase(
         transformer,
         num_branches=2 if float(safe_kwargs.get("guidance_scale", 1.0)) > 1.0 else 1,
     )
+    chunked_count = apply_chunked_feed_forward(transformer)
 
     stage2_update: dict[str, Any] = {transformer_key: transformer}
     if vae_entry is not None and vae_entry.handle is not None:
@@ -317,6 +379,7 @@ def run_h3_modular_two_phase(
         height=int(safe_kwargs.get("height", 1024)),
         width=int(safe_kwargs.get("width", 1024)),
         duration_sec=float(safe_kwargs.get("num_frames", 120)) / 24.0,
+        chunked_ffn=chunked_count > 0,
     )
     apply_offload_engine(
         pipe, transformer, plan.offload_engine, engine.hardware, reserve_vram_gb=h3_reserve_gb

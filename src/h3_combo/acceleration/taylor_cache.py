@@ -21,6 +21,10 @@ class _BranchCacheState:
     prev_blk0_out: Any = None
     prev_tail_residual: Any = None
     prev2_tail_residual: Any = None
+    # MagCache 专用幅值轨迹与累积误差状态
+    prev_residual_norm: float | None = None
+    ema_mag_ratio: float = 1.0
+    accumulated_err: float = 0.0
     # 当前 step 临时状态
     current_skip: bool = False
     current_blk0_out: Any = None
@@ -232,6 +236,153 @@ def apply_taylor_residual_cache(
     logger.info(
         "已挂载 TaylorSeer 自适应残差预测跳步缓存"
         "（共 %d 块，threshold=%.3f，max_skip=%d，warmup=%d）",
+        len(block_list),
+        threshold,
+        max_skip_steps,
+        warmup_steps,
+    )
+    return True
+
+
+@dataclass
+class _MagCacheController(_TaylorSeerController):
+    """通用模型无关 MagCache（Magnitude-Aware Cache，借鉴 Zehong-Ma/MagCache）。
+
+    相比简单残差复用，MagCache 额外追踪相邻完整步的残差幅值衰减比 `ema_mag_ratio`
+    与跨连续跳步的累积漂移误差 `accumulated_err`，在跳步时按幅值比例缩放缓存残差
+    `out_0 + prev_tail_residual * clamp(ema_mag_ratio, 0.85, 1.15)`，显著抑制多步视频
+    的亮度/运动漂移，并与 Partial BlockSwap 共享跳过协议以同步免除尾部块 PCIe 预取。
+    """
+
+    def on_first_block_post(self, _mod: Any, _inp: Any, output: Any) -> Any:
+        branch_id = self._call_counter % max(1, self.num_branches)
+        self._call_counter += 1
+        self._active_branch_id = branch_id
+        st = self._get_branch(branch_id)
+        st.step_calls += 1
+        st.current_skip = False
+        st.current_predicted_out = None
+
+        primary = self._extract_primary_tensor(output)
+        if primary is None:
+            st.current_blk0_out = None
+            return output
+
+        st.current_blk0_out = primary.detach()
+        can_try_skip = (
+            st.step_calls > self.warmup_steps
+            and st.prev_blk0_out is not None
+            and st.prev_tail_residual is not None
+            and st.consecutive_skips < self.max_skip_steps
+            and tuple(st.prev_blk0_out.shape) == tuple(primary.shape)
+            and tuple(st.prev_tail_residual.shape) == tuple(primary.shape)
+        )
+        if can_try_skip:
+            torch_mod = importlib.import_module("torch")
+            with torch_mod.no_grad():
+                curr_f = primary.detach().float()
+                prev_f = st.prev_blk0_out.float()
+                curr_norm = float(curr_f.abs().mean().clamp_min(1e-6).item())
+                prev_norm = float(prev_f.abs().mean().clamp_min(1e-6).item())
+                rel_diff = float(((curr_f - prev_f).abs().mean() / prev_norm).item())
+                mag_drift = abs(1.0 - curr_norm / prev_norm)
+                step_err = rel_diff + 0.5 * mag_drift
+            projected_err = st.accumulated_err + step_err
+            if projected_err < self.threshold:
+                st.current_skip = True
+                st.consecutive_skips += 1
+                st.total_skips += 1
+                st.accumulated_err = projected_err
+                scale = max(0.85, min(1.15, float(st.ema_mag_ratio)))
+                res = st.prev_tail_residual.to(device=primary.device, dtype=primary.dtype) * scale
+                predicted = primary + res
+                st.current_predicted_out = self._replace_primary_tensor(output, predicted)
+                return output
+
+        st.consecutive_skips = 0
+        st.accumulated_err = 0.0
+        return output
+
+    def wrap_tail_block_forward(self, blk: Any, *, is_last: bool) -> Any:
+        orig_forward = blk.forward
+        ctrl = self
+
+        def _wrapped_forward(*args: Any, **kwargs: Any) -> Any:
+            st = ctrl._get_branch(ctrl._active_branch_id)
+            if st.current_skip:
+                if is_last and st.current_predicted_out is not None:
+                    return st.current_predicted_out
+                return args[0] if args else next(iter(kwargs.values()), None)
+
+            out = orig_forward(*args, **kwargs)
+            if is_last and st.current_blk0_out is not None:
+                final_primary = ctrl._extract_primary_tensor(out)
+                if final_primary is not None and tuple(final_primary.shape) == tuple(
+                    st.current_blk0_out.shape
+                ):
+                    residual = (final_primary.detach() - st.current_blk0_out).detach()
+                    res_norm = float(residual.float().abs().mean().clamp_min(1e-6).item())
+                    if st.prev_residual_norm is not None and st.prev_residual_norm > 1e-6:
+                        raw_ratio = max(0.7, min(1.3, res_norm / st.prev_residual_norm))
+                        st.ema_mag_ratio = 0.6 * st.ema_mag_ratio + 0.4 * raw_ratio
+                    st.prev_residual_norm = res_norm
+                    st.prev2_tail_residual = st.prev_tail_residual
+                    st.prev_tail_residual = residual
+                    st.prev_blk0_out = st.current_blk0_out
+            return out
+
+        blk._h3_taylor_orig_forward = orig_forward
+        blk.forward = _wrapped_forward
+        return orig_forward
+
+
+def apply_mag_residual_cache(
+    transformer: Any,
+    *,
+    threshold: float = 0.12,
+    max_skip_steps: int = 2,
+    warmup_steps: int = 3,
+) -> bool:
+    """为任意 DiT 主干挂载通用 MagCache 幅值感知跳步缓存（兼容 H3 / Wan 2.2 / Qwen 2.1）。"""
+    if transformer is None:
+        return False
+    existing = getattr(transformer, "_h3_taylor_cache_ctrl", None)
+    if isinstance(existing, _MagCacheController):
+        reset_taylor_cache(transformer)
+        return True
+    if existing is not None:
+        remove_taylor_cache(transformer)
+
+    found = find_transformer_blocks(transformer)
+    if found is None:
+        return False
+    _, block_list = found
+    if len(block_list) < 3:
+        return False
+
+    ctrl = _MagCacheController(
+        threshold=float(threshold),
+        max_skip_steps=max(1, int(max_skip_steps)),
+        warmup_steps=max(1, int(warmup_steps)),
+    )
+    ctrl._hooks.append(block_list[0].register_forward_hook(ctrl.on_first_block_post))
+    tail_blocks = block_list[1:]
+    for idx, blk in enumerate(tail_blocks):
+        ctrl.wrap_tail_block_forward(blk, is_last=(idx == len(tail_blocks) - 1))
+
+    transformer._h3_taylor_cache_ctrl = ctrl
+    transformer._h3_taylor_tail_blocks = tail_blocks
+    orig_reset = getattr(transformer, "_reset_stateful_cache", None)
+
+    def _combined_reset() -> None:
+        ctrl.reset()
+        if callable(orig_reset):
+            orig_reset()
+
+    transformer._h3_taylor_orig_reset = orig_reset
+    transformer._reset_stateful_cache = _combined_reset
+    logger.info(
+        "已挂载通用 MagCache 幅值感知跳步缓存（共 %d 块，threshold=%.3f，max_skip=%d，warmup=%d）",
         len(block_list),
         threshold,
         max_skip_steps,

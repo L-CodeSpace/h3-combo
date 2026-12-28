@@ -13,6 +13,7 @@ from h3_combo.pipelines.media_io import (
     mux_video_and_audio_mp4,
     save_thumbnail_webp,
 )
+from h3_combo.pipelines.prompt_cache import fingerprint_media_paths
 from h3_combo.pipelines.runners.context import RunnerContext, RunnerResult
 from h3_combo.scheduler.queue import JobStage
 
@@ -119,28 +120,39 @@ def run_h3_video(
     if rc.negative_prompt and rc.guidance_scale > 1.0 and not rc.spec.is_distilled_flash:
         call_kwargs["negative_prompt"] = rc.negative_prompt
 
+    media_fp_items: list[tuple[str, Path]] = []
     if not is_ref2va:
         first_path = ctx.payload.get("first_frame_path")
         last_path = ctx.payload.get("last_frame_path")
         upscale_vid_path = ctx.payload.get("upscale_source_video_path")
         if first_path:
-            call_kwargs["image"] = load_rgb_image(Path(first_path))
+            fp = Path(first_path)
+            call_kwargs["image"] = load_rgb_image(fp)
+            media_fp_items.append(("first_frame", fp))
         if last_path:
-            call_kwargs["last_image"] = load_rgb_image(Path(last_path))
+            lp = Path(last_path)
+            call_kwargs["last_image"] = load_rgb_image(lp)
+            media_fp_items.append(("last_frame", lp))
         if upscale_vid_path:
+            up = Path(upscale_vid_path)
             call_kwargs["video"] = str(upscale_vid_path)
             call_kwargs["strength"] = float(ctx.payload.get("denoise_strength", 0.35))
+            media_fp_items.append(("upscale_video", up))
     else:
         ref_mod = importlib.import_module("diffusers.modular_pipelines.minimax_h3")
         references: list[Any] = []
-        for img_p in ctx.payload.get("reference_image_paths", ()):
+        for idx, img_p in enumerate(ctx.payload.get("reference_image_paths", ())):
             references.append(ref_mod.MiniMaxH3ImageReference.from_file(str(img_p)))
-        for vid_p in ctx.payload.get("reference_video_paths", ()):
+            media_fp_items.append((f"ref_img_{idx}", Path(img_p)))
+        for idx, vid_p in enumerate(ctx.payload.get("reference_video_paths", ())):
             references.append(ref_mod.MiniMaxH3VideoReference.from_file(str(vid_p)))
-        for aud_p in ctx.payload.get("reference_audio_paths", ()):
+            media_fp_items.append((f"ref_vid_{idx}", Path(vid_p)))
+        for idx, aud_p in enumerate(ctx.payload.get("reference_audio_paths", ())):
             references.append(ref_mod.MiniMaxH3AudioReference.from_file(str(aud_p)))
+            media_fp_items.append((f"ref_aud_{idx}", Path(aud_p)))
         if references:
             call_kwargs["references"] = references
+    visual_fp = fingerprint_media_paths(media_fp_items) if media_fp_items else None
 
     if rc.isolate_h3_phases:
         result, transformer, mounted_loras = engine._run_h3_modular_two_phase(
@@ -155,6 +167,7 @@ def run_h3_video(
             effective_loras=effective_loras,
             report=rc.report,
             steps=steps,
+            visual_fingerprint=visual_fp,
         )
     else:
         result = engine._run_pipe_with_oom_fallback(

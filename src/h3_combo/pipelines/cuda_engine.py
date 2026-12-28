@@ -4,6 +4,7 @@ import contextlib
 import ctypes
 import gc
 import importlib
+import importlib.util
 import logging
 import os
 import sys
@@ -17,9 +18,11 @@ from h3_combo.acceleration import (
     OffloadEngine,
     apply_attention_backend,
     apply_cache_and_compile,
+    apply_chunked_feed_forward,
     apply_offload_engine,
     build_quantization_config,
     configure_cuda_global_flags,
+    remove_chunked_feed_forward,
     remove_partial_block_swap,
     remove_taylor_cache,
     reset_taylor_cache,
@@ -70,6 +73,39 @@ from h3_combo.scheduler.queue import JobContext, JobStage, ProgressReporter
 logger = logging.getLogger(__name__)
 
 __all__ = ["H3CudaEngine"]
+
+
+def _has_bitsandbytes() -> bool:
+    return importlib.util.find_spec("bitsandbytes") is not None
+
+
+def _is_bnb_quantized_model(mod: Any) -> bool:
+    """识别 bitsandbytes 4-bit/8-bit 量化模型，防止调用 .to() 或挂载 group_offload 引发崩溃。"""
+    if mod is None:
+        return False
+    if bool(getattr(mod, "is_loaded_in_4bit", False)) or bool(
+        getattr(mod, "is_loaded_in_8bit", False)
+    ):
+        return True
+    q_method = str(getattr(mod, "quantization_method", "") or "").lower()
+    if "bitsandbytes" in q_method or "bnb" in q_method:
+        return True
+    cfg = getattr(mod, "config", None)
+    q_cfg = getattr(cfg, "quantization_config", None)
+    if isinstance(q_cfg, dict):
+        return "bitsandbytes" in str(q_cfg.get("quant_method", "")).lower() or bool(
+            q_cfg.get("load_in_4bit") or q_cfg.get("load_in_8bit")
+        )
+    if q_cfg is not None:
+        return "bitsandbytes" in str(getattr(q_cfg, "quant_method", "")).lower() or bool(
+            getattr(q_cfg, "load_in_4bit", False) or getattr(q_cfg, "load_in_8bit", False)
+        )
+    return False
+
+
+def _is_bnb_4bit_source(source: ResolvedComponentSource) -> bool:
+    repo_lower = source.repo_id.lower()
+    return "bnb-4bit" in repo_lower or "bnb_4bit" in repo_lower
 
 
 def _is_cuda_oom_error(exc: BaseException) -> bool:
@@ -268,6 +304,7 @@ class H3CudaEngine:
             or not self.hardware.cuda_available
             or self.hardware.usable_vram_gb >= 36.0
             or getattr(te_model, "_h3_group_offload_applied", False)
+            or _is_bnb_quantized_model(te_model)
         ):
             return
         try:
@@ -483,6 +520,8 @@ class H3CudaEngine:
             spec,
             quant=quant_mode,
             supports_fp8=self.hardware.supports_fp8,
+            total_vram_gb=self.hardware.total_vram_gb,
+            supports_bnb_4bit=_has_bitsandbytes(),
             repo_overrides=self.settings.component_repo_overrides,
         )
 
@@ -600,6 +639,25 @@ class H3CudaEngine:
             ComponentId.QWEN_IMAGE_21_TEXT_ENCODER,
             ComponentId.FLUX3_KLEIN_TEXT_ENCODER,
         ):
+            is_bnb_4bit_te = component_id == ComponentId.H3_TEXT_ENCODER and _is_bnb_4bit_source(
+                source
+            )
+            # 在 < 48 GB 显存卡（L4 22G / 4090 24G / A100 40G）的初始载入期，
+            # 4-bit 编码器仅需确认落盘，不在 RAM 阶段抢占 15 GB 显存，待阶段 1/2 编码时直载 CUDA。
+            if (
+                is_bnb_4bit_te
+                and self.hardware.cuda_available
+                and self.hardware.total_vram_gb < 48.0
+                and tier != StorageTier.VRAM
+            ):
+                logger.info(
+                    "32B 4-bit 文本编码器已完成本地磁盘就绪（%s，显存 %.1f GB < 48 GB），"
+                    "将在阶段 1/2 编码时直载 CUDA 并在编码后即时释放。",
+                    source.repo_id,
+                    self.hardware.total_vram_gb,
+                )
+                return None
+
             transformers_mod = importlib.import_module("transformers")
             te_kwargs: dict[str, Any] = {
                 "torch_dtype": dtype,
@@ -609,6 +667,11 @@ class H3CudaEngine:
                 te_kwargs["subfolder"] = source.subfolder
             if q_cfg is not None:
                 te_kwargs["quantization_config"] = q_cfg
+            if is_bnb_4bit_te and self.hardware.cuda_available:
+                # bitsandbytes 4-bit 禁止 CPU/GPU 拆分（device_map="auto" 易破坏 Params4bit 状态），
+                # 配合下方 51 层预裁剪直接单卡直载到 cuda:0（约 15 GB 显存）。
+                te_kwargs["device_map"] = {"": 0}
+                te_kwargs["low_cpu_mem_usage"] = True
             te_cls = getattr(
                 transformers_mod,
                 "Qwen3VLForConditionalGeneration",
@@ -643,6 +706,10 @@ class H3CudaEngine:
                         dropped_layers,
                         "已移除" if dropped_lm_head else "保留",
                     )
+                if is_bnb_4bit_te:
+                    # 立即释放被移除的 BF16 lm_head 显存（约 1.5 GB）
+                    _flush_cuda_cache()
+                    return model
             patched_fp8 = _patch_finegrained_fp8_fallback(model)
             if patched_fp8 > 0:
                 logger.info(
@@ -703,7 +770,7 @@ class H3CudaEngine:
     ) -> Any:
         """在 CUDA 显存与主机锁页内存之间迁移已加载的模型权重。"""
         del component_id
-        if handle is None or not hasattr(handle, "to"):
+        if handle is None or not hasattr(handle, "to") or _is_bnb_quantized_model(handle):
             return handle
         if target_tier == StorageTier.VRAM:
             return handle.to("cuda")
@@ -716,11 +783,13 @@ class H3CudaEngine:
 
     @staticmethod
     def _release_module_hooks_and_cuda(mod: Any) -> None:
-        """解除 Partial BlockSwap / TaylorSeer / Accelerate / Diffusers 钩子并将模块迁出 CUDA。"""
+        """解除 BlockSwap / Chunked FFN / TaylorSeer / Accelerate / Diffusers 钩子并迁出 CUDA。"""
         if mod is None:
             return
         with contextlib.suppress(Exception):
             remove_partial_block_swap(mod)
+        with contextlib.suppress(Exception):
+            remove_chunked_feed_forward(mod)
         with contextlib.suppress(Exception):
             remove_taylor_cache(mod)
         with contextlib.suppress(Exception):
@@ -736,7 +805,7 @@ class H3CudaEngine:
                         for hook_name in list(reg.hooks.keys()):
                             with contextlib.suppress(Exception):
                                 reg.remove_hook(hook_name, recurse=False)
-        if hasattr(mod, "to"):
+        if hasattr(mod, "to") and not _is_bnb_quantized_model(mod):
             with contextlib.suppress(Exception):
                 mod.to("cpu")
 
@@ -892,9 +961,26 @@ class H3CudaEngine:
             )
             return pipe(**safe_kwargs)
 
+    def _h3_text_encoder_uses_bnb_4bit(self) -> bool:
+        """判断当前硬件与配置下共享 32B 文本编码器是否分流至 bitsandbytes 4-bit 仓库。"""
+        spec = COMPONENTS[ComponentId.H3_TEXT_ENCODER]
+        source = resolve_component_source(
+            spec,
+            quant=spec.default_quant,
+            supports_fp8=self.hardware.supports_fp8,
+            total_vram_gb=self.hardware.total_vram_gb,
+            supports_bnb_4bit=_has_bitsandbytes(),
+            repo_overrides=self.settings.component_repo_overrides,
+        )
+        return _is_bnb_4bit_source(source)
+
     def _should_isolate_h3_phases(self, component_id: ComponentId) -> bool:
-        """委托 runners.h3_modular 判断当前硬件与组件是否需要双阶段内存隔离。"""
-        return should_isolate_h3_phases(self.hardware, component_id)
+        """委托 runners.h3_modular 判断当前硬件与组件是否需要双阶段显存/内存隔离。"""
+        return should_isolate_h3_phases(
+            self.hardware,
+            component_id,
+            te_uses_bnb_4bit=self._h3_text_encoder_uses_bnb_4bit(),
+        )
 
     @staticmethod
     def _detach_and_purge_component(
@@ -924,6 +1010,7 @@ class H3CudaEngine:
         effective_loras: list[dict[str, Any]],
         report: ProgressReporter,
         steps: int,
+        visual_fingerprint: str | None = None,
     ) -> tuple[Any, Any, list[str]]:
         """委托 runners.h3_modular 执行 H3 双阶段内存隔离推理。"""
         return run_h3_modular_two_phase(
@@ -939,6 +1026,7 @@ class H3CudaEngine:
             effective_loras=effective_loras,
             report=report,
             steps=steps,
+            visual_fingerprint=visual_fingerprint,
         )
 
     def execute(
@@ -980,7 +1068,7 @@ class H3CudaEngine:
         guidance_scale = float(ctx.payload.get("guidance_scale", spec.default_guidance_scale))
         if transformer is not None and not isolate_h3_phases:
             attn_active = apply_attention_backend(transformer, plan.attention_backend)
-            if plan.cache_strategy != CacheStrategy.TAYLOR_SEER:
+            if plan.cache_strategy not in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
                 remove_taylor_cache(transformer)
             if spec.primary_component not in self._compiled_ids:
                 transformer, _ = apply_cache_and_compile(
@@ -992,7 +1080,7 @@ class H3CudaEngine:
                 if plan.compile_mode.value != "off":
                     self._compiled_ids.add(spec.primary_component)
                     primary_entry.handle = transformer
-            elif plan.cache_strategy == CacheStrategy.TAYLOR_SEER:
+            elif plan.cache_strategy in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
                 transformer, _ = apply_cache_and_compile(
                     transformer,
                     cache_strategy=plan.cache_strategy,
@@ -1000,6 +1088,7 @@ class H3CudaEngine:
                     compile_mode=plan.compile_mode.OFF,
                 )
             reset_taylor_cache(transformer, num_branches=2 if guidance_scale > 1.0 else 1)
+            apply_chunked_feed_forward(transformer)
 
         seed = int(ctx.payload.get("seed", 42))
         prompt = str(ctx.payload.get("prompt", ""))

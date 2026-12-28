@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import importlib
 import importlib.util
 import logging
@@ -84,7 +85,20 @@ def apply_offload_engine(
     allow_stream = hardware.total_ram_gb >= 64.0
     match engine:
         case OffloadEngine.NONE_RESIDENT:
-            if transformer is not None and hasattr(transformer, "to"):
+            cm = getattr(pipe, "components_manager", None) or getattr(
+                pipe, "_components_manager", None
+            )
+            if cm is not None and hasattr(cm, "disable_auto_cpu_offload"):
+                with contextlib.suppress(Exception):
+                    cm.disable_auto_cpu_offload()
+            if (
+                transformer is not None
+                and hasattr(transformer, "to")
+                and not (
+                    getattr(transformer, "is_loaded_in_4bit", False)
+                    or getattr(transformer, "is_loaded_in_8bit", False)
+                )
+            ):
                 transformer.to("cuda")
             return engine.value
         case OffloadEngine.PARTIAL_BLOCK_SWAP:

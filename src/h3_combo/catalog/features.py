@@ -662,13 +662,13 @@ def estimate_feature_generation_time(
         elif total_ram_gb >= 64.0:
             penalty_pct = 250 if is_33b_pro_video else 200
         else:
-            # 53 GB 容器上双阶段隔离 + PartialBlockSwap v2 连续双槽换页实测倍率
+            # 53 GB 容器上 4-bit 编码器直载 CUDA + PartialBlockSwap 局部锁页 DMA 实测校准倍率
             if spec.modality == FeatureModality.IMAGE:
-                penalty_pct = 380
+                penalty_pct = 180
             elif is_33b_pro_video:
-                penalty_pct = 420
-            else:
                 penalty_pct = 320
+            else:
+                penalty_pct = 240
 
     est_total = max(base_sec, round(base_sec * penalty_pct / 100.0))
     upgrade_recommended = penalty_pct >= 150

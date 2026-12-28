@@ -19,7 +19,10 @@ from h3_combo.acceleration.config import (
 )
 from h3_combo.acceleration.offload import resolve_offload_engine
 from h3_combo.acceleration.quantization import resolve_quant_mode
-from h3_combo.acceleration.taylor_cache import apply_taylor_residual_cache
+from h3_combo.acceleration.taylor_cache import (
+    apply_mag_residual_cache,
+    apply_taylor_residual_cache,
+)
 from h3_combo.catalog import StorageTier
 from h3_combo.config import HardwareProfile
 
@@ -177,6 +180,7 @@ def apply_cache_and_compile(
             except Exception as exc:
                 logger.warning("FirstBlockCache 不可用（%s），将以无缓存模式运行。", exc)
         case CacheStrategy.MAG_CACHE:
+            native_ok = False
             try:
                 diffusers_mod = importlib.import_module("diffusers")
                 cfg = diffusers_mod.MagCacheConfig(
@@ -185,9 +189,19 @@ def apply_cache_and_compile(
                     retention_ratio=0.2,
                 )
                 transformer.enable_cache(cfg)
-                applied.append(f"mag_cache(threshold={cache_threshold})")
+                applied.append(f"mag_cache_native(threshold={cache_threshold})")
+                native_ok = True
             except Exception as exc:
-                logger.warning("MagCache 不可用（%s），将以无缓存模式运行。", exc)
+                logger.debug(
+                    "Diffusers 原生 MagCacheConfig 不适用当前模型（%s），改用通用 MagCache。",
+                    exc,
+                )
+            if not native_ok:
+                try:
+                    if apply_mag_residual_cache(transformer, threshold=cache_threshold):
+                        applied.append(f"mag_cache(threshold={cache_threshold})")
+                except Exception as exc:
+                    logger.warning("通用 MagCache 挂载失败（%s），将以无缓存模式运行。", exc)
         case _:
             assert_never(cache_strategy)
 

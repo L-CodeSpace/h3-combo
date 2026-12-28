@@ -4,7 +4,9 @@ import hashlib
 import logging
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -66,6 +68,43 @@ def _restore_to_device(obj: Any, device: Any | None = None) -> Any:
     if isinstance(obj, tuple):
         return tuple(_restore_to_device(v, device) for v in obj)
     return obj
+
+
+_FULL_HASH_LIMIT_BYTES = 16 * 1024 * 1024
+_PARTIAL_HASH_CHUNK_BYTES = 1024 * 1024
+
+
+def fingerprint_media_paths(items: Sequence[tuple[str, Path]]) -> str:
+    """为参考图、首尾帧、遮罩与参考音视频计算稳定的内容 SHA-256 指纹（借鉴 ComfyUI 节点缓存）。
+
+    - 文件体积 <= 16 MB（图像/短音频）直接全量哈希，确保像素改动 100% 失效缓存；
+    - 文件体积 > 16 MB（视频/长音频）按「字节大小 + 头 1 MB + 尾 1 MB」毫秒级哈希。
+    """
+    if not items:
+        return ""
+    h = hashlib.sha256()
+    for field_name, path in items:
+        h.update(field_name.encode("utf-8"))
+        h.update(b"=")
+        try:
+            st = path.stat()
+            size = int(st.st_size)
+            h.update(f"{size}:".encode())
+            with path.open("rb") as fh:
+                if size <= _FULL_HASH_LIMIT_BYTES:
+                    while True:
+                        chunk = fh.read(_PARTIAL_HASH_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                else:
+                    h.update(fh.read(_PARTIAL_HASH_CHUNK_BYTES))
+                    fh.seek(max(0, size - _PARTIAL_HASH_CHUNK_BYTES))
+                    h.update(fh.read(_PARTIAL_HASH_CHUNK_BYTES))
+        except OSError:
+            h.update(str(path).encode("utf-8"))
+        h.update(b"\x00")
+    return h.hexdigest()
 
 
 class PromptEmbeddingCache:
