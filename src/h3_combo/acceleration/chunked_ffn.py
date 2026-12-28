@@ -139,6 +139,31 @@ def apply_chunked_feed_forward(
     return len(wrapped_modules) + native_chunked_count
 
 
+_SGL_KERNEL_PROBED: bool | None = None
+
+
+def _probe_sgl_int8_scaled_mm_ready() -> bool:
+    """运行期探测 sgl_kernel.int8_scaled_mm 是否可安全导入调用（防 CUDA/PyTorch ABI 符号缺失）。"""
+    global _SGL_KERNEL_PROBED
+    if _SGL_KERNEL_PROBED is not None:
+        return _SGL_KERNEL_PROBED
+    if importlib.util.find_spec("sgl_kernel") is None:
+        _SGL_KERNEL_PROBED = False
+        return False
+    try:
+        mod = importlib.import_module("sgl_kernel")
+        ready = callable(getattr(mod, "int8_scaled_mm", None))
+    except Exception as exc:
+        logger.warning(
+            "检测到 sgl_kernel 已安装但当前 CUDA/PyTorch ABI 加载失败（%s），"
+            "将安全回退 Triton INT8 核。",
+            exc,
+        )
+        ready = False
+    _SGL_KERNEL_PROBED = ready
+    return ready
+
+
 def apply_hyperflow_flash_optimizations(
     model: Any,
     *,
@@ -172,9 +197,9 @@ def apply_hyperflow_flash_optimizations(
         return result
     result["is_hyperflow_flash"] = True
 
-    # 1) W8A8 INT8 Hadamard 旋转量化内核切至 factored（8.5 KiB 共享内存，高 SM 占用率），
-    #    若环境已安装 sgl_kernel 则自动启用 CUTLASS 融合 int8_scaled_mm（再提速 1.25×–1.45×）
-    has_sgl_kernel = importlib.util.find_spec("sgl_kernel") is not None
+    # 1) W8A8 INT8 Hadamard 旋转量化内核切至 factored（8.5 KiB 共享内存），
+    #    若环境已安装且 ABI 可用 sgl_kernel，自动启用 CUTLASS 融合 int8_scaled_mm（1.25×–1.45×）
+    has_sgl_kernel = _probe_sgl_int8_scaled_mm_ready()
     desired_gemm = "sgl" if has_sgl_kernel else None
     int8_mods: list[Any] = []
     int8_cls = getattr(model_mod, "Int8RotLinear", None)

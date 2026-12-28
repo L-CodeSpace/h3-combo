@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import contextlib
+import copy
+import importlib
+import logging
+import sys
+from pathlib import Path
+from typing import Any
+
+from h3_combo.catalog import ComponentId, StorageTier
+from h3_combo.pipelines.hf_progress import download_hf_component_with_progress
+
+logger = logging.getLogger(__name__)
+
+SOL_H3_VAE_REPO_ID = "Efficient-Large-Model/Sol-H3-VAE"
+SOL_H3_VAE_WEIGHT_FILE = "sol_h3_vae.safetensors"
+LIGHT_VAE_FALLBACK_REPO_ID = "corechan/MiniMax-H3-LightVAE"
+LIGHT_VAE_FALLBACK_WEIGHT_FILE = "lynnreal_light_vae_decoder_fp16.safetensors"
+_LIGHT_VAE_BLOCK_COUNT = 26
+
+
+def _download_sol_h3_vae_assets(
+    *,
+    cache_dir: Path,
+    hf_token: str | None,
+) -> tuple[Path, Path, Path]:
+    """通过 aria2c/Range 通道拉取 Sol-H3-VAE 权重、代码及 H3 VAE config.json。"""
+    sol_root = download_hf_component_with_progress(
+        repo_id=SOL_H3_VAE_REPO_ID,
+        subfolder=None,
+        cache_dir=cache_dir,
+        token=hf_token,
+        component_id=ComponentId.H3_VIDEO_VAE,
+        component_name="Sol-H3-VAE 24层非因果快速视频解码器",
+        target_tier=StorageTier.RAM,
+        estimated_total_gb=6.47,
+    )
+    if sol_root is None:
+        hf_hub = importlib.import_module("huggingface_hub")
+        sol_root = Path(
+            hf_hub.snapshot_download(
+                SOL_H3_VAE_REPO_ID,
+                cache_dir=str(cache_dir),
+                token=hf_token,
+            )
+        )
+    weight_path = sol_root / SOL_H3_VAE_WEIGHT_FILE
+    code_dir = sol_root / "code"
+    if not weight_path.is_file() or not code_dir.is_dir():
+        msg = f"Sol-H3-VAE 目录不完整：{sol_root}"
+        raise FileNotFoundError(msg)
+
+    vae_cfg_path = download_hf_component_with_progress(
+        repo_id="MiniMaxAI/MiniMax-H3",
+        subfolder=None,
+        cache_dir=cache_dir,
+        token=hf_token,
+        component_id=ComponentId.H3_VIDEO_VAE,
+        component_name="MiniMax-H3 视频 VAE 配置",
+        target_tier=StorageTier.RAM,
+        estimated_total_gb=0.01,
+        weight_file="vae/config.json",
+    )
+    if vae_cfg_path is None:
+        hf_hub = importlib.import_module("huggingface_hub")
+        vae_cfg_path = Path(
+            hf_hub.hf_hub_download(
+                "MiniMaxAI/MiniMax-H3",
+                "vae/config.json",
+                cache_dir=str(cache_dir),
+                token=hf_token,
+            )
+        )
+    return vae_cfg_path, weight_path, code_dir
+
+
+def _load_sol_h3_vae_decoder(
+    *,
+    cache_dir: Path,
+    hf_token: str | None,
+    engine: str = "ref",
+) -> Any:
+    """加载 NVlabs Sol-H3-VAE 24 层非因果解码器（默认纯 PyTorch engine='ref'，按需上卡）。"""
+    vae_cfg_path, weight_path, code_dir = _download_sol_h3_vae_assets(
+        cache_dir=cache_dir,
+        hf_token=hf_token,
+    )
+    code_str = str(code_dir)
+    if code_str not in sys.path:
+        sys.path.insert(0, code_str)
+    sol_mod = importlib.import_module("sol_h3_vae")
+    decoder_cls = sol_mod.SolH3VAEDecoder
+    # 初始加载到 CPU 避免与 DiT 抢显存，解码瞬间临时上卡并在 finally 中回落 CPU
+    return decoder_cls(str(vae_cfg_path), str(weight_path), engine=engine, device="cpu")
+
+
+def _wrap_vae_decode_with_sol_h3(vae: Any, sol_decoder: Any) -> None:
+    """用 Sol-H3-VAE 包装 AutoencoderKLMiniMaxH3.decode（严格保留原版 encode 与 audio_vae）。"""
+    if getattr(vae, "_h3_light_vae_mode", None) == "sol_h3_vae":
+        return
+
+    orig_decode = getattr(vae, "_h3_orig_decode", None) or vae.decode
+    vae._h3_orig_decode = orig_decode
+    vae._h3_sol_decoder = sol_decoder
+
+    def _sol_decode_adapter(z: Any, return_dict: bool = True) -> Any:
+        # 仅拦截 MiniMax-H3 24 通道 5D 视频潜变量 (B, 24, T, H, W)，其余形状安全回落原版
+        if not hasattr(z, "ndim") or int(z.ndim) != 5 or int(z.shape[1]) != 24:
+            return orig_decode(z, return_dict=return_dict)
+
+        torch_mod = importlib.import_module("torch")
+        cfg = getattr(vae, "config", None)
+        mean_vals = getattr(cfg, "latents_mean", None)
+        std_vals = getattr(cfg, "latents_std", None)
+        if mean_vals is None or std_vals is None:
+            return orig_decode(z, return_dict=return_dict)
+
+        target_dev = z.device
+        # Diffusers MiniMaxH3VideoDecodeStep 在调用 vae.decode 前已执行 z = z_norm * std + mean；
+        # 而 SolH3VAEDecoder.model.forward 内部会再次乘 std 加 mean，故此处精确还原为 z_norm
+        # 并将布局由 (B, 24, T, H, W) 转置为 Sol-H3-VAE 要求的 (B, T, 24, H, W)。
+        mean_t = torch_mod.tensor(mean_vals, device=target_dev, dtype=torch_mod.float32).view(
+            1, -1, 1, 1, 1
+        )
+        std_t = torch_mod.tensor(std_vals, device=target_dev, dtype=torch_mod.float32).view(
+            1, -1, 1, 1, 1
+        )
+        z_norm = ((z.float() - mean_t) / std_t).permute(0, 2, 1, 3, 4).contiguous()
+
+        sol_model = getattr(sol_decoder, "model", None)
+        try:
+            if sol_model is not None and hasattr(sol_model, "to"):
+                sol_model.to(target_dev)
+            decoded_batches = [
+                sol_decoder.decode(z_norm[i : i + 1]) for i in range(int(z_norm.shape[0]))
+            ]
+            decoded = (
+                decoded_batches[0]
+                if len(decoded_batches) == 1
+                else torch_mod.cat(decoded_batches, dim=0)
+            )
+        finally:
+            if sol_model is not None and hasattr(sol_model, "to"):
+                with contextlib.suppress(Exception):
+                    sol_model.to("cpu")
+            if getattr(target_dev, "type", "") == "cuda" and torch_mod.cuda.is_available():
+                with contextlib.suppress(Exception):
+                    torch_mod.cuda.empty_cache()
+
+        if not return_dict:
+            return (decoded,)
+        try:
+            vae_mod = importlib.import_module("diffusers.models.autoencoders.vae")
+            return vae_mod.DecoderOutput(sample=decoded)
+        except Exception:
+            return (decoded,)
+
+    vae.decode = _sol_decode_adapter
+    vae._h3_light_vae_mode = "sol_h3_vae"
+
+
+def _attach_26l_light_vae_fallback(
+    vae: Any,
+    *,
+    cache_dir: Path,
+    hf_token: str | None,
+) -> bool:
+    """备选方案：下载 corechan/MiniMax-H3-LightVAE（3.3 GB，26/36 层替换解码器，可还原）。"""
+    decoder_mod = getattr(vae, "decoder", None)
+    blocks = getattr(decoder_mod, "transformer_blocks", None)
+    if decoder_mod is None or blocks is None or len(blocks) <= _LIGHT_VAE_BLOCK_COUNT:
+        return False
+
+    weight_path = download_hf_component_with_progress(
+        repo_id=LIGHT_VAE_FALLBACK_REPO_ID,
+        subfolder=None,
+        cache_dir=cache_dir,
+        token=hf_token,
+        component_id=ComponentId.H3_VIDEO_VAE,
+        component_name="MiniMax-H3-LightVAE 26层轻量视频解码器",
+        target_tier=StorageTier.RAM,
+        estimated_total_gb=3.5,
+        weight_file=LIGHT_VAE_FALLBACK_WEIGHT_FILE,
+    )
+    if weight_path is None:
+        hf_hub = importlib.import_module("huggingface_hub")
+        weight_path = Path(
+            hf_hub.hf_hub_download(
+                LIGHT_VAE_FALLBACK_REPO_ID,
+                LIGHT_VAE_FALLBACK_WEIGHT_FILE,
+                cache_dir=str(cache_dir),
+                token=hf_token,
+            )
+        )
+    torch_mod = importlib.import_module("torch")
+    sf_mod = importlib.import_module("safetensors.torch")
+    raw_sd = sf_mod.load_file(str(weight_path), device="cpu")
+
+    orig_decoder = getattr(vae, "_h3_orig_decoder", None) or decoder_mod
+    orig_pqc = getattr(vae, "_h3_orig_post_quant_conv", None) or getattr(
+        vae, "post_quant_conv", None
+    )
+    vae._h3_orig_decoder = orig_decoder
+    if orig_pqc is not None:
+        vae._h3_orig_post_quant_conv = orig_pqc
+
+    light_decoder = copy.deepcopy(orig_decoder)
+    light_decoder.transformer_blocks = torch_mod.nn.ModuleList(
+        list(light_decoder.transformer_blocks)[:_LIGHT_VAE_BLOCK_COUNT]
+    )
+    dec_sd = {k.removeprefix("decoder."): v for k, v in raw_sd.items() if k.startswith("decoder.")}
+    light_decoder.load_state_dict(dec_sd, strict=False)
+    vae.decoder = light_decoder
+
+    if orig_pqc is not None:
+        pqc_sd = {
+            k.removeprefix("post_quant_conv."): v
+            for k, v in raw_sd.items()
+            if k.startswith("post_quant_conv.")
+        }
+        if pqc_sd:
+            light_pqc = copy.deepcopy(orig_pqc)
+            light_pqc.load_state_dict(pqc_sd, strict=False)
+            vae.post_quant_conv = light_pqc
+
+    del raw_sd
+    vae._h3_light_vae_mode = "light_vae_26l"
+    return True
+
+
+def attach_light_video_vae_decoder(
+    pipe: Any,
+    *,
+    cache_dir: Path,
+    hf_token: str | None = None,
+    decoder_cache: dict[str, Any] | None = None,
+) -> str | None:
+    """挂载 MiniMax-H3 快速视频解码器（优先 Sol-H3-VAE 24 层，失败自动回退 26 层 LightVAE）。"""
+    vae = getattr(pipe, "vae", None)
+    if vae is None:
+        return None
+    existing_mode = getattr(vae, "_h3_light_vae_mode", None)
+    if existing_mode is not None:
+        return str(existing_mode)
+
+    cache = decoder_cache if decoder_cache is not None else {}
+
+    # 通道 1：优先 NVlabs Sol-H3-VAE（24 层非因果，~2.5× 提速，45.4 dB PSNR，零外部 C++ 依赖）
+    try:
+        sol_dec = cache.get("sol_h3_vae")
+        if sol_dec is None:
+            sol_dec = _load_sol_h3_vae_decoder(
+                cache_dir=cache_dir,
+                hf_token=hf_token,
+                engine="ref",
+            )
+            cache["sol_h3_vae"] = sol_dec
+        _wrap_vae_decode_with_sol_h3(vae, sol_dec)
+    except Exception as exc:
+        logger.warning(
+            "加载 Sol-H3-VAE 失败（%s），将自动尝试回退至 26 层 MiniMax-H3-LightVAE...",
+            exc,
+        )
+    else:
+        logger.info(
+            "已启用 Sol-H3-VAE 24 层非因果快速视频解码器"
+            "（engine=ref，~2.5× 解码提速 / 45.4 dB 无损，原版编码器与音频 VAE 不变）。"
+        )
+        return "sol_h3_vae"
+
+    # 通道 2：回退 corechan/MiniMax-H3-LightVAE（26/36 层，3.3 GB 纯 diffusers 权重）
+    try:
+        if _attach_26l_light_vae_fallback(vae, cache_dir=cache_dir, hf_token=hf_token):
+            logger.info(
+                "已启用 MiniMax-H3-LightVAE 26 层轻量视频解码器（较原版 36 层约提速 1.4×）。"
+            )
+            return "light_vae_26l"
+    except Exception as exc:
+        logger.warning("加载 MiniMax-H3-LightVAE 回退失败（%s），将保持标准 36 层视频 VAE。", exc)
+
+    return None
+
+
+def detach_light_video_vae_decoder(pipe: Any) -> bool:
+    """卸载快速视频解码器并无损恢复标准 36 层 AutoencoderKLMiniMaxH3 解码器。"""
+    vae = getattr(pipe, "vae", None)
+    if vae is None:
+        return False
+    mode = getattr(vae, "_h3_light_vae_mode", None)
+    if mode is None:
+        return False
+
+    if mode == "sol_h3_vae" and hasattr(vae, "_h3_orig_decode"):
+        vae.decode = vae._h3_orig_decode
+        with contextlib.suppress(Exception):
+            delattr(vae, "_h3_orig_decode")
+        with contextlib.suppress(Exception):
+            delattr(vae, "_h3_sol_decoder")
+    elif mode == "light_vae_26l":
+        if hasattr(vae, "_h3_orig_decoder"):
+            vae.decoder = vae._h3_orig_decoder
+            with contextlib.suppress(Exception):
+                delattr(vae, "_h3_orig_decoder")
+        if hasattr(vae, "_h3_orig_post_quant_conv"):
+            vae.post_quant_conv = vae._h3_orig_post_quant_conv
+            with contextlib.suppress(Exception):
+                delattr(vae, "_h3_orig_post_quant_conv")
+
+    with contextlib.suppress(Exception):
+        delattr(vae, "_h3_light_vae_mode")
+    logger.info("已切换回标准 36 层 MiniMax-H3 视频 VAE 解码器。")
+    return True

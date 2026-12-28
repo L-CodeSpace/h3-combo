@@ -123,7 +123,10 @@ class AccelerationConfig(BaseModel):
     )
     use_light_vae: bool = Field(
         default=False,
-        description="开启 LightVAE 极速视频解码（大幅缩短视频解码耗时，画质接近原版）。",
+        description=(
+            "开启 Sol-H3-VAE 24 层非因果极速视频解码（约 2.5× 解码提速 / 45.4 dB 无损画质，"
+            "首次自动下载 6.5 GB，不可用时自动回退 26 层 LightVAE 或标准 36 层 VAE）。"
+        ),
     )
     enable_prompt_cache: bool = Field(
         default=True,

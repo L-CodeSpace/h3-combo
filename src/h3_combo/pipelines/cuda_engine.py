@@ -58,6 +58,10 @@ from h3_combo.pipelines.hf_progress import (
     DownloadCancelledError,
     download_hf_component_with_progress,
 )
+from h3_combo.pipelines.light_vae import (
+    attach_light_video_vae_decoder,
+    detach_light_video_vae_decoder,
+)
 from h3_combo.pipelines.media_io import build_artifact_metadata
 from h3_combo.pipelines.prompt_cache import PromptEmbeddingCache
 from h3_combo.pipelines.quant_loaders import (
@@ -513,19 +517,35 @@ class H3CudaEngine:
                 pipe.unload_lora_weights()
 
     def _try_enable_light_vae(self, pipe: Any, use_light_vae: bool) -> bool:
-        """若用户开启 LightVAE 极速解码，尝试启用轻量解码钩子；不可用时安全回退标准 VAE。"""
-        if not use_light_vae or pipe is None or not hasattr(pipe, "vae"):
+        """按开关挂载或还原真实快速视频解码器（Sol-H3-VAE 24层主力 + LightVAE 26层回退）。"""
+        if pipe is None or not hasattr(pipe, "vae"):
             return False
+        if not use_light_vae:
+            detach_light_video_vae_decoder(pipe)
+            return False
+
         vae = pipe.vae
         if hasattr(vae, "enable_light_decode"):
             with contextlib.suppress(Exception):
                 vae.enable_light_decode()
                 return True
+
+        decoder_cache: dict[str, Any] = getattr(self, "_light_vae_cache", {})
+        if not hasattr(self, "_light_vae_cache"):
+            self._light_vae_cache = decoder_cache
+        active_mode = attach_light_video_vae_decoder(
+            pipe,
+            cache_dir=self.settings.cache_dir,
+            hf_token=self.settings.hf_token,
+            decoder_cache=decoder_cache,
+        )
+        if active_mode is not None:
+            return True
         if hasattr(vae, "enable_slicing"):
             with contextlib.suppress(Exception):
                 vae.enable_slicing()
                 return True
-        logger.info("当前视频 VAE 未暴露 LightVAE 专用接口，已自动保持标准 VAE 解码。")
+        logger.info("当前视频 VAE 未能加载快速解码器，已自动保持标准 36 层 VAE 解码。")
         return False
 
     def _load_torchao_single_file_model(
