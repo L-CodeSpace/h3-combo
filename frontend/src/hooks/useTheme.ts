@@ -28,8 +28,28 @@ function getSystemTheme(): ResolvedTheme {
 
 function applyThemeToDocument(resolved: ResolvedTheme) {
   const root = document.documentElement;
-  root.classList.toggle("dark", resolved === "dark");
+  const isDark = resolved === "dark";
+  const changed = root.classList.contains("dark") !== isDark;
+
+  // 切换明暗主题时短暂冻结一帧 CSS transition，避免背景瞬切而输入框/按钮延迟过渡导致闪屏
+  let styleEl: HTMLStyleElement | null = null;
+  if (changed && document.head) {
+    styleEl = document.createElement("style");
+    styleEl.textContent =
+      "*,*::before,*::after{-webkit-transition:none!important;transition:none!important}";
+    document.head.appendChild(styleEl);
+  }
+
+  root.classList.toggle("dark", isDark);
   root.style.colorScheme = resolved;
+
+  if (styleEl) {
+    void window.getComputedStyle(root).opacity;
+    const node = styleEl;
+    window.setTimeout(() => {
+      node.remove();
+    }, 1);
+  }
 }
 
 export function useTheme() {

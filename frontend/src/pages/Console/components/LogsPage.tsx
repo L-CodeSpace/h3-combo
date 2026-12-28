@@ -334,7 +334,7 @@ export function LogsPage({ active }: { active: boolean }) {
               <span>服务实时日志</span>
             </CardTitle>
             <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
-              共 {totalLines} 行
+              {isLoading && totalLines === 0 ? "加载中..." : `共 ${totalLines} 行`}
             </Badge>
             {loadedStart > 0 && loadedEnd > 0 && (
               <Badge variant="outline" className="font-mono text-[11px] tabular-nums">

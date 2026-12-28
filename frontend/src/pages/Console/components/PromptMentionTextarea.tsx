@@ -571,7 +571,7 @@ export function PromptMentionTextarea({
             className="h-6 gap-1 px-2 text-[11px] text-primary hover:bg-primary/10 hover:text-primary"
           >
             <AtSign className="size-3" />
-            <span>{fl2vaHandlers ? "@ 引用历史图" : "@ 引用素材"}</span>
+            <span>{fl2vaHandlers ? "引用历史图" : "引用素材"}</span>
           </Button>
         </div>
       </div>

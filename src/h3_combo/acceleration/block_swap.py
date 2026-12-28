@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from h3_combo.config import HardwareProfile
@@ -60,8 +60,86 @@ def compute_dynamic_vram_reserve_gb(
     return 4.0
 
 
+def _tensor_nbytes(tensor: Any) -> int:
+    """精确统计普通 Tensor 或 TorchAO 张量子类（Int8Tensor/Float8Tensor）的真实物理字节数。
+
+    TorchAO Int8Tensor 的逻辑 dtype 为 bfloat16（element_size=2），直接乘 numel 会把
+    1-byte 量化权重高估 2 倍；通过 __tensor_flatten__() 递归累加底层 qdata + scale
+    的真实字节数，才能在 L4 22 GB 上准确常驻 ~80%-100% 的 H3 INT8-ConvRot 块。
+    """
+    flatten_fn = getattr(tensor, "__tensor_flatten__", None)
+    if callable(flatten_fn):
+        with contextlib.suppress(Exception):
+            inner_names, _meta = flatten_fn()
+            if inner_names:
+                total = 0
+                for name in inner_names:
+                    inner = getattr(tensor, name, None)
+                    if inner is not None and inner is not tensor:
+                        total += _tensor_nbytes(inner)
+                if total > 0:
+                    return total
+    tensor_impl = getattr(tensor, "tensor_impl", None)
+    if tensor_impl is not None:
+        impl_total = 0
+        for attr in ("int_data", "float8_data", "qdata", "scale", "zero_point"):
+            inner = getattr(tensor_impl, attr, None)
+            if inner is not None and inner is not tensor:
+                impl_total += _tensor_nbytes(inner)
+        if impl_total > 0:
+            return impl_total
+    if hasattr(tensor, "numel") and hasattr(tensor, "element_size"):
+        return int(tensor.numel()) * int(tensor.element_size())
+    return 0
+
+
+def _record_tensor_stream(tensor: Any, stream: Any) -> None:
+    """递归为普通张量或 TorchAO 子类的底层存储登记计算流使用权，防止多流内存提前复用。"""
+    flatten_fn = getattr(tensor, "__tensor_flatten__", None)
+    if callable(flatten_fn):
+        with contextlib.suppress(Exception):
+            inner_names, _meta = flatten_fn()
+            if inner_names:
+                for name in inner_names:
+                    inner = getattr(tensor, name, None)
+                    if inner is not None and inner is not tensor:
+                        _record_tensor_stream(inner, stream)
+                return
+    rec_fn = getattr(tensor, "record_stream", None)
+    if callable(rec_fn):
+        with contextlib.suppress(Exception):
+            rec_fn(stream)
+
+
+def _move_param_preserve_type(
+    torch_mod: Any,
+    param: Any,
+    device: Any,
+    *,
+    non_blocking: bool = False,
+) -> Any:
+    """将普通 Parameter 或直接注入的 TorchAO Int8Tensor 安全迁移到目标设备并保留子类语义。"""
+    moved = param.detach().to(device=device, non_blocking=non_blocking)
+    if isinstance(param, torch_mod.nn.Parameter) and not isinstance(moved, torch_mod.nn.Parameter):
+        return torch_mod.nn.Parameter(moved, requires_grad=False)
+    return moved
+
+
+def _is_bitsandbytes_tensor(tensor: Any) -> bool:
+    """bitsandbytes Params4bit/Int8Params 反复 .to() 会破坏 quant_state，交由 Diffusers 处理。"""
+    mod_name = str(getattr(type(tensor), "__module__", ""))
+    if mod_name.startswith("bitsandbytes"):
+        return True
+    data_obj = getattr(tensor, "data", None)
+    if data_obj is not None and data_obj is not tensor:
+        data_mod = str(getattr(type(data_obj), "__module__", ""))
+        if data_mod.startswith("bitsandbytes"):
+            return True
+    return False
+
+
 def _module_bytes(mod: Any) -> int:
-    """精确统计模块内所有 Parameter 与 Buffer 的字节大小（兼容模拟对象）。"""
+    """精确统计模块内所有 Parameter 与 Buffer 的真实物理字节大小（兼容 TorchAO 子类与模拟对象）。"""
     total = 0
     seen: set[int] = set()
     if hasattr(mod, "parameters"):
@@ -70,21 +148,19 @@ def _module_bytes(mod: Any) -> int:
             if pid in seen:
                 continue
             seen.add(pid)
-            if hasattr(p, "numel") and hasattr(p, "element_size"):
-                total += int(p.numel()) * int(p.element_size())
+            total += _tensor_nbytes(p)
     if hasattr(mod, "buffers"):
         for b in mod.buffers():
             bid = id(b)
             if bid in seen:
                 continue
             seen.add(bid)
-            if hasattr(b, "numel") and hasattr(b, "element_size"):
-                total += int(b.numel()) * int(b.element_size())
+            total += _tensor_nbytes(b)
     return total
 
 
 def _module_cuda_bytes(mod: Any) -> int:
-    """统计模块当前已驻留在 CUDA 上的字节数，用于结合 mem_get_info 计算真实可用预算。"""
+    """统计模块当前已驻留在 CUDA 上的真实物理字节数，用于结合 mem_get_info 计算真实可用预算。"""
     total = 0
     seen: set[int] = set()
     for getter in ("parameters", "buffers"):
@@ -95,8 +171,8 @@ def _module_cuda_bytes(mod: Any) -> int:
             if tid in seen:
                 continue
             seen.add(tid)
-            if getattr(t, "is_cuda", False) and hasattr(t, "numel") and hasattr(t, "element_size"):
-                total += int(t.numel()) * int(t.element_size())
+            if getattr(t, "is_cuda", False):
+                total += _tensor_nbytes(t)
     return total
 
 
@@ -438,6 +514,217 @@ class _CoalescedDualSlotBlockSwapController:
         self._block_specs.clear()
 
 
+@dataclass(frozen=True, slots=True)
+class _SubclassTensorRef:
+    submodule: Any
+    attr_name: str
+    is_param: bool
+    cpu_ref: Any
+
+
+class _SubclassBlockSwapController:
+    """面向 TorchAO Int8Tensor / Float8Tensor 自定义张量子类的异步双流零写回换页控制器。
+
+    自定义张量子类无法做 `view(uint8)` 连续字节平铺，但原生支持 `.to(device, non_blocking=True)`：
+    1. 前 M 个主干块与全部非块层永久常驻 GPU，彻底吃满 L4 显存消除 80%+ PCIe 流量；
+    2. 仅对尾部 K 个超预算块在独立 CUDA `copy_stream` 上异步预取下一块（最多同时在显存留 2 块）；
+    3. 计算完成后直接恢复原始 CPU 引用，**0 D2H 写回**，并同步联动 TaylorSeer 跳步。
+    """
+
+    def __init__(
+        self,
+        *,
+        torch_mod: Any,
+        model: Any,
+        plan: PartialBlockSwapPlan,
+        swapped_blocks: list[Any],
+        device: Any,
+    ) -> None:
+        self.torch = torch_mod
+        self.model = model
+        self.plan = plan
+        self.swapped_blocks = swapped_blocks
+        self.device = device
+        self.use_cuda = str(device).startswith("cuda") and torch_mod.cuda.is_available()
+        self.copy_stream = torch_mod.cuda.Stream(device=device) if self.use_cuda else None
+
+        self._block_items: list[list[_SubclassTensorRef]] = []
+        for blk in swapped_blocks:
+            items: list[_SubclassTensorRef] = []
+            for sub in blk.modules():
+                for p_name, param in list(sub._parameters.items()):
+                    if param is None:
+                        continue
+                    cpu_p = (
+                        param
+                        if getattr(param.device, "type", "cpu") == "cpu"
+                        else _move_param_preserve_type(torch_mod, param, "cpu")
+                    )
+                    sub._parameters[p_name] = cpu_p
+                    items.append(
+                        _SubclassTensorRef(
+                            submodule=sub,
+                            attr_name=p_name,
+                            is_param=True,
+                            cpu_ref=cpu_p,
+                        )
+                    )
+                for b_name, buf in list(sub._buffers.items()):
+                    if buf is None:
+                        continue
+                    cpu_b = (
+                        buf
+                        if getattr(buf.device, "type", "cpu") == "cpu"
+                        else buf.detach().to("cpu")
+                    )
+                    sub._buffers[b_name] = cpu_b
+                    items.append(
+                        _SubclassTensorRef(
+                            submodule=sub,
+                            attr_name=b_name,
+                            is_param=False,
+                            cpu_ref=cpu_b,
+                        )
+                    )
+            self._block_items.append(items)
+
+        self._gpu_refs: dict[int, list[Any]] = {}
+        self._gpu_slot_compute_done: list[Any] = [None, None]
+        self._block_slot_map: dict[int, int] = {}
+        self._ready_events: dict[int, Any] = {}
+        self._in_flight: set[int] = set()
+        self._hooks: list[Any] = []
+
+    def _is_taylor_skipping(self) -> bool:
+        ctrl = getattr(self.model, "_h3_taylor_cache_ctrl", None)
+        if ctrl is None or not hasattr(ctrl, "is_current_step_skipping"):
+            return False
+        return bool(ctrl.is_current_step_skipping())
+
+    def _prefetch_block(self, local_idx: int) -> None:
+        if local_idx < 0 or local_idx >= len(self._block_items):
+            return
+        if local_idx in self._in_flight:
+            return
+        self._in_flight.add(local_idx)
+
+        slot_i = local_idx & 1
+        self._block_slot_map[local_idx] = slot_i
+        refs: list[Any] = []
+        if self.use_cuda and self.copy_stream is not None:
+            # 等待同一双缓冲槽位上一次计算完成，既严格封顶 2 块显存水位又杜绝跨流覆盖
+            prev_compute_evt = self._gpu_slot_compute_done[slot_i]
+            if prev_compute_evt is not None:
+                self.copy_stream.wait_event(prev_compute_evt)
+                self._gpu_slot_compute_done[slot_i] = None
+
+            h2d_evt = self.torch.cuda.Event()
+            with self.torch.cuda.stream(self.copy_stream):
+                for item in self._block_items[local_idx]:
+                    if item.is_param:
+                        gpu_t = _move_param_preserve_type(
+                            self.torch, item.cpu_ref, self.device, non_blocking=True
+                        )
+                        item.submodule._parameters[item.attr_name] = gpu_t
+                    else:
+                        gpu_t = item.cpu_ref.detach().to(device=self.device, non_blocking=True)
+                        item.submodule._buffers[item.attr_name] = gpu_t
+                    refs.append(gpu_t)
+                h2d_evt.record(self.copy_stream)
+            self._ready_events[local_idx] = h2d_evt
+        else:
+            for item in self._block_items[local_idx]:
+                if item.is_param:
+                    gpu_t = _move_param_preserve_type(self.torch, item.cpu_ref, self.device)
+                    item.submodule._parameters[item.attr_name] = gpu_t
+                else:
+                    gpu_t = item.cpu_ref.detach().to(device=self.device)
+                    item.submodule._buffers[item.attr_name] = gpu_t
+                refs.append(gpu_t)
+        self._gpu_refs[local_idx] = refs
+
+    def _wait_block_ready(self, local_idx: int) -> None:
+        if local_idx not in self._in_flight:
+            self._prefetch_block(local_idx)
+        evt = self._ready_events.pop(local_idx, None)
+        if self.use_cuda:
+            compute_stream = self.torch.cuda.current_stream(self.device)
+            if evt is not None:
+                compute_stream.wait_event(evt)
+            for gpu_t in self._gpu_refs.get(local_idx, ()):
+                _record_tensor_stream(gpu_t, compute_stream)
+
+    def _offload_block_zero_d2h(self, local_idx: int) -> None:
+        if local_idx < 0 or local_idx >= len(self._block_items):
+            return
+        slot_i = self._block_slot_map.pop(local_idx, None)
+        if self.use_cuda and slot_i is not None:
+            done_evt = self.torch.cuda.Event()
+            done_evt.record(self.torch.cuda.current_stream(self.device))
+            self._gpu_slot_compute_done[slot_i] = done_evt
+        for item in self._block_items[local_idx]:
+            if item.is_param:
+                item.submodule._parameters[item.attr_name] = item.cpu_ref
+            else:
+                item.submodule._buffers[item.attr_name] = item.cpu_ref
+        self._gpu_refs.pop(local_idx, None)
+        self._ready_events.pop(local_idx, None)
+        self._in_flight.discard(local_idx)
+
+    def install_hooks(self, trigger_block: Any | None) -> None:
+        if trigger_block is not None and len(self.swapped_blocks) > 0:
+
+            def _trigger_pre(_mod: Any, _inp: Any) -> None:
+                if self._is_taylor_skipping():
+                    return
+                self._prefetch_block(0)
+
+            self._hooks.append(trigger_block.register_forward_pre_hook(_trigger_pre))
+
+        total_swapped = len(self.swapped_blocks)
+        for idx, blk in enumerate(self.swapped_blocks):
+
+            def _make_pre(i: int) -> Any:
+                def _pre(_mod: Any, _inp: Any) -> None:
+                    if self._is_taylor_skipping():
+                        return
+                    self._wait_block_ready(i)
+                    if i + 1 < total_swapped:
+                        self._prefetch_block(i + 1)
+
+                return _pre
+
+            def _make_post(i: int) -> Any:
+                def _post(_mod: Any, _inp: Any, _out: Any) -> None:
+                    if i in self._in_flight:
+                        self._offload_block_zero_d2h(i)
+
+                return _post
+
+            self._hooks.append(blk.register_forward_pre_hook(_make_pre(idx)))
+            self._hooks.append(blk.register_forward_hook(_make_post(idx)))
+
+    def remove(self) -> None:
+        for h in self._hooks:
+            with contextlib.suppress(Exception):
+                h.remove()
+        self._hooks.clear()
+        for idx in range(len(self._block_items)):
+            self._offload_block_zero_d2h(idx)
+        for evt in self._gpu_slot_compute_done:
+            if evt is not None:
+                with contextlib.suppress(Exception):
+                    evt.synchronize()
+        self._gpu_slot_compute_done = [None, None]
+        self._block_slot_map.clear()
+        if self.use_cuda and self.copy_stream is not None:
+            with contextlib.suppress(Exception):
+                self.copy_stream.synchronize()
+        self._gpu_refs.clear()
+        self._ready_events.clear()
+        self._block_items.clear()
+
+
 def apply_partial_block_swap(
     model: Any,
     hardware: HardwareProfile,
@@ -483,27 +770,47 @@ def apply_partial_block_swap(
         return None
     _, block_list = found
 
+    has_custom_subclass = False
+    subclass_sample = ""
     for blk in block_list:
         for param in blk.parameters():
-            if (
-                type(param) is not torch_mod.nn.Parameter
-                or type(param.data) is not torch_mod.Tensor
-            ):
+            if _is_bitsandbytes_tensor(param):
                 logger.info(
-                    "Partial BlockSwap 检测到自定义张量子类 %s/%s，交由 Diffusers 分组卸载处理。",
+                    "Partial BlockSwap 检测到 bitsandbytes 量化张量 %s/%s，"
+                    "交由 Diffusers 分组卸载处理。",
                     type(param).__name__,
                     type(param.data).__name__,
                 )
                 return None
+            if (
+                type(param) is not torch_mod.nn.Parameter
+                or type(param.data) is not torch_mod.Tensor
+            ):
+                has_custom_subclass = True
+                if not subclass_sample:
+                    subclass_sample = f"{type(param).__name__}/{type(param.data).__name__}"
 
     if plan.swapped_blocks == 0:
-        if hasattr(model, "to"):
+        if has_custom_subclass:
+            for sub in model.modules():
+                for p_name, param in list(sub._parameters.items()):
+                    if param is not None and getattr(param.device, "type", "") != dev_obj.type:
+                        sub._parameters[p_name] = _move_param_preserve_type(
+                            torch_mod, param, dev_obj
+                        )
+                for b_name, buf in list(sub._buffers.items()):
+                    if buf is not None and getattr(buf.device, "type", "") != dev_obj.type:
+                        sub._buffers[b_name] = buf.detach().to(dev_obj)
+        elif hasattr(model, "to"):
             model.to(dev_obj)
         model._h3_partial_block_swap_plan = plan
+        model._h3_group_offload_applied = True
         logger.info(
-            "Partial BlockSwap v2：实时可用显存 %.1f GB 足以容纳全部 %d 个块，已直接全常驻 %s。",
+            "Partial BlockSwap v2：实时可用显存 %.1f GB 足以容纳全部 %d 个块（%.2f GB），"
+            "已直接全常驻 %s。",
             effective_usable_vram_gb,
             plan.total_blocks,
+            plan.resident_blocks_gb + plan.non_block_gb,
             target_device,
         )
         return plan
@@ -521,15 +828,45 @@ def apply_partial_block_swap(
         if id(sub) in swapped_submodules or id(sub) in swapped_set:
             continue
         for p_name, param in list(sub._parameters.items()):
-            if param is not None and param.device.type != dev_obj.type:
-                sub._parameters[p_name] = torch_mod.nn.Parameter(
-                    param.detach().to(dev_obj), requires_grad=False
-                )
+            if param is not None and getattr(param.device, "type", "") != dev_obj.type:
+                sub._parameters[p_name] = _move_param_preserve_type(torch_mod, param, dev_obj)
         for b_name, buf in list(sub._buffers.items()):
-            if buf is not None and buf.device.type != dev_obj.type:
+            if buf is not None and getattr(buf.device, "type", "") != dev_obj.type:
                 sub._buffers[b_name] = buf.detach().to(dev_obj)
 
-    # 2) 尾部 K 个块打包为 SGLang 连续平铺缓冲 + 双槽固定 GPU/Pinned 内存池
+    trigger_blk = resident_blocks[-1] if resident_blocks else None
+
+    if has_custom_subclass:
+        # TorchAO Int8Tensor/Float8Tensor 等自定义张量子类：走异步双流零写回控制器
+        plan = replace(plan, coalesced_slots=False)
+        sub_ctrl = _SubclassBlockSwapController(
+            torch_mod=torch_mod,
+            model=model,
+            plan=plan,
+            swapped_blocks=swapped_blocks,
+            device=dev_obj,
+        )
+        sub_ctrl.install_hooks(trigger_blk)
+        model._h3_partial_block_swap_ctrl = sub_ctrl
+        model._h3_partial_block_swap_plan = plan
+        model._h3_group_offload_applied = True
+        logger.info(
+            "已启用 TorchAO 子类 Partial BlockSwap（%s）：前 %d/%d 块常驻 %s"
+            "（%.2f GB + 非块 %.2f GB），后 %d 块（%.2f GB）双流异步预取"
+            "（激活预留 %.1f GB，零 D2H 写回）",
+            subclass_sample,
+            plan.resident_blocks,
+            plan.total_blocks,
+            target_device,
+            plan.resident_blocks_gb,
+            plan.non_block_gb,
+            plan.swapped_blocks,
+            plan.swapped_blocks_gb,
+            reserve_vram_gb,
+        )
+        return plan
+
+    # 2) 普通 Tensor：尾部 K 个块打包为 SGLang 连续平铺缓冲 + 双槽固定 GPU/Pinned 内存池
     effective_pool_mb = (
         staging_pool_mb if hardware.total_ram_gb >= 40.0 else min(staging_pool_mb, 512)
     )
@@ -541,7 +878,6 @@ def apply_partial_block_swap(
         device=dev_obj,
         staging_pool_mb=effective_pool_mb,
     )
-    trigger_blk = resident_blocks[-1] if resident_blocks else None
     ctrl.install_hooks(trigger_blk)
 
     model._h3_partial_block_swap_ctrl = ctrl

@@ -11,6 +11,7 @@ from h3_combo.acceleration import (
     apply_cache_and_compile,
     apply_offload_engine,
     compute_dynamic_vram_reserve_gb,
+    remove_partial_block_swap,
     remove_taylor_cache,
     reset_taylor_cache,
 )
@@ -46,9 +47,11 @@ def should_isolate_h3_phases(hardware: HardwareProfile, component_id: ComponentI
 
 
 def _strip_offload_hooks(module: Any) -> None:
-    """递归摘除 diffusers group_offloading / accelerate 钩子，打破 ModuleGroup 循环引用。"""
+    """递归摘除 Partial BlockSwap / diffusers group_offloading / accelerate 钩子，打破循环引用。"""
     if module is None:
         return
+    with contextlib.suppress(Exception):
+        remove_partial_block_swap(module)
     with contextlib.suppress(Exception):
         hooks_mod = importlib.import_module("diffusers.hooks")
         remove_fn = getattr(hooks_mod, "remove_group_offloading", None)
