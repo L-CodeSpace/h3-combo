@@ -817,6 +817,7 @@ def apply_partial_block_swap(
     reserve_vram_gb: float = 4.0,
     staging_pool_mb: int = 1024,
     device: str | None = None,
+    coalesce_swapped: bool = True,
 ) -> PartialBlockSwapPlan | None:
     """为 DiT 主干启用 SGLang 风格 Partial BlockSwap v2（前 M 块常驻 + 合并双槽零碎片换页）。
 
@@ -921,30 +922,31 @@ def apply_partial_block_swap(
 
     trigger_blk = resident_blocks[-1] if resident_blocks else None
 
-    if has_custom_subclass:
-        # TorchAO Int8Tensor/Float8Tensor 等自定义张量子类：走异步双流零写回控制器
-        # 仅在尾部换页量 <= 8 GB 且可用内存充裕时对换页块启用局部 pin_memory DMA 重叠
+    if has_custom_subclass or not coalesce_swapped:
+        # 1) TorchAO Int8Tensor/Float8Tensor 等自定义张量子类无法平铺打包，且对数百个零散
+        #    qdata/scale 张量逐个调用 cudaHostRegister(pin_memory) 会在 Linux 上耗时 ~50s，
+        #    故严格禁用逐张量锁页（对标 WanGP mmgp 仅整池单次锁页原则）；
+        # 2) 单次前向组件（如 32B 文本编码器，coalesce_swapped=False）无需耗费 ~80s 打包
+        #    11+ GB 连续 blob，直接原位零打包双流异步预取，初始化仅需数秒。
         plan = replace(plan, coalesced_slots=False)
-        enable_pin = target_device.startswith("cuda") and _can_pin_swapped_blocks(
-            plan.swapped_blocks_gb, hardware.total_ram_gb
-        )
         sub_ctrl = _SubclassBlockSwapController(
             torch_mod=torch_mod,
             model=model,
             plan=plan,
             swapped_blocks=swapped_blocks,
             device=dev_obj,
-            pin_swapped_cpu=enable_pin,
+            pin_swapped_cpu=False,
         )
         sub_ctrl.install_hooks(trigger_blk)
         model._h3_partial_block_swap_ctrl = sub_ctrl
         model._h3_partial_block_swap_plan = plan
         model._h3_group_offload_applied = True
+        mode_tag = f"TorchAO 子类（{subclass_sample}）" if has_custom_subclass else "零打包单遍流式"
         logger.info(
-            "已启用 TorchAO 子类 Partial BlockSwap（%s）：前 %d/%d 块常驻 %s"
+            "已启用 %s Partial BlockSwap：前 %d/%d 块常驻 %s"
             "（%.2f GB + 非块 %.2f GB），后 %d 块（%.2f GB）双流异步预取"
-            "（局部锁页DMA=%s，激活预留 %.1f GB，零 D2H 写回）",
-            subclass_sample,
+            "（激活预留 %.1f GB，零打包 / 零 D2H 写回）",
+            mode_tag,
             plan.resident_blocks,
             plan.total_blocks,
             target_device,
@@ -952,7 +954,6 @@ def apply_partial_block_swap(
             plan.non_block_gb,
             plan.swapped_blocks,
             plan.swapped_blocks_gb,
-            "已启用" if sub_ctrl.pinned_swapped_cpu else "未启用",
             reserve_vram_gb,
         )
         return plan

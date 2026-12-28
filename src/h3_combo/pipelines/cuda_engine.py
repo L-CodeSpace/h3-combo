@@ -325,10 +325,13 @@ class H3CudaEngine:
                     if visual is not None and hasattr(visual, "to"):
                         visual.to("cuda")
                     te_reserve = 5.5
+                    # 文本编码器单次请求仅跑 1 遍前向，使用 coalesce_swapped=False 零打包模式，
+                    # 省去 ~84 秒的连续 blob 复制打包开销，直接双流异步预取尾部层。
                     swap_plan = apply_partial_block_swap(
                         lm,
                         self.hardware,
                         reserve_vram_gb=te_reserve,
+                        coalesce_swapped=False,
                     )
                     if swap_plan is not None:
                         te_model._h3_group_offload_applied = True
