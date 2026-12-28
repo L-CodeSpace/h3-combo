@@ -333,7 +333,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：MiniMax H3 视频与图像全能加速套件",
-        version="0.1.23",
+        version="0.1.24",
         description=(
             "面向 Google Colab CUDA 的零鉴权 FastAPI OpenAPI 推理引擎，集成 MiniMax-H3 全家桶"
             "（HyperFlow Flash 14B 极速视频、MiniMax-H3 Pro 33B 旗舰视频+立体声、"

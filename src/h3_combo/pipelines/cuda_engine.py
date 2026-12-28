@@ -126,6 +126,26 @@ def _snap_hyperflow_flash_steps(steps: int) -> int:
     return 8
 
 
+def _ensure_wan_ftfy_available() -> None:
+    """兜底修复 diffusers WanImageToVideoPipeline 未装 ftfy 时触发 NameError 的上游缺陷。"""
+    import importlib.util
+
+    if importlib.util.find_spec("ftfy") is not None:
+        return
+    import html
+    from types import SimpleNamespace
+
+    shim = SimpleNamespace(fix_text=lambda text: html.unescape(str(text)))
+    for mod_name in (
+        "diffusers.pipelines.wan.pipeline_wan_i2v",
+        "diffusers.pipelines.wan.pipeline_wan",
+    ):
+        with contextlib.suppress(Exception):
+            mod: Any = importlib.import_module(mod_name)
+            if getattr(mod, "ftfy", None) is None:
+                mod.ftfy = shim
+
+
 class H3CudaEngine:
     """真实 CUDA 推理引擎，覆盖 MiniMax-H3 视频、HyperFlow H3 Flash 与 H3-Image 全家桶。"""
 
@@ -1413,6 +1433,7 @@ class H3CudaEngine:
                 with self._pipe_lock:
                     pipe = self._pipe_cache.get(cache_key)
                     if pipe is None:
+                        _ensure_wan_ftfy_available()
                         diffusers_mod = importlib.import_module("diffusers")
                         te_entry = self._manager.get_component_entry(
                             ComponentId.QWEN_IMAGE_21_TEXT_ENCODER
@@ -1665,6 +1686,7 @@ class H3CudaEngine:
                 with self._pipe_lock:
                     pipe = self._pipe_cache.get(cache_key)
                     if pipe is None:
+                        _ensure_wan_ftfy_available()
                         diffusers_mod = importlib.import_module("diffusers")
                         pipe_cls_name = "WanImageToVideoPipeline" if is_wan_i2v else "WanPipeline"
                         pipe_cls = getattr(
