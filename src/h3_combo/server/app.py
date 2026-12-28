@@ -333,7 +333,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：MiniMax H3 视频与图像全能加速套件",
-        version="0.1.19",
+        version="0.1.20",
         description=(
             "面向 Google Colab CUDA 的零鉴权 FastAPI OpenAPI 推理引擎，集成 MiniMax-H3 全家桶"
             "（HyperFlow Flash 14B 极速视频、MiniMax-H3 Pro 33B 旗舰视频+立体声、"
@@ -1281,7 +1281,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         response_model=JobProgressSnapshot,
         status_code=status.HTTP_202_ACCEPTED,
         operation_id="submitVideoGenerateJob",
-        summary="提交 H3 FL2VA 视频+立体声生成任务（支持 60s 长视频自动切段）",
+        summary="提交视频生成任务（MiniMax-H3 FL2VA / Wan 2.2 A14B，按原生能力自动切段）",
         tags=["任务提交"],
     )
     def submit_video_generate_job(
@@ -1289,21 +1289,39 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         container: ContainerDep,
         identity: ClientIdentityDep,
     ) -> JobProgressSnapshot:
-        """支持 FL2VA（14B/20B/33B）文生、图生与首尾帧视频+立体声生成。"""
+        """支持 H3 FL2VA（14B/20B/33B）与 Wan 2.2 A14B（T2V/I2V MoE）视频生成。"""
         allowed_variants = (
             FeatureId.VIDEO_FLASH_FL2VA,
             FeatureId.VIDEO_PRUNED_FL2VA,
             FeatureId.VIDEO_PRO_FL2VA,
+            FeatureId.VIDEO_WAN22_T2V_A14B,
+            FeatureId.VIDEO_WAN22_I2V_A14B,
         )
         if body.model_variant not in allowed_variants:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=(
                     "model_variant 必须为 video_flash_fl2va / video_pruned_fl2va / "
-                    "video_pro_fl2va 之一。"
+                    "video_pro_fl2va / video_wan22_t2v_a14b / video_wan22_i2v_a14b 之一。"
                 ),
             )
         spec = FEATURES[body.model_variant]
+        if body.model_variant == FeatureId.VIDEO_WAN22_I2V_A14B and not body.first_frame_asset_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    "Wan 2.2 I2V A14B 图生视频必须提供首帧图片"
+                    "（纯文字生成请切换至 Wan 2.2 T2V A14B）。"
+                ),
+            )
+        if not spec.supports_long_video and body.duration_sec > spec.native_max_duration_sec:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"{spec.display_name} 单次原生最长支持 {spec.native_max_duration_sec:g}s，"
+                    "不支持自动分段续写。"
+                ),
+            )
         first_path = (
             _resolve_assets_or_404(container, (body.first_frame_asset_id,))[0]
             if body.first_frame_asset_id
@@ -1316,11 +1334,16 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         )
         resolved_loras = _resolve_loras_or_404(container, body.loras)
         segments = (
-            plan_long_video_segments(body.duration_sec, chunk_sec=10.0)
-            if body.duration_sec > 10.0
+            plan_long_video_segments(
+                body.duration_sec,
+                chunk_sec=spec.native_max_duration_sec,
+                min_segment_sec=spec.native_min_duration_sec,
+            )
+            if spec.supports_long_video and body.duration_sec > spec.native_max_duration_sec
             else ()
         )
         budget_dur = segments[0] if segments else body.duration_sec
+        effective_audio = body.generate_audio and spec.supports_audio
         try:
             return container.queue.submit_job(
                 feature_id=body.model_variant,
@@ -1339,7 +1362,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                         if body.guidance_scale is not None
                         else spec.default_guidance_scale
                     ),
-                    "generate_audio": body.generate_audio,
+                    "generate_audio": effective_audio,
                     "seed": body.seed,
                 },
                 quality_preset=body.quality_preset,

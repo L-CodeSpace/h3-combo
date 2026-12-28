@@ -20,6 +20,9 @@ class FeatureId(StrEnum):
     VIDEO_FLASH_FL2VA = "video_flash_fl2va"
     VIDEO_PRUNED_FL2VA = "video_pruned_fl2va"
     VIDEO_PRO_FL2VA = "video_pro_fl2va"
+    # Wan 2.2 A14B MoE 视频生成（T2V / I2V）
+    VIDEO_WAN22_T2V_A14B = "video_wan22_t2v_a14b"
+    VIDEO_WAN22_I2V_A14B = "video_wan22_i2v_a14b"
     # 视频多参考编辑（Ref2VA）
     VIDEO_FLASH_REF2VA = "video_flash_ref2va"
     VIDEO_PRUNED_REF2VA = "video_pruned_ref2va"
@@ -40,6 +43,7 @@ class FeatureCategory(StrEnum):
     """面向创作者 UI 分组展示的模型功能类别。"""
 
     VIDEO_GEN = "video_gen"
+    VIDEO_WAN = "video_wan"
     VIDEO_EDIT = "video_edit"
     VIDEO_VIGGLE = "video_viggle"
     IMAGE_OMNI = "image_omni"
@@ -84,6 +88,11 @@ class FeatureSpec(BaseModel):
     min_recommended_ram_gb: float = 24.0
     benchmark_h100_seconds: int = 20
     benchmark_spec_label: str = "1024×1024 · 默认步数"
+    native_min_duration_sec: float = 5.0
+    native_max_duration_sec: float = 15.0
+    native_fps: int = 24
+    supports_long_video: bool = False
+    supports_audio: bool = True
 
 
 FEATURES: dict[FeatureId, FeatureSpec] = {
@@ -251,6 +260,11 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         min_recommended_ram_gb=64.0,
         benchmark_h100_seconds=38,
         benchmark_spec_label="5s 720p · 6步",
+        native_min_duration_sec=5.0,
+        native_max_duration_sec=15.0,
+        native_fps=24,
+        supports_long_video=True,
+        supports_audio=True,
     ),
     FeatureId.VIDEO_PRUNED_FL2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRUNED_FL2VA,
@@ -276,6 +290,11 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         min_recommended_ram_gb=64.0,
         benchmark_h100_seconds=95,
         benchmark_spec_label="5s 720p · 20步",
+        native_min_duration_sec=5.0,
+        native_max_duration_sec=15.0,
+        native_fps=24,
+        supports_long_video=True,
+        supports_audio=True,
     ),
     FeatureId.VIDEO_PRO_FL2VA: FeatureSpec(
         id=FeatureId.VIDEO_PRO_FL2VA,
@@ -303,6 +322,82 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         min_recommended_ram_gb=80.0,
         benchmark_h100_seconds=180,
         benchmark_spec_label="5s 720p · 28步",
+        native_min_duration_sec=5.0,
+        native_max_duration_sec=15.0,
+        native_fps=24,
+        supports_long_video=True,
+        supports_audio=True,
+    ),
+    # ------------------------------------------------------------------
+    # Wan 2.2 A14B MoE 视频生成（16fps 原生最长 5s，I2V 支持按 5s 切段续写）
+    # ------------------------------------------------------------------
+    FeatureId.VIDEO_WAN22_T2V_A14B: FeatureSpec(
+        id=FeatureId.VIDEO_WAN22_T2V_A14B,
+        display_name="Wan 2.2 T2V A14B（文生视频 · MoE）",
+        modality=FeatureModality.VIDEO,
+        category=FeatureCategory.VIDEO_WAN,
+        primary_component=ComponentId.WAN22_T2V_HIGH_14B,
+        dependencies=(
+            ComponentId.WAN22_TEXT_ENCODER,
+            ComponentId.WAN22_VAE,
+            ComponentId.WAN22_T2V_HIGH_14B,
+            ComponentId.WAN22_T2V_LOW_14B,
+        ),
+        default_steps=40,
+        default_guidance_scale=3.5,
+        is_distilled_flash=False,
+        ephemeral=False,
+        supports_editing=False,
+        use_case="阿里通义万相 2.2 双专家 MoE 文生视频，电影级镜头与中文提示词理解（原生最长 5s）",
+        speed_hint="MoE · 40步",
+        recommended_for="电影质感 T2V",
+        description=(
+            "Wan 2.2 T2V A14B（高/低噪双 14B MoE 专家，Comfy-Org FP8 预量化），"
+            "单专家仅 14.3 GB 显存，支持 480p/720p 16fps 最高 5s（81 帧）原生出片。"
+        ),
+        min_recommended_vram_gb=20.0,
+        min_recommended_ram_gb=32.0,
+        benchmark_h100_seconds=90,
+        benchmark_spec_label="5s 720p · 40步",
+        native_min_duration_sec=2.0,
+        native_max_duration_sec=5.0,
+        native_fps=16,
+        supports_long_video=False,
+        supports_audio=False,
+    ),
+    FeatureId.VIDEO_WAN22_I2V_A14B: FeatureSpec(
+        id=FeatureId.VIDEO_WAN22_I2V_A14B,
+        display_name="Wan 2.2 I2V A14B（图生/首尾帧 · MoE）",
+        modality=FeatureModality.VIDEO,
+        category=FeatureCategory.VIDEO_WAN,
+        primary_component=ComponentId.WAN22_I2V_HIGH_14B,
+        dependencies=(
+            ComponentId.WAN22_TEXT_ENCODER,
+            ComponentId.WAN22_VAE,
+            ComponentId.WAN22_I2V_HIGH_14B,
+            ComponentId.WAN22_I2V_LOW_14B,
+        ),
+        default_steps=40,
+        default_guidance_scale=3.5,
+        is_distilled_flash=False,
+        ephemeral=False,
+        supports_editing=False,
+        use_case="通义万相 2.2 双专家图生/首尾帧视频，超过 5s 自动按原生 5s 切段续写",
+        speed_hint="MoE · 40步",
+        recommended_for="高保真图生视频",
+        description=(
+            "Wan 2.2 I2V A14B（高/低噪双 14B MoE 专家，Comfy-Org FP8 预量化），"
+            "与 T2V 共享 UMT5-XXL 与 VAE，原生 5s（81 帧 16fps），超过 5s 自动截尾帧续写至 60s。"
+        ),
+        min_recommended_vram_gb=20.0,
+        min_recommended_ram_gb=32.0,
+        benchmark_h100_seconds=95,
+        benchmark_spec_label="5s 720p · 40步",
+        native_min_duration_sec=2.0,
+        native_max_duration_sec=5.0,
+        native_fps=16,
+        supports_long_video=True,
+        supports_audio=False,
     ),
     # ------------------------------------------------------------------
     # 视频多参考编辑（Ref2VA）
@@ -473,9 +568,15 @@ def estimate_peak_activation_vram(
         case QualityPreset.P1080 | QualityPreset.IMG_4K:
             base_video_act = 14.0
 
-    # 33B 旗舰 > 20B 剪枝 > 14B 蒸馏
+    # 33B 旗舰 > 20B 剪枝 > Wan 2.2 14B 激活 > 14B 蒸馏
     if spec.is_distilled_flash:
         backbone_factor = 1.0
+    elif spec.primary_component in (
+        ComponentId.WAN22_T2V_HIGH_14B,
+        ComponentId.WAN22_I2V_HIGH_14B,
+    ):
+        # Wan 2.2 A14B 单步仅激活 14B 单专家且 16fps 81 帧，激活显存明显小于 24fps H3 33B
+        backbone_factor = 0.52
     elif spec.primary_component in (
         ComponentId.H3_PRUNED_FL2VA_20B,
         ComponentId.H3_PRUNED_REF2VA_20B,
@@ -530,7 +631,16 @@ def estimate_feature_generation_time(
     base_sec = max(5, round(spec.benchmark_h100_seconds * compute_factor))
 
     needs_32b_te = ComponentId.H3_TEXT_ENCODER in spec.dependencies
-    if not needs_32b_te:
+    is_wan22 = ComponentId.WAN22_TEXT_ENCODER in spec.dependencies
+    if is_wan22:
+        # Wan 2.2 A14B 双 14.3GB FP8 专家轮流上卡：80G 卡全常驻无换页；L4/A100 40G 仅整模型切换 2 次
+        if total_vram_gb >= 48.0 and not uses_offload_stream:
+            penalty_pct = 100
+        elif total_vram_gb >= 20.0 and total_ram_gb >= 32.0:
+            penalty_pct = 125
+        else:
+            penalty_pct = 240
+    elif not needs_32b_te:
         if total_vram_gb >= 16.0 and not uses_offload_stream:
             penalty_pct = 100
         elif total_vram_gb >= 12.0:

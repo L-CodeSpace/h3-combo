@@ -138,30 +138,68 @@ const VIDEO_GEN_IDS = new Set<VideoGenModelId>([
   "video_flash_fl2va",
   "video_pruned_fl2va",
   "video_pro_fl2va",
+  "video_wan22_t2v_a14b",
+  "video_wan22_i2v_a14b",
 ]);
 
 function isVideoGenModel(id: VideoModelId): id is VideoGenModelId {
   return VIDEO_GEN_IDS.has(id as VideoGenModelId);
 }
 
-function isFl2vaLongVideoModel(id: VideoModelId): boolean {
-  return (
-    id === "video_flash_fl2va" ||
-    id === "video_pruned_fl2va" ||
-    id === "video_pro_fl2va"
-  );
+function isWan22Model(id: VideoModelId): boolean {
+  return id === "video_wan22_t2v_a14b" || id === "video_wan22_i2v_a14b";
 }
 
-function planLongVideoSegments(totalSec: number): number[] {
-  const chunk = 10;
-  const minSeg = 5;
+function getFallbackVideoDurationSpec(id: VideoModelId): {
+  minSec: number;
+  nativeMaxSec: number;
+  fps: number;
+  supportsLongVideo: boolean;
+  supportsAudio: boolean;
+} {
+  if (id === "video_wan22_t2v_a14b") {
+    return {
+      minSec: 2,
+      nativeMaxSec: 5,
+      fps: 16,
+      supportsLongVideo: false,
+      supportsAudio: false,
+    };
+  }
+  if (id === "video_wan22_i2v_a14b") {
+    return {
+      minSec: 2,
+      nativeMaxSec: 5,
+      fps: 16,
+      supportsLongVideo: true,
+      supportsAudio: false,
+    };
+  }
+  const isFl2va =
+    id === "video_flash_fl2va" ||
+    id === "video_pruned_fl2va" ||
+    id === "video_pro_fl2va";
+  return {
+    minSec: 5,
+    nativeMaxSec: 15,
+    fps: 24,
+    supportsLongVideo: isFl2va,
+    supportsAudio: true,
+  };
+}
+
+function planLongVideoSegments(
+  totalSec: number,
+  chunkSec = 15,
+  minSeg = 5
+): number[] {
   const total = Math.max(minSeg, Math.round(totalSec));
-  if (total <= chunk) return [total];
+  if (total <= chunkSec) return [total];
   const segs: number[] = [];
   let rem = total;
-  while (rem > chunk) {
-    segs.push(chunk);
-    rem -= chunk;
+  while (rem > chunkSec) {
+    segs.push(chunkSec);
+    rem -= chunkSec;
   }
   if (rem > 0) {
     if (rem < minSeg && segs.length > 0) {
@@ -317,8 +355,24 @@ export function WorkbenchCard({
     if (!isRef2vaModel(nextModel) && lipSyncMode) {
       setLipSyncMode(false);
     }
-    if (!isFl2vaLongVideoModel(nextModel) && vDuration > 15) {
-      setVDuration(15);
+    if (nextModel === "video_wan22_i2v_a14b") {
+      setVGenInputMode("frames");
+    } else if (nextModel === "video_wan22_t2v_a14b") {
+      setVGenInputMode("text");
+    }
+    const spec = getFallbackVideoDurationSpec(nextModel);
+    const rItem = readinessMap.get(nextModel);
+    const minSec = Math.round(rItem?.native_min_duration_sec ?? spec.minSec);
+    const nativeMax = Math.round(
+      rItem?.native_max_duration_sec ?? spec.nativeMaxSec
+    );
+    const maxSec = (rItem?.supports_long_video ?? spec.supportsLongVideo)
+      ? 60
+      : nativeMax;
+    if (vDuration < minSec) {
+      setVDuration(minSec);
+    } else if (vDuration > maxSec) {
+      setVDuration(maxSec);
     }
   };
 
@@ -1099,11 +1153,20 @@ export function WorkbenchCard({
         toast.warning("请先描述想要生成的视频画面");
         return;
       }
+      if (videoModel === "video_wan22_i2v_a14b" && vFirstFrame.length === 0) {
+        toast.warning(
+          "Wan 2.2 I2V A14B 图生视频请先上传首帧画面（纯文字生视频请选 Wan 2.2 T2V A14B）"
+        );
+        return;
+      }
       const doSubmit = async () => {
         setIsSubmitting(true);
         try {
           const qualityPreset = inferVideoQualityPreset(vWidth, vHeight);
-          const includeFrames = vGenInputMode === "frames";
+          const includeFrames =
+            videoModel === "video_wan22_i2v_a14b" ||
+            (videoModel !== "video_wan22_t2v_a14b" &&
+              vGenInputMode === "frames");
           const firstId =
             includeFrames && vFirstFrame[0]
               ? await resolveAssetId(vFirstFrame[0])
@@ -1112,6 +1175,22 @@ export function WorkbenchCard({
             includeFrames && vLastFrame[0]
               ? await resolveAssetId(vLastFrame[0])
               : null;
+          const fallbackSpec = getFallbackVideoDurationSpec(videoModel);
+          const rItem = readinessMap.get(videoModel);
+          const minSec = Math.round(
+            rItem?.native_min_duration_sec ?? fallbackSpec.minSec
+          );
+          const nativeMaxSec = Math.round(
+            rItem?.native_max_duration_sec ?? fallbackSpec.nativeMaxSec
+          );
+          const supportsLongVideo =
+            rItem?.supports_long_video ?? fallbackSpec.supportsLongVideo;
+          const maxSec = supportsLongVideo ? 60 : nativeMaxSec;
+          const effectiveDuration = Math.min(
+            maxSec,
+            Math.max(minSec, vDuration)
+          );
+          const effectiveAudio = isWan22Model(videoModel) ? false : vAudio;
           const baseSeed = Number(vSeed) || 42;
           const neg = vNegPrompt.trim();
           let lastJobId = "";
@@ -1126,10 +1205,10 @@ export function WorkbenchCard({
               loras: vLoras,
               width: vWidth,
               height: vHeight,
-              duration_sec: vDuration,
+              duration_sec: effectiveDuration,
               steps: vSteps,
               guidance_scale: null,
-              generate_audio: vAudio,
+              generate_audio: effectiveAudio,
               seed: seedNum,
               quality_preset: qualityPreset,
             });
@@ -1140,9 +1219,9 @@ export function WorkbenchCard({
               negative_prompt: neg || undefined,
               width: vWidth,
               height: vHeight,
-              duration_sec: vDuration,
+              duration_sec: effectiveDuration,
               steps: vSteps,
-              generate_audio: vAudio,
+              generate_audio: effectiveAudio,
               seed: seedNum,
               quality_preset: qualityPreset,
             });
@@ -1502,8 +1581,10 @@ export function WorkbenchCard({
 
             {/* 创作者特色快捷模式栏：纯文字/首尾帧 ｜ 对口型口播/唱歌 ｜ 分镜短片 */}
             <div className="flex flex-wrap items-center gap-2">
-              {isVideoGenModel(videoModel) && !lipSyncMode && (
-                <div className="inline-flex items-center rounded-full border border-border bg-muted/40 p-0.5 text-xs">
+              {isVideoGenModel(videoModel) &&
+                !lipSyncMode &&
+                !isWan22Model(videoModel) && (
+                  <div className="inline-flex items-center rounded-full border border-border bg-muted/40 p-0.5 text-xs">
                   <button
                     type="button"
                     onClick={() => setVGenInputMode("text")}
@@ -1788,13 +1869,19 @@ export function WorkbenchCard({
                       onInsertTag={(tag) => appendTag(setVPrompt, tag)}
                     />
                   </div>
-                ) : vGenInputMode === "frames" ? (
+                ) : videoModel === "video_wan22_i2v_a14b" ||
+                  (!isWan22Model(videoModel) && vGenInputMode === "frames") ? (
                   <div className="grid gap-3 sm:grid-cols-2">
                     <FileDropZone
-                      label="首帧画面（图生视频起点）"
+                      label={
+                        videoModel === "video_wan22_i2v_a14b"
+                          ? "首帧画面（Wan 2.2 I2V 必填）"
+                          : "首帧画面（图生视频起点）"
+                      }
                       accept="image/*"
                       files={vFirstFrame}
                       onChange={setVFirstFrame}
+                      required={videoModel === "video_wan22_i2v_a14b"}
                     />
                     <FileDropZone
                       label="尾帧画面（可选 · 首尾帧过渡）"
@@ -1819,20 +1906,35 @@ export function WorkbenchCard({
                 />
 
                 {(() => {
-                  const supportsLongVideo = isFl2vaLongVideoModel(videoModel);
+                  const fallbackSpec = getFallbackVideoDurationSpec(videoModel);
+                  const rItem = readinessMap.get(videoModel);
+                  const minSec = Math.round(
+                    rItem?.native_min_duration_sec ?? fallbackSpec.minSec
+                  );
+                  const nativeMaxSec = Math.round(
+                    rItem?.native_max_duration_sec ?? fallbackSpec.nativeMaxSec
+                  );
+                  const fps = rItem?.native_fps ?? fallbackSpec.fps;
+                  const supportsLongVideo =
+                    rItem?.supports_long_video ?? fallbackSpec.supportsLongVideo;
+                  const maxSec = supportsLongVideo ? 60 : nativeMaxSec;
+                  const clampedDur = Math.min(
+                    maxSec,
+                    Math.max(minSec, vDuration)
+                  );
                   const segs =
-                    supportsLongVideo && vDuration > 10
-                      ? planLongVideoSegments(vDuration)
+                    supportsLongVideo && clampedDur > nativeMaxSec
+                      ? planLongVideoSegments(clampedDur, nativeMaxSec, minSec)
                       : null;
                   const segHint = segs
                     ? `自动分 ${segs.length} 段（${segs.map((s) => `${s}s`).join("+")}）· 边出片边预览`
-                    : "24 帧/秒";
+                    : `${fps} 帧/秒 · ≤${nativeMaxSec}s 原生不分段`;
                   return (
                     <ParameterSlider
                       label="视频时长"
-                      value={vDuration}
-                      min={5}
-                      max={supportsLongVideo ? 60 : 15}
+                      value={clampedDur}
+                      min={minSec}
+                      max={maxSec}
                       step={1}
                       unit="秒"
                       hint={segHint}
@@ -1841,19 +1943,21 @@ export function WorkbenchCard({
                   );
                 })()}
 
-                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-3 py-2 text-xs">
-                  <span className="inline-flex items-center gap-2">
-                    <Volume2 className="size-3.5 text-primary" />
-                    <span>同步立体声配音与音效</span>
-                  </span>
-                  <Switch
-                    size="sm"
-                    checked={vAudio}
-                    onCheckedChange={setVAudio}
-                  />
-                </label>
+                {!isWan22Model(videoModel) && (
+                  <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-3 py-2 text-xs">
+                    <span className="inline-flex items-center gap-2">
+                      <Volume2 className="size-3.5 text-primary" />
+                      <span>同步立体声配音与音效</span>
+                    </span>
+                    <Switch
+                      size="sm"
+                      checked={vAudio}
+                      onCheckedChange={setVAudio}
+                    />
+                  </label>
+                )}
 
-                {onToggleLightVae && (
+                {onToggleLightVae && !isWan22Model(videoModel) && (
                   <label
                     title="开启后启用轻量极速视频解码（LightVAE），大幅缩短成片出图时间"
                     className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-3 py-2 text-xs"

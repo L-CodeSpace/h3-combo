@@ -118,6 +118,92 @@ def _wrap_raw_fp8_modules(model: Any, compute_dtype: Any) -> int:
     return wrapped
 
 
+def _wrap_scaled_fp8_modules(
+    model: Any,
+    weight_scales: dict[str, Any],
+    compute_dtype: Any,
+) -> int:
+    """为 Comfy-Org FP8-Scaled 权重（weight + scale_weight）挂载按层动态反量化线性层。
+
+    - 权重保持原生 float8_e4m3fn（14.3 GB），`scale_weight` 注册为 buffer 随模块迁移；
+    - 前向计算时按需执行 `weight.to(dtype) * weight_scale.to(dtype)`，兼容 CPU offload。
+    """
+    if not weight_scales or compute_dtype is None or not hasattr(model, "named_children"):
+        return 0
+    torch_mod = importlib.import_module("torch")
+    nn_mod = torch_mod.nn
+    f_mod = torch_mod.nn.functional
+
+    fp8_dtypes = tuple(
+        dt
+        for dt in (
+            getattr(torch_mod, "float8_e4m3fn", None),
+            getattr(torch_mod, "float8_e5m2", None),
+        )
+        if dt is not None
+    )
+    if not fp8_dtypes:
+        return 0
+
+    class _FP8ScaledWeightCastLinear(nn_mod.Linear):  # type: ignore[misc, name-defined]
+        _h3_fp8_cast_wrapped = True
+
+        def __init__(self, orig: Any, scale_tensor: Any, fallback_dtype: Any) -> None:
+            nn_mod.Module.__init__(self)
+            self.in_features = orig.in_features
+            self.out_features = orig.out_features
+            self.weight = orig.weight
+            self.bias = orig.bias
+            self.register_buffer("weight_scale", scale_tensor.detach().clone(), persistent=False)
+            self._h3_compute_dtype = fallback_dtype
+
+        def forward(self, x: Any) -> Any:
+            target_dtype = (
+                x.dtype
+                if (hasattr(x, "is_floating_point") and x.is_floating_point())
+                else self._h3_compute_dtype
+            )
+            weight = self.weight
+            if weight.dtype != target_dtype:
+                weight = weight.to(dtype=target_dtype)
+            scale = self.weight_scale
+            if scale.device != weight.device or scale.dtype != target_dtype:
+                scale = scale.to(device=weight.device, dtype=target_dtype)
+            weight = weight * scale
+            bias = self.bias
+            if bias is not None and (bias.dtype != target_dtype or bias.device != weight.device):
+                bias = bias.to(device=weight.device, dtype=target_dtype)
+            return f_mod.linear(x, weight, bias)
+
+    wrapped = 0
+
+    def _visit(parent: Any, prefix: str) -> None:
+        nonlocal wrapped
+        for child_name, child in list(parent.named_children()):
+            fqn = f"{prefix}.{child_name}" if prefix else child_name
+            scale_t = weight_scales.get(fqn)
+            weight = getattr(child, "weight", None)
+            if (
+                scale_t is not None
+                and weight is not None
+                and isinstance(child, nn_mod.Linear)
+                and not getattr(child, "_h3_fp8_cast_wrapped", False)
+                and type(weight.data) is torch_mod.Tensor
+                and weight.dtype in fp8_dtypes
+            ):
+                setattr(
+                    parent,
+                    child_name,
+                    _FP8ScaledWeightCastLinear(child, scale_t, compute_dtype),
+                )
+                wrapped += 1
+                continue
+            _visit(child, fqn)
+
+    _visit(model, "")
+    return wrapped
+
+
 def _resolve_direct_diffusers_class(
     diffusers_mod: Any,
     hf_hub: Any,

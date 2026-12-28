@@ -146,11 +146,13 @@ class JobProgressSnapshot(BaseModel):
     )
     is_long_video: bool = Field(
         default=False,
-        description="是否为超过 10s 的自动分段续写长视频任务。",
+        description="是否为超出模型原生最长时长后的自动分段续写长视频任务。",
     )
     segment_durations: tuple[float, ...] = Field(
         default=(),
-        description="长视频各分段时长清单（秒），如 (10.0, 10.0, 5.0)。",
+        description=(
+            "长视频各分段时长清单（秒），按模型原生最长能力切分（如 H3 为 15s、Wan 2.2 为 5s）。"
+        ),
     )
     completed_segments: int = Field(
         default=0,
@@ -579,7 +581,8 @@ class VramPriorityJobQueue:
                 total_segments=len(eff_segments) if is_long else 1,
                 total_steps=int(payload.get("steps", FEATURES[feature_id].default_steps)),
                 message=(
-                    f"长视频共 {len(eff_segments)} 段（每段 ≤10s），"
+                    f"长视频共 {len(eff_segments)} 段"
+                    f"（每段 ≤{FEATURES[feature_id].native_max_duration_sec:g}s），"
                     f"等待生成第 1/{len(eff_segments)} 段..."
                     if is_long
                     else "等待调度中..."
@@ -683,7 +686,7 @@ class VramPriorityJobQueue:
         concat_video_segments_mp4(
             seg_paths,
             merged_mp4,
-            fps=24,
+            fps=FEATURES[rec.feature_id].native_fps,
             metadata_tag=f"job={rec.job_id};long_video=1",
         )
         return merged_mp4
@@ -742,7 +745,7 @@ class VramPriorityJobQueue:
                 concat_video_segments_mp4(
                     seg_paths_to_merge,
                     merged_path,
-                    fps=24,
+                    fps=FEATURES[target_rec.feature_id].native_fps,
                     metadata_tag=f"job={target_rec.job_id};partial=1",
                 )
             except Exception as exc:

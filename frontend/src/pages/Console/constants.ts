@@ -166,6 +166,8 @@ export const FEATURE_CREATOR_LABELS: Record<string, string> = {
   video_flash_fl2va: "极速视频 14B",
   video_pruned_fl2va: "均衡视频 20B",
   video_pro_fl2va: "电影旗舰 33B",
+  video_wan22_t2v_a14b: "Wan 2.2 T2V A14B",
+  video_wan22_i2v_a14b: "Wan 2.2 I2V A14B",
   video_flash_ref2va: "极速视频编辑 14B",
   video_pruned_ref2va: "均衡视频编辑 20B",
   video_pro_ref2va: "旗舰视频编辑 33B",
@@ -175,6 +177,7 @@ export const FEATURE_CREATOR_LABELS: Record<string, string> = {
 
 export const CATEGORY_LABELS: Record<FeatureCategory, string> = {
   video_gen: "通用视频生成（文字 / 首尾帧）",
+  video_wan: "Wan 2.2 A14B（阿里通义 MoE · 16fps）",
   video_edit: "多参考视频编辑（图 / 视频 / 音频融合）",
   video_viggle: "角色换人与全景重拍（Viggle）",
   image_omni: "H3-Image 33B（全能生图与多图修图）",
@@ -255,6 +258,26 @@ export const VIDEO_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<VideoModelId>>
       speedHint: "旗舰 · 28步",
       useCase: "33B 满血电影级画质与物理动态，适合最终成片与首尾帧大片",
       defaultSteps: 28,
+      isDistilled: false,
+    },
+    {
+      id: "video_wan22_t2v_a14b",
+      name: "Wan 2.2 T2V A14B（文生视频 · MoE）",
+      category: "video_wan",
+      speedHint: "MoE · 40步",
+      useCase: "阿里通义万相 2.2 双专家文生视频，电影运镜与强中文理解（原生最长 5s）",
+      defaultSteps: 40,
+      defaultCfg: 3.5,
+      isDistilled: false,
+    },
+    {
+      id: "video_wan22_i2v_a14b",
+      name: "Wan 2.2 I2V A14B（图生/首尾帧 · MoE）",
+      category: "video_wan",
+      speedHint: "MoE · 40步",
+      useCase: "通义万相 2.2 双专家图生/首尾帧视频，超过 5s 自动按原生 5s 切段续写",
+      defaultSteps: 40,
+      defaultCfg: 3.5,
       isDistilled: false,
     },
     {

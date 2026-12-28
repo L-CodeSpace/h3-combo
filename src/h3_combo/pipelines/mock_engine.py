@@ -22,6 +22,7 @@ from h3_combo.config import AppSettings, HardwareProfile
 from h3_combo.pipelines.media_io import (
     align_dimension,
     align_h3_num_frames,
+    align_wan_num_frames,
     build_artifact_metadata,
     mux_video_and_audio_mp4,
     save_png_with_metadata,
@@ -283,10 +284,28 @@ class H3MockEngine:
             save_png_with_metadata(img, out_png, png_meta)
             return [out_png]
 
-        # 视频 + 原生 32kHz 立体声音轨封装
-        report(JobStage.MUX, max(steps, 1), max(steps, 1), "正在混流 24fps 视频与 32kHz 立体声...")
+        # 视频封装（H3 24fps + 32kHz 立体声 / Wan 2.2 16fps 无声）
+        is_wan22 = ctx.feature_id in (
+            FeatureId.VIDEO_WAN22_T2V_A14B,
+            FeatureId.VIDEO_WAN22_I2V_A14B,
+        )
+        fps = spec.native_fps
+        report(
+            JobStage.MUX,
+            max(steps, 1),
+            max(steps, 1),
+            (
+                f"正在封装 Wan 2.2 {fps}fps 视频..."
+                if is_wan22
+                else "正在混流 24fps 视频与 32kHz 立体声..."
+            ),
+        )
         duration_sec = float(ctx.payload.get("duration_sec", 5.0))
-        num_frames = align_h3_num_frames(duration_sec)
+        num_frames = (
+            align_wan_num_frames(duration_sec, fps=fps)
+            if is_wan22
+            else align_h3_num_frames(duration_sec)
+        )
         tags: list[str] = []
         if ctx.payload.get("lip_sync_mode"):
             tags.append("LipSync")
@@ -294,7 +313,7 @@ class H3MockEngine:
             tags.append(f"Upscale({ctx.payload.get('denoise_strength', 0.35)})")
         if lora_count:
             tags.append(f"LoRAx{lora_count}")
-        if plan.use_light_vae:
+        if plan.use_light_vae and not is_wan22:
             tags.append("LightVAE")
         extra_tag = f" | {' '.join(tags)}" if tags else ""
         preview_frames = [
@@ -308,12 +327,13 @@ class H3MockEngine:
             for i in range(8)
         ]
         out_mp4 = ctx.output_dir / "output.mp4"
-        generate_audio = bool(ctx.payload.get("generate_audio", True))
+        generate_audio = bool(ctx.payload.get("generate_audio", True)) and spec.supports_audio
         audio_marker: Any | None = "synthetic_stereo" if generate_audio else None
         meta_parts = [
             f"job={ctx.job_id}",
             f"feature={ctx.feature_id.value}",
             f"frames={num_frames}",
+            f"fps={fps}",
             f"light_vae={int(plan.use_light_vae)}",
         ]
         if ctx.payload.get("lip_sync_mode"):
@@ -327,7 +347,7 @@ class H3MockEngine:
             audio_marker,
             32000,
             out_mp4,
-            fps=24,
+            fps=fps,
             metadata_tag=";".join(meta_parts),
         )
         out_thumb = ctx.output_dir / "thumb.webp"

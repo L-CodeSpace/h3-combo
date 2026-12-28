@@ -2,6 +2,7 @@ from h3_combo.pipelines.cuda_engine import H3CudaEngine
 from h3_combo.pipelines.media_io import (
     align_dimension,
     align_h3_num_frames,
+    align_wan_num_frames,
     build_artifact_metadata,
     concat_video_segments_mp4,
     extract_video_frame,
@@ -31,6 +32,7 @@ __all__ = [
     "PromptLlmService",
     "align_dimension",
     "align_h3_num_frames",
+    "align_wan_num_frames",
     "build_artifact_metadata",
     "build_rule_enhanced_prompt",
     "concat_video_segments_mp4",

@@ -27,7 +27,13 @@ export type ComponentId =
   | "qwen_image_21_turbo_dit_7b"
   | "flux3_klein_text_encoder"
   | "flux3_klein_vae"
-  | "flux3_klein_dit_5b";
+  | "flux3_klein_dit_5b"
+  | "wan22_text_encoder"
+  | "wan22_vae"
+  | "wan22_t2v_high_14b"
+  | "wan22_t2v_low_14b"
+  | "wan22_i2v_high_14b"
+  | "wan22_i2v_low_14b";
 
 export type FeatureId =
   | "image_t2i"
@@ -38,6 +44,8 @@ export type FeatureId =
   | "video_flash_fl2va"
   | "video_pruned_fl2va"
   | "video_pro_fl2va"
+  | "video_wan22_t2v_a14b"
+  | "video_wan22_i2v_a14b"
   | "video_flash_ref2va"
   | "video_pruned_ref2va"
   | "video_pro_ref2va"
@@ -48,6 +56,7 @@ export type FeatureModality = "image" | "video";
 
 export type FeatureCategory =
   | "video_gen"
+  | "video_wan"
   | "video_edit"
   | "video_viggle"
   | "image_omni"
@@ -74,7 +83,9 @@ export interface BBoxRegionSpec {
 export type VideoGenModelId =
   | "video_flash_fl2va"
   | "video_pruned_fl2va"
-  | "video_pro_fl2va";
+  | "video_pro_fl2va"
+  | "video_wan22_t2v_a14b"
+  | "video_wan22_i2v_a14b";
 
 export type VideoEditModelId =
   | "video_flash_ref2va"
@@ -220,6 +231,11 @@ export interface FeatureReadinessItem {
   pending_jobs: number;
   running_jobs: number;
   supports_editing: boolean;
+  native_min_duration_sec?: number;
+  native_max_duration_sec?: number;
+  native_fps?: number;
+  supports_long_video?: boolean;
+  supports_audio?: boolean;
   supported?: boolean;
   unsupported_reason?: string | null;
   benchmark_spec?: string;

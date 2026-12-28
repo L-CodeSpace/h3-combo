@@ -38,23 +38,38 @@ def align_h3_num_frames(duration_sec: float, fps: int = 24) -> int:
     return 17 * n + 5
 
 
+def align_wan_num_frames(duration_sec: float, fps: int = 16) -> int:
+    """将目标时长对齐到 Wan 2.2 的 3D VAE 帧数网格（4 * k + 1，16fps，钳位至 [17, 81]）。
+
+    Wan 2.2 A14B 原生最高支持 81 帧（16fps ≈ 5.0s）：
+    2s -> 33 帧，3s -> 49 帧，4s -> 65 帧，5s -> 81 帧。
+    """
+    target = round(duration_sec * fps)
+    k = round((target - 1) / 4.0)
+    k = max(4, min(20, k))
+    return 4 * k + 1
+
+
 def plan_long_video_segments(
     total_duration_sec: float,
     *,
-    chunk_sec: float = 10.0,
+    chunk_sec: float = 15.0,
     min_segment_sec: float = 5.0,
 ) -> tuple[float, ...]:
-    """将目标视频总时长按 chunk_sec（默认 10s）切分为安全分段序列，避免 <5s 碎段。
+    """按模型原生最长单次能力（chunk_sec）切分超长视频；未超出原生上限时不切段。
 
-    示例：
+    示例（MiniMax-H3 原生 5s~15s，chunk_sec=15.0, min_segment_sec=5.0）：
     - 8s  -> (8.0,)
-    - 10s -> (10.0,)
-    - 11s -> (6.0, 5.0)
-    - 15s -> (10.0, 5.0)
-    - 20s -> (10.0, 10.0)
-    - 21s -> (10.0, 6.0, 5.0)
-    - 25s -> (10.0, 10.0, 5.0)
-    - 60s -> (10.0, 10.0, 10.0, 10.0, 10.0, 10.0)
+    - 15s -> (15.0,)（原生能力范围，不分段）
+    - 16s -> (11.0, 5.0)
+    - 20s -> (15.0, 5.0)
+    - 30s -> (15.0, 15.0)
+    - 60s -> (15.0, 15.0, 15.0, 15.0)
+
+    示例（Wan 2.2 I2V 原生 2s~5s，chunk_sec=5.0, min_segment_sec=2.0）：
+    - 5s  -> (5.0,)（原生能力范围，不分段）
+    - 6s  -> (4.0, 2.0)
+    - 10s -> (5.0, 5.0)
     """
     total = max(min_segment_sec, round(float(total_duration_sec), 2))
     if total <= chunk_sec:

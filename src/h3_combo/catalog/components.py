@@ -30,6 +30,13 @@ class ComponentId(StrEnum):
     FLUX3_KLEIN_TEXT_ENCODER = "flux3_klein_text_encoder"
     FLUX3_KLEIN_VAE = "flux3_klein_vae"
     FLUX3_KLEIN_DIT_5B = "flux3_klein_dit_5b"
+    # Wan 2.2 A14B MoE 家族（双专家 14B 激活 / 27B 总参，Comfy-Org 预量化 FP8-Scaled）
+    WAN22_TEXT_ENCODER = "wan22_text_encoder"
+    WAN22_VAE = "wan22_vae"
+    WAN22_T2V_HIGH_14B = "wan22_t2v_high_14b"
+    WAN22_T2V_LOW_14B = "wan22_t2v_low_14b"
+    WAN22_I2V_HIGH_14B = "wan22_i2v_high_14b"
+    WAN22_I2V_LOW_14B = "wan22_i2v_low_14b"
 
 
 class ComponentKind(StrEnum):
@@ -643,6 +650,163 @@ COMPONENTS: dict[ComponentId, ComponentSpec] = {
             "Black Forest Labs 5.6B 预量化图像生成与编辑主干（仅 6.0 GB，免门禁，LPIPS 0.035），"
             "原生支持 0–1000 坐标框精准排版、改/移/删局部编辑与最多 10 图参考合成。"
         ),
+    ),
+    # ------------------------------------------------------------------
+    # Wan 2.2 A14B MoE 视频生成家族（T2V 与 I2V 100% 共享 UMT5-XXL 与 Wan 2.1 VAE）
+    # ------------------------------------------------------------------
+    ComponentId.WAN22_TEXT_ENCODER: ComponentSpec(
+        id=ComponentId.WAN22_TEXT_ENCODER,
+        display_name="Wan 2.2 共享文本编码器（UMT5-XXL）",
+        kind=ComponentKind.TEXT_ENCODER,
+        repo_id="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+        subfolder="text_encoder",
+        default_tier=StorageTier.RAM,
+        default_quant=QuantMode.BF16,
+        size_gb_by_quant={
+            QuantMode.BF16: 11.4,
+            QuantMode.FP8_WO: 11.4,
+            QuantMode.INT8_WO: 11.4,
+        },
+        download_gb_by_quant={
+            QuantMode.BF16: 11.4,
+            QuantMode.FP8_WO: 11.4,
+            QuantMode.INT8_WO: 11.4,
+        },
+        is_prequantized=True,
+        pinned=False,
+        description=(
+            "Wan 2.2 T2V / I2V 共享的 UMT5-XXL 多语种文本编码器（11.4 GB，原生中英文理解）。"
+        ),
+    ),
+    ComponentId.WAN22_VAE: ComponentSpec(
+        id=ComponentId.WAN22_VAE,
+        display_name="Wan 2.2 共享视频 VAE（Wan 2.1 VAE）",
+        kind=ComponentKind.VIDEO_VAE,
+        repo_id="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+        subfolder="vae",
+        default_tier=StorageTier.VRAM,
+        default_quant=QuantMode.BF16,
+        size_gb_by_quant={
+            QuantMode.BF16: 0.5,
+            QuantMode.FP8_WO: 0.5,
+            QuantMode.INT8_WO: 0.5,
+        },
+        download_gb_by_quant={
+            QuantMode.BF16: 0.5,
+            QuantMode.FP8_WO: 0.5,
+            QuantMode.INT8_WO: 0.5,
+        },
+        is_prequantized=True,
+        pinned=False,
+        description="Wan 2.2 A14B 专用的 16fps 3D 因果视频编解码器（0.5 GB，T2V / I2V 共享）。",
+    ),
+    ComponentId.WAN22_T2V_HIGH_14B: ComponentSpec(
+        id=ComponentId.WAN22_T2V_HIGH_14B,
+        display_name="Wan 2.2 T2V 高噪专家 14B（Comfy-Org FP8）",
+        kind=ComponentKind.DIT_VIDEO,
+        repo_id="Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+        subfolder=None,
+        default_tier=StorageTier.VRAM,
+        default_quant=QuantMode.FP8_WO,
+        size_gb_by_quant={
+            QuantMode.FP8_WO: 14.3,
+            QuantMode.INT8_WO: 14.3,
+            QuantMode.BF16: 28.6,
+        },
+        download_gb_by_quant={
+            QuantMode.FP8_WO: 14.3,
+            QuantMode.INT8_WO: 14.3,
+            QuantMode.BF16: 57.2,
+        },
+        weight_file="split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
+        config_repo_id="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+        config_subfolder="transformer",
+        is_prequantized=True,
+        pinned=False,
+        offload_vram_window_gb=4.0,
+        description=(
+            "Wan 2.2 T2V A14B MoE 高噪阶段专家（Comfy-Org 预量化 FP8-Scaled，仅 14.3 GB）。"
+        ),
+    ),
+    ComponentId.WAN22_T2V_LOW_14B: ComponentSpec(
+        id=ComponentId.WAN22_T2V_LOW_14B,
+        display_name="Wan 2.2 T2V 低噪专家 14B（Comfy-Org FP8）",
+        kind=ComponentKind.DIT_VIDEO,
+        repo_id="Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+        subfolder=None,
+        default_tier=StorageTier.RAM,
+        default_quant=QuantMode.FP8_WO,
+        size_gb_by_quant={
+            QuantMode.FP8_WO: 14.3,
+            QuantMode.INT8_WO: 14.3,
+            QuantMode.BF16: 28.6,
+        },
+        download_gb_by_quant={
+            QuantMode.FP8_WO: 14.3,
+            QuantMode.INT8_WO: 14.3,
+            QuantMode.BF16: 57.2,
+        },
+        weight_file="split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
+        config_repo_id="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+        config_subfolder="transformer_2",
+        is_prequantized=True,
+        pinned=False,
+        offload_vram_window_gb=4.0,
+        description=(
+            "Wan 2.2 T2V A14B MoE 低噪精修专家（14.3 GB FP8，常驻内存与高噪专家轮流上卡）。"
+        ),
+    ),
+    ComponentId.WAN22_I2V_HIGH_14B: ComponentSpec(
+        id=ComponentId.WAN22_I2V_HIGH_14B,
+        display_name="Wan 2.2 I2V 高噪专家 14B（Comfy-Org FP8）",
+        kind=ComponentKind.DIT_VIDEO,
+        repo_id="Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+        subfolder=None,
+        default_tier=StorageTier.VRAM,
+        default_quant=QuantMode.FP8_WO,
+        size_gb_by_quant={
+            QuantMode.FP8_WO: 14.3,
+            QuantMode.INT8_WO: 14.3,
+            QuantMode.BF16: 28.6,
+        },
+        download_gb_by_quant={
+            QuantMode.FP8_WO: 14.3,
+            QuantMode.INT8_WO: 14.3,
+            QuantMode.BF16: 57.2,
+        },
+        weight_file="split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+        config_repo_id="Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+        config_subfolder="transformer",
+        is_prequantized=True,
+        pinned=False,
+        offload_vram_window_gb=4.0,
+        description="Wan 2.2 I2V A14B MoE 图生/首尾帧高噪专家（Comfy-Org 预量化 FP8，14.3 GB）。",
+    ),
+    ComponentId.WAN22_I2V_LOW_14B: ComponentSpec(
+        id=ComponentId.WAN22_I2V_LOW_14B,
+        display_name="Wan 2.2 I2V 低噪专家 14B（Comfy-Org FP8）",
+        kind=ComponentKind.DIT_VIDEO,
+        repo_id="Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+        subfolder=None,
+        default_tier=StorageTier.RAM,
+        default_quant=QuantMode.FP8_WO,
+        size_gb_by_quant={
+            QuantMode.FP8_WO: 14.3,
+            QuantMode.INT8_WO: 14.3,
+            QuantMode.BF16: 28.6,
+        },
+        download_gb_by_quant={
+            QuantMode.FP8_WO: 14.3,
+            QuantMode.INT8_WO: 14.3,
+            QuantMode.BF16: 57.2,
+        },
+        weight_file="split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+        config_repo_id="Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+        config_subfolder="transformer_2",
+        is_prequantized=True,
+        pinned=False,
+        offload_vram_window_gb=4.0,
+        description="Wan 2.2 I2V A14B MoE 图生/首尾帧低噪精修专家（14.3 GB FP8，支持长视频续写）。",
     ),
 }
 

@@ -468,8 +468,9 @@ class VideoGenerateRequest(BaseModel):
     model_variant: FeatureId = Field(
         default=FeatureId.VIDEO_FLASH_FL2VA,
         description=(
-            "可选：video_flash_fl2va（14B 极速）、video_pruned_fl2va（20B 均衡）或 "
-            "video_pro_fl2va（33B 旗舰）。"
+            "可选：video_flash_fl2va（14B 极速）、video_pruned_fl2va（20B 均衡）、"
+            "video_pro_fl2va（33B 旗舰）、video_wan22_t2v_a14b（Wan 2.2 文生 MoE）或 "
+            "video_wan22_i2v_a14b（Wan 2.2 图生/首尾帧 MoE）。"
         ),
     )
     prompt: str = Field(..., min_length=1, max_length=4000, description="视频与音效描述提示词。")
@@ -497,7 +498,10 @@ class VideoGenerateRequest(BaseModel):
         default=5.0,
         ge=2.0,
         le=60.0,
-        description="视频时长（秒，24fps；FL2VA 超过 10s 自动按 10s 切段并高优续写，上限 60s）。",
+        description=(
+            "视频时长（秒）；在模型原生最长能力内不分段"
+            "（H3 原生 ≤15s、Wan 2.2 原生 ≤5s），超出后按原生最长能力自动切段续写，上限 60s。"
+        ),
     )
     priority: JobPriority = Field(
         default=JobPriority.NORMAL,
@@ -572,7 +576,10 @@ class VideoEditRequest(BaseModel):
         default=5.0,
         ge=2.0,
         le=60.0,
-        description="视频时长（秒，24fps；FL2VA 超过 10s 自动按 10s 切段并高优续写，上限 60s）。",
+        description=(
+            "视频时长（秒）；在模型原生最长能力内不分段"
+            "（H3 原生 ≤15s、Wan 2.2 原生 ≤5s），超出后按原生最长能力自动切段续写，上限 60s。"
+        ),
     )
     priority: JobPriority = Field(
         default=JobPriority.NORMAL,

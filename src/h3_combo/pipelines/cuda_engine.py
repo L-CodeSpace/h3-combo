@@ -41,6 +41,7 @@ from h3_combo.pipelines.hf_progress import (
 from h3_combo.pipelines.media_io import (
     align_dimension,
     align_h3_num_frames,
+    align_wan_num_frames,
     build_artifact_metadata,
     load_rgb_image,
     mux_video_and_audio_mp4,
@@ -60,6 +61,7 @@ from h3_combo.pipelines.quant_loaders import (
     _resolve_direct_diffusers_class,
     _wrap_convrot_hadamard_linears,
     _wrap_raw_fp8_modules,
+    _wrap_scaled_fp8_modules,
 )
 from h3_combo.scheduler.activity import ActivityPhase, ServerActivityTracker
 from h3_combo.scheduler.manager import ModelManager
@@ -554,11 +556,36 @@ class H3CudaEngine:
                 msg = f"TorchAO unflatten_tensor_state_dict 返回了未知类型：{type(unflattened)}"
                 raise TypeError(msg)
 
+        # 2.5 Comfy-Org Wan 2.2 原生键名映射 + FP8-Scaled 缩放因子分离
+        fp8_weight_scales: dict[str, Any] = {}
+        if type(model).__name__ == "WanTransformer3DModel" and any(
+            k.startswith(("blocks.", "model.diffusion_model.")) for k in state_dict
+        ):
+            sfu_mod = importlib.import_module("diffusers.loaders.single_file_utils")
+            convert_fn = getattr(sfu_mod, "convert_wan_transformer_to_diffusers", None)
+            if callable(convert_fn):
+                state_dict = convert_fn(state_dict)
+
+        for key in list(state_dict.keys()):
+            if key.endswith(".scale_weight"):
+                fp8_weight_scales[key[: -len(".scale_weight")]] = state_dict.pop(key)
+            elif key.endswith((".scale_input", ".comfy_quant")):
+                state_dict.pop(key)
+
         # 3. 按 assign=True 原地注入预量化张量，保留 Float8Tensor/Int8Tensor 子类语义
         missing, unexpected = model.load_state_dict(state_dict, assign=True, strict=False)
         if hasattr(model, "tie_weights"):
             with contextlib.suppress(Exception):
                 model.tie_weights()
+        if fp8_weight_scales:
+            wrapped_scaled = _wrap_scaled_fp8_modules(model, fp8_weight_scales, dtype)
+            if wrapped_scaled > 0:
+                logger.info(
+                    "已为单文件 FP8-Scaled 模型 %s 的 %d 个线性层启用按层缩放反量化（计算精度=%s）",
+                    component_id.value,
+                    wrapped_scaled,
+                    dtype,
+                )
         # Unsloth 预转换 FP8 文本编码器使用原生 float8_e4m3fn 权重（diffusers_layerwise 格式），
         # 需为裸 FP8 线性层挂载按层动态反量化包装器，避免 F.linear 报 BFloat16 != Float8_e4m3fn。
         wrapped_fp8 = _wrap_raw_fp8_modules(model, dtype)
@@ -710,6 +737,16 @@ class H3CudaEngine:
                 torch_dtype=dtype,
                 **common_kwargs,
             )
+        elif component_id == ComponentId.WAN22_TEXT_ENCODER:
+            transformers_mod = importlib.import_module("transformers")
+            umt5_cls = getattr(transformers_mod, "UMT5EncoderModel", transformers_mod.AutoModel)
+            te_kwargs_wan: dict[str, Any] = {
+                "torch_dtype": dtype,
+                **common_kwargs,
+            }
+            if source.subfolder:
+                te_kwargs_wan["subfolder"] = source.subfolder
+            model = umt5_cls.from_pretrained(source.repo_id, **te_kwargs_wan)
         elif component_id in (
             ComponentId.H3_TEXT_ENCODER,
             ComponentId.QWEN_IMAGE_21_TEXT_ENCODER,
@@ -865,7 +902,14 @@ class H3CudaEngine:
                     for cid in list(cm.get_ids() or ()):
                         with contextlib.suppress(Exception):
                             cm.remove(cid)
-        for attr in ("transformer", "transformer_ref", "text_encoder", "vae", "audio_vae"):
+        for attr in (
+            "transformer",
+            "transformer_2",
+            "transformer_ref",
+            "text_encoder",
+            "vae",
+            "audio_vae",
+        ):
             comp = getattr(pipe, attr, None)
             if comp is not None:
                 self._release_module_hooks_and_cuda(comp)
@@ -892,6 +936,15 @@ class H3CudaEngine:
             ComponentId.FLUX3_KLEIN_DIT_5B,
         ):
             cache_keys_to_evict.add("flux3_klein")
+        elif component_id in (
+            ComponentId.WAN22_TEXT_ENCODER,
+            ComponentId.WAN22_VAE,
+            ComponentId.WAN22_T2V_HIGH_14B,
+            ComponentId.WAN22_T2V_LOW_14B,
+            ComponentId.WAN22_I2V_HIGH_14B,
+            ComponentId.WAN22_I2V_LOW_14B,
+        ):
+            cache_keys_to_evict.update({"wan22_t2v_a14b", "wan22_i2v_a14b"})
         elif component_id in (
             ComponentId.H3_IMAGE_DIT_33B,
             ComponentId.H3_IMAGE_VAE,
@@ -1565,6 +1618,156 @@ class H3CudaEngine:
                 out_png = ctx.output_dir / "output.png"
                 save_png_with_metadata(flux_images[0], out_png, png_meta)
                 return [out_png]
+
+            # Wan 2.2 A14B MoE 视频生成（T2V / I2V · 双 14B 专家 · 16fps 原生 5s）
+            if ctx.feature_id in (
+                FeatureId.VIDEO_WAN22_T2V_A14B,
+                FeatureId.VIDEO_WAN22_I2V_A14B,
+            ):
+                is_wan_i2v = ctx.feature_id == FeatureId.VIDEO_WAN22_I2V_A14B
+                wan_repo = (
+                    "Wan-AI/Wan2.2-I2V-A14B-Diffusers"
+                    if is_wan_i2v
+                    else "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+                )
+                low_cid = (
+                    ComponentId.WAN22_I2V_LOW_14B if is_wan_i2v else ComponentId.WAN22_T2V_LOW_14B
+                )
+                cache_key = "wan22_i2v_a14b" if is_wan_i2v else "wan22_t2v_a14b"
+                report(
+                    JobStage.ENCODE,
+                    0,
+                    steps,
+                    f"正在准备 Wan 2.2 {'I2V' if is_wan_i2v else 'T2V'} A14B 双专家 MoE 流水线...",
+                )
+                low_entry = self._manager.get_component_entry(low_cid)
+                te_entry = self._manager.get_component_entry(ComponentId.WAN22_TEXT_ENCODER)
+                vae_entry = self._manager.get_component_entry(ComponentId.WAN22_VAE)
+                if low_entry is None or low_entry.handle is None:
+                    msg = f"Wan 2.2 低噪专家组件 '{low_cid.value}' 未加载，无法执行双专家推理。"
+                    raise RuntimeError(msg)
+                low_transformer = low_entry.handle
+                apply_attention_backend(low_transformer, plan.attention_backend)
+
+                with self._pipe_lock:
+                    pipe = self._pipe_cache.get(cache_key)
+                    if pipe is None:
+                        diffusers_mod = importlib.import_module("diffusers")
+                        pipe_cls_name = "WanImageToVideoPipeline" if is_wan_i2v else "WanPipeline"
+                        pipe_cls = getattr(
+                            diffusers_mod,
+                            pipe_cls_name,
+                            diffusers_mod.DiffusionPipeline,
+                        )
+                        wan_pipe_kwargs: dict[str, Any] = {
+                            "transformer": transformer,
+                            "transformer_2": low_transformer,
+                            "torch_dtype": dtype,
+                            "cache_dir": str(self.settings.cache_dir),
+                            "token": self.settings.hf_token,
+                        }
+                        if te_entry is not None and te_entry.handle is not None:
+                            wan_pipe_kwargs["text_encoder"] = te_entry.handle
+                        if vae_entry is not None and vae_entry.handle is not None:
+                            wan_pipe_kwargs["vae"] = vae_entry.handle
+                        pipe = pipe_cls.from_pretrained(wan_repo, **wan_pipe_kwargs)
+                        self._pipe_cache[cache_key] = pipe
+                active_pipe = pipe
+                mounted_loras = self._apply_loras(pipe, loras_payload)
+
+                if (
+                    plan.enable_tiled_vae
+                    and hasattr(pipe, "vae")
+                    and hasattr(pipe.vae, "enable_tiling")
+                ):
+                    with contextlib.suppress(Exception):
+                        pipe.vae.enable_tiling()
+
+                # Wan 2.2 A14B 双专家每次仅激活 1 个 14.3GB FP8 专家：
+                # 80G 卡全常驻 GPU；L4 22GB / A100 40GB 自动启用整模型 CPU Offload，
+                # 仅在编码 -> 高噪 -> 低噪 -> VAE 间整块切换，单专家满速上卡不爆显存。
+                wan_offload = plan.offload_engine
+                if (
+                    self.hardware.usable_vram_gb < 45.0
+                    or wan_offload != OffloadEngine.NONE_RESIDENT
+                ):
+                    if hasattr(pipe, "enable_model_cpu_offload") and not getattr(
+                        pipe, "_h3_model_cpu_offload_applied", False
+                    ):
+                        pipe.enable_model_cpu_offload()
+                        pipe._h3_model_cpu_offload_applied = True
+                    wan_offload = OffloadEngine.DIFFUSERS_AUTO_CPU
+                else:
+                    pipe.to("cuda")
+
+                width = align_dimension(int(ctx.payload.get("width", 832)), multiple=16)
+                height = align_dimension(int(ctx.payload.get("height", 480)), multiple=16)
+                duration_sec = float(ctx.payload.get("duration_sec", 5.0))
+                num_frames = align_wan_num_frames(duration_sec, fps=16)
+                default_neg = (
+                    "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，"
+                    "整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，"
+                    "画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，"
+                    "静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
+                )
+                wan_kwargs: dict[str, Any] = {
+                    "prompt": prompt,
+                    "negative_prompt": negative_prompt or default_neg,
+                    "width": width,
+                    "height": height,
+                    "num_frames": num_frames,
+                    "num_inference_steps": steps,
+                    "guidance_scale": guidance_scale,
+                    "guidance_scale_2": guidance_scale,
+                    "generator": torch_mod.Generator("cuda").manual_seed(seed),
+                    "output_type": "pil",
+                    "callback_on_step_end": self._build_step_callback(
+                        ctx, report, steps, plan_summary
+                    ),
+                }
+                if is_wan_i2v:
+                    first_path = ctx.payload.get("first_frame_path")
+                    if not first_path:
+                        raise RuntimeError("Wan 2.2 I2V A14B 缺少首帧图片输入。")
+                    pil_mod = importlib.import_module("PIL.Image")
+                    first_img = load_rgb_image(Path(first_path)).resize(
+                        (width, height), pil_mod.Resampling.LANCZOS
+                    )
+                    wan_kwargs["image"] = first_img
+                    last_path = ctx.payload.get("last_frame_path")
+                    if last_path:
+                        wan_kwargs["last_image"] = load_rgb_image(Path(last_path)).resize(
+                            (width, height), pil_mod.Resampling.LANCZOS
+                        )
+
+                wan_out = self._run_pipe_with_oom_fallback(
+                    pipe=pipe,
+                    transformer=transformer,
+                    call_kwargs=wan_kwargs,
+                    current_offload=wan_offload,
+                    report=report,
+                    steps=steps,
+                )
+                raw_frames = getattr(wan_out, "frames", wan_out)
+                frames = (
+                    raw_frames[0] if isinstance(raw_frames, (list, tuple)) and raw_frames else []
+                )
+                report(JobStage.MUX, steps, steps, "正在将 Wan 2.2 16fps 视频帧封装为 MP4...")
+                out_mp4 = ctx.output_dir / "output.mp4"
+                mux_video_and_audio_mp4(
+                    frames,
+                    None,
+                    32000,
+                    out_mp4,
+                    fps=16,
+                    metadata_tag=f"job={ctx.job_id};model={ctx.feature_id.value}",
+                )
+                artifacts = [out_mp4]
+                if frames:
+                    out_thumb = ctx.output_dir / "thumb.webp"
+                    save_thumbnail_webp(frames[0], out_thumb)
+                    artifacts.append(out_thumb)
+                return artifacts
 
             # 视频 + 原生立体声音频生成（T2VA / FL2VA / Ref2VA / Viggle 换角与重拍）
             is_ref2va = ctx.feature_id in (

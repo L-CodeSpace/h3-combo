@@ -75,6 +75,19 @@ class FeatureReadinessItem(BaseModel):
     pending_jobs: int = Field(default=0, description="排队中的任务数。")
     running_jobs: int = Field(default=0, description="正在执行的任务数。")
     supports_editing: bool = Field(default=False, description="是否支持参考图/视频编辑。")
+    native_min_duration_sec: float = Field(
+        default=5.0, description="视频模型单次原生生成的最短时长（秒）。"
+    )
+    native_max_duration_sec: float = Field(
+        default=15.0, description="视频模型单次原生生成的最长时长（秒，超出此值才触发分段续写）。"
+    )
+    native_fps: int = Field(
+        default=24, description="视频模型原生帧率（H3 为 24fps，Wan 2.2 为 16fps）。"
+    )
+    supports_long_video: bool = Field(
+        default=False, description="是否支持超出原生最长时长后的自动截尾帧分段续写（最高 60s）。"
+    )
+    supports_audio: bool = Field(default=True, description="是否支持原生同步音频生成。")
     supported: bool = Field(default=True, description="当前 CUDA 引擎是否已支持此功能。")
     unsupported_reason: str | None = Field(
         default=None, description="暂未支持时的原因说明（支持时为 null）。"
@@ -311,6 +324,11 @@ def build_features_readiness(
                 pending_jobs=info.pending_jobs,
                 running_jobs=info.running_jobs,
                 supports_editing=spec.supports_editing,
+                native_min_duration_sec=spec.native_min_duration_sec,
+                native_max_duration_sec=spec.native_max_duration_sec,
+                native_fps=spec.native_fps,
+                supports_long_video=spec.supports_long_video,
+                supports_audio=spec.supports_audio,
                 supported=spec.cuda_supported,
                 unsupported_reason=spec.unsupported_reason,
                 benchmark_spec=gen_est.benchmark_spec,
