@@ -80,9 +80,15 @@ def _wrap_raw_fp8_modules(model: Any, compute_dtype: Any) -> int:
         def forward(self, x: Any) -> Any:
             target_dtype = (
                 x.dtype
-                if (hasattr(x, "is_floating_point") and x.is_floating_point())
+                if (
+                    hasattr(x, "is_floating_point")
+                    and x.is_floating_point()
+                    and x.dtype not in fp8_dtypes
+                )
                 else self._h3_compute_dtype
             )
+            if x.dtype != target_dtype:
+                x = x.to(dtype=target_dtype)
             weight = self.weight
             if weight.dtype != target_dtype:
                 weight = weight.to(dtype=target_dtype)
@@ -122,11 +128,18 @@ def _wrap_scaled_fp8_modules(
     model: Any,
     weight_scales: dict[str, Any],
     compute_dtype: Any,
+    *,
+    dequantize_prefixes: tuple[str, ...] = (
+        "condition_embedder.time_embedder",
+        "condition_embedder.time_proj",
+    ),
 ) -> int:
     """为 Comfy-Org FP8-Scaled 权重（weight + scale_weight）挂载按层动态反量化线性层。
 
     - 权重保持原生 float8_e4m3fn（14.3 GB），`scale_weight` 注册为 buffer 随模块迁移；
-    - 前向计算时按需执行 `weight.to(dtype) * weight_scale.to(dtype)`，兼容 CPU offload。
+    - 对 `time_embedder` / `time_proj` 等极小时间步层直接反量化为 `compute_dtype`（BF16），
+      避免上游 `transformer_wan.py` 读到 `float8_e4m3fn` 后把正弦时间步强转 FP8 导致崩溃与精度损失；
+    - 前向计算时绝不采用 FP8 作为计算精度，按需执行 `weight.to(dtype) * weight_scale.to(dtype)`。
     """
     if not weight_scales or compute_dtype is None or not hasattr(model, "named_children"):
         return 0
@@ -160,9 +173,15 @@ def _wrap_scaled_fp8_modules(
         def forward(self, x: Any) -> Any:
             target_dtype = (
                 x.dtype
-                if (hasattr(x, "is_floating_point") and x.is_floating_point())
+                if (
+                    hasattr(x, "is_floating_point")
+                    and x.is_floating_point()
+                    and x.dtype not in fp8_dtypes
+                )
                 else self._h3_compute_dtype
             )
+            if x.dtype != target_dtype:
+                x = x.to(dtype=target_dtype)
             weight = self.weight
             if weight.dtype != target_dtype:
                 weight = weight.to(dtype=target_dtype)
@@ -191,6 +210,17 @@ def _wrap_scaled_fp8_modules(
                 and type(weight.data) is torch_mod.Tensor
                 and weight.dtype in fp8_dtypes
             ):
+                if dequantize_prefixes and any(fqn.startswith(p) for p in dequantize_prefixes):
+                    deq_w = weight.data.to(dtype=compute_dtype) * scale_t.detach().to(
+                        device=weight.device, dtype=compute_dtype
+                    )
+                    child.weight = nn_mod.Parameter(deq_w, requires_grad=False)
+                    if child.bias is not None and child.bias.dtype != compute_dtype:
+                        child.bias = nn_mod.Parameter(
+                            child.bias.data.to(dtype=compute_dtype), requires_grad=False
+                        )
+                    wrapped += 1
+                    continue
                 setattr(
                     parent,
                     child_name,

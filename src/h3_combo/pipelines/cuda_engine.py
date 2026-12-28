@@ -558,7 +558,8 @@ class H3CudaEngine:
 
         # 2.5 Comfy-Org Wan 2.2 原生键名映射 + FP8-Scaled 缩放因子分离
         fp8_weight_scales: dict[str, Any] = {}
-        if type(model).__name__ == "WanTransformer3DModel" and any(
+        is_wan_transformer = type(model).__name__ == "WanTransformer3DModel"
+        if is_wan_transformer and any(
             k.startswith(("blocks.", "model.diffusion_model.")) for k in state_dict
         ):
             sfu_mod = importlib.import_module("diffusers.loaders.single_file_utils")
@@ -567,10 +568,22 @@ class H3CudaEngine:
                 state_dict = convert_fn(state_dict)
 
         for key in list(state_dict.keys()):
-            if key.endswith(".scale_weight"):
-                fp8_weight_scales[key[: -len(".scale_weight")]] = state_dict.pop(key)
-            elif key.endswith((".scale_input", ".comfy_quant")):
+            if key == "scaled_fp8" or key.endswith((".scale_input", ".comfy_quant")):
                 state_dict.pop(key)
+            elif key.endswith(".scale_weight"):
+                fp8_weight_scales[key[: -len(".scale_weight")]] = state_dict.pop(key)
+
+        if is_wan_transformer and fp8_weight_scales:
+            # Comfy-Org FP8 权重中的非 FP8 层（patch_embedding / norm / modulation / bias）
+            # 默认为 float16，统一转成 compute dtype（BF16）以与 UMT5/VAE 对齐并杜绝 FP16 溢出。
+            torch_mod_cast = importlib.import_module("torch")
+            for key, tensor in list(state_dict.items()):
+                if (
+                    hasattr(tensor, "dtype")
+                    and tensor.dtype == torch_mod_cast.float16
+                    and dtype != torch_mod_cast.float16
+                ):
+                    state_dict[key] = tensor.to(dtype=dtype)
 
         # 3. 按 assign=True 原地注入预量化张量，保留 Float8Tensor/Int8Tensor 子类语义
         missing, unexpected = model.load_state_dict(state_dict, assign=True, strict=False)
