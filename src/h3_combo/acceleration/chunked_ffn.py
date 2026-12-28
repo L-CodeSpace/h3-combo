@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import importlib.util
 import inspect
 import logging
 import math
@@ -171,7 +172,10 @@ def apply_hyperflow_flash_optimizations(
         return result
     result["is_hyperflow_flash"] = True
 
-    # 1) W8A8 INT8 Hadamard 旋转量化内核切至 factored（8.5 KiB 共享内存，高 SM 占用率）
+    # 1) W8A8 INT8 Hadamard 旋转量化内核切至 factored（8.5 KiB 共享内存，高 SM 占用率），
+    #    若环境已安装 sgl_kernel 则自动启用 CUTLASS 融合 int8_scaled_mm（再提速 1.25×–1.45×）
+    has_sgl_kernel = importlib.util.find_spec("sgl_kernel") is not None
+    desired_gemm = "sgl" if has_sgl_kernel else None
     int8_mods: list[Any] = []
     int8_cls = getattr(model_mod, "Int8RotLinear", None)
     if int8_cls is not None:
@@ -186,14 +190,26 @@ def apply_hyperflow_flash_optimizations(
         if callable(set_ko):
             with contextlib.suppress(Exception):
                 cur_opts = getattr(im, "KERNEL_OPTIONS", {})
-                if not isinstance(cur_opts, dict) or cur_opts.get("rotate_quant") != rotate_quant:
-                    set_ko(rotate_quant=rotate_quant)
+                need_rot = (
+                    not isinstance(cur_opts, dict) or cur_opts.get("rotate_quant") != rotate_quant
+                )
+                need_gemm = desired_gemm is not None and (
+                    not isinstance(cur_opts, dict) or cur_opts.get("int8_gemm") != desired_gemm
+                )
+                if need_rot or need_gemm:
+                    ko_kwargs: dict[str, Any] = {"rotate_quant": rotate_quant}
+                    if desired_gemm is not None:
+                        ko_kwargs["int8_gemm"] = desired_gemm
+                    set_ko(**ko_kwargs)
                     logger.info(
                         "已启用 HyperFlow H3 Flash INT8 官方内核调优"
-                        "（rotate_quant=%s，8.5 KiB 共享内存高占用）",
+                        "（rotate_quant=%s，int8_gemm=%s，8.5 KiB 共享内存高占用）",
                         rotate_quant,
+                        desired_gemm or "auto",
                     )
                 result["rotate_quant"] = rotate_quant
+                if desired_gemm is not None:
+                    result["int8_gemm"] = desired_gemm
 
     # 2) 低秩线性层零填充从 64 收紧至 8（无损提速 2%-7%，须在换页前执行）
     set_lr = getattr(model_mod, "set_lowrank_rank_multiple", None)
@@ -232,6 +248,50 @@ def apply_hyperflow_flash_optimizations(
             )
 
     return result
+
+
+def configure_smart_tiled_vae(
+    pipe: Any,
+    *,
+    enable_tiled_vae: bool,
+    is_video: bool,
+    width: int,
+    height: int,
+    duration_sec: float = 5.0,
+    usable_vram_gb: float = 20.0,
+    tile_decode_batch_size: int | None = None,
+) -> bool:
+    """按画幅与显存动态开关 Tiled VAE：1K/480p 显存充裕时直通解码提速，高分/长视频开启防 OOM。"""
+    vae = getattr(pipe, "vae", None)
+    if vae is None:
+        return False
+
+    pixels = max(width, 64) * max(height, 64)
+    should_tile = enable_tiled_vae
+    if enable_tiled_vae:
+        if is_video:
+            pixel_seconds = (pixels / 1_000_000.0) * max(duration_sec, 1.0)
+            if pixel_seconds <= 3.5 and usable_vram_gb >= 18.0:
+                should_tile = False
+        elif pixels <= 1_500_000 and usable_vram_gb >= 16.0:
+            should_tile = False
+
+    if should_tile:
+        if hasattr(vae, "enable_tiling"):
+            if tile_decode_batch_size is not None:
+                try:
+                    vae.enable_tiling(tile_decode_batch_size=tile_decode_batch_size)
+                except TypeError:
+                    vae.enable_tiling()
+            else:
+                vae.enable_tiling()
+            return True
+        return False
+
+    if hasattr(vae, "disable_tiling"):
+        with contextlib.suppress(Exception):
+            vae.disable_tiling()
+    return False
 
 
 def remove_chunked_feed_forward(model: Any) -> int:

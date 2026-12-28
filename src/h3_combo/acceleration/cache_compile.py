@@ -184,6 +184,18 @@ def configure_cuda_global_flags(enable_tf32: bool) -> None:
         pass
 
 
+def _is_regional_compile_unsafe(transformer: Any) -> bool:
+    """识别不兼容 torch.compile 区域编译的自定义量化主干（防图断裂与重编译崩溃）。"""
+    if transformer is None:
+        return True
+    if type(transformer).__name__ == "HyperFlowH3FlashTransformer3DModel":
+        return True
+    return bool(
+        getattr(transformer, "is_loaded_in_4bit", False)
+        or getattr(transformer, "is_loaded_in_8bit", False)
+    )
+
+
 def apply_cache_and_compile(
     transformer: Any,
     *,
@@ -243,6 +255,12 @@ def apply_cache_and_compile(
         case CompileMode.OFF:
             pass
         case CompileMode.REGIONAL_DEFAULT:
+            if _is_regional_compile_unsafe(transformer):
+                logger.info(
+                    "已为自定义量化/分片主干 %s 跳过区域编译（保持原生高效 Triton/量化内核）。",
+                    type(transformer).__name__,
+                )
+                return transformer, applied
             try:
                 if hasattr(transformer, "compile_repeated_blocks"):
                     try:

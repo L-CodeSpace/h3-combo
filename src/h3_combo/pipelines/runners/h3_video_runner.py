@@ -5,7 +5,11 @@ import importlib
 from pathlib import Path
 from typing import Any
 
-from h3_combo.acceleration import apply_offload_engine, compute_dynamic_vram_reserve_gb
+from h3_combo.acceleration import (
+    apply_offload_engine,
+    compute_dynamic_vram_reserve_gb,
+    configure_smart_tiled_vae,
+)
 from h3_combo.catalog import ComponentId, FeatureId
 from h3_combo.pipelines.clipproj import is_clipproj_encoder
 from h3_combo.pipelines.media_io import (
@@ -95,8 +99,21 @@ def run_h3_video(
         pipe.update_components(**update_map)
         mounted_loras = engine._apply_loras(pipe, effective_loras)
 
-    if rc.plan.enable_tiled_vae and hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
-        pipe.vae.enable_tiling()
+    width = align_dimension(int(ctx.payload.get("width", 1280)))
+    height = align_dimension(int(ctx.payload.get("height", 768)))
+    duration_sec = float(ctx.payload.get("duration_sec", 5.0))
+    num_frames = align_h3_num_frames(duration_sec)
+    generate_audio = bool(ctx.payload.get("generate_audio", True))
+
+    configure_smart_tiled_vae(
+        pipe,
+        enable_tiled_vae=rc.plan.enable_tiled_vae,
+        is_video=True,
+        width=width,
+        height=height,
+        duration_sec=duration_sec,
+        usable_vram_gb=engine.hardware.usable_vram_gb,
+    )
     engine._try_enable_light_vae(pipe, rc.plan.use_light_vae)
     if not rc.isolate_h3_phases:
         audio_vae = getattr(pipe, "audio_vae", None)
@@ -105,9 +122,9 @@ def run_h3_video(
                 audio_vae.set_attention_backend("native")
         vid_reserve_gb = compute_dynamic_vram_reserve_gb(
             is_video=True,
-            height=int(ctx.payload.get("height", 768)),
-            width=int(ctx.payload.get("width", 1280)),
-            duration_sec=float(ctx.payload.get("duration_sec", 5.0)),
+            height=height,
+            width=width,
+            duration_sec=duration_sec,
             block_chunked=bool(getattr(transformer, "_h3_block_chunk_applied", False)),
         )
         apply_offload_engine(
@@ -117,12 +134,6 @@ def run_h3_video(
             engine.hardware,
             reserve_vram_gb=vid_reserve_gb,
         )
-
-    width = align_dimension(int(ctx.payload.get("width", 1280)))
-    height = align_dimension(int(ctx.payload.get("height", 768)))
-    duration_sec = float(ctx.payload.get("duration_sec", 5.0))
-    num_frames = align_h3_num_frames(duration_sec)
-    generate_audio = bool(ctx.payload.get("generate_audio", True))
 
     call_kwargs: dict[str, Any] = {
         "prompt": rc.prompt,

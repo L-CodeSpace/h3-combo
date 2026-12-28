@@ -1297,8 +1297,13 @@ class H3CudaEngine:
         plan_summary: str,
     ) -> Any:
         last_reported_idx = [-1]
-        started_at = time.monotonic()
-        last_step_at = [started_at]
+        started_at = [time.monotonic()]
+        last_step_at = [started_at[0]]
+
+        def _reset_timer() -> None:
+            now = time.monotonic()
+            started_at[0] = now
+            last_step_at[0] = now
 
         def _callback(
             _pipe: Any,
@@ -1314,7 +1319,7 @@ class H3CudaEngine:
             last_reported_idx[0] = step_idx
             now = time.monotonic()
             step_sec = max(0.0, now - last_step_at[0])
-            elapsed_sec = max(0.0, now - started_at)
+            elapsed_sec = max(0.0, now - started_at[0])
             last_step_at[0] = now
             clamped = min(step_idx + 1, max(total_steps, 1))
             remaining_steps = max(0, total_steps - clamped)
@@ -1336,6 +1341,8 @@ class H3CudaEngine:
             )
             return callback_kwargs
 
+        cb_obj: Any = _callback
+        cb_obj.reset_timer = _reset_timer
         return _callback
 
     def _run_pipe_with_oom_fallback(
@@ -1483,6 +1490,7 @@ class H3CudaEngine:
             is_distilled_flash=spec.is_distilled_flash,
             execution_tier=ctx.execution_tier,
         )
+        self._requested_compile_mode = accel_config.compile_mode
         configure_cuda_global_flags(plan.enable_tf32)
 
         primary_entry = self._manager.get_component_entry(spec.primary_component)

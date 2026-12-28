@@ -9,6 +9,7 @@ from typing import Any
 
 from h3_combo.acceleration import (
     CacheStrategy,
+    CompileMode,
     H3TextEncoderMode,
     apply_attention_backend,
     apply_cache_and_compile,
@@ -216,6 +217,10 @@ def track_scheduler_step_progress(
     在每个去噪步结束时均严格调用一次 `pipe.scheduler.step(...)`。拦截此方法可实时推送
     `第 1/N → 2/N → … → N/N 步` 与每步 ETA，并支持中途立即取消；退出时自动还原。
     """
+    reset_timer_fn = getattr(step_callback, "reset_timer", None)
+    if callable(reset_timer_fn):
+        reset_timer_fn()
+
     scheduler = getattr(pipe, "scheduler", None)
     orig_step = getattr(scheduler, "step", None)
     if step_callback is None or scheduler is None or not callable(orig_step):
@@ -684,6 +689,26 @@ def run_h3_modular_two_phase(
         reserve_vram_gb=h3_reserve_gb,
         coalesce_swapped=use_coalesced_swap,
     )
+    # 若实际 Partial BlockSwap 计算结果是全块常驻（swapped_blocks == 0，零换页钩子），
+    # 且用户开启了区域编译，则安全放行 compile_repeated_blocks()（HyperFlow INT8 在内部跳过）。
+    swap_plan = getattr(transformer, "_h3_partial_block_swap_plan", None)
+    req_compile = getattr(engine, "_requested_compile_mode", None)
+    if (
+        swap_plan is not None
+        and getattr(swap_plan, "swapped_blocks", 1) == 0
+        and primary_component_id not in engine._compiled_ids
+        and plan.compile_mode == CompileMode.OFF
+        and req_compile == CompileMode.REGIONAL_DEFAULT
+    ):
+        transformer, compiled_tags = apply_cache_and_compile(
+            transformer,
+            cache_strategy=CacheStrategy.NONE,
+            cache_threshold=plan.cache_threshold,
+            compile_mode=CompileMode.REGIONAL_DEFAULT,
+        )
+        if compiled_tags:
+            engine._compiled_ids.add(primary_component_id)
+            primary_entry.handle = transformer
 
     saved_vals, saved_inters = _snapshot_pipeline_state(state)
     report(JobStage.DENOISE, 0, steps, f"正在绘制画面（第 0/{steps} 步）...")

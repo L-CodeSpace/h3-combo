@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import logging
-import math
 import shutil
 import struct
 import subprocess
 import tempfile
 import wave
 from collections.abc import Sequence
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal
 
@@ -148,21 +149,44 @@ def save_png_with_metadata(
     return output_path
 
 
-def _write_pcm16_wav(
-    wav_path: Path,
-    audio_samples_stereo: list[tuple[float, float]],
-    sampling_rate: int,
-) -> None:
+def _normalize_stereo_audio_f32(audio_waveform: Any) -> Any:
+    """将任意 Tensor/ndarray 音频波形规范化为连续 (2, N) float32 立体声数组（范围 [-1, 1]）。"""
+    if audio_waveform is None:
+        return None
+    np_mod = importlib.import_module("numpy")
+    audio_np = (
+        audio_waveform.detach().float().cpu().numpy()
+        if hasattr(audio_waveform, "detach")
+        else np_mod.asarray(audio_waveform, dtype=np_mod.float32)
+    )
+    if audio_np.size == 0:
+        return None
+    if audio_np.ndim == 3:
+        audio_np = audio_np[0]
+    if audio_np.ndim == 1:
+        audio_np = np_mod.stack([audio_np, audio_np], axis=0)
+    elif audio_np.ndim == 2:
+        if audio_np.shape[0] == 1:
+            audio_np = np_mod.repeat(audio_np, 2, axis=0)
+        elif audio_np.shape[0] != 2 and audio_np.shape[1] == 2:
+            audio_np = audio_np.T
+        elif audio_np.shape[0] > 2:
+            audio_np = audio_np[:2]
+    else:
+        flat = audio_np.reshape(-1)
+        audio_np = np_mod.stack([flat, flat], axis=0)
+    return np_mod.ascontiguousarray(np_mod.clip(audio_np, -1.0, 1.0), dtype=np_mod.float32)
+
+
+def _write_stereo_float_wav(wav_path: Path, audio_np: Any, sampling_rate: int) -> None:
+    """将 (2, N) float32 真实立体声波形以向量化方式毫秒级写入 16-bit PCM WAV 文件。"""
+    np_mod = importlib.import_module("numpy")
+    interleaved = np_mod.clip(audio_np.T * 32767.0, -32767.0, 32767.0).astype("<i2")
     with wave.open(str(wav_path), "wb") as wf:
         wf.setnchannels(2)
         wf.setsampwidth(2)
-        wf.setframerate(sampling_rate)
-        raw = bytearray()
-        for left, right in audio_samples_stereo:
-            li = max(-32767, min(32767, int(left * 32767.0)))
-            ri = max(-32767, min(32767, int(right * 32767.0)))
-            raw.extend(struct.pack("<hh", li, ri))
-        wf.writeframes(bytes(raw))
+        wf.setframerate(int(sampling_rate))
+        wf.writeframes(interleaved.tobytes())
 
 
 def _write_minimal_mp4_placeholder(output_path: Path, metadata_tag: str) -> Path:
@@ -190,86 +214,131 @@ def mux_video_and_audio_mp4(
         msg = "无法将空帧序列封装为 MP4。"
         raise ValueError(msg)
 
+    width, height = frames[0].size
+    width = max(2, width - (width % 2))
+    height = max(2, height - (height % 2))
+
     # 优先通道 1：使用 PyAV（Colab cuda 依赖组内置）进行内存零落地高速混流
     try:
         av_mod = importlib.import_module("av")
         np_mod = importlib.import_module("numpy")
+        audio_np = _normalize_stereo_audio_f32(audio_waveform)
 
-        width, height = frames[0].size
-        width = width - (width % 2)
-        height = height - (height % 2)
+        v_time_base = Fraction(1, fps)
+        a_time_base = Fraction(1, int(sampling_rate))
 
         with av_mod.open(str(output_path), mode="w") as container:
             v_stream = container.add_stream("libx264", rate=fps)
             v_stream.width = width
             v_stream.height = height
             v_stream.pix_fmt = "yuv420p"
+            v_stream.options = {"crf": "18", "preset": "fast"}
+            with contextlib.suppress(Exception):
+                v_stream.time_base = v_time_base
 
-            for pil_img in frames:
+            a_stream: Any = None
+            if audio_np is not None:
+                try:
+                    a_stream = container.add_stream("aac", rate=int(sampling_rate), layout="stereo")
+                except TypeError:
+                    a_stream = container.add_stream("aac", rate=int(sampling_rate))
+                with contextlib.suppress(Exception):
+                    a_stream.time_base = a_time_base
+
+            for idx, pil_img in enumerate(frames):
                 if pil_img.size != (width, height):
                     pil_img = pil_img.resize((width, height))
                 arr = np_mod.asarray(pil_img.convert("RGB"))
                 v_frame = av_mod.VideoFrame.from_ndarray(arr, format="rgb24")
+                v_frame.pts = idx
+                v_frame.time_base = v_time_base
                 for packet in v_stream.encode(v_frame):
                     container.mux(packet)
 
             for packet in v_stream.encode():
                 container.mux(packet)
 
-            if audio_waveform is not None:
-                a_stream = container.add_stream("aac", rate=sampling_rate)
-                audio_np = (
-                    audio_waveform.detach().float().cpu().numpy()
-                    if hasattr(audio_waveform, "detach")
-                    else np_mod.asarray(audio_waveform, dtype=np_mod.float32)
-                )
-                if audio_np.ndim == 3:
-                    audio_np = audio_np[0]
-                if audio_np.ndim == 1:
-                    audio_np = np_mod.stack([audio_np, audio_np], axis=0)
-                audio_np = np_mod.clip(audio_np, -1.0, 1.0)
-                a_frame = av_mod.AudioFrame.from_ndarray(audio_np, format="fltp", layout="stereo")
-                a_frame.sample_rate = sampling_rate
-                for packet in a_stream.encode(a_frame):
-                    container.mux(packet)
+            if a_stream is not None and audio_np is not None:
+                total_samples = int(audio_np.shape[1])
+                chunk_size = int(getattr(a_stream.codec_context, "frame_size", 0) or 1024)
+                for pos in range(0, total_samples, chunk_size):
+                    chunk = np_mod.ascontiguousarray(audio_np[:, pos : pos + chunk_size])
+                    a_frame = av_mod.AudioFrame.from_ndarray(chunk, format="fltp", layout="stereo")
+                    a_frame.sample_rate = int(sampling_rate)
+                    a_frame.pts = pos
+                    a_frame.time_base = a_time_base
+                    for packet in a_stream.encode(a_frame):
+                        container.mux(packet)
                 for packet in a_stream.encode():
                     container.mux(packet)
     except ImportError:
         pass
     except Exception as exc:
-        logger.warning("PyAV 混流失败（%s），将尝试 FFmpeg 命令行回退。", exc)
+        logger.warning("PyAV 混流失败（%s），将尝试 FFmpeg 原始视频流管道回退。", exc)
     else:
         return output_path
 
-    # 回退通道 2：调用系统 FFmpeg 命令行
+    # 回退通道 2：FFmpeg stdin 原始 RGB24 管道 + 真实立体声 WAV（零 PNG 落盘，1-2 秒出片）
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is not None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            for idx, frame in enumerate(frames):
-                frame.save(tmp_dir / f"frame_{idx:05d}.png")
             cmd = [
                 ffmpeg_bin,
                 "-y",
-                "-framerate",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-vcodec",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                f"{width}x{height}",
+                "-r",
                 str(fps),
                 "-i",
-                str(tmp_dir / "frame_%05d.png"),
+                "pipe:0",
             ]
-            if audio_waveform is not None:
+            audio_np = None
+            with contextlib.suppress(Exception):
+                audio_np = _normalize_stereo_audio_f32(audio_waveform)
+            if audio_np is not None:
                 wav_path = tmp_dir / "audio.wav"
-                num_samples = int(len(frames) / fps * sampling_rate)
-                tone = [
-                    (
-                        0.15 * math.sin(2.0 * math.pi * 440.0 * i / sampling_rate),
-                        0.15 * math.sin(2.0 * math.pi * 554.37 * i / sampling_rate),
-                    )
-                    for i in range(max(num_samples, 1))
+                _write_stereo_float_wav(wav_path, audio_np, sampling_rate)
+                cmd.extend(["-i", str(wav_path), "-c:a", "aac", "-b:a", "192k", "-shortest"])
+            cmd.extend(
+                [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    "18",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(output_path),
                 ]
-                _write_pcm16_wav(wav_path, tone, sampling_rate)
-                cmd.extend(["-i", str(wav_path), "-c:a", "aac", "-shortest"])
-            cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", str(output_path)])
-            proc = subprocess.run(cmd, check=False, capture_output=True)
+            )
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                assert proc.stdin is not None
+                for pil_img in frames:
+                    if pil_img.size != (width, height):
+                        pil_img = pil_img.resize((width, height))
+                    proc.stdin.write(pil_img.convert("RGB").tobytes())
+                proc.stdin.close()
+                proc.wait()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                    proc.wait()
             if proc.returncode == 0 and output_path.is_file():
                 return output_path
 

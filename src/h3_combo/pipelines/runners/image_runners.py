@@ -7,7 +7,11 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from h3_combo.acceleration import OffloadEngine, apply_offload_engine
+from h3_combo.acceleration import (
+    OffloadEngine,
+    apply_offload_engine,
+    configure_smart_tiled_vae,
+)
 from h3_combo.catalog import ComponentId, FeatureId
 from h3_combo.pipelines.clipproj import is_clipproj_encoder
 from h3_combo.pipelines.media_io import align_dimension, load_rgb_image, save_png_with_metadata
@@ -59,16 +63,19 @@ def run_h3_image(engine: Any, rc: RunnerContext) -> RunnerResult:
         pipe.update_components(**update_map)
         mounted_loras = engine._apply_loras(pipe, rc.loras_payload)
 
-    if rc.plan.enable_tiled_vae and hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
-        try:
-            pipe.vae.enable_tiling(tile_decode_batch_size=8)
-        except TypeError:
-            pipe.vae.enable_tiling()
-    if not rc.isolate_h3_phases:
-        apply_offload_engine(pipe, transformer, rc.plan.offload_engine, engine.hardware)
-
     width = align_dimension(int(ctx.payload.get("width", 1024)))
     height = align_dimension(int(ctx.payload.get("height", 1024)))
+    configure_smart_tiled_vae(
+        pipe,
+        enable_tiled_vae=rc.plan.enable_tiled_vae,
+        is_video=False,
+        width=width,
+        height=height,
+        usable_vram_gb=engine.hardware.usable_vram_gb,
+        tile_decode_batch_size=8,
+    )
+    if not rc.isolate_h3_phases:
+        apply_offload_engine(pipe, transformer, rc.plan.offload_engine, engine.hardware)
     call_kwargs: dict[str, Any] = {
         "prompt": rc.prompt,
         "width": width,
@@ -170,11 +177,17 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
 
     mounted_loras = engine._apply_loras(pipe, rc.loras_payload)
 
-    if rc.plan.enable_tiled_vae and hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
-        try:
-            pipe.vae.enable_tiling(tile_decode_batch_size=8)
-        except TypeError:
-            pipe.vae.enable_tiling()
+    width = align_dimension(int(ctx.payload.get("width", 1024)))
+    height = align_dimension(int(ctx.payload.get("height", 1024)))
+    configure_smart_tiled_vae(
+        pipe,
+        enable_tiled_vae=rc.plan.enable_tiled_vae,
+        is_video=False,
+        width=width,
+        height=height,
+        usable_vram_gb=engine.hardware.usable_vram_gb,
+        tile_decode_batch_size=8,
+    )
 
     qwen_offload = rc.plan.offload_engine
     if qwen_offload == OffloadEngine.NONE_RESIDENT:
@@ -205,8 +218,6 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
     else:
         apply_offload_engine(pipe, rc.transformer, qwen_offload, engine.hardware)
 
-    width = align_dimension(int(ctx.payload.get("width", 1024)))
-    height = align_dimension(int(ctx.payload.get("height", 1024)))
     qwen_prompt = compile_qwen21_prompt(
         rc.prompt,
         transparent_background=bool(ctx.payload.get("transparent_background", False)),
@@ -425,11 +436,17 @@ def run_flux3_klein(engine: Any, rc: RunnerContext) -> RunnerResult:
     pipe.update_components(**flux_update)
     mounted_loras = engine._apply_loras(pipe, rc.loras_payload)
 
-    if rc.plan.enable_tiled_vae and hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
-        try:
-            pipe.vae.enable_tiling(tile_decode_batch_size=8)
-        except TypeError:
-            pipe.vae.enable_tiling()
+    width = align_dimension(int(ctx.payload.get("width", 1024)))
+    height = align_dimension(int(ctx.payload.get("height", 1024)))
+    configure_smart_tiled_vae(
+        pipe,
+        enable_tiled_vae=rc.plan.enable_tiled_vae,
+        is_video=False,
+        width=width,
+        height=height,
+        usable_vram_gb=engine.hardware.usable_vram_gb,
+        tile_decode_batch_size=8,
+    )
 
     flux_offload = rc.plan.offload_engine
     if flux_offload == OffloadEngine.NONE_RESIDENT and engine.hardware.usable_vram_gb >= 16.0:
@@ -445,8 +462,6 @@ def run_flux3_klein(engine: Any, rc: RunnerContext) -> RunnerResult:
     else:
         apply_offload_engine(pipe, rc.transformer, flux_offload, engine.hardware)
 
-    width = align_dimension(int(ctx.payload.get("width", 1024)))
-    height = align_dimension(int(ctx.payload.get("height", 1024)))
     bboxes = ctx.payload.get("bounding_boxes", ())
     flux_prompt = compile_flux3_layout_prompt(rc.prompt, bboxes)
     flux_kwargs: dict[str, Any] = {

@@ -22,6 +22,7 @@ from h3_combo.acceleration.cache_compile import (
 from h3_combo.acceleration.chunked_ffn import (
     apply_chunked_feed_forward,
     apply_hyperflow_flash_optimizations,
+    configure_smart_tiled_vae,
     remove_chunked_feed_forward,
 )
 from h3_combo.acceleration.config import (
@@ -67,6 +68,7 @@ __all__ = [
     "compute_dynamic_vram_reserve_gb",
     "compute_partial_block_swap_plan",
     "configure_cuda_global_flags",
+    "configure_smart_tiled_vae",
     "find_transformer_blocks",
     "get_taylor_cache_stats",
     "probe_available_attention_backends",
