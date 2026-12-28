@@ -1,6 +1,6 @@
 [project]
 name = "h3-combo"
-version = "0.1.22"
+version = "0.1.23"
 description = "面向 Google Colab CUDA 的 MiniMax H3 视频与图像全能加速套件"
 readme = "README.md"
 authors = [

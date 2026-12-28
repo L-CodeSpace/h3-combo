@@ -348,12 +348,12 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         is_distilled_flash=False,
         ephemeral=False,
         supports_editing=False,
-        use_case="阿里通义万相 2.2 双专家 MoE 文生视频，电影级镜头与中文提示词理解（原生最长 5s）",
+        use_case="阿里通义万相 2.2 双专家 MoE 文生视频，超过 5s 自动按原生 5s 切段续写至 60s",
         speed_hint="MoE · 40步",
         recommended_for="电影质感 T2V",
         description=(
             "Wan 2.2 T2V A14B（高/低噪双 14B MoE 专家，Comfy-Org FP8 预量化），"
-            "单专家仅 14.3 GB 显存，支持 480p/720p 16fps 最高 5s（81 帧）原生出片。"
+            "单专家仅 14.3 GB 显存，原生 5s（81 帧 16fps），超 5s 自动按 5s 切段续写至 60s。"
         ),
         min_recommended_vram_gb=20.0,
         min_recommended_ram_gb=32.0,
@@ -362,7 +362,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         native_min_duration_sec=2.0,
         native_max_duration_sec=5.0,
         native_fps=16,
-        supports_long_video=False,
+        supports_long_video=True,
         supports_audio=False,
     ),
     FeatureId.VIDEO_WAN22_I2V_A14B: FeatureSpec(

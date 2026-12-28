@@ -265,7 +265,7 @@ export const VIDEO_MODEL_CATALOG: ReadonlyArray<ModelCatalogEntry<VideoModelId>>
       name: "Wan 2.2 T2V A14B（文生视频 · MoE）",
       category: "video_wan",
       speedHint: "MoE · 40步",
-      useCase: "阿里通义万相 2.2 双专家文生视频，电影运镜与强中文理解（原生最长 5s）",
+      useCase: "阿里通义万相 2.2 双专家文生视频，超过 5s 自动按原生 5s 切段续写至 60s",
       defaultSteps: 40,
       defaultCfg: 3.5,
       isDistilled: false,

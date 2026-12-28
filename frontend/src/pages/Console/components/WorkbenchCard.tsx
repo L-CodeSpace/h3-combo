@@ -162,7 +162,7 @@ function getFallbackVideoDurationSpec(id: VideoModelId): {
       minSec: 2,
       nativeMaxSec: 5,
       fps: 16,
-      supportsLongVideo: false,
+      supportsLongVideo: true,
       supportsAudio: false,
     };
   }

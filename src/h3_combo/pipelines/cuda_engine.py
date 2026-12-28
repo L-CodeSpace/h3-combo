@@ -1723,6 +1723,95 @@ class H3CudaEngine:
                     "画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，"
                     "静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
                 )
+                base_step_cb = self._build_step_callback(ctx, report, steps, plan_summary)
+                wan_step_cb: Any = base_step_cb
+
+                # Wan 2.2 T2V 长视频续写段（第 2..N 段收到上一段尾帧 first_frame_path）：
+                # 利用因果 3D VAE 将尾帧编码为潜空间第 0 帧 z0，并在去噪前 85% 步通过
+                # Rectified Flow 轨迹锚定（(1-sigma)*z0 + sigma*eps0）实现零额外权重平滑续写。
+                t2v_tail_path = ctx.payload.get("first_frame_path") if not is_wan_i2v else None
+                if t2v_tail_path and hasattr(pipe, "vae") and pipe.vae is not None:
+                    with contextlib.suppress(Exception):
+                        np_mod = importlib.import_module("numpy")
+                        pil_mod = importlib.import_module("PIL.Image")
+                        tail_img = load_rgb_image(Path(t2v_tail_path)).resize(
+                            (width, height), pil_mod.Resampling.LANCZOS
+                        )
+                        arr = (np_mod.asarray(tail_img, dtype=np_mod.float32) / 127.5) - 1.0
+                        frame_t = (
+                            torch_mod.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).unsqueeze(2)
+                        )
+                        vae_mod = pipe.vae
+                        orig_vae_dev = next(vae_mod.parameters()).device
+                        vae_dtype = next(vae_mod.parameters()).dtype
+                        moved_vae = str(orig_vae_dev) != "cuda" and torch_mod.cuda.is_available()
+                        if moved_vae:
+                            vae_mod.to("cuda")
+                        try:
+                            with torch_mod.no_grad():
+                                enc_in = frame_t.to(
+                                    device=next(vae_mod.parameters()).device,
+                                    dtype=vae_dtype,
+                                )
+                                enc_out = vae_mod.encode(enc_in)
+                                z0 = enc_out.latent_dist.mode()
+                                l_mean = torch_mod.tensor(
+                                    vae_mod.config.latents_mean,
+                                    device=z0.device,
+                                    dtype=z0.dtype,
+                                ).view(1, vae_mod.config.z_dim, 1, 1, 1)
+                                l_std = 1.0 / torch_mod.tensor(
+                                    vae_mod.config.latents_std,
+                                    device=z0.device,
+                                    dtype=z0.dtype,
+                                ).view(1, vae_mod.config.z_dim, 1, 1, 1)
+                                anchor_z0 = ((z0 - l_mean) * l_std).detach().to("cpu")
+                        finally:
+                            if moved_vae:
+                                vae_mod.to(orig_vae_dev)
+                                _flush_cuda_cache()
+
+                        anchor_gen = torch_mod.Generator("cpu").manual_seed(seed + 7919)
+                        anchor_eps = torch_mod.randn(
+                            anchor_z0.shape, generator=anchor_gen, dtype=torch_mod.float32
+                        )
+                        anchor_cutoff = max(1, int(steps * 0.85))
+
+                        def _wan_t2v_continue_cb(
+                            pipe_obj: Any,
+                            step_idx: int,
+                            timestep: Any,
+                            callback_kwargs: dict[str, Any],
+                        ) -> dict[str, Any]:
+                            out_kw: dict[str, Any] = base_step_cb(
+                                pipe_obj, step_idx, timestep, callback_kwargs
+                            )
+                            lat = out_kw.get("latents")
+                            if (
+                                lat is not None
+                                and step_idx < anchor_cutoff
+                                and lat.ndim == 5
+                                and lat.shape[1] == anchor_z0.shape[1]
+                                and lat.shape[3:] == anchor_z0.shape[3:]
+                            ):
+                                sigmas = getattr(
+                                    getattr(pipe_obj, "scheduler", None), "sigmas", None
+                                )
+                                if sigmas is not None and step_idx + 1 < len(sigmas):
+                                    next_sigma = float(sigmas[step_idx + 1])
+                                else:
+                                    next_sigma = max(0.0, 1.0 - (step_idx + 1) / max(steps, 1))
+                                z_dev = anchor_z0.to(device=lat.device, dtype=lat.dtype)
+                                e_dev = anchor_eps.to(device=lat.device, dtype=lat.dtype)
+                                lat = lat.clone()
+                                lat[:, :, 0:1, :, :] = (
+                                    1.0 - next_sigma
+                                ) * z_dev + next_sigma * e_dev
+                                out_kw["latents"] = lat
+                            return out_kw
+
+                        wan_step_cb = _wan_t2v_continue_cb
+
                 wan_kwargs: dict[str, Any] = {
                     "prompt": prompt,
                     "negative_prompt": negative_prompt or default_neg,
@@ -1734,9 +1823,7 @@ class H3CudaEngine:
                     "guidance_scale_2": guidance_scale,
                     "generator": torch_mod.Generator("cuda").manual_seed(seed),
                     "output_type": "pil",
-                    "callback_on_step_end": self._build_step_callback(
-                        ctx, report, steps, plan_summary
-                    ),
+                    "callback_on_step_end": wan_step_cb,
                 }
                 if is_wan_i2v:
                     first_path = ctx.payload.get("first_frame_path")
