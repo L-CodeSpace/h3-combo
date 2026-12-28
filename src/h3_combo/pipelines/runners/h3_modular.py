@@ -269,12 +269,21 @@ def run_h3_modular_two_phase(
                             else "正在从本地高速盘载入 32B 编码器（低内存双阶段 1/2）..."
                         ),
                     )
-                    te_entry.handle = engine.load_component(
-                        ComponentId.H3_TEXT_ENCODER,
-                        load_tier,
-                        te_entry.quant_mode,
-                        report_loader_activity=False,
-                    )
+                    try:
+                        te_entry.handle = engine.load_component(
+                            ComponentId.H3_TEXT_ENCODER,
+                            load_tier,
+                            te_entry.quant_mode,
+                            report_loader_activity=False,
+                            needs_visual_encoder=has_visual_te_inputs,
+                        )
+                    except TypeError:
+                        te_entry.handle = engine.load_component(
+                            ComponentId.H3_TEXT_ENCODER,
+                            load_tier,
+                            te_entry.quant_mode,
+                            report_loader_activity=False,
+                        )
                 is_bnb_handle = _is_bnb_quantized(te_entry.handle)
                 if is_bnb_handle:
                     # 4-bit 模型已单卡直载 cuda:0，暂停 ComponentsManager 自动 CPU 卸载，

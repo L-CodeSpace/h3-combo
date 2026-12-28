@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
+import importlib
 import logging
 import shutil
 import threading
 import time
+import traceback
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
@@ -1333,6 +1336,17 @@ class VramPriorityJobQueue:
                             message=f"任务失败 {rec.job_id[:8]}：{rec.error}",
                             set_last_error=True,
                         )
+                # 彻底清理异常栈帧持有的局部模型/张量引用并归还 CUDA 显存，杜绝 OOM 后显存永久残留
+                if exc.__traceback__ is not None:
+                    with contextlib.suppress(Exception):
+                        traceback.clear_frames(exc.__traceback__)
+                gc.collect()
+                with contextlib.suppress(Exception):
+                    torch_mod = importlib.import_module("torch")
+                    if torch_mod.cuda.is_available():
+                        torch_mod.cuda.empty_cache()
+                        if hasattr(torch_mod.cuda, "ipc_collect"):
+                            torch_mod.cuda.ipc_collect()
             finally:
                 with self._lock:
                     self._running_counts[rec.feature_id] = max(

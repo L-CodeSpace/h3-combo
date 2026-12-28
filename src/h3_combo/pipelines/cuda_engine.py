@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 import threading
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -188,6 +189,7 @@ class H3CudaEngine:
         self._pipe_lock = threading.RLock()
         self._prompt_cache = PromptEmbeddingCache(max_entries=32, max_bytes=512 * 1024 * 1024)
         # 持久化 torch.compile / Triton 编译缓存到 cache_dir，重启后直接秒复用
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         inductor_dir = self.settings.cache_dir / "inductor_cache"
         triton_dir = self.settings.cache_dir / "triton_cache"
         with contextlib.suppress(OSError):
@@ -508,6 +510,7 @@ class H3CudaEngine:
         *,
         stop_event: threading.Event | None = None,
         report_loader_activity: bool = True,
+        needs_visual_encoder: bool = True,
     ) -> Any:
         """从 Hugging Face Hub 加载单个组件权重（支持预量化单文件与目录）并放置到指定层级。"""
         if stop_event is not None and stop_event.is_set():
@@ -668,9 +671,22 @@ class H3CudaEngine:
             if q_cfg is not None:
                 te_kwargs["quantization_config"] = q_cfg
             if is_bnb_4bit_te and self.hardware.cuda_available:
-                # bitsandbytes 4-bit 禁止 CPU/GPU 拆分（device_map="auto" 易破坏 Params4bit 状态），
-                # 配合下方 51 层预裁剪直接单卡直载到 cuda:0（约 15 GB 显存）。
-                te_kwargs["device_map"] = {"": 0}
+                # 1) 禁用 transformers v5 多线程并发物化，消除 1.5–2.5 GB 瞬时显存尖峰；
+                # 2) 显式将未使用的 BF16 lm_head（1.45 GiB）放 CPU，不占显存；
+                # 3) 在 < 36 GB 卡纯文生任务上同时将 BF16 model.visual（~1.5 GiB）放 CPU，
+                #    将 4-bit 编码器显存压降至 ~17–18 GiB，杜绝 L4 22GB OOM！
+                os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
+                if self.hardware.total_vram_gb < 36.0 and not needs_visual_encoder:
+                    te_kwargs["device_map"] = {
+                        "model.language_model": 0,
+                        "model.visual": "cpu",
+                        "lm_head": "cpu",
+                    }
+                else:
+                    te_kwargs["device_map"] = {
+                        "model": 0,
+                        "lm_head": "cpu",
+                    }
                 te_kwargs["low_cpu_mem_usage"] = True
             te_cls = getattr(
                 transformers_mod,
@@ -679,8 +695,8 @@ class H3CudaEngine:
             )
             if component_id == ComponentId.H3_TEXT_ENCODER:
                 # 在加载前直接把 config.text_config.num_hidden_layers 裁为 51，
-                # 让 from_pretrained 根本不从磁盘读取第 51..63 层（节省 ~6.5 GB 磁盘读与内存）。
-                with contextlib.suppress(Exception):
+                # 让 from_pretrained 根本不从磁盘读取第 51..63 层（节省 ~6.5 GB 磁盘读与显存）。
+                try:
                     cfg_kw = {
                         "cache_dir": str(self.settings.cache_dir),
                         "token": self.settings.hf_token,
@@ -689,12 +705,79 @@ class H3CudaEngine:
                         cfg_kw["subfolder"] = source.subfolder
                     te_cfg = transformers_mod.AutoConfig.from_pretrained(source.repo_id, **cfg_kw)
                     text_cfg = getattr(te_cfg, "text_config", None)
-                    if text_cfg is not None and getattr(text_cfg, "num_hidden_layers", 0) > 51:
+                    orig_layers = int(getattr(text_cfg, "num_hidden_layers", 0) or 0)
+                    if text_cfg is not None and orig_layers > 51:
                         text_cfg.num_hidden_layers = 51
                         if getattr(text_cfg, "layer_types", None):
                             text_cfg.layer_types = text_cfg.layer_types[:51]
                         te_kwargs["config"] = te_cfg
-            model = te_cls.from_pretrained(source.repo_id, **te_kwargs)
+                        logger.info(
+                            "已预裁剪 %s 配置层数：%d -> 51（跳过未使用的尾部 13 层）",
+                            component_id.value,
+                            orig_layers,
+                        )
+                except Exception as cfg_exc:
+                    logger.warning(
+                        "预裁剪 %s 层数配置失败（%s），将继续按默认配置加载。",
+                        component_id.value,
+                        cfg_exc,
+                    )
+
+            def _load_te_from_pretrained(kwargs_in: dict[str, Any]) -> Any:
+                # 预下载器已完成落盘校验时优先走 local_files_only=True，跳过 HF 404 HEAD 探测
+                local_kw = {**kwargs_in, "local_files_only": True}
+                try:
+                    return te_cls.from_pretrained(source.repo_id, **local_kw)
+                except Exception as local_exc:
+                    if _is_cuda_oom_error(local_exc):
+                        raise
+                    return te_cls.from_pretrained(source.repo_id, **kwargs_in)
+
+            try:
+                model = _load_te_from_pretrained(te_kwargs)
+            except Exception as load_exc:
+                is_oom = _is_cuda_oom_error(load_exc)
+                err_summary = f"{type(load_exc).__name__}: {load_exc}"
+                if load_exc.__traceback__ is not None:
+                    traceback.clear_frames(load_exc.__traceback__)
+                del load_exc
+                _flush_cuda_cache()
+                if (
+                    is_oom
+                    and is_bnb_4bit_te
+                    and isinstance(te_kwargs.get("device_map"), dict)
+                    and te_kwargs["device_map"].get("model.visual") != "cpu"
+                ):
+                    logger.warning(
+                        "32B 4-bit 编码器含视觉塔直载显存不足（%s），"
+                        "已清空残余显存并将 model.visual 迁至 CPU 重试一次...",
+                        err_summary,
+                    )
+                    retry_kwargs = {
+                        **te_kwargs,
+                        "device_map": {
+                            "model.language_model": 0,
+                            "model.visual": "cpu",
+                            "lm_head": "cpu",
+                        },
+                    }
+                    try:
+                        model = _load_te_from_pretrained(retry_kwargs)
+                    except Exception as retry_exc:
+                        retry_summary = f"{type(retry_exc).__name__}: {retry_exc}"
+                        if retry_exc.__traceback__ is not None:
+                            traceback.clear_frames(retry_exc.__traceback__)
+                        del retry_exc
+                        _flush_cuda_cache()
+                        msg = f"32B 4-bit 编码器显存不足（已彻底释放残留显存）：{retry_summary}"
+                        raise RuntimeError(msg) from None
+                elif is_oom:
+                    msg = f"32B 文本编码器载入显存不足（已彻底释放残留显存）：{err_summary}"
+                    raise RuntimeError(msg) from None
+                else:
+                    msg = f"文本编码器 {source.repo_id} 加载失败：{err_summary}"
+                    raise RuntimeError(msg) from None
+
             if component_id == ComponentId.H3_TEXT_ENCODER:
                 dropped_layers, dropped_lm_head = _prune_h3_text_encoder_unused_tail(
                     model, keep_layers=51
@@ -707,8 +790,8 @@ class H3CudaEngine:
                         "已移除" if dropped_lm_head else "保留",
                     )
                 if is_bnb_4bit_te:
-                    # 立即释放被移除的 BF16 lm_head 显存（约 1.5 GB）
                     _flush_cuda_cache()
+                    self._log_memory_checkpoint("32B 4-bit 编码器直载完成")
                     return model
             patched_fp8 = _patch_finegrained_fp8_fallback(model)
             if patched_fp8 > 0:
