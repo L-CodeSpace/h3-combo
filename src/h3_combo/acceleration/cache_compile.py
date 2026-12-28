@@ -105,7 +105,6 @@ def resolve_acceleration_plan(
     is_distilled_flash: bool,
     execution_tier: StorageTier,
     available_attention: tuple[AttentionBackend, ...] | None = None,
-    mmgp_installed: bool | None = None,
 ) -> ResolvedAccelerationPlan:
     """结合硬件能力与安全护栏生成最终可执行的加速方案。"""
     notes: list[str] = []
@@ -134,9 +133,7 @@ def resolve_acceleration_plan(
     if dit_note:
         notes.append(dit_note)
 
-    eff_offload, off_note = resolve_offload_engine(
-        config.offload_engine, execution_tier, mmgp_installed=mmgp_installed
-    )
+    eff_offload, off_note = resolve_offload_engine(config.offload_engine, execution_tier)
     if off_note:
         notes.append(off_note)
 

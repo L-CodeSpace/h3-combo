@@ -21,6 +21,7 @@ from h3_combo.acceleration.cache_compile import (
 )
 from h3_combo.acceleration.chunked_ffn import (
     apply_chunked_feed_forward,
+    apply_hyperflow_flash_optimizations,
     remove_chunked_feed_forward,
 )
 from h3_combo.acceleration.config import (
@@ -34,7 +35,6 @@ from h3_combo.acceleration.config import (
 )
 from h3_combo.acceleration.offload import (
     apply_offload_engine,
-    is_mmgp_installed,
     resolve_offload_engine,
 )
 from h3_combo.acceleration.quantization import build_quantization_config, resolve_quant_mode
@@ -58,6 +58,7 @@ __all__ = [
     "apply_attention_backend",
     "apply_cache_and_compile",
     "apply_chunked_feed_forward",
+    "apply_hyperflow_flash_optimizations",
     "apply_mag_residual_cache",
     "apply_offload_engine",
     "apply_partial_block_swap",
@@ -68,7 +69,6 @@ __all__ = [
     "configure_cuda_global_flags",
     "find_transformer_blocks",
     "get_taylor_cache_stats",
-    "is_mmgp_installed",
     "probe_available_attention_backends",
     "remove_chunked_feed_forward",
     "remove_partial_block_swap",

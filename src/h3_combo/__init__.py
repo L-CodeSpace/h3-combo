@@ -10,6 +10,9 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 # 2) 开启 PyTorch 可扩展显存段减少碎片。
 os.environ.setdefault("HF_DEACTIVATE_ASYNC_LOAD", "1")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+# 必须在 import diffusers 之前设置：diffusers/models/attention_dispatch.py 在模块导入期
+# 一次性捕获 DIFFUSERS_TRUST_REMOTE_KERNELS，用于放行预编译 SageAttention Hub 内核。
+os.environ.setdefault("DIFFUSERS_TRUST_REMOTE_KERNELS", "true")
 
 import uvicorn
 

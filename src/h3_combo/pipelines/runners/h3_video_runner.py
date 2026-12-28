@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import importlib
 from pathlib import Path
 from typing import Any
@@ -98,11 +99,16 @@ def run_h3_video(
         pipe.vae.enable_tiling()
     engine._try_enable_light_vae(pipe, rc.plan.use_light_vae)
     if not rc.isolate_h3_phases:
+        audio_vae = getattr(pipe, "audio_vae", None)
+        if audio_vae is not None and hasattr(audio_vae, "set_attention_backend"):
+            with contextlib.suppress(Exception):
+                audio_vae.set_attention_backend("native")
         vid_reserve_gb = compute_dynamic_vram_reserve_gb(
             is_video=True,
             height=int(ctx.payload.get("height", 768)),
             width=int(ctx.payload.get("width", 1280)),
             duration_sec=float(ctx.payload.get("duration_sec", 5.0)),
+            block_chunked=bool(getattr(transformer, "_h3_block_chunk_applied", False)),
         )
         apply_offload_engine(
             pipe,

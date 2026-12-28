@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import logging
 import os
+import sys
 from typing import Any
 
 from h3_combo.acceleration.config import AttentionBackend
@@ -113,24 +114,68 @@ def resolve_attention_backend(
     return fallback, note
 
 
+def _enable_diffusers_remote_kernels() -> None:
+    """放行 diffusers 远程预编译 Hub 内核（如 SageAttention），并同步已导入模块常量。"""
+    os.environ["DIFFUSERS_TRUST_REMOTE_KERNELS"] = "true"
+    for mod_name in (
+        "diffusers.utils.constants",
+        "diffusers.models.attention_dispatch",
+    ):
+        mod_obj: Any = sys.modules.get(mod_name)
+        if mod_obj is not None and hasattr(mod_obj, "DIFFUSERS_TRUST_REMOTE_KERNELS"):
+            with contextlib.suppress(Exception):
+                mod_obj.DIFFUSERS_TRUST_REMOTE_KERNELS = True
+
+
+def _fallback_attention_chain(backend: AttentionBackend) -> list[AttentionBackend]:
+    """构建从最快预编译内核逐级安全降级的回退链，避免一步跌回原生 SDPA。"""
+    chain: list[AttentionBackend] = [backend]
+    if backend == AttentionBackend.SAGE_BLACKWELL_HUB:
+        chain.extend((AttentionBackend.SAGE_HUB, AttentionBackend.FLASH2_HUB))
+    elif backend in (
+        AttentionBackend.SAGE_HUB,
+        AttentionBackend.FLASH4_HUB,
+        AttentionBackend.FLASH3_HUB,
+    ):
+        chain.append(AttentionBackend.FLASH2_HUB)
+    if AttentionBackend.NATIVE_SDPA not in chain:
+        chain.append(AttentionBackend.NATIVE_SDPA)
+    return chain
+
+
 def apply_attention_backend(transformer: Any, backend: AttentionBackend) -> str:
-    """将选定的 Attention 后端注入到 Diffusers DiT 主干网络。"""
+    """将选定的 Attention 后端注入到 Diffusers DiT 主干网络，并支持逐级安全回退与状态日志。"""
     if transformer is None or not hasattr(transformer, "set_attention_backend"):
         return AttentionBackend.NATIVE_SDPA.value
 
-    if backend in _REMOTE_TRUST_BACKENDS:
-        os.environ["DIFFUSERS_TRUST_REMOTE_KERNELS"] = "true"
-
-    try:
-        transformer.set_attention_backend(backend.value)
-    except Exception as exc:
-        logger.warning(
-            "启用注意力后端 '%s' 失败（%s），已自动回退到原生 SDPA。",
-            backend.value,
-            exc,
-        )
-        with contextlib.suppress(Exception):
-            transformer.set_attention_backend(AttentionBackend.NATIVE_SDPA.value)
-        return AttentionBackend.NATIVE_SDPA.value
-    else:
-        return backend.value
+    candidates = _fallback_attention_chain(backend)
+    for idx, cand in enumerate(candidates):
+        if cand in _REMOTE_TRUST_BACKENDS:
+            _enable_diffusers_remote_kernels()
+        try:
+            transformer.set_attention_backend(cand.value)
+        except Exception as exc:
+            if idx + 1 < len(candidates):
+                logger.warning(
+                    "启用注意力后端 '%s' 失败（%s），将尝试回退到 '%s'。",
+                    cand.value,
+                    exc,
+                    candidates[idx + 1].value,
+                )
+            else:
+                logger.warning(
+                    "启用注意力后端 '%s' 失败（%s），保持默认注意力实现。",
+                    cand.value,
+                    exc,
+                )
+        else:
+            if getattr(transformer, "_h3_logged_attn_backend", None) != cand.value:
+                with contextlib.suppress(Exception):
+                    transformer._h3_logged_attn_backend = cand.value
+                logger.info(
+                    "注意力计算后端已生效：%s（模型=%s）",
+                    cand.value,
+                    type(transformer).__name__,
+                )
+            return cand.value
+    return AttentionBackend.NATIVE_SDPA.value

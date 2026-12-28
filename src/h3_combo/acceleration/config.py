@@ -92,8 +92,8 @@ class AccelerationConfig(BaseModel):
         default=OffloadEngine.AUTO,
         description=(
             "显存换页引擎：none_resident（0 换页）/"
-            " partial_block_swap（前 M 块常驻+尾部双流预取）"
-            " / mmgp / diffusers_group_stream。"
+            " partial_block_swap（前 M 块常驻+尾部双流预取，零 D2H）"
+            " / diffusers_group_stream / diffusers_auto_cpu。"
         ),
     )
     cache_strategy: CacheStrategy = Field(

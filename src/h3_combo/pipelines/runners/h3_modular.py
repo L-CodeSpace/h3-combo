@@ -13,6 +13,7 @@ from h3_combo.acceleration import (
     apply_attention_backend,
     apply_cache_and_compile,
     apply_chunked_feed_forward,
+    apply_hyperflow_flash_optimizations,
     apply_offload_engine,
     compute_dynamic_vram_reserve_gb,
     remove_chunked_feed_forward,
@@ -66,7 +67,8 @@ def should_isolate_h3_phases(
     return te_uses_bnb_4bit and hardware.total_vram_gb < 48.0
 
 
-def _is_cuda_oom_exception(exc: BaseException) -> bool:
+def is_cuda_oom_error(exc: BaseException) -> bool:
+    """判断异常是否属于 PyTorch CUDA 显存不足（OutOfMemoryError）。"""
     name = type(exc).__name__.lower()
     if "outofmemory" in name:
         return True
@@ -121,7 +123,8 @@ def _restore_pipeline_state(
     return fresh
 
 
-def _is_bnb_quantized(mod: Any) -> bool:
+def is_bnb_quantized_model(mod: Any) -> bool:
+    """识别 bitsandbytes 4-bit/8-bit 量化模型，防止调用 .to() 或挂载 group_offload 引发崩溃。"""
     if mod is None:
         return False
     if bool(getattr(mod, "is_loaded_in_4bit", False)) or bool(
@@ -129,11 +132,23 @@ def _is_bnb_quantized(mod: Any) -> bool:
     ):
         return True
     q_method = str(getattr(mod, "quantization_method", "") or "").lower()
-    return "bitsandbytes" in q_method or "bnb" in q_method
+    if "bitsandbytes" in q_method or "bnb" in q_method:
+        return True
+    cfg = getattr(mod, "config", None)
+    q_cfg = getattr(cfg, "quantization_config", None)
+    if isinstance(q_cfg, dict):
+        return "bitsandbytes" in str(q_cfg.get("quant_method", "")).lower() or bool(
+            q_cfg.get("load_in_4bit") or q_cfg.get("load_in_8bit")
+        )
+    if q_cfg is not None:
+        return "bitsandbytes" in str(getattr(q_cfg, "quant_method", "")).lower() or bool(
+            getattr(q_cfg, "load_in_4bit", False) or getattr(q_cfg, "load_in_8bit", False)
+        )
+    return False
 
 
-def _strip_offload_hooks(module: Any) -> None:
-    """递归摘除 Partial BlockSwap / Chunked FFN / diffusers group_offloading / accelerate 钩子。"""
+def strip_offload_hooks(module: Any, *, include_taylor_cache: bool = False) -> None:
+    """递归摘除 Partial BlockSwap / Chunked FFN / TaylorSeer / diffusers / accelerate 钩子。"""
     if module is None:
         return
     with contextlib.suppress(Exception):
@@ -144,11 +159,21 @@ def _strip_offload_hooks(module: Any) -> None:
             remove_partial_block_swap(inner_lm)
     with contextlib.suppress(Exception):
         remove_chunked_feed_forward(module)
+    if include_taylor_cache:
+        with contextlib.suppress(Exception):
+            remove_taylor_cache(module)
     with contextlib.suppress(Exception):
         hooks_mod = importlib.import_module("diffusers.hooks")
         remove_fn = getattr(hooks_mod, "remove_group_offloading", None)
         if callable(remove_fn):
             remove_fn(module)
+        if include_taylor_cache and hasattr(hooks_mod, "HookRegistry"):
+            for sub in module.modules() if hasattr(module, "modules") else (module,):
+                reg = getattr(sub, "_diffusers_hook", None)
+                if reg is not None and hasattr(reg, "hooks"):
+                    for hook_name in list(reg.hooks.keys()):
+                        with contextlib.suppress(Exception):
+                            reg.remove_hook(hook_name, recurse=False)
     with contextlib.suppress(Exception):
         acc_hooks = importlib.import_module("accelerate.hooks")
         remove_acc = getattr(acc_hooks, "remove_hook_from_module", None)
@@ -244,13 +269,13 @@ def demote_component_to_ram(
         else getattr(pipe, pipe_attr_name, None)
     )
     if target is not None:
-        _strip_offload_hooks(target)
+        strip_offload_hooks(target)
         if hasattr(target, "move_to_device"):
             with contextlib.suppress(Exception):
                 target.move_to_device("cpu")
         elif (
             hasattr(target, "to")
-            and not _is_bnb_quantized(target)
+            and not is_bnb_quantized_model(target)
             and (
                 # 若 remove_partial_block_swap 已通过只读 CPU 影子引用零写回恢复完毕，
                 # 直接跳过耗时 ~10s 的整模型 .to("cpu") D2H 拷贝！
@@ -280,7 +305,7 @@ def detach_and_purge_component(
         targets.append(pipe_target)
 
     for target in targets:
-        _strip_offload_hooks(target)
+        strip_offload_hooks(target)
 
     _clear_pipe_component_slot(pipe, pipe_attr_name)
     if manager_entry is not None:
@@ -492,7 +517,7 @@ def run_h3_modular_two_phase(
                         )
 
                 is_clipproj_handle = is_clipproj_encoder(te_entry.handle)
-                is_bnb_handle = _is_bnb_quantized(te_entry.handle)
+                is_bnb_handle = is_bnb_quantized_model(te_entry.handle)
                 if is_clipproj_handle:
                     # ClipProj（5–9.4 GB）整块快速移入 CUDA 执行编码，暂停自动卸载避免二次搬运
                     if cm is not None and hasattr(cm, "disable_auto_cpu_offload"):
@@ -589,7 +614,25 @@ def run_h3_modular_two_phase(
             report_loader_activity=False,
         )
         primary_entry.handle = transformer
+    is_video = "num_frames" in safe_kwargs
+    req_height = int(safe_kwargs.get("height", 1024))
+    req_width = int(safe_kwargs.get("width", 1024))
+    req_duration_sec = float(safe_kwargs.get("num_frames", 120)) / 24.0
+    pixel_seconds = (max(req_height, 64) * max(req_width, 64) / 1_000_000.0) * max(
+        req_duration_sec, 1.0
+    )
+    want_block_chunk = is_video and (engine.hardware.total_vram_gb < 36.0 or pixel_seconds > 18.0)
+    # 须在挂载编译与换页钩子之前应用 HyperFlow 官方调优（factored INT8 / lowrank=8 / block_chunk）
+    hf_opt = apply_hyperflow_flash_optimizations(
+        transformer,
+        enable_block_chunk=want_block_chunk,
+    )
     apply_attention_backend(transformer, plan.attention_backend)
+    # set_attention_backend 会同步更新 diffusers 全局默认，重新锁定 fp32 audio_vae 为原生 SDPA
+    audio_vae = getattr(pipe, "audio_vae", None)
+    if audio_vae is not None and hasattr(audio_vae, "set_attention_backend"):
+        with contextlib.suppress(Exception):
+            audio_vae.set_attention_backend("native")
     if plan.cache_strategy not in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
         remove_taylor_cache(transformer)
     if primary_component_id not in engine._compiled_ids:
@@ -623,11 +666,12 @@ def run_h3_modular_two_phase(
     del stage2_update
     mounted_loras = engine._apply_loras(pipe, effective_loras)
     h3_reserve_gb = compute_dynamic_vram_reserve_gb(
-        is_video="num_frames" in safe_kwargs,
-        height=int(safe_kwargs.get("height", 1024)),
-        width=int(safe_kwargs.get("width", 1024)),
-        duration_sec=float(safe_kwargs.get("num_frames", 120)) / 24.0,
+        is_video=is_video,
+        height=req_height,
+        width=req_width,
+        duration_sec=req_duration_sec,
         chunked_ffn=chunked_count > 0,
+        block_chunked=bool(hf_opt.get("block_chunked")),
     )
     # 少步（<=10 步，如 Flash 14B 6 步 / H3-Image 6 步）跳过 ~50s 连续块打包与锁页池分配，
     # 直接使用零打包双流异步预取，初始化从 ~55s 压至 ~4s。
@@ -660,7 +704,7 @@ def run_h3_modular_two_phase(
     try:
         state = _run_phase2_once(state)
     except Exception as p2_exc:
-        if not _is_cuda_oom_exception(p2_exc):
+        if not is_cuda_oom_error(p2_exc):
             raise
         if p2_exc.__traceback__ is not None:
             traceback.clear_frames(p2_exc.__traceback__)
@@ -681,6 +725,7 @@ def run_h3_modular_two_phase(
         )
         remove_partial_block_swap(transformer)
         engine._flush_cache()
+        apply_hyperflow_flash_optimizations(transformer, enable_block_chunk=True)
         _apply_offload_compat(
             pipe,
             transformer,

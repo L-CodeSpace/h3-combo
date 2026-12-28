@@ -35,7 +35,7 @@ export function isValidUserId(raw: string): boolean {
   return VALID_USER_ID_RE.test(raw.trim());
 }
 
-export function readCustomUserId(): string | null {
+function readCustomUserId(): string | null {
   const raw = readStorageItem(USER_ID_OVERRIDE_STORAGE_KEY);
   if (raw && VALID_USER_ID_RE.test(raw)) {
     return raw;

@@ -8,7 +8,6 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -423,74 +422,6 @@ class BackgroundPrefetchManager:
                 eta_seconds=eta_seconds,
                 message=message,
             )
-
-    def _make_prefetch_tqdm_class(
-        self,
-        *,
-        feature_id: FeatureId,
-        component_id: ComponentId,
-        base_done_gb: float,
-        comp_size_gb: float,
-        total_gb: float,
-    ) -> type[Any]:
-        parent = self
-        comp_name = COMPONENTS[component_id].display_name
-        feat_name = FEATURES[feature_id].display_name
-
-        class _PrefetchTqdm:
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                del args
-                self.total: float = float(kwargs.get("total") or 0.0)
-                self.n: float = float(kwargs.get("initial") or 0.0)
-                self._started = time.monotonic()
-                self._last_emit = 0.0
-
-            def update(self, n: float = 1.0) -> None:
-                self.n += float(n)
-                now = time.monotonic()
-                if now - self._last_emit < 0.25 and (self.total <= 0 or self.n < self.total):
-                    return
-                self._last_emit = now
-                elapsed = max(now - self._started, 1e-3)
-                speed_mb_s = (self.n / (1024.0 * 1024.0)) / elapsed
-                frac = min(self.n / self.total, 1.0) if self.total > 0 else 0.0
-                done_gb = base_done_gb + comp_size_gb * frac
-                overall_frac = min(done_gb / max(total_gb, 1e-3), 1.0)
-                rem_mb = max(total_gb - done_gb, 0.0) * 1024.0
-                eta_s = rem_mb / speed_mb_s if speed_mb_s > 0.1 else None
-                pct = overall_frac * 100.0
-                parent._update_progress(
-                    feature_id=feature_id,
-                    component_id=component_id,
-                    progress=overall_frac,
-                    downloaded_gb=done_gb,
-                    total_gb=total_gb,
-                    speed_mb_s=speed_mb_s,
-                    eta_seconds=eta_s,
-                    message=(
-                        f"后台预下载 {feat_name}（{comp_name} · {pct:.0f}% · "
-                        f"{done_gb:.1f}/{total_gb:.1f} GB · {speed_mb_s:.0f} MB/s）"
-                    ),
-                )
-
-            def close(self) -> None:
-                return None
-
-            def __enter__(self) -> _PrefetchTqdm:
-                return self
-
-            def __exit__(self, *_exc: Any) -> None:
-                self.close()
-
-            @classmethod
-            def get_lock(cls) -> threading.RLock:
-                return threading.RLock()
-
-            @classmethod
-            def set_lock(cls, _lock: Any) -> None:
-                return None
-
-        return _PrefetchTqdm
 
     def _run_prefetch(
         self,

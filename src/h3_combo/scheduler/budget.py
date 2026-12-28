@@ -227,7 +227,7 @@ class ResourceBudgetCalculator:
                     "仅保留 1 个底模常驻显存。"
                 )
             suggestions.append(
-                "或以 target_tier='OFFLOAD_STREAM'（mmgp/分组异步换页）加载 33B 大模型，"
+                "或以 target_tier='OFFLOAD_STREAM'（Partial BlockSwap 异步换页）加载 33B 大模型，"
                 "或适当降低画质档位。"
             )
         if ram_overflow > 0.0:

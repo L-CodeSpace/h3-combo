@@ -284,8 +284,6 @@ class VramPriorityJobQueue:
         self._running_job_id: str | None = None
         self._draining_release_pinned: dict[FeatureId, bool] = {}
         self._vram_streak = 0
-        # 后台准备将某底模降级到 RAM 时临时挂起该组件的新任务派发，避免与当前收尾任务竞态
-        self._held_components: set[ComponentId] = set()
 
         self._subscribers: dict[
             str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[JobProgressSnapshot]]]
@@ -404,17 +402,6 @@ class VramPriorityJobQueue:
                 return set()
             rec = self._jobs[self._running_job_id]
             return set(FEATURES[rec.feature_id].dependencies)
-
-    def hold_components(self, component_ids: set[ComponentId]) -> None:
-        """临时暂停指定主干组件的后续排队任务派发（不丢弃队列，等待当前运行任务收尾）。"""
-        with self._lock:
-            self._held_components.update(component_ids)
-
-    def release_held_components(self, component_ids: set[ComponentId]) -> None:
-        """解除组件派发暂停并唤醒 GPU 工作线程继续处理保留的排队任务。"""
-        with self._lock:
-            self._held_components.difference_update(component_ids)
-            self._cond.notify_all()
 
     @staticmethod
     def _extract_display_meta(
@@ -842,14 +829,12 @@ class VramPriorityJobQueue:
                     if not self._subscribers[job_id]:
                         del self._subscribers[job_id]
 
-    def _ordered_pending_ids_locked(self, *, exclude_held: bool = False) -> list[str]:
+    def _ordered_pending_ids_locked(self) -> list[str]:
         """按“显存模型优先 -> 同级显式优先级（HIGH > NORMAL > LOW）-> FIFO”计算调度顺序。"""
         vram_ids: list[str] = []
         ram_ids: list[str] = []
         for jid in self._pending_ids:
             rec = self._jobs[jid]
-            if exclude_held and FEATURES[rec.feature_id].primary_component in self._held_components:
-                continue
             if self._manager.is_feature_primary_in_vram(rec.feature_id):
                 vram_ids.append(jid)
             else:
@@ -920,7 +905,7 @@ class VramPriorityJobQueue:
     def _pick_next_job_locked(self) -> _JobRecord | None:
         if not self._pending_ids:
             return None
-        ordered = self._ordered_pending_ids_locked(exclude_held=True)
+        ordered = self._ordered_pending_ids_locked()
         if not ordered:
             return None
         chosen_id = ordered[0]
@@ -1041,10 +1026,7 @@ class VramPriorityJobQueue:
         """单卡后台工作线程主循环，支持单段任务与多段长视频高优自动续写队列。"""
         while True:
             with self._lock:
-                while (
-                    not self._ordered_pending_ids_locked(exclude_held=True)
-                    and not self._stop_event.is_set()
-                ):
+                while not self._ordered_pending_ids_locked() and not self._stop_event.is_set():
                     self._cond.wait(timeout=0.2)
                 if self._stop_event.is_set():
                     return

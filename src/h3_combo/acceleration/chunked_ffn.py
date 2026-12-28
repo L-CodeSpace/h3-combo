@@ -5,6 +5,7 @@ import importlib
 import inspect
 import logging
 import math
+import sys
 from typing import Any
 
 from h3_combo.acceleration.block_swap import find_transformer_blocks
@@ -67,8 +68,9 @@ def apply_chunked_feed_forward(
         return 0
     _, block_list = found
 
-    torch_mod = importlib.import_module("torch")
+    torch_mod: Any = None
     wrapped_modules: list[Any] = []
+    native_chunked_count = 0
     seen_ids: set[int] = set()
 
     for blk in block_list:
@@ -76,6 +78,12 @@ def apply_chunked_feed_forward(
             ff_mod = getattr(blk, attr, None)
             if ff_mod is None or id(ff_mod) in seen_ids:
                 continue
+            if type(ff_mod).__name__ == "ChunkedFeedForward":
+                # HyperFlow H3 Flash 原生已将每个保留块的 ff 封装为 ChunkedFeedForward(16384)，
+                # 跳过重复包装避免额外 Python 开销与张量拼接副本。
+                seen_ids.add(id(ff_mod))
+                native_chunked_count += 1
+                break
             if getattr(ff_mod, "_h3_chunked_ffn_orig_forward", None) is not None:
                 seen_ids.add(id(ff_mod))
                 wrapped_modules.append(ff_mod)
@@ -83,9 +91,11 @@ def apply_chunked_feed_forward(
             if not _is_single_tensor_forward(ff_mod):
                 continue
 
+            if torch_mod is None:
+                torch_mod = importlib.import_module("torch")
             orig_forward = ff_mod.forward
 
-            def _make_chunked_forward(orig_fn: Any) -> Any:
+            def _make_chunked_forward(orig_fn: Any, t_mod: Any) -> Any:
                 def _chunked_forward(*args: Any, **kwargs: Any) -> Any:
                     if kwargs or len(args) != 1:
                         return orig_fn(*args, **kwargs)
@@ -103,14 +113,14 @@ def apply_chunked_feed_forward(
                     if n_chunks <= 1:
                         return orig_fn(hidden)
                     chunk_outputs = [
-                        orig_fn(chunk) for chunk in torch_mod.chunk(hidden, n_chunks, dim=1)
+                        orig_fn(chunk) for chunk in t_mod.chunk(hidden, n_chunks, dim=1)
                     ]
-                    return torch_mod.cat(chunk_outputs, dim=1)
+                    return t_mod.cat(chunk_outputs, dim=1)
 
                 return _chunked_forward
 
             ff_mod._h3_chunked_ffn_orig_forward = orig_forward
-            ff_mod.forward = _make_chunked_forward(orig_forward)
+            ff_mod.forward = _make_chunked_forward(orig_forward, torch_mod)
             seen_ids.add(id(ff_mod))
             wrapped_modules.append(ff_mod)
             break
@@ -125,7 +135,103 @@ def apply_chunked_feed_forward(
             min_seq_len,
             max_chunks,
         )
-    return len(wrapped_modules)
+    return len(wrapped_modules) + native_chunked_count
+
+
+def apply_hyperflow_flash_optimizations(
+    model: Any,
+    *,
+    enable_block_chunk: bool = False,
+    block_chunk_tokens: int = 16384,
+    lowrank_multiple: int = 8,
+    rotate_quant: str = "factored",
+) -> dict[str, Any]:
+    """启用 HyperFlow H3 Flash 上游官方加速与长视频防 OOM 调优（幂等，须在挂载换页前调用）。
+
+    包含三项官方能力：
+    1. `set_kernel_options(rotate_quant="factored")`：H16×X×H16 分解 Hadamard 旋转量化，
+       共享内存由 96 KiB 降至 8.5 KiB，官方实测提速 1.6×–2.0×；
+    2. `set_lowrank_rank_multiple(model, 8)`：收紧低秩层零填充对齐至 8，额外提速 2%–7%；
+    3. `set_block_chunk(model, 16384)`：全块 token 分片（覆盖 norm1/AdaLN/to_qkv/to_out/norm2/ff），
+       将 15s 720p 峰值激活显存由 ~10 GB 压低至 ~5.5 GB，且短序列（<=16384 token）仅单次循环零开销。
+    """
+    result: dict[str, Any] = {
+        "is_hyperflow_flash": False,
+        "rotate_quant": None,
+        "lowrank_repadded": 0,
+        "block_chunked": bool(getattr(model, "_h3_block_chunk_applied", False)),
+    }
+    if model is None:
+        return result
+
+    model_mod = sys.modules.get(type(model).__module__)
+    if model_mod is None or not (
+        hasattr(model_mod, "set_block_chunk") or hasattr(model_mod, "set_lowrank_rank_multiple")
+    ):
+        return result
+    result["is_hyperflow_flash"] = True
+
+    # 1) W8A8 INT8 Hadamard 旋转量化内核切至 factored（8.5 KiB 共享内存，高 SM 占用率）
+    int8_mods: list[Any] = []
+    int8_cls = getattr(model_mod, "Int8RotLinear", None)
+    if int8_cls is not None:
+        m = sys.modules.get(getattr(int8_cls, "__module__", ""))
+        if m is not None:
+            int8_mods.append(m)
+    pkg_int8 = sys.modules.get("hyperflow_h3_flash.int8")
+    if pkg_int8 is not None and pkg_int8 not in int8_mods:
+        int8_mods.append(pkg_int8)
+    for im in int8_mods:
+        set_ko = getattr(im, "set_kernel_options", None)
+        if callable(set_ko):
+            with contextlib.suppress(Exception):
+                cur_opts = getattr(im, "KERNEL_OPTIONS", {})
+                if not isinstance(cur_opts, dict) or cur_opts.get("rotate_quant") != rotate_quant:
+                    set_ko(rotate_quant=rotate_quant)
+                    logger.info(
+                        "已启用 HyperFlow H3 Flash INT8 官方内核调优"
+                        "（rotate_quant=%s，8.5 KiB 共享内存高占用）",
+                        rotate_quant,
+                    )
+                result["rotate_quant"] = rotate_quant
+
+    # 2) 低秩线性层零填充从 64 收紧至 8（无损提速 2%-7%，须在换页前执行）
+    set_lr = getattr(model_mod, "set_lowrank_rank_multiple", None)
+    if (
+        callable(set_lr)
+        and lowrank_multiple > 0
+        and not getattr(model, "_h3_lowrank_repadded", False)
+    ):
+        with contextlib.suppress(Exception):
+            changed = int(set_lr(model, lowrank_multiple))
+            model._h3_lowrank_repadded = True
+            result["lowrank_repadded"] = changed
+            if changed > 0:
+                logger.info(
+                    "已收紧 HyperFlow H3 Flash %d 个低秩线性层对齐倍数至 %d。",
+                    changed,
+                    lowrank_multiple,
+                )
+
+    # 3) 官方全块 token 分片 set_block_chunk（覆盖 AdaLN / Norm / QKV / Out / FFN）
+    set_bc = getattr(model_mod, "set_block_chunk", None)
+    if (
+        enable_block_chunk
+        and block_chunk_tokens > 0
+        and callable(set_bc)
+        and not getattr(model, "_h3_block_chunk_applied", False)
+    ):
+        with contextlib.suppress(Exception):
+            set_bc(model, block_chunk_tokens)
+            model._h3_block_chunk_applied = True
+            result["block_chunked"] = True
+            logger.info(
+                "已启用 HyperFlow H3 Flash 官方全块分片 set_block_chunk(tokens=%d)，"
+                "大幅压低长视频 AdaLN/Norm/投影激活显存峰值。",
+                block_chunk_tokens,
+            )
+
+    return result
 
 
 def remove_chunked_feed_forward(model: Any) -> int:

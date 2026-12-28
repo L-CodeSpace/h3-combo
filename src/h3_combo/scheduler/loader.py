@@ -61,9 +61,6 @@ class AsyncModelLoader:
         self._queue: deque[_LoadTask] = deque()
         self._active_feature: FeatureId | None = None
 
-    def attach_queue(self, queue: VramPriorityJobQueue) -> None:
-        self._job_queue = queue
-
     def start(self) -> None:
         with self._lock:
             if self._worker is not None and self._worker.is_alive():

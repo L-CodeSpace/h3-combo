@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import importlib
-import importlib.util
 import logging
 from typing import Any, assert_never
 
@@ -14,19 +13,11 @@ from h3_combo.config import HardwareProfile
 logger = logging.getLogger(__name__)
 
 
-def is_mmgp_installed() -> bool:
-    return importlib.util.find_spec("mmgp") is not None
-
-
 def resolve_offload_engine(
     requested: OffloadEngine,
     execution_tier: StorageTier,
-    *,
-    mmgp_installed: bool | None = None,
 ) -> tuple[OffloadEngine, str | None]:
-    """根据当前执行存储层级选择最优显存换页/常驻引擎。"""
-    has_mmgp = is_mmgp_installed() if mmgp_installed is None else mmgp_installed
-
+    """根据当前执行存储层级选择最优显存换页/常驻引擎（统一以 Partial BlockSwap 为主力）。"""
     if execution_tier == StorageTier.VRAM and requested in (
         OffloadEngine.AUTO,
         OffloadEngine.NONE_RESIDENT,
@@ -35,40 +26,28 @@ def resolve_offload_engine(
 
     if requested == OffloadEngine.AUTO:
         if execution_tier == StorageTier.OFFLOAD_STREAM:
-            if has_mmgp:
-                return OffloadEngine.MMGP, None
             return (
                 OffloadEngine.PARTIAL_BLOCK_SWAP,
                 "已自动启用 Partial BlockSwap（前 M 块常驻显存 + 尾部双流异步换页，零 D2H 写回）。",
             )
         return OffloadEngine.NONE_RESIDENT, None
 
-    if requested == OffloadEngine.MMGP and not has_mmgp:
+    if requested == OffloadEngine.MMGP:
         return (
             OffloadEngine.PARTIAL_BLOCK_SWAP,
-            "已指定 offload_engine='mmgp' 但环境未安装，已自动切换为 Partial BlockSwap 异步换页。",
+            "mmgp 已由自研 Partial BlockSwap 全面替代，已自动切换为 partial_block_swap。",
         )
 
     if requested == OffloadEngine.NONE_RESIDENT and execution_tier == StorageTier.OFFLOAD_STREAM:
-        fallback = OffloadEngine.MMGP if has_mmgp else OffloadEngine.PARTIAL_BLOCK_SWAP
         return (
-            fallback,
+            OffloadEngine.PARTIAL_BLOCK_SWAP,
             (
                 "当前显卡需启用 OFFLOAD_STREAM 防 OOM，"
-                f"已自动将 none_resident 切换为 '{fallback.value}'。"
+                "已自动将 none_resident 切换为 'partial_block_swap'。"
             ),
         )
 
     return requested, None
-
-
-def _is_modular_pipeline(pipe: Any) -> bool:
-    """判断流水线是否为 Diffusers ModularPipeline（由 ComponentsManager 托管组件）。"""
-    return (
-        getattr(pipe, "components_manager", None) is not None
-        or getattr(pipe, "_components_manager", None) is not None
-        or hasattr(pipe, "update_components")
-    )
 
 
 def apply_offload_engine(
@@ -102,7 +81,7 @@ def apply_offload_engine(
             ):
                 transformer.to("cuda")
             return engine.value
-        case OffloadEngine.PARTIAL_BLOCK_SWAP:
+        case OffloadEngine.PARTIAL_BLOCK_SWAP | OffloadEngine.MMGP:
             target = transformer if transformer is not None else pipe
             try:
                 swap_plan = apply_partial_block_swap(
@@ -128,46 +107,6 @@ def apply_offload_engine(
                 reserve_vram_gb=reserve_vram_gb,
                 coalesce_swapped=coalesce_swapped,
             )
-        case OffloadEngine.MMGP:
-            # ModularPipeline 由 ComponentsManager 托管，优先走 Partial BlockSwap
-            if _is_modular_pipeline(pipe):
-                return apply_offload_engine(
-                    pipe,
-                    transformer,
-                    OffloadEngine.PARTIAL_BLOCK_SWAP,
-                    hardware,
-                    reserve_vram_gb=reserve_vram_gb,
-                    coalesce_swapped=coalesce_swapped,
-                )
-            try:
-                offload_mod = importlib.import_module("mmgp.offload")
-                profile_type = offload_mod.profile_type
-                profile = (
-                    getattr(profile_type, "HighRAM_HighVRAM_Fastest", None)
-                    or getattr(profile_type, "HighRAM_HighVRAM", 1)
-                    if hardware.total_vram_gb >= 38.0
-                    else (
-                        getattr(profile_type, "HighRAM_LowVRAM_Fast", None)
-                        or getattr(profile_type, "HighRAM_LowVRAM", None)
-                        or getattr(profile_type, "LowRAM_LowVRAM", 4)
-                    )
-                )
-                offload_mod.profile(pipe, profile, quantizeTransformer=False)
-            except Exception as exc:
-                logger.warning(
-                    "mmgp.offload.profile 挂载失败（%s），自动回退到 Partial BlockSwap 异步换页。",
-                    exc,
-                )
-                return apply_offload_engine(
-                    pipe,
-                    transformer,
-                    OffloadEngine.PARTIAL_BLOCK_SWAP,
-                    hardware,
-                    reserve_vram_gb=reserve_vram_gb,
-                    coalesce_swapped=coalesce_swapped,
-                )
-            else:
-                return f"mmgp:{profile}"
         case OffloadEngine.DIFFUSERS_GROUP_STREAM:
             try:
                 torch_mod = importlib.import_module("torch")

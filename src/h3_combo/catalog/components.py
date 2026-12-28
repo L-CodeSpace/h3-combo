@@ -90,7 +90,6 @@ class ComponentSpec(BaseModel):
     hardware_fallback_subfolder: str | None = None
     hardware_fallback_download_gb: float | None = None
     hardware_fallback_min_vram_gb: float | None = None
-    hardware_fallback_max_vram_gb: float | None = None
     pinned: bool = False
     ephemeral: bool = False
     offload_vram_window_gb: float = 0.0
@@ -137,7 +136,6 @@ COMPONENTS: dict[ComponentId, ComponentSpec] = {
         hardware_fallback_subfolder=None,
         hardware_fallback_download_gb=24.0,
         hardware_fallback_min_vram_gb=38.0,
-        hardware_fallback_max_vram_gb=None,
         pinned=True,
         offload_vram_window_gb=4.0,
         description=(
@@ -853,13 +851,7 @@ def should_use_hardware_fallback(
         and total_vram_gb < spec.hardware_fallback_min_vram_gb
     ):
         return False
-    if not supports_fp8:
-        return True
-    return (
-        total_vram_gb is not None
-        and spec.hardware_fallback_max_vram_gb is not None
-        and total_vram_gb < spec.hardware_fallback_max_vram_gb
-    )
+    return not supports_fp8
 
 
 def get_component_download_gb(

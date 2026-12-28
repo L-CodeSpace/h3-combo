@@ -277,13 +277,6 @@ class ModelManager:
                 supports_editing=spec.supports_editing,
             )
 
-    def is_feature_loaded(self, feature_id: FeatureId) -> bool:
-        with self.lock:
-            return self._feature_states[feature_id] in (
-                FeatureLifecycleState.LOADED_RAM,
-                FeatureLifecycleState.LOADED_VRAM,
-            )
-
     def is_feature_primary_in_vram(self, feature_id: FeatureId) -> bool:
         """判断指定功能的主干去噪模型当前是否驻留在显存（含异步换页窗口）中。"""
         with self.lock:

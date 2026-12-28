@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
-export interface StoryboardShot {
+interface StoryboardShot {
   id: string;
   framing: string;
   camera: string;

@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -21,11 +22,11 @@ from h3_combo.acceleration import (
     apply_attention_backend,
     apply_cache_and_compile,
     apply_chunked_feed_forward,
+    apply_hyperflow_flash_optimizations,
     apply_offload_engine,
     apply_partial_block_swap,
     build_quantization_config,
     configure_cuda_global_flags,
-    remove_chunked_feed_forward,
     remove_partial_block_swap,
     remove_taylor_cache,
     reset_taylor_cache,
@@ -75,8 +76,11 @@ from h3_combo.pipelines.runners import (
 )
 from h3_combo.pipelines.runners.h3_modular import (
     detach_and_purge_component,
+    is_bnb_quantized_model,
+    is_cuda_oom_error,
     run_h3_modular_two_phase,
     should_isolate_h3_phases,
+    strip_offload_hooks,
     track_scheduler_step_progress,
 )
 from h3_combo.pipelines.single_file_loader import load_torchao_single_file_model
@@ -93,42 +97,9 @@ def _has_bitsandbytes() -> bool:
     return importlib.util.find_spec("bitsandbytes") is not None
 
 
-def _is_bnb_quantized_model(mod: Any) -> bool:
-    """识别 bitsandbytes 4-bit/8-bit 量化模型，防止调用 .to() 或挂载 group_offload 引发崩溃。"""
-    if mod is None:
-        return False
-    if bool(getattr(mod, "is_loaded_in_4bit", False)) or bool(
-        getattr(mod, "is_loaded_in_8bit", False)
-    ):
-        return True
-    q_method = str(getattr(mod, "quantization_method", "") or "").lower()
-    if "bitsandbytes" in q_method or "bnb" in q_method:
-        return True
-    cfg = getattr(mod, "config", None)
-    q_cfg = getattr(cfg, "quantization_config", None)
-    if isinstance(q_cfg, dict):
-        return "bitsandbytes" in str(q_cfg.get("quant_method", "")).lower() or bool(
-            q_cfg.get("load_in_4bit") or q_cfg.get("load_in_8bit")
-        )
-    if q_cfg is not None:
-        return "bitsandbytes" in str(getattr(q_cfg, "quant_method", "")).lower() or bool(
-            getattr(q_cfg, "load_in_4bit", False) or getattr(q_cfg, "load_in_8bit", False)
-        )
-    return False
-
-
 def _is_bnb_4bit_source(source: ResolvedComponentSource) -> bool:
     repo_lower = source.repo_id.lower()
     return "bnb-4bit" in repo_lower or "bnb_4bit" in repo_lower
-
-
-def _is_cuda_oom_error(exc: BaseException) -> bool:
-    """判断异常是否属于 PyTorch CUDA 显存不足（OutOfMemoryError）。"""
-    name = type(exc).__name__.lower()
-    if "outofmemory" in name:
-        return True
-    msg = str(exc).lower()
-    return "cuda out of memory" in msg or "out of memory" in msg
 
 
 def _trim_host_malloc() -> None:
@@ -227,12 +198,6 @@ class H3CudaEngine:
         req = self._h3_text_encoder_mode if requested is None else requested
         resolved, _ = resolve_h3_text_encoder_mode(req, self.hardware)
         return resolved
-
-    def clear_pipeline_cache(self) -> None:
-        """清空缓存的 ModularPipeline 轻量骨架与跨请求提示词 Embedding 缓存。"""
-        with self._pipe_lock:
-            self._pipe_cache.clear()
-        self._prompt_cache.clear()
 
     @staticmethod
     def _ensure_ftfy() -> None:
@@ -344,7 +309,7 @@ class H3CudaEngine:
             or not self.hardware.cuda_available
             or self.hardware.usable_vram_gb >= 36.0
             or getattr(te_model, "_h3_group_offload_applied", False)
-            or _is_bnb_quantized_model(te_model)
+            or is_bnb_quantized_model(te_model)
         ):
             return
 
@@ -1045,22 +1010,10 @@ class H3CudaEngine:
             if q_cfg is not None:
                 te_kwargs["quantization_config"] = q_cfg
             if is_bnb_4bit_te and self.hardware.cuda_available:
-                # 1) 禁用 transformers v5 多线程并发物化，消除 1.5–2.5 GB 瞬时显存尖峰；
-                # 2) 显式将未使用的 BF16 lm_head（1.45 GiB）放 CPU，不占显存；
-                # 3) 在 < 36 GB 卡纯文生任务上同时将 BF16 model.visual（~1.5 GiB）放 CPU，
-                #    将 4-bit 编码器显存压降至 ~17–18 GiB，杜绝 L4 22GB OOM！
+                # 仅在 >=38 GB 无原生 FP8 卡（A100 40G/80G）启用：
+                # 禁用异步并发物化并将未使用的 BF16 lm_head 放 CPU 省 1.45 GiB 显存。
                 os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
-                if self.hardware.total_vram_gb < 36.0 and not needs_visual_encoder:
-                    te_kwargs["device_map"] = {
-                        "model.language_model": 0,
-                        "model.visual": "cpu",
-                        "lm_head": "cpu",
-                    }
-                else:
-                    te_kwargs["device_map"] = {
-                        "model": 0,
-                        "lm_head": "cpu",
-                    }
+                te_kwargs["device_map"] = {"model": 0, "lm_head": "cpu"}
                 te_kwargs["low_cpu_mem_usage"] = True
             te_cls = getattr(
                 transformers_mod,
@@ -1115,7 +1068,7 @@ class H3CudaEngine:
                 try:
                     return te_cls.from_pretrained(source.repo_id, **local_kw)
                 except Exception as local_exc:
-                    if _is_cuda_oom_error(local_exc):
+                    if is_cuda_oom_error(local_exc):
                         raise
                     local_msg = str(local_exc).lower()
                     if (
@@ -1128,74 +1081,17 @@ class H3CudaEngine:
             try:
                 model = _load_te_from_pretrained(te_kwargs)
             except Exception as load_exc:
-                is_oom = _is_cuda_oom_error(load_exc)
+                is_oom = is_cuda_oom_error(load_exc)
                 err_summary = f"{type(load_exc).__name__}: {load_exc}"
                 if load_exc.__traceback__ is not None:
                     traceback.clear_frames(load_exc.__traceback__)
                 del load_exc
                 _flush_cuda_cache()
-                dm_cur = te_kwargs.get("device_map")
-                if (
-                    is_oom
-                    and is_bnb_4bit_te
-                    and isinstance(dm_cur, dict)
-                    and dm_cur.get("model.visual") != "cpu"
-                ):
-                    logger.warning(
-                        "32B 4-bit 编码器含视觉塔直载显存不足（%s），"
-                        "已清空残余显存并将 model.visual 迁至 CPU 重试一次...",
-                        err_summary,
-                    )
-                    retry_kwargs = {
-                        **te_kwargs,
-                        "device_map": {
-                            "model.language_model": 0,
-                            "model.visual": "cpu",
-                            "lm_head": "cpu",
-                        },
-                    }
-                    try:
-                        model = _load_te_from_pretrained(retry_kwargs)
-                    except Exception as retry_exc:
-                        retry_summary = f"{type(retry_exc).__name__}: {retry_exc}"
-                        if retry_exc.__traceback__ is not None:
-                            traceback.clear_frames(retry_exc.__traceback__)
-                        del retry_exc
-                        _flush_cuda_cache()
-                        msg = f"32B 4-bit 编码器显存不足（已彻底释放残留显存）：{retry_summary}"
-                        raise RuntimeError(msg) from None
-                elif (
-                    not is_oom
-                    and is_bnb_4bit_te
-                    and isinstance(dm_cur, dict)
-                    and dm_cur.get("model.visual") == "cpu"
-                ):
-                    # 若 4-bit model.visual 不允许放 CPU，退回仅卸载白名单 BF16 lm_head
-                    logger.warning(
-                        "32B 4-bit 编码器将 model.visual 放 CPU 失败（%s），"
-                        "自动改为仅将 BF16 lm_head 放 CPU（model 整块直载 CUDA）重试...",
-                        err_summary,
-                    )
-                    retry_model_gpu = {
-                        **te_kwargs,
-                        "device_map": {"model": 0, "lm_head": "cpu"},
-                    }
-                    try:
-                        model = _load_te_from_pretrained(retry_model_gpu)
-                    except Exception as retry_exc2:
-                        retry_summary2 = f"{type(retry_exc2).__name__}: {retry_exc2}"
-                        if retry_exc2.__traceback__ is not None:
-                            traceback.clear_frames(retry_exc2.__traceback__)
-                        del retry_exc2
-                        _flush_cuda_cache()
-                        msg = f"32B 4-bit 编码器加载失败（已彻底释放残留显存）：{retry_summary2}"
-                        raise RuntimeError(msg) from None
-                elif is_oom:
+                if is_oom:
                     msg = f"32B 文本编码器载入显存不足（已彻底释放残留显存）：{err_summary}"
                     raise RuntimeError(msg) from None
-                else:
-                    msg = f"文本编码器 {source.repo_id} 加载失败：{err_summary}"
-                    raise RuntimeError(msg) from None
+                msg = f"文本编码器 {source.repo_id} 加载失败：{err_summary}"
+                raise RuntimeError(msg) from None
 
             if component_id == ComponentId.H3_TEXT_ENCODER:
                 dropped_layers, dropped_lm_head = _prune_h3_text_encoder_unused_tail(
@@ -1272,7 +1168,7 @@ class H3CudaEngine:
     ) -> Any:
         """在 CUDA 显存与主机锁页内存之间迁移已加载的模型权重。"""
         del component_id
-        if handle is None or _is_bnb_quantized_model(handle):
+        if handle is None or is_bnb_quantized_model(handle):
             return handle
         if is_clipproj_encoder(handle):
             if target_tier == StorageTier.VRAM:
@@ -1297,30 +1193,8 @@ class H3CudaEngine:
         """解除 BlockSwap / Chunked FFN / TaylorSeer / Accelerate / Diffusers 钩子并迁出 CUDA。"""
         if mod is None:
             return
-        with contextlib.suppress(Exception):
-            remove_partial_block_swap(mod)
-        inner_lm = getattr(getattr(mod, "model", None), "language_model", None)
-        if inner_lm is not None:
-            with contextlib.suppress(Exception):
-                remove_partial_block_swap(inner_lm)
-        with contextlib.suppress(Exception):
-            remove_chunked_feed_forward(mod)
-        with contextlib.suppress(Exception):
-            remove_taylor_cache(mod)
-        with contextlib.suppress(Exception):
-            acc_hooks = importlib.import_module("accelerate.hooks")
-            if hasattr(acc_hooks, "remove_hook_from_module"):
-                acc_hooks.remove_hook_from_module(mod, recurse=True)
-        with contextlib.suppress(Exception):
-            diff_hooks = importlib.import_module("diffusers.hooks")
-            if hasattr(diff_hooks, "HookRegistry"):
-                for sub in mod.modules() if hasattr(mod, "modules") else (mod,):
-                    reg = getattr(sub, "_diffusers_hook", None)
-                    if reg is not None and hasattr(reg, "hooks"):
-                        for hook_name in list(reg.hooks.keys()):
-                            with contextlib.suppress(Exception):
-                                reg.remove_hook(hook_name, recurse=False)
-        if hasattr(mod, "to") and not _is_bnb_quantized_model(mod):
+        strip_offload_hooks(mod, include_taylor_cache=True)
+        if hasattr(mod, "to") and not is_bnb_quantized_model(mod):
             with contextlib.suppress(Exception):
                 mod.to("cpu")
 
@@ -1423,6 +1297,8 @@ class H3CudaEngine:
         plan_summary: str,
     ) -> Any:
         last_reported_idx = [-1]
+        started_at = time.monotonic()
+        last_step_at = [started_at]
 
         def _callback(
             _pipe: Any,
@@ -1436,7 +1312,22 @@ class H3CudaEngine:
             if step_idx <= last_reported_idx[0]:
                 return callback_kwargs
             last_reported_idx[0] = step_idx
+            now = time.monotonic()
+            step_sec = max(0.0, now - last_step_at[0])
+            elapsed_sec = max(0.0, now - started_at)
+            last_step_at[0] = now
             clamped = min(step_idx + 1, max(total_steps, 1))
+            remaining_steps = max(0, total_steps - clamped)
+            eta_sec = (elapsed_sec / clamped) * remaining_steps if clamped > 0 else 0.0
+            logger.info(
+                "[去噪进度] 任务 %s 第 %d/%d 步完成（本步 %.1fs，累计 %.1fs，预计剩余 %.1fs）",
+                getattr(ctx, "job_id", "-"),
+                clamped,
+                total_steps,
+                step_sec,
+                elapsed_sec,
+                eta_sec,
+            )
             report(
                 JobStage.DENOISE,
                 clamped,
@@ -1464,7 +1355,7 @@ class H3CudaEngine:
             with track_scheduler_step_progress(pipe, step_callback):
                 return pipe(**safe_kwargs)
         except Exception as exc:
-            if not _is_cuda_oom_error(exc):
+            if not is_cuda_oom_error(exc):
                 raise
             if current_offload in (
                 OffloadEngine.DIFFUSERS_GROUP_STREAM,
@@ -1610,6 +1501,17 @@ class H3CudaEngine:
         steps = int(ctx.payload.get("steps", spec.default_steps))
         guidance_scale = float(ctx.payload.get("guidance_scale", spec.default_guidance_scale))
         if transformer is not None and not isolate_h3_phases:
+            req_h = int(ctx.payload.get("height", 1024))
+            req_w = int(ctx.payload.get("width", 1024))
+            req_dur = float(ctx.payload.get("duration_sec", 5.0))
+            px_sec = (max(req_h, 64) * max(req_w, 64) / 1_000_000.0) * max(req_dur, 1.0)
+            apply_hyperflow_flash_optimizations(
+                transformer,
+                enable_block_chunk=bool(
+                    spec.modality == "video"
+                    and (self.hardware.total_vram_gb < 36.0 or px_sec > 18.0)
+                ),
+            )
             attn_active = apply_attention_backend(transformer, plan.attention_backend)
             if plan.cache_strategy not in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
                 remove_taylor_cache(transformer)

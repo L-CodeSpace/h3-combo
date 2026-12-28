@@ -101,28 +101,6 @@ class PromptSkillRegistry:
             logger.warning("读取外部全局附加 Skill %s 失败：%s", custom_path, exc)
             return ""
 
-    def list_available_skills(self) -> list[dict[str, str]]:
-        """列出当前所有内置及外部覆盖/自定义 Skill 清单（便于诊断与测试）。"""
-        names: set[str] = set()
-        if self._bundled_dir.is_dir():
-            names.update(p.stem for p in self._bundled_dir.glob("*.md"))
-        if self._override_dir.is_dir():
-            names.update(p.stem for p in self._override_dir.glob("*.md"))
-
-        items: list[dict[str, str]] = []
-        for name in sorted(names):
-            has_override = (self._override_dir / f"{name}.md").is_file()
-            has_bundled = (self._bundled_dir / f"{name}.md").is_file()
-            source = (
-                "override"
-                if (has_override and has_bundled)
-                else "custom"
-                if has_override
-                else "bundled"
-            )
-            items.append({"name": name, "source": source})
-        return items
-
     def resolve(
         self,
         ctx: PromptSceneContext,

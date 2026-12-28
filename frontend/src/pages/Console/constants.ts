@@ -55,10 +55,9 @@ export const OFFLOAD_OPTIONS: ReadonlyArray<{
   value: OffloadEngine;
   label: string;
 }> = [
-  { value: "auto", label: "auto" },
-  { value: "none_resident", label: "none_resident" },
-  { value: "partial_block_swap", label: "partial_block_swap (前块常驻+双流换页)" },
-  { value: "mmgp", label: "mmgp" },
+  { value: "auto", label: "auto (推荐 · 按显存自动选 Partial BlockSwap)" },
+  { value: "none_resident", label: "none_resident (全显存常驻)" },
+  { value: "partial_block_swap", label: "partial_block_swap (前块常驻+零 D2H 双流换页)" },
   { value: "diffusers_group_stream", label: "diffusers_group_stream" },
   { value: "diffusers_auto_cpu", label: "diffusers_auto_cpu" },
 ];
