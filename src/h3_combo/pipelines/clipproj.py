@@ -216,6 +216,23 @@ class _ClipProjModelOutput:
         raise AttributeError(name)
 
 
+class _ClipProjSubModelProxy:
+    """兼容 diffusers 旧版 `text_encoder.model(...)` 调用路径的轻量代理。"""
+
+    def __init__(self, parent: Any) -> None:
+        self._parent = parent
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._parent._run_projected_forward(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        base = self._parent._modules.get("base_encoder")
+        inner = getattr(base, "model", None) if base is not None else None
+        if inner is not None:
+            return getattr(inner, name)
+        raise AttributeError(name)
+
+
 def create_clipproj_h3_text_encoder(
     base_encoder: Any,
     proj_path: Path,
@@ -271,7 +288,13 @@ def create_clipproj_h3_text_encoder(
                 persistent=False,
             )
             self.mlp = mlp
+            self._sub_model_proxy = _ClipProjSubModelProxy(self)
             self.requires_grad_(False)
+
+        @property
+        def model(self) -> _ClipProjSubModelProxy:
+            """兼容 diffusers minimax_h3_image 直接调用 `text_encoder.model(...)` 的路径。"""
+            return self._sub_model_proxy
 
         @property
         def config(self) -> _ModelConfigProxy:
@@ -317,7 +340,7 @@ def create_clipproj_h3_text_encoder(
             """在释放包装器前解绑与 Qwen-Image 2.1 共享的底座引用，避免误毁对方权重。"""
             self._modules.pop("base_encoder", None)
 
-        def forward(self, *args: Any, **kwargs: Any) -> _ClipProjModelOutput:
+        def _run_projected_forward(self, *args: Any, **kwargs: Any) -> _ClipProjModelOutput:
             base = self._modules.get("base_encoder")
             if base is None:
                 msg = "ClipProjH3TextEncoder 底座编码器已被解绑，无法执行前向编码。"
@@ -325,7 +348,14 @@ def create_clipproj_h3_text_encoder(
             fwd_kwargs = dict(kwargs)
             fwd_kwargs["output_hidden_states"] = True
             fwd_kwargs.setdefault("use_cache", False)
-            base_out = base(*args, **fwd_kwargs)
+            # 优先直接调用 Qwen3VLModel（base.model）以跳过未使用的 lm_head，同时兼容
+            # diffusers 旧版 `text_encoder.model(...)` 与新版 `text_encoder(..., logits_to_keep=1)`
+            inner_model = getattr(base, "model", None)
+            if callable(inner_model):
+                fwd_kwargs.pop("logits_to_keep", None)
+                base_out = inner_model(*args, **fwd_kwargs)
+            else:
+                base_out = base(*args, **fwd_kwargs)
             hidden_states = getattr(base_out, "hidden_states", None)
             if not hidden_states:
                 msg = "底座 Qwen3-VL 编码器未返回 hidden_states，无法执行 ClipProj 投影。"
@@ -348,6 +378,9 @@ def create_clipproj_h3_text_encoder(
                 base_output=base_out,
                 target_layer=H3_TARGET_HIDDEN_LAYER,
             )
+
+        def forward(self, *args: Any, **kwargs: Any) -> _ClipProjModelOutput:
+            return self._run_projected_forward(*args, **kwargs)
 
     wrapper = _ClipProjH3TextEncoder()
     logger.info(
