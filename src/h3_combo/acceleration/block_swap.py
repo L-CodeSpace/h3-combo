@@ -53,14 +53,30 @@ def compute_dynamic_vram_reserve_gb(
     duration_sec: float = 5.0,
     chunked_ffn: bool = False,
 ) -> float:
-    """按任务分辨率与时长动态计算激活显存预留水位（生图/480p 预留 4.0 GB，高分/长视频 6.0 GB）。
+    """按任务分辨率与视频时长（像素·秒 token 体积）动态计算激活显存预留水位。
 
-    启用 Chunked FeedForward 时 FFN 峰值激活显存显著下降，高分/长视频预留可安全下调约 0.8 GB，
-    让 Partial BlockSwap 在 22–24 GB 卡上多常驻 2–3 个主干块。
+    - 图像：1K 预留 3.6–4.0 GB，2K 预留 5.0–5.5 GB，4K 预留 6.8–7.5 GB；
+    - 视频：按 `pixel_seconds = (W * H / 1e6) * duration_sec` 分档预留，解决 15s 720p
+      （361 帧，单 AdaLN 激活张量即达 ~1.0 GB，峰值激活 ~8.5 GB）在 22 GB L4 上
+      仅预留 5.2 GB 触发 OOM 的问题。
     """
-    if is_video and (max(height, width) >= 960 or duration_sec > 10.0):
-        return 5.2 if chunked_ffn else 6.0
-    if not is_video and (height * width >= 2_500_000):
+    pixels = max(height, 64) * max(width, 64)
+    if is_video:
+        pixel_seconds = (pixels / 1_000_000.0) * max(duration_sec, 1.0)
+        if pixel_seconds > 18.0:
+            # 1080p 10–15s 等超长高分视频
+            return 11.5 if chunked_ffn else 12.5
+        if pixel_seconds > 10.5:
+            # 720p 12–15s（如 1280×768 · 15s = 14.75M px·s，实测峰值激活 ~8.5–9.0 GB）
+            return 9.2 if chunked_ffn else 10.0
+        if max(height, width) >= 960 or duration_sec > 10.0:
+            # 720p 5–10s / 480p 15s / 1080p 5s
+            return 5.2 if chunked_ffn else 6.0
+        return 3.6 if chunked_ffn else 4.0
+
+    if pixels >= 9_000_000:
+        return 6.8 if chunked_ffn else 7.5
+    if pixels >= 2_500_000:
         return 5.2 if chunked_ffn else 6.0
     return 3.6 if chunked_ffn else 4.0
 

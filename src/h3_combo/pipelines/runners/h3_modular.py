@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import logging
+import traceback
 from collections.abc import Iterator
 from typing import Any
 
@@ -63,6 +64,61 @@ def should_isolate_h3_phases(
     if te_uses_clipproj and hardware.total_vram_gb < 36.0:
         return True
     return te_uses_bnb_4bit and hardware.total_vram_gb < 48.0
+
+
+def _is_cuda_oom_exception(exc: BaseException) -> bool:
+    name = type(exc).__name__.lower()
+    if "outofmemory" in name:
+        return True
+    msg = str(exc).lower()
+    return "cuda out of memory" in msg or "out of memory" in msg
+
+
+def _apply_offload_compat(
+    pipe: Any,
+    transformer: Any,
+    offload_engine: Any,
+    hardware: HardwareProfile,
+    *,
+    reserve_vram_gb: float,
+    coalesce_swapped: bool,
+) -> Any:
+    try:
+        return apply_offload_engine(
+            pipe,
+            transformer,
+            offload_engine,
+            hardware,
+            reserve_vram_gb=reserve_vram_gb,
+            coalesce_swapped=coalesce_swapped,
+        )
+    except TypeError:
+        return apply_offload_engine(
+            pipe,
+            transformer,
+            offload_engine,
+            hardware,
+            reserve_vram_gb=reserve_vram_gb,
+        )
+
+
+def _snapshot_pipeline_state(state: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    vals = dict(getattr(state, "values", {}) or {})
+    inters = dict(getattr(state, "intermediates", {}) or {})
+    return vals, inters
+
+
+def _restore_pipeline_state(
+    pipeline_state_cls: Any,
+    vals: dict[str, Any],
+    inters: dict[str, Any],
+) -> Any:
+    fresh = pipeline_state_cls()
+    if hasattr(fresh, "values") and isinstance(fresh.values, dict):
+        fresh.values.update(vals)
+    if hasattr(fresh, "intermediates") and isinstance(fresh.intermediates, dict):
+        fresh.intermediates.update(inters)
+    return fresh
 
 
 def _is_bnb_quantized(mod: Any) -> bool:
@@ -573,20 +629,81 @@ def run_h3_modular_two_phase(
         duration_sec=float(safe_kwargs.get("num_frames", 120)) / 24.0,
         chunked_ffn=chunked_count > 0,
     )
-    apply_offload_engine(
-        pipe, transformer, plan.offload_engine, engine.hardware, reserve_vram_gb=h3_reserve_gb
+    # 少步（<=10 步，如 Flash 14B 6 步 / H3-Image 6 步）跳过 ~50s 连续块打包与锁页池分配，
+    # 直接使用零打包双流异步预取，初始化从 ~55s 压至 ~4s。
+    use_coalesced_swap = steps > 10
+    _apply_offload_compat(
+        pipe,
+        transformer,
+        plan.offload_engine,
+        engine.hardware,
+        reserve_vram_gb=h3_reserve_gb,
+        coalesce_swapped=use_coalesced_swap,
     )
 
+    saved_vals, saved_inters = _snapshot_pipeline_state(state)
     report(JobStage.DENOISE, 0, steps, f"正在绘制画面（第 0/{steps} 步）...")
     engine._log_memory_checkpoint("H3 双阶段 2/2 去噪开始")
+
+    def _run_phase2_once(cur_state: Any) -> Any:
+        nonlocal pipe
+        try:
+            with torch_mod.no_grad(), track_scheduler_step_progress(pipe, step_callback):
+                for _blk_name, blk in phase2_blocks:
+                    pipe, cur_state = blk(pipe, cur_state)
+            return cur_state
+        finally:
+            for component in getattr(pipe, "components", {}).values():
+                if hasattr(component, "_reset_stateful_cache"):
+                    component._reset_stateful_cache()
+
     try:
-        with torch_mod.no_grad(), track_scheduler_step_progress(pipe, step_callback):
-            for _blk_name, blk in phase2_blocks:
-                pipe, state = blk(pipe, state)
-    finally:
-        for component in getattr(pipe, "components", {}).values():
-            if hasattr(component, "_reset_stateful_cache"):
-                component._reset_stateful_cache()
+        state = _run_phase2_once(state)
+    except Exception as p2_exc:
+        if not _is_cuda_oom_exception(p2_exc):
+            raise
+        if p2_exc.__traceback__ is not None:
+            traceback.clear_frames(p2_exc.__traceback__)
+        err_brief = f"{type(p2_exc).__name__}: {p2_exc}"
+        del p2_exc
+
+        # 自动抬高激活预留 +4.0 GB（下放更多常驻块到 CPU 换页）并复用阶段 1 编码结果无损重试
+        retry_reserve = min(
+            h3_reserve_gb + 4.0,
+            max(engine.hardware.usable_vram_gb - 3.0, h3_reserve_gb + 1.5),
+        )
+        logger.warning(
+            "H3 双阶段 2/2 去噪触发 CUDA OOM（%s），自动将激活预留从 %.1f GB 抬高至 %.1f GB "
+            "并复用阶段 1 编码结果重试...",
+            err_brief,
+            h3_reserve_gb,
+            retry_reserve,
+        )
+        remove_partial_block_swap(transformer)
+        engine._flush_cache()
+        _apply_offload_compat(
+            pipe,
+            transformer,
+            plan.offload_engine,
+            engine.hardware,
+            reserve_vram_gb=retry_reserve,
+            coalesce_swapped=False,
+        )
+        reset_taylor_cache(
+            transformer,
+            num_branches=2 if float(safe_kwargs.get("guidance_scale", 1.0)) > 1.0 else 1,
+        )
+        report(
+            JobStage.DENOISE,
+            0,
+            steps,
+            f"检测到长视频/高分显存峰值，已自动提高预留至 {retry_reserve:.1f} GB 安全重试...",
+        )
+        engine._log_memory_checkpoint(
+            f"H3 双阶段 2/2 OOM 自愈重试开始（预留 {retry_reserve:.1f} GB）"
+        )
+        retry_state = _restore_pipeline_state(pipeline_state_cls, saved_vals, saved_inters)
+        state = _run_phase2_once(retry_state)
     engine._log_memory_checkpoint("H3 双阶段 2/2 去噪解码完成")
 
     if output_key is None:
