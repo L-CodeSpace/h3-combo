@@ -51,6 +51,15 @@ class CompileMode(StrEnum):
     REDUCE_OVERHEAD = "reduce-overhead"
 
 
+class H3TextEncoderMode(StrEnum):
+    """MiniMax-H3 家族文本/多模态编码器模式（支持 ClipProj 轻量化共享）。"""
+
+    AUTO = "auto"
+    CLIPPROJ_8B = "8b_clipproj"
+    CLIPPROJ_4B = "4b_clipproj"
+    FULL_32B = "32b_full"
+
+
 class AccelerationConfig(BaseModel):
     """用户可热更新的 CUDA 加速配置项。"""
 
@@ -66,6 +75,14 @@ class AccelerationConfig(BaseModel):
     text_encoder_quant: QuantMode = Field(
         default=QuantMode.FP8_WO,
         description="共享 32B Qwen3-VL 文本编码器量化精度（FP8 相比 BF16 约省 44 GB 内存）。",
+    )
+    h3_text_encoder_mode: H3TextEncoderMode = Field(
+        default=H3TextEncoderMode.AUTO,
+        description=(
+            "H3 家族文本编码器模式：auto 在 <64 GB 内存或 <36 GB 显存设备自动启用 "
+            "8B ClipProj（复用 8.8 GB Qwen3-VL-8B + 604 MB 投影层，常驻内存免 60s 重载 DiT），"
+            "在 A100/H100 80G 上默认使用 32B 原版旗舰编码器。"
+        ),
     )
     dit_quant: QuantMode = Field(
         default=QuantMode.INT8_WO,
@@ -129,6 +146,10 @@ class ResolvedAccelerationPlan(BaseModel):
 
     attention_backend: AttentionBackend = Field(description="实际生效的 Attention 后端。")
     text_encoder_quant: QuantMode = Field(description="实际生效的文本编码器量化精度。")
+    h3_text_encoder_mode: H3TextEncoderMode = Field(
+        default=H3TextEncoderMode.FULL_32B,
+        description="实际生效的 H3 家族文本编码器模式（8b_clipproj / 4b_clipproj / 32b_full）。",
+    )
     dit_quant: QuantMode = Field(description="实际生效的主干 DiT 量化精度。")
     offload_engine: OffloadEngine = Field(description="实际生效的显存换页引擎。")
     cache_strategy: CacheStrategy = Field(description="实际生效的跳步缓存策略。")

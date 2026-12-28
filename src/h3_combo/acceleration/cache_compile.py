@@ -14,6 +14,7 @@ from h3_combo.acceleration.config import (
     AttentionBackend,
     CacheStrategy,
     CompileMode,
+    H3TextEncoderMode,
     OffloadEngine,
     ResolvedAccelerationPlan,
 )
@@ -27,6 +28,37 @@ from h3_combo.catalog import StorageTier
 from h3_combo.config import HardwareProfile
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_h3_text_encoder_mode(
+    requested: H3TextEncoderMode,
+    hardware: HardwareProfile,
+) -> tuple[H3TextEncoderMode, str | None]:
+    """按硬件内存/显存自动分流 H3 家族编码器（低内存/24G 卡自动走 8B ClipProj 免重载 DiT）。"""
+    match requested:
+        case H3TextEncoderMode.AUTO:
+            if hardware.total_ram_gb < 64.0 or hardware.total_vram_gb < 36.0:
+                return (
+                    H3TextEncoderMode.CLIPPROJ_8B,
+                    (
+                        "当前内存/显存受限，H3 家族已自动启用 8B ClipProj"
+                        "（复用 8.8 GB Qwen3-VL-8B + 604 MB 投影层，常驻内存免 60s 重载 DiT）。"
+                    ),
+                )
+            return H3TextEncoderMode.FULL_32B, None
+        case H3TextEncoderMode.CLIPPROJ_8B:
+            return H3TextEncoderMode.CLIPPROJ_8B, None
+        case H3TextEncoderMode.CLIPPROJ_4B:
+            return H3TextEncoderMode.CLIPPROJ_4B, None
+        case H3TextEncoderMode.FULL_32B:
+            if hardware.total_ram_gb < 64.0:
+                return (
+                    H3TextEncoderMode.FULL_32B,
+                    "已手动指定 32B 原版编码器（低内存容器需双阶段磁盘重载，新提示词耗时较长）。",
+                )
+            return H3TextEncoderMode.FULL_32B, None
+        case _:
+            assert_never(requested)
 
 
 def resolve_cache_strategy(
@@ -92,6 +124,10 @@ def resolve_acceleration_plan(
     if te_note:
         notes.append(te_note)
 
+    eff_h3_te_mode, h3_te_note = resolve_h3_text_encoder_mode(config.h3_text_encoder_mode, hardware)
+    if h3_te_note:
+        notes.append(h3_te_note)
+
     eff_dit_quant, dit_note = resolve_quant_mode(
         config.dit_quant, hardware, is_distilled_flash=is_distilled_flash
     )
@@ -122,6 +158,7 @@ def resolve_acceleration_plan(
     return ResolvedAccelerationPlan(
         attention_backend=eff_attn,
         text_encoder_quant=eff_te_quant,
+        h3_text_encoder_mode=eff_h3_te_mode,
         dit_quant=eff_dit_quant,
         offload_engine=eff_offload,
         cache_strategy=eff_cache,

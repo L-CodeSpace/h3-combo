@@ -123,6 +123,7 @@ class H3PipelineService:
     def set_acceleration_config(self, config: AccelerationConfig) -> AccelerationConfig:
         with self._lock:
             self._accel_config = config
+            self.cuda_engine.set_h3_text_encoder_mode(config.h3_text_encoder_mode)
             return self._accel_config
 
     def resolve_plan_for_feature(

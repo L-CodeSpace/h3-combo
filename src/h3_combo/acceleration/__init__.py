@@ -17,6 +17,7 @@ from h3_combo.acceleration.cache_compile import (
     resolve_acceleration_plan,
     resolve_cache_strategy,
     resolve_compile_mode,
+    resolve_h3_text_encoder_mode,
 )
 from h3_combo.acceleration.chunked_ffn import (
     apply_chunked_feed_forward,
@@ -27,6 +28,7 @@ from h3_combo.acceleration.config import (
     AttentionBackend,
     CacheStrategy,
     CompileMode,
+    H3TextEncoderMode,
     OffloadEngine,
     ResolvedAccelerationPlan,
 )
@@ -49,6 +51,7 @@ __all__ = [
     "AttentionBackend",
     "CacheStrategy",
     "CompileMode",
+    "H3TextEncoderMode",
     "OffloadEngine",
     "PartialBlockSwapPlan",
     "ResolvedAccelerationPlan",
@@ -75,6 +78,7 @@ __all__ = [
     "resolve_attention_backend",
     "resolve_cache_strategy",
     "resolve_compile_mode",
+    "resolve_h3_text_encoder_mode",
     "resolve_offload_engine",
     "resolve_quant_mode",
 ]

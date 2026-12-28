@@ -286,6 +286,12 @@ export type CompileMode =
   | "max-autotune-no-cudagraphs"
   | "reduce-overhead";
 
+export type H3TextEncoderMode =
+  | "auto"
+  | "8b_clipproj"
+  | "4b_clipproj"
+  | "32b_full";
+
 export type JobStatus =
   | "queued"
   | "running"
@@ -424,6 +430,7 @@ export interface ComponentTierResponse {
 export interface AccelerationConfig {
   attention_backend: AttentionBackend;
   text_encoder_quant: QuantMode;
+  h3_text_encoder_mode?: H3TextEncoderMode;
   dit_quant: QuantMode;
   offload_engine: OffloadEngine;
   cache_strategy: CacheStrategy;
@@ -439,6 +446,7 @@ export interface AccelerationConfig {
 interface ResolvedAccelerationPlan {
   attention_backend: AttentionBackend;
   text_encoder_quant: QuantMode;
+  h3_text_encoder_mode?: H3TextEncoderMode;
   dit_quant: QuantMode;
   offload_engine: OffloadEngine;
   cache_strategy: CacheStrategy;

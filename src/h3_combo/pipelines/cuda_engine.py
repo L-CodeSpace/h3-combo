@@ -16,6 +16,7 @@ from typing import Any
 from h3_combo.acceleration import (
     AccelerationConfig,
     CacheStrategy,
+    H3TextEncoderMode,
     OffloadEngine,
     apply_attention_backend,
     apply_cache_and_compile,
@@ -29,6 +30,7 @@ from h3_combo.acceleration import (
     remove_taylor_cache,
     reset_taylor_cache,
     resolve_acceleration_plan,
+    resolve_h3_text_encoder_mode,
 )
 from h3_combo.catalog import (
     COMPONENTS,
@@ -42,6 +44,15 @@ from h3_combo.catalog import (
     resolve_component_source,
 )
 from h3_combo.config import AppSettings, HardwareProfile
+from h3_combo.pipelines.clipproj import (
+    CLIPPROJ_REPO_ID,
+    QWEN3_VL_4B_FALLBACK_REPO_ID,
+    QWEN3_VL_4B_REPO_ID,
+    QWEN3_VL_4B_SIZE_GB,
+    clipproj_weight_file_for_mode,
+    create_clipproj_h3_text_encoder,
+    is_clipproj_encoder,
+)
 from h3_combo.pipelines.hf_progress import (
     DownloadCancelledError,
     download_hf_component_with_progress,
@@ -188,6 +199,7 @@ class H3CudaEngine:
         self._compiled_ids: set[ComponentId] = set()
         self._pipe_cache: dict[str, Any] = {}
         self._pipe_lock = threading.RLock()
+        self._h3_text_encoder_mode: H3TextEncoderMode = H3TextEncoderMode.AUTO
         self._prompt_cache = PromptEmbeddingCache(max_entries=32, max_bytes=512 * 1024 * 1024)
         # 持久化 torch.compile / Triton 编译缓存到 cache_dir，重启后直接秒复用
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -201,6 +213,19 @@ class H3CudaEngine:
 
     def attach_manager(self, manager: ModelManager) -> None:
         self._manager = manager
+
+    def set_h3_text_encoder_mode(self, mode: H3TextEncoderMode) -> None:
+        """热更新 H3 家族文本编码器偏好（auto / 8b_clipproj / 4b_clipproj / 32b_full）。"""
+        self._h3_text_encoder_mode = mode
+
+    def get_effective_h3_text_encoder_mode(
+        self,
+        requested: H3TextEncoderMode | None = None,
+    ) -> H3TextEncoderMode:
+        """结合当前硬件解析实际生效的 H3 文本编码器模式。"""
+        req = self._h3_text_encoder_mode if requested is None else requested
+        resolved, _ = resolve_h3_text_encoder_mode(req, self.hardware)
+        return resolved
 
     def clear_pipeline_cache(self) -> None:
         """清空缓存的 ModularPipeline 轻量骨架与跨请求提示词 Embedding 缓存。"""
@@ -550,6 +575,225 @@ class H3CudaEngine:
             flush_cuda_cache=_flush_cuda_cache,
         )
 
+    def _load_h3_clipproj_text_encoder(
+        self,
+        *,
+        mode: H3TextEncoderMode,
+        tier: StorageTier,
+        stop_event: threading.Event | None = None,
+        report_loader_activity: bool = True,
+    ) -> Any:
+        """加载 8B/4B Qwen3-VL + ClipProj v3.1-mlp 投影编码器，替代 33 GB 32B 编码器。
+
+        - 8b_clipproj：优先零拷贝复用已加载的 Qwen-Image 2.1 编码器（8.8 GB FP8），
+          未加载时直接复用磁盘上的 Qwen-Image-2.1-text_encoder-FP8.safetensors + 604 MB MLP；
+        - 4b_clipproj：加载 4.6 GB Qwen3-VL-4B-Instruct-FP8 + 503 MB MLP。
+        """
+        torch_mod = importlib.import_module("torch")
+        hf_hub = importlib.import_module("huggingface_hub")
+        dtype = torch_mod.bfloat16 if self.hardware.supports_bf16 else torch_mod.float16
+        proj_filename, proj_gb = clipproj_weight_file_for_mode(mode)
+        mode_label = "8B ClipProj" if mode == H3TextEncoderMode.CLIPPROJ_8B else "4B ClipProj"
+
+        # 1. 下载（或命中本地缓存）604 MB / 503 MB ClipProj v3.1-mlp 投影层
+        proj_path: Path | None = None
+        try:
+            proj_path = download_hf_component_with_progress(
+                repo_id=CLIPPROJ_REPO_ID,
+                subfolder=None,
+                weight_file=proj_filename,
+                cache_dir=self.settings.cache_dir,
+                token=self.settings.hf_token,
+                component_id=ComponentId.H3_TEXT_ENCODER,
+                component_name=f"H3 {mode_label} 投影层",
+                target_tier=StorageTier.RAM,
+                estimated_total_gb=proj_gb,
+                activity=self._activity if report_loader_activity else None,
+                stop_event=stop_event,
+            )
+        except DownloadCancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("ClipProj 进度下载器跳过（%s），改由 hf_hub_download 直拉。", exc)
+
+        if proj_path is None:
+            proj_path = Path(
+                hf_hub.hf_hub_download(
+                    repo_id=CLIPPROJ_REPO_ID,
+                    filename=proj_filename,
+                    cache_dir=str(self.settings.cache_dir),
+                    token=self.settings.hf_token,
+                )
+            )
+
+        if stop_event is not None and stop_event.is_set():
+            raise DownloadCancelledError("H3 ClipProj 文本编码器加载已取消。")
+
+        # 2. 复用或加载底层 Qwen3-VL-8B / 4B 编码器（常驻 CPU RAM，编码时快速上卡）
+        shared_with_qwen = False
+        base_encoder: Any = None
+        if mode == H3TextEncoderMode.CLIPPROJ_8B:
+            if self._manager is not None:
+                qwen_entry = self._manager.get_component_entry(
+                    ComponentId.QWEN_IMAGE_21_TEXT_ENCODER
+                )
+                if qwen_entry is not None and qwen_entry.handle is not None:
+                    base_encoder = qwen_entry.handle
+                    shared_with_qwen = True
+                    logger.info(
+                        "H3 8B ClipProj 已零拷贝复用内存中驻留的 Qwen-Image 2.1 8B 编码器！"
+                    )
+            if base_encoder is None:
+                base_encoder = self.load_component(
+                    ComponentId.QWEN_IMAGE_21_TEXT_ENCODER,
+                    StorageTier.RAM,
+                    QuantMode.FP8_WO,
+                    stop_event=stop_event,
+                    report_loader_activity=report_loader_activity,
+                )
+        else:
+            transformers_mod = importlib.import_module("transformers")
+            te_cls = getattr(
+                transformers_mod,
+                "Qwen3VLForConditionalGeneration",
+                transformers_mod.AutoModel,
+            )
+            repo_4b = QWEN3_VL_4B_REPO_ID
+            try:
+                download_hf_component_with_progress(
+                    repo_id=repo_4b,
+                    subfolder=None,
+                    weight_file=None,
+                    cache_dir=self.settings.cache_dir,
+                    token=self.settings.hf_token,
+                    component_id=ComponentId.H3_TEXT_ENCODER,
+                    component_name="Qwen3-VL-4B FP8（H3 4B ClipProj 底座）",
+                    target_tier=StorageTier.RAM,
+                    estimated_total_gb=QWEN3_VL_4B_SIZE_GB,
+                    activity=self._activity if report_loader_activity else None,
+                    stop_event=stop_event,
+                )
+            except DownloadCancelledError:
+                raise
+            except Exception as dl_exc:
+                logger.warning(
+                    "Qwen3-VL-4B-Instruct-FP8 预下载失败（%s），将尝试加载或回退 BF16。",
+                    dl_exc,
+                )
+
+            if stop_event is not None and stop_event.is_set():
+                raise DownloadCancelledError("H3 4B ClipProj 文本编码器加载已取消。")
+
+            load_kw: dict[str, Any] = {
+                "torch_dtype": dtype,
+                "cache_dir": str(self.settings.cache_dir),
+                "token": self.settings.hf_token,
+            }
+            try:
+                base_encoder = te_cls.from_pretrained(repo_4b, **load_kw)
+            except Exception as fp8_exc:
+                logger.warning(
+                    "Qwen3-VL-4B-Instruct-FP8 加载失败（%s），回退标准 %s。",
+                    fp8_exc,
+                    QWEN3_VL_4B_FALLBACK_REPO_ID,
+                )
+                base_encoder = te_cls.from_pretrained(QWEN3_VL_4B_FALLBACK_REPO_ID, **load_kw)
+            base_encoder.requires_grad_(False)
+            patched = _patch_finegrained_fp8_fallback(base_encoder)
+            if patched > 0:
+                logger.info(
+                    "已为 Qwen3-VL-4B 的 %d 个 FP8Linear 线性层启用纯 PyTorch 反量化回退",
+                    patched,
+                )
+
+        wrapper = create_clipproj_h3_text_encoder(
+            base_encoder,
+            proj_path,
+            mode=mode,
+            output_dtype=dtype,
+            shared_with_qwen=shared_with_qwen,
+        )
+        if tier == StorageTier.VRAM and self.hardware.usable_vram_gb >= 36.0:
+            wrapper.move_to_device("cuda")
+        else:
+            wrapper.move_to_device("cpu")
+            _flush_cuda_cache()
+        return wrapper
+
+    def _ensure_h3_text_encoder_for_mode(
+        self,
+        *,
+        pipe: Any,
+        te_entry: Any,
+        desired_mode: H3TextEncoderMode,
+        needs_visual_encoder: bool = True,
+        report: ProgressReporter | None = None,
+        steps: int = 1,
+    ) -> Any:
+        """确保 H3 文本编码器句柄与当前生效的编码器模式一致（支持热切换 8B/4B/32B）。"""
+        cur = te_entry.handle
+        cur_mode: H3TextEncoderMode | None = None
+        if cur is not None:
+            if is_clipproj_encoder(cur):
+                cur_mode = getattr(cur, "clipproj_mode", H3TextEncoderMode.CLIPPROJ_8B)
+            else:
+                cur_mode = H3TextEncoderMode.FULL_32B
+
+        if cur is not None and cur_mode == desired_mode:
+            return cur
+
+        if cur is not None and cur_mode != desired_mode:
+            logger.info(
+                "检测到 H3 文本编码器模式热切换（%s -> %s），正在安全替换编码器句柄...",
+                cur_mode.value if cur_mode is not None else "none",
+                desired_mode.value,
+            )
+            if is_clipproj_encoder(cur) and self._is_clipproj_base_still_shared_with_qwen(cur):
+                cur.detach_shared_base()
+            self._detach_and_purge_component(pipe, te_entry, "text_encoder")
+
+        is_clipproj = desired_mode in (
+            H3TextEncoderMode.CLIPPROJ_8B,
+            H3TextEncoderMode.CLIPPROJ_4B,
+        )
+        te_uses_bnb_4bit = (not is_clipproj) and self._h3_text_encoder_uses_bnb_4bit()
+        load_tier = StorageTier.VRAM if te_uses_bnb_4bit else te_entry.tier
+        if report is not None:
+            mode_msg = (
+                "正在准备 8B ClipProj 共享编码器（双阶段 1/2）..."
+                if desired_mode == H3TextEncoderMode.CLIPPROJ_8B
+                else (
+                    "正在准备 4B ClipProj 极速编码器（双阶段 1/2）..."
+                    if desired_mode == H3TextEncoderMode.CLIPPROJ_4B
+                    else (
+                        "正在直载 32B 4-bit 编码器到显存（双阶段 1/2）..."
+                        if te_uses_bnb_4bit
+                        else "正在从本地高速盘载入 32B 编码器（低内存双阶段 1/2）..."
+                    )
+                )
+            )
+            report(JobStage.ENCODE, 0, steps, mode_msg)
+
+        te_entry.handle = self.load_component(
+            ComponentId.H3_TEXT_ENCODER,
+            load_tier,
+            te_entry.quant_mode,
+            report_loader_activity=False,
+            needs_visual_encoder=needs_visual_encoder,
+            h3_text_encoder_mode=desired_mode,
+        )
+        return te_entry.handle
+
+    def _is_clipproj_base_still_shared_with_qwen(self, handle: Any) -> bool:
+        """检查 ClipProj 包装器内部底座是否仍被 Qwen-Image 2.1 组件句柄持有。"""
+        if not is_clipproj_encoder(handle) or self._manager is None:
+            return False
+        base = getattr(handle, "_modules", {}).get("base_encoder")
+        if base is None:
+            return False
+        qwen_entry = self._manager.get_component_entry(ComponentId.QWEN_IMAGE_21_TEXT_ENCODER)
+        return qwen_entry is not None and qwen_entry.handle is base
+
     def load_component(
         self,
         component_id: ComponentId,
@@ -559,10 +803,21 @@ class H3CudaEngine:
         stop_event: threading.Event | None = None,
         report_loader_activity: bool = True,
         needs_visual_encoder: bool = True,
+        h3_text_encoder_mode: H3TextEncoderMode | None = None,
     ) -> Any:
         """从 Hugging Face Hub 加载单个组件权重（支持预量化单文件与目录）并放置到指定层级。"""
         if stop_event is not None and stop_event.is_set():
             raise DownloadCancelledError(f"组件 {component_id.value} 加载已取消。")
+
+        if component_id == ComponentId.H3_TEXT_ENCODER:
+            eff_te_mode = self.get_effective_h3_text_encoder_mode(h3_text_encoder_mode)
+            if eff_te_mode in (H3TextEncoderMode.CLIPPROJ_8B, H3TextEncoderMode.CLIPPROJ_4B):
+                return self._load_h3_clipproj_text_encoder(
+                    mode=eff_te_mode,
+                    tier=tier,
+                    stop_event=stop_event,
+                    report_loader_activity=report_loader_activity,
+                )
 
         torch_mod = importlib.import_module("torch")
         diffusers_mod = importlib.import_module("diffusers")
@@ -953,7 +1208,16 @@ class H3CudaEngine:
     ) -> Any:
         """在 CUDA 显存与主机锁页内存之间迁移已加载的模型权重。"""
         del component_id
-        if handle is None or not hasattr(handle, "to") or _is_bnb_quantized_model(handle):
+        if handle is None or _is_bnb_quantized_model(handle):
+            return handle
+        if is_clipproj_encoder(handle):
+            if target_tier == StorageTier.VRAM:
+                handle.move_to_device("cuda")
+            elif target_tier in (StorageTier.RAM, StorageTier.OFFLOAD_STREAM):
+                handle.move_to_device("cpu")
+                _flush_cuda_cache()
+            return handle
+        if not hasattr(handle, "to"):
             return handle
         if target_tier == StorageTier.VRAM:
             return handle.to("cuda")
@@ -1078,6 +1342,11 @@ class H3CudaEngine:
             self._release_pipeline_resources(evicted)
         evicted_pipes.clear()
 
+        if (
+            component_id == ComponentId.H3_TEXT_ENCODER
+            and self._is_clipproj_base_still_shared_with_qwen(handle)
+        ):
+            handle.detach_shared_base()
         self._release_module_hooks_and_cuda(handle)
         del handle
         _flush_cuda_cache()
@@ -1161,12 +1430,23 @@ class H3CudaEngine:
         )
         return _is_bnb_4bit_source(source)
 
-    def _should_isolate_h3_phases(self, component_id: ComponentId) -> bool:
+    def _should_isolate_h3_phases(
+        self,
+        component_id: ComponentId,
+        *,
+        h3_text_encoder_mode: H3TextEncoderMode | None = None,
+    ) -> bool:
         """委托 runners.h3_modular 判断当前硬件与组件是否需要双阶段显存/内存隔离。"""
+        eff_mode = self.get_effective_h3_text_encoder_mode(h3_text_encoder_mode)
+        te_uses_clipproj = eff_mode in (
+            H3TextEncoderMode.CLIPPROJ_8B,
+            H3TextEncoderMode.CLIPPROJ_4B,
+        )
         return should_isolate_h3_phases(
             self.hardware,
             component_id,
-            te_uses_bnb_4bit=self._h3_text_encoder_uses_bnb_4bit(),
+            te_uses_bnb_4bit=(not te_uses_clipproj) and self._h3_text_encoder_uses_bnb_4bit(),
+            te_uses_clipproj=te_uses_clipproj,
         )
 
     @staticmethod
@@ -1242,7 +1522,10 @@ class H3CudaEngine:
         configure_cuda_global_flags(plan.enable_tf32)
 
         primary_entry = self._manager.get_component_entry(spec.primary_component)
-        isolate_h3_phases = self._should_isolate_h3_phases(spec.primary_component)
+        isolate_h3_phases = self._should_isolate_h3_phases(
+            spec.primary_component,
+            h3_text_encoder_mode=plan.h3_text_encoder_mode,
+        )
         if primary_entry is None or (primary_entry.handle is None and not isolate_h3_phases):
             msg = f"主干组件 '{spec.primary_component.value}' 尚未加载。"
             raise RuntimeError(msg)

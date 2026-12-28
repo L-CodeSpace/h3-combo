@@ -5,12 +5,18 @@ import importlib.util
 import logging
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from h3_combo.acceleration import (
+    AccelerationConfig,
+    H3TextEncoderMode,
+    resolve_h3_text_encoder_mode,
+)
 from h3_combo.catalog import (
     COMPONENTS,
     FEATURES,
@@ -21,6 +27,12 @@ from h3_combo.catalog import (
     resolve_component_source,
 )
 from h3_combo.config import AppSettings, EngineMode, HardwareProfile
+from h3_combo.pipelines.clipproj import (
+    CLIPPROJ_REPO_ID,
+    QWEN3_VL_4B_REPO_ID,
+    QWEN3_VL_4B_SIZE_GB,
+    clipproj_weight_file_for_mode,
+)
 from h3_combo.scheduler.activity import (
     ActivityEventLevel,
     ActivityPhase,
@@ -66,22 +78,39 @@ class BackgroundPrefetchManager:
         hardware: HardwareProfile,
         *,
         activity: ServerActivityTracker | None = None,
+        accel_config_getter: Callable[[], AccelerationConfig] | None = None,
     ) -> None:
         self._settings = settings
         self._hardware = hardware
         self._activity = activity
+        self._accel_config_getter = accel_config_getter
         self._marker_dir = settings.cache_dir / ".h3_cached"
         self._marker_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._active_thread: threading.Thread | None = None
-        self._hf_probe_cache: dict[ComponentId, tuple[float, bool]] = {}
+        self._hf_probe_cache: dict[tuple[ComponentId, str], tuple[float, bool]] = {}
         self._status = PrefetchStatus(
             active=False,
             message="无预下载任务",
             updated_at=datetime.now(UTC),
         )
+
+    def get_effective_h3_text_encoder_mode(self) -> H3TextEncoderMode:
+        """结合当前加速配置与硬件档位解析生效的 H3 文本编码器模式。"""
+        requested = (
+            self._accel_config_getter().h3_text_encoder_mode
+            if self._accel_config_getter is not None
+            else H3TextEncoderMode.AUTO
+        )
+        resolved, _ = resolve_h3_text_encoder_mode(requested, self._hardware)
+        return resolved
+
+    def _probe_cache_key(self, component_id: ComponentId) -> tuple[ComponentId, str]:
+        if component_id == ComponentId.H3_TEXT_ENCODER:
+            return (component_id, self.get_effective_h3_text_encoder_mode().value)
+        return (component_id, "default")
 
     def stop(self, timeout_s: float = 3.0) -> None:
         self._stop_event.set()
@@ -102,7 +131,10 @@ class BackgroundPrefetchManager:
                 encoding="utf-8",
             )
             with self._lock:
-                self._hf_probe_cache[component_id] = (time.monotonic(), True)
+                self._hf_probe_cache[self._probe_cache_key(component_id)] = (
+                    time.monotonic(),
+                    True,
+                )
         except OSError as exc:
             logger.debug("写入缓存标记失败（%s）：%s", component_id.value, exc)
 
@@ -116,9 +148,10 @@ class BackgroundPrefetchManager:
         if self._hardware.effective_engine != EngineMode.CUDA:
             return marker.is_file()
 
+        cache_key = self._probe_cache_key(component_id)
         now = time.monotonic()
         with self._lock:
-            cached_probe = self._hf_probe_cache.get(component_id)
+            cached_probe = self._hf_probe_cache.get(cache_key)
             if cached_probe is not None and now - cached_probe[0] < 15.0:
                 return cached_probe[1]
 
@@ -133,7 +166,7 @@ class BackgroundPrefetchManager:
             except OSError:
                 pass
         with self._lock:
-            self._hf_probe_cache[component_id] = (now, found)
+            self._hf_probe_cache[cache_key] = (now, found)
         return found
 
     def resolve_source(self, component_id: ComponentId) -> ResolvedComponentSource:
@@ -153,36 +186,97 @@ class BackgroundPrefetchManager:
             repo_overrides=self._settings.component_repo_overrides,
         )
 
-    def _probe_hf_local_cache(self, component_id: ComponentId) -> bool:
-        src = self.resolve_source(component_id)
+    def _probe_hf_file_cached(self, repo_id: str, filename: str) -> bool:
         try:
             hf_hub = importlib.import_module("huggingface_hub")
-            if src.weight_file:
-                local_file = hf_hub.hf_hub_download(
-                    repo_id=src.repo_id,
-                    filename=src.weight_file,
-                    cache_dir=str(self._settings.cache_dir),
-                    local_files_only=True,
-                )
-                local_path = Path(local_file)
-                if local_path.is_file() and local_path.stat().st_size > 0:
-                    self.mark_component_cached(component_id)
-                    return True
-                return False
+            local_file = hf_hub.hf_hub_download(
+                repo_id=repo_id,
+                filename=filename,
+                cache_dir=str(self._settings.cache_dir),
+                local_files_only=True,
+            )
+            local_path = Path(local_file)
+            return local_path.is_file() and local_path.stat().st_size > 0
+        except Exception:
+            return False
 
-            allow_patterns = [f"{src.subfolder}/*"] if src.subfolder else None
+    def _probe_hf_repo_cached(self, repo_id: str, subfolder: str | None = None) -> bool:
+        try:
+            hf_hub = importlib.import_module("huggingface_hub")
+            allow_patterns = [f"{subfolder}/*"] if subfolder else None
             local_dir = hf_hub.snapshot_download(
-                repo_id=src.repo_id,
+                repo_id=repo_id,
                 allow_patterns=allow_patterns,
                 cache_dir=str(self._settings.cache_dir),
                 local_files_only=True,
             )
-            target = Path(local_dir) / src.subfolder if src.subfolder else Path(local_dir)
-            if target.is_dir() and any(target.iterdir()):
-                self.mark_component_cached(component_id)
-                return True
+            target = Path(local_dir) / subfolder if subfolder else Path(local_dir)
+            return target.is_dir() and any(target.iterdir())
         except Exception:
             return False
+
+    def get_component_missing_download_gb(self, component_id: ComponentId) -> float:
+        """精确估算指定组件在当前模式下实际仍需从 HF 下载的体积（GB）。"""
+        if component_id == ComponentId.H3_TEXT_ENCODER:
+            te_mode = self.get_effective_h3_text_encoder_mode()
+            if te_mode == H3TextEncoderMode.CLIPPROJ_8B:
+                proj_file, proj_gb = clipproj_weight_file_for_mode(te_mode)
+                missing_gb = 0.0
+                if self._hardware.effective_engine != EngineMode.CUDA:
+                    if not self.is_component_cached(ComponentId.QWEN_IMAGE_21_TEXT_ENCODER):
+                        missing_gb += self.resolve_source(
+                            ComponentId.QWEN_IMAGE_21_TEXT_ENCODER
+                        ).download_gb
+                    missing_gb += proj_gb
+                    return round(missing_gb, 2)
+                if not self._probe_hf_local_cache(ComponentId.QWEN_IMAGE_21_TEXT_ENCODER):
+                    missing_gb += self.resolve_source(
+                        ComponentId.QWEN_IMAGE_21_TEXT_ENCODER
+                    ).download_gb
+                if not self._probe_hf_file_cached(CLIPPROJ_REPO_ID, proj_file):
+                    missing_gb += proj_gb
+                return round(missing_gb, 2)
+            if te_mode == H3TextEncoderMode.CLIPPROJ_4B:
+                proj_file, proj_gb = clipproj_weight_file_for_mode(te_mode)
+                if self._hardware.effective_engine != EngineMode.CUDA:
+                    return round(QWEN3_VL_4B_SIZE_GB + proj_gb, 2)
+                missing_gb = 0.0
+                if not self._probe_hf_repo_cached(QWEN3_VL_4B_REPO_ID):
+                    missing_gb += QWEN3_VL_4B_SIZE_GB
+                if not self._probe_hf_file_cached(CLIPPROJ_REPO_ID, proj_file):
+                    missing_gb += proj_gb
+                return round(missing_gb, 2)
+        return self.resolve_source(component_id).download_gb
+
+    def _probe_hf_local_cache(self, component_id: ComponentId) -> bool:
+        if component_id == ComponentId.H3_TEXT_ENCODER:
+            te_mode = self.get_effective_h3_text_encoder_mode()
+            if te_mode == H3TextEncoderMode.CLIPPROJ_8B:
+                proj_file, _ = clipproj_weight_file_for_mode(te_mode)
+                has_base = self._probe_hf_local_cache(ComponentId.QWEN_IMAGE_21_TEXT_ENCODER)
+                has_proj = self._probe_hf_file_cached(CLIPPROJ_REPO_ID, proj_file)
+                if has_base and has_proj:
+                    self.mark_component_cached(component_id)
+                    return True
+                return False
+            if te_mode == H3TextEncoderMode.CLIPPROJ_4B:
+                proj_file, _ = clipproj_weight_file_for_mode(te_mode)
+                has_base = self._probe_hf_repo_cached(QWEN3_VL_4B_REPO_ID)
+                has_proj = self._probe_hf_file_cached(CLIPPROJ_REPO_ID, proj_file)
+                if has_base and has_proj:
+                    self.mark_component_cached(component_id)
+                    return True
+                return False
+
+        src = self.resolve_source(component_id)
+        if src.weight_file:
+            if self._probe_hf_file_cached(src.repo_id, src.weight_file):
+                self.mark_component_cached(component_id)
+                return True
+            return False
+        if self._probe_hf_repo_cached(src.repo_id, src.subfolder):
+            self.mark_component_cached(component_id)
+            return True
         return False
 
     def get_status(self) -> PrefetchStatus:
@@ -244,7 +338,7 @@ class BackgroundPrefetchManager:
                 return self._status, False
 
             total_gb = round(
-                sum(self.resolve_source(cid).download_gb for cid in missing),
+                sum(self.get_component_missing_download_gb(cid) for cid in missing),
                 2,
             )
             self._status = PrefetchStatus(
@@ -411,58 +505,145 @@ class BackgroundPrefetchManager:
                 if self._stop_event.is_set():
                     return
                 comp_spec = COMPONENTS[cid]
+                comp_size = self.get_component_missing_download_gb(cid)
                 src = self.resolve_source(cid)
-                comp_size = src.download_gb
 
                 if self._hardware.effective_engine == EngineMode.CUDA:
                     from h3_combo.pipelines.hf_progress import (
                         download_hf_component_with_progress,
                     )
 
-                    def _on_prefetch_progress(
-                        frac: float,
-                        _comp_dl_gb: float,
-                        _comp_tot_gb: float,
-                        speed_mb_s: float | None,
-                        eta_s: float | None,
-                        fname: str,
-                        _cid: ComponentId = cid,
-                        _comp_name: str = comp_spec.display_name,
-                        _base_gb: float = done_gb,
-                        _comp_sz: float = comp_size,
-                    ) -> None:
-                        cur_done = _base_gb + _comp_sz * frac
-                        overall = min(cur_done / max(total_gb, 1e-3), 1.0)
-                        pct = overall * 100.0
-                        spd_txt = f" · {speed_mb_s:.1f} MB/s" if speed_mb_s is not None else ""
-                        self._update_progress(
-                            feature_id=feature_id,
-                            component_id=_cid,
-                            progress=overall,
-                            downloaded_gb=cur_done,
-                            total_gb=total_gb,
-                            speed_mb_s=speed_mb_s,
-                            eta_seconds=eta_s,
-                            message=(
-                                f"后台预下载 {feat_spec.display_name}"
-                                f"（{_comp_name} · {fname} · {pct:.1f}% · "
-                                f"{cur_done:.2f}/{total_gb:.2f} GB{spd_txt}）"
-                            ),
-                        )
+                    def _make_progress_cb(
+                        _cid: ComponentId,
+                        _comp_name: str,
+                        _base_gb: float,
+                        _part_sz: float,
+                    ) -> Callable[..., None]:
+                        def _on_prefetch_progress(
+                            frac: float,
+                            _comp_dl_gb: float,
+                            _comp_tot_gb: float,
+                            speed_mb_s: float | None,
+                            eta_s: float | None,
+                            fname: str,
+                        ) -> None:
+                            cur_done = _base_gb + _part_sz * frac
+                            overall = min(cur_done / max(total_gb, 1e-3), 1.0)
+                            pct = overall * 100.0
+                            spd_txt = f" · {speed_mb_s:.1f} MB/s" if speed_mb_s is not None else ""
+                            self._update_progress(
+                                feature_id=feature_id,
+                                component_id=_cid,
+                                progress=overall,
+                                downloaded_gb=cur_done,
+                                total_gb=total_gb,
+                                speed_mb_s=speed_mb_s,
+                                eta_seconds=eta_s,
+                                message=(
+                                    f"后台预下载 {feat_spec.display_name}"
+                                    f"（{_comp_name} · {fname} · {pct:.1f}% · "
+                                    f"{cur_done:.2f}/{total_gb:.2f} GB{spd_txt}）"
+                                ),
+                            )
 
-                    download_hf_component_with_progress(
-                        repo_id=src.repo_id,
-                        subfolder=src.subfolder,
-                        weight_file=src.weight_file,
-                        cache_dir=self._settings.cache_dir,
-                        token=self._settings.hf_token,
-                        component_id=cid,
-                        component_name=comp_spec.display_name,
-                        target_tier=StorageTier.DISK,
-                        estimated_total_gb=comp_size,
-                        on_progress=_on_prefetch_progress,
-                        stop_event=self._stop_event,
+                        return _on_prefetch_progress
+
+                    te_mode = (
+                        self.get_effective_h3_text_encoder_mode()
+                        if cid == ComponentId.H3_TEXT_ENCODER
+                        else H3TextEncoderMode.FULL_32B
                     )
+                    if cid == ComponentId.H3_TEXT_ENCODER and te_mode in (
+                        H3TextEncoderMode.CLIPPROJ_8B,
+                        H3TextEncoderMode.CLIPPROJ_4B,
+                    ):
+                        proj_file, proj_gb = clipproj_weight_file_for_mode(te_mode)
+                        part_base = done_gb
+                        if te_mode == H3TextEncoderMode.CLIPPROJ_8B:
+                            if not self._probe_hf_local_cache(
+                                ComponentId.QWEN_IMAGE_21_TEXT_ENCODER
+                            ):
+                                q_src = self.resolve_source(ComponentId.QWEN_IMAGE_21_TEXT_ENCODER)
+                                download_hf_component_with_progress(
+                                    repo_id=q_src.repo_id,
+                                    subfolder=q_src.subfolder,
+                                    weight_file=q_src.weight_file,
+                                    cache_dir=self._settings.cache_dir,
+                                    token=self._settings.hf_token,
+                                    component_id=ComponentId.QWEN_IMAGE_21_TEXT_ENCODER,
+                                    component_name="Qwen3-VL-8B FP8（H3 共享编码器）",
+                                    target_tier=StorageTier.DISK,
+                                    estimated_total_gb=q_src.download_gb,
+                                    on_progress=_make_progress_cb(
+                                        cid,
+                                        "Qwen3-VL-8B FP8",
+                                        part_base,
+                                        q_src.download_gb,
+                                    ),
+                                    stop_event=self._stop_event,
+                                )
+                                self.mark_component_cached(ComponentId.QWEN_IMAGE_21_TEXT_ENCODER)
+                                part_base += q_src.download_gb
+                        else:
+                            if not self._probe_hf_repo_cached(QWEN3_VL_4B_REPO_ID):
+                                download_hf_component_with_progress(
+                                    repo_id=QWEN3_VL_4B_REPO_ID,
+                                    subfolder=None,
+                                    weight_file=None,
+                                    cache_dir=self._settings.cache_dir,
+                                    token=self._settings.hf_token,
+                                    component_id=cid,
+                                    component_name="Qwen3-VL-4B FP8（H3 4B ClipProj）",
+                                    target_tier=StorageTier.DISK,
+                                    estimated_total_gb=QWEN3_VL_4B_SIZE_GB,
+                                    on_progress=_make_progress_cb(
+                                        cid,
+                                        "Qwen3-VL-4B FP8",
+                                        part_base,
+                                        QWEN3_VL_4B_SIZE_GB,
+                                    ),
+                                    stop_event=self._stop_event,
+                                )
+                                part_base += QWEN3_VL_4B_SIZE_GB
+
+                        if not self._probe_hf_file_cached(CLIPPROJ_REPO_ID, proj_file):
+                            download_hf_component_with_progress(
+                                repo_id=CLIPPROJ_REPO_ID,
+                                subfolder=None,
+                                weight_file=proj_file,
+                                cache_dir=self._settings.cache_dir,
+                                token=self._settings.hf_token,
+                                component_id=cid,
+                                component_name=f"H3 {te_mode.value} 投影层",
+                                target_tier=StorageTier.DISK,
+                                estimated_total_gb=proj_gb,
+                                on_progress=_make_progress_cb(
+                                    cid,
+                                    f"ClipProj ({proj_file})",
+                                    part_base,
+                                    proj_gb,
+                                ),
+                                stop_event=self._stop_event,
+                            )
+                    else:
+                        download_hf_component_with_progress(
+                            repo_id=src.repo_id,
+                            subfolder=src.subfolder,
+                            weight_file=src.weight_file,
+                            cache_dir=self._settings.cache_dir,
+                            token=self._settings.hf_token,
+                            component_id=cid,
+                            component_name=comp_spec.display_name,
+                            target_tier=StorageTier.DISK,
+                            estimated_total_gb=comp_size,
+                            on_progress=_make_progress_cb(
+                                cid,
+                                comp_spec.display_name,
+                                done_gb,
+                                comp_size,
+                            ),
+                            stop_event=self._stop_event,
+                        )
                 else:
                     delay = min(self._settings.mock_step_delay_s, 0.15)
                     for step_frac in (0.35, 0.7, 1.0):

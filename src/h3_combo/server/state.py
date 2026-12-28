@@ -52,7 +52,12 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
     activity = ServerActivityTracker(max_events=30)
     pipeline_service = H3PipelineService(hardware, cfg, activity=activity)
     prompt_llm = PromptLlmService(cfg)
-    prefetcher = BackgroundPrefetchManager(cfg, hardware, activity=activity)
+    prefetcher = BackgroundPrefetchManager(
+        cfg,
+        hardware,
+        activity=activity,
+        accel_config_getter=pipeline_service.get_acceleration_config,
+    )
 
     raw_loader = (
         pipeline_service.cuda_engine.load_component

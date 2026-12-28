@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import inspect
 import logging
 from pathlib import Path
 from typing import Any
 
 from h3_combo.acceleration import OffloadEngine, apply_offload_engine
 from h3_combo.catalog import ComponentId, FeatureId
+from h3_combo.pipelines.clipproj import is_clipproj_encoder
 from h3_combo.pipelines.media_io import align_dimension, load_rgb_image, save_png_with_metadata
 from h3_combo.pipelines.prompt_cache import PromptEmbeddingCache, fingerprint_media_paths
 from h3_combo.pipelines.prompt_compilers import compile_flux3_layout_prompt, compile_qwen21_prompt
@@ -35,9 +37,23 @@ def run_h3_image(engine: Any, rc: RunnerContext) -> RunnerResult:
 
     if not rc.isolate_h3_phases:
         update_map: dict[str, Any] = {"transformer": transformer}
-        if te_entry is not None and te_entry.handle is not None:
-            engine._ensure_h3_text_encoder_group_offload(te_entry.handle)
-            update_map["text_encoder"] = te_entry.handle
+        if te_entry is not None:
+            if hasattr(engine, "_ensure_h3_text_encoder_for_mode"):
+                engine._ensure_h3_text_encoder_for_mode(
+                    pipe=pipe,
+                    te_entry=te_entry,
+                    desired_mode=rc.plan.h3_text_encoder_mode,
+                    needs_visual_encoder=bool(
+                        ctx.payload.get("reference_image_paths")
+                        or ctx.payload.get("mask_image_path")
+                    ),
+                    report=rc.report,
+                    steps=rc.steps,
+                )
+            if te_entry.handle is not None:
+                if not is_clipproj_encoder(te_entry.handle):
+                    engine._ensure_h3_text_encoder_group_offload(te_entry.handle)
+                update_map["text_encoder"] = te_entry.handle
         if vae_entry is not None and vae_entry.handle is not None:
             update_map["vae"] = vae_entry.handle
         pipe.update_components(**update_map)
@@ -211,18 +227,28 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
     if not is_turbo and rc.guidance_scale > 1.0:
         qwen_kwargs["negative_prompt"] = rc.negative_prompt or ""
     ref_paths = [Path(p) for p in ctx.payload.get("reference_image_paths", ())]
+    qwen_media_fp_items: list[tuple[str, Path]] = []
     if ref_paths:
         loaded_refs = [load_rgb_image(p) for p in ref_paths]
         qwen_kwargs["image"] = loaded_refs[0] if len(loaded_refs) == 1 else loaded_refs
+        for idx, rp in enumerate(ref_paths):
+            qwen_media_fp_items.append((f"qwen_ref_{idx}", rp))
     mask_img_path = ctx.payload.get("mask_image_path")
     if mask_img_path:
         qwen_kwargs["mask_image"] = load_rgb_image(Path(mask_img_path))
 
+    qwen_visual_fp = fingerprint_media_paths(qwen_media_fp_items) if qwen_media_fp_items else None
+    encode_accepts_image = False
+    if hasattr(pipe, "encode_prompt"):
+        with contextlib.suppress(TypeError, ValueError):
+            enc_params = inspect.signature(pipe.encode_prompt).parameters
+            encode_accepts_image = "image" in enc_params
+
     if (
         rc.plan.enable_prompt_cache
-        and not ref_paths
         and not mask_img_path
         and hasattr(pipe, "encode_prompt")
+        and (not ref_paths or (encode_accepts_image and bool(qwen_visual_fp)))
     ):
         _apply_qwen_prompt_cache(
             engine=engine,
@@ -232,6 +258,7 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
             qwen_kwargs=qwen_kwargs,
             dtype=rc.dtype,
             torch_mod=torch_mod,
+            visual_fingerprint=qwen_visual_fp,
         )
 
     qwen_out = engine._run_pipe_with_oom_fallback(
@@ -263,12 +290,16 @@ def _apply_qwen_prompt_cache(
     qwen_kwargs: dict[str, Any],
     dtype: Any,
     torch_mod: Any,
+    visual_fingerprint: str | None = None,
 ) -> None:
+    cache_extra: dict[str, Any] = {"cfg": qwen_kwargs["true_cfg_scale"], "dtype": str(dtype)}
+    if visual_fingerprint:
+        cache_extra["visual_fp"] = visual_fingerprint
     qwen_p_key = PromptEmbeddingCache.make_key(
         f"qwen21:{cache_key}",
         prompt=qwen_prompt,
         negative_prompt=str(qwen_kwargs.get("negative_prompt", "")),
-        extra={"cfg": qwen_kwargs["true_cfg_scale"], "dtype": str(dtype)},
+        extra=cache_extra,
     )
     cached_q = engine._prompt_cache.get(qwen_p_key)
     if cached_q is not None:
@@ -286,13 +317,19 @@ def _apply_qwen_prompt_cache(
                 qwen_kwargs["negative_prompt_embeds_mask"] = cached_q[
                     "negative_prompt_embeds_mask"
                 ].to(device=exec_dev)
-        logger.info("Qwen-Image 2.1 命中提示词 Embedding 缓存，跳过 8.75 GB 文本编码。")
+        logger.info(
+            "Qwen-Image 2.1 命中多模态提示词缓存（含参考图=%s），跳过 8.8 GB 文本编码。",
+            bool(visual_fingerprint),
+        )
         return
 
     try:
         exec_dev = getattr(pipe, "_execution_device", torch_mod.device("cuda"))
+        enc_extra: dict[str, Any] = {}
+        if visual_fingerprint and "image" in qwen_kwargs:
+            enc_extra["image"] = qwen_kwargs["image"]
         with torch_mod.no_grad():
-            enc_pos = pipe.encode_prompt(prompt=qwen_prompt, device=exec_dev)
+            enc_pos = pipe.encode_prompt(prompt=qwen_prompt, device=exec_dev, **enc_extra)
         pe, pe_mask = (
             (enc_pos[0], enc_pos[1])
             if isinstance(enc_pos, tuple) and len(enc_pos) >= 2
@@ -304,7 +341,7 @@ def _apply_qwen_prompt_cache(
         if "negative_prompt" in qwen_kwargs:
             with torch_mod.no_grad():
                 enc_neg = pipe.encode_prompt(
-                    prompt=str(qwen_kwargs["negative_prompt"]), device=exec_dev
+                    prompt=str(qwen_kwargs["negative_prompt"]), device=exec_dev, **enc_extra
                 )
             npe, npe_mask = (
                 (enc_neg[0], enc_neg[1])

@@ -5,6 +5,7 @@ import type {
   CompileMode,
   FeatureCategory,
   FeatureLifecycleState,
+  H3TextEncoderMode,
   ImageModelId,
   JobStage,
   JobStatus,
@@ -78,6 +79,16 @@ export const TEXT_ENCODER_QUANT_OPTIONS: ReadonlyArray<{
   { value: "fp8_weight_only", label: "fp8_weight_only (18 GB)" },
   { value: "int8_weight_only", label: "int8_weight_only (20 GB)" },
   { value: "bf16", label: "bf16 (62 GB)" },
+];
+
+export const H3_TEXT_ENCODER_MODE_OPTIONS: ReadonlyArray<{
+  value: H3TextEncoderMode;
+  label: string;
+}> = [
+  { value: "auto", label: "自动（L4/24G 用 8B ClipProj · 80G 用 32B）" },
+  { value: "8b_clipproj", label: "8B ClipProj 均衡（复用 Qwen 8B · ~35s 出图）" },
+  { value: "4b_clipproj", label: "4B ClipProj 极速（仅 5 GB · 最省内存）" },
+  { value: "32b_full", label: "32B 原版旗舰（精度最高 · 低内存需重载）" },
 ];
 
 export const CACHE_OPTIONS: ReadonlyArray<{

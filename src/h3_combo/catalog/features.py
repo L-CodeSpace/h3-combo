@@ -609,6 +609,7 @@ def estimate_feature_generation_time(
     device_name: str,
     sm_major: int = 8,
     uses_offload_stream: bool = False,
+    use_clipproj: bool | None = None,
 ) -> GenerationTimeEstimate:
     """结合社区基准耗时与当前 GPU 算力、显存/内存换页倍率估算单次生成耗时（绝不禁用模型）。
 
@@ -662,8 +663,22 @@ def estimate_feature_generation_time(
         elif total_ram_gb >= 64.0:
             penalty_pct = 250 if is_33b_pro_video else 200
         else:
-            # 53 GB 容器上 4-bit 编码器直载 CUDA + PartialBlockSwap 局部锁页 DMA 实测校准倍率
-            if spec.modality == FeatureModality.IMAGE:
+            # 低内存容器（< 64 GB RAM）：
+            # 启用 8B/4B ClipProj 时 8.8 GB 编码器与预量化 DiT 共存 RAM（免 60s SSD 重载），
+            # L4 实测 H3-Image 33B 新提示词约 36–42s（倍率 ~115%），视频 14B/20B 约 135%。
+            clipproj_active = (
+                (total_ram_gb < 64.0 or total_vram_gb < 36.0)
+                if use_clipproj is None
+                else use_clipproj
+            )
+            if clipproj_active:
+                if spec.modality == FeatureModality.IMAGE:
+                    penalty_pct = 115
+                elif is_33b_pro_video:
+                    penalty_pct = 240
+                else:
+                    penalty_pct = 135
+            elif spec.modality == FeatureModality.IMAGE:
                 penalty_pct = 180
             elif is_33b_pro_video:
                 penalty_pct = 320

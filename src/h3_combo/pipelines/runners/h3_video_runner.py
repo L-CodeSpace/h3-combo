@@ -6,6 +6,7 @@ from typing import Any
 
 from h3_combo.acceleration import apply_offload_engine, compute_dynamic_vram_reserve_gb
 from h3_combo.catalog import ComponentId, FeatureId
+from h3_combo.pipelines.clipproj import is_clipproj_encoder
 from h3_combo.pipelines.media_io import (
     align_dimension,
     align_h3_num_frames,
@@ -74,9 +75,20 @@ def run_h3_video(
     mounted_loras: list[str] = []
     if not rc.isolate_h3_phases:
         update_map = {transformer_key: transformer}
-        if te_entry is not None and te_entry.handle is not None:
-            engine._ensure_h3_text_encoder_group_offload(te_entry.handle)
-            update_map["text_encoder"] = te_entry.handle
+        if te_entry is not None:
+            if hasattr(engine, "_ensure_h3_text_encoder_for_mode"):
+                engine._ensure_h3_text_encoder_for_mode(
+                    pipe=pipe,
+                    te_entry=te_entry,
+                    desired_mode=rc.plan.h3_text_encoder_mode,
+                    needs_visual_encoder=bool(has_keyframes or is_ref2va),
+                    report=rc.report,
+                    steps=steps,
+                )
+            if te_entry.handle is not None:
+                if not is_clipproj_encoder(te_entry.handle):
+                    engine._ensure_h3_text_encoder_group_offload(te_entry.handle)
+                update_map["text_encoder"] = te_entry.handle
         if vae_entry is not None and vae_entry.handle is not None:
             update_map["vae"] = vae_entry.handle
         pipe.update_components(**update_map)

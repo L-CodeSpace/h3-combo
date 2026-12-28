@@ -23,6 +23,7 @@ import {
   CACHE_OPTIONS,
   COMPILE_OPTIONS,
   DIT_QUANT_OPTIONS,
+  H3_TEXT_ENCODER_MODE_OPTIONS,
   OFFLOAD_OPTIONS,
   TEXT_ENCODER_QUANT_OPTIONS,
   findLabel,
@@ -33,6 +34,7 @@ import type {
   AttentionBackend,
   CacheStrategy,
   CompileMode,
+  H3TextEncoderMode,
   OffloadEngine,
   QuantMode,
 } from "../types";
@@ -46,6 +48,7 @@ interface AccelerationCardProps {
 const DEFAULT_CONFIG: AccelerationConfig = {
   attention_backend: "auto",
   text_encoder_quant: "fp8_weight_only",
+  h3_text_encoder_mode: "auto",
   dit_quant: "int8_weight_only",
   offload_engine: "auto",
   cache_strategy: "none",
@@ -178,6 +181,40 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>
                   {DIT_QUANT_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1.5 sm:col-span-2">
+              <Label className="text-xs text-muted-foreground">
+                H3 家族文本编码器（ClipProj 轻量化）
+              </Label>
+              <Select
+                value={draft.h3_text_encoder_mode ?? "auto"}
+                onValueChange={(val) => {
+                  if (!val) return;
+                  setDraft((prev) => ({
+                    ...prev,
+                    h3_text_encoder_mode: val as H3TextEncoderMode,
+                  }));
+                }}
+              >
+                <SelectTrigger size="sm" className="w-full bg-background">
+                  <SelectValue>
+                    {() =>
+                      findLabel(
+                        H3_TEXT_ENCODER_MODE_OPTIONS,
+                        draft.h3_text_encoder_mode ?? "auto"
+                      )
+                    }
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  {H3_TEXT_ENCODER_MODE_OPTIONS.map((opt) => (
                     <SelectItem key={opt.value} value={opt.value}>
                       {opt.label}
                     </SelectItem>
@@ -372,6 +409,14 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
                 >
                   Flash: {status.resolved_flash_vram.attention_backend}
                 </Badge>
+                {status.resolved_flash_vram.h3_text_encoder_mode && (
+                  <Badge
+                    variant="secondary"
+                    className="font-mono text-[10px] font-normal"
+                  >
+                    H3 TE: {status.resolved_flash_vram.h3_text_encoder_mode}
+                  </Badge>
+                )}
                 <Badge
                   variant="secondary"
                   className="font-mono text-[10px] font-normal"

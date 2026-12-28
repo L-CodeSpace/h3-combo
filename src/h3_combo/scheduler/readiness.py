@@ -5,6 +5,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from h3_combo.acceleration import H3TextEncoderMode
 from h3_combo.catalog import (
     COMPONENTS,
     FEATURES,
@@ -215,7 +216,7 @@ def build_features_readiness(
             loaded_components=loaded_components,
         )
         missing_gb = round(
-            sum(prefetcher.resolve_source(cid).download_gb for cid in missing_cids),
+            sum(prefetcher.get_component_missing_download_gb(cid) for cid in missing_cids),
             1,
         )
         is_downloaded = len(missing_cids) == 0
@@ -235,6 +236,7 @@ def build_features_readiness(
             info.primary_tier == StorageTier.OFFLOAD_STREAM
             or plan.resolved_target_tier == StorageTier.OFFLOAD_STREAM
         )
+        eff_h3_te_mode = prefetcher.get_effective_h3_text_encoder_mode()
         gen_est = estimate_feature_generation_time(
             fid,
             total_vram_gb=manager.hardware.total_vram_gb,
@@ -242,6 +244,8 @@ def build_features_readiness(
             device_name=manager.hardware.device_name,
             sm_major=manager.hardware.sm_major,
             uses_offload_stream=uses_offload_stream,
+            use_clipproj=eff_h3_te_mode
+            in (H3TextEncoderMode.CLIPPROJ_8B, H3TextEncoderMode.CLIPPROJ_4B),
         )
 
         if not spec.cuda_supported:

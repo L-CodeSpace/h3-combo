@@ -7,6 +7,7 @@ from typing import Any
 
 from h3_combo.acceleration import (
     CacheStrategy,
+    H3TextEncoderMode,
     apply_attention_backend,
     apply_cache_and_compile,
     apply_chunked_feed_forward,
@@ -19,6 +20,7 @@ from h3_combo.acceleration import (
 )
 from h3_combo.catalog import ComponentId, StorageTier
 from h3_combo.config import HardwareProfile
+from h3_combo.pipelines.clipproj import is_clipproj_encoder
 from h3_combo.pipelines.prompt_cache import PromptEmbeddingCache
 from h3_combo.pipelines.quant_loaders import _filter_supported_pipe_kwargs
 from h3_combo.scheduler.queue import JobStage, ProgressReporter
@@ -43,17 +45,21 @@ def should_isolate_h3_phases(
     component_id: ComponentId,
     *,
     te_uses_bnb_4bit: bool = False,
+    te_uses_clipproj: bool = False,
 ) -> bool:
-    """在低内存容器（< 64 GB RAM）或使用 4-bit 编码器的 < 48 GB 显存卡上启用双阶段隔离。
+    """在低内存容器（< 64 GB RAM）或小显存卡上启用两阶段显存/内存隔离调度。
 
-    - Colab L4 53 GB RAM 无法同时容纳 32B 编码器与 15~19 GB DiT 主干；
-    - RTX 4090 24 GB / A100 40 GB 上 4-bit 编码器独占 ~15 GB 显存且不支持 .to('cpu')，
-      双阶段隔离在阶段 1 编码后立即释放显存再载入 DiT，彻底规避 15+19+6 GB 并发 OOM；
+    - 8B/4B ClipProj 在 < 36 GB 显存卡（L4 22G / RTX 4090 24G）上使用“内存常驻轮换”：
+      DiT 仅降级到宿主机 CPU RAM（~0.5s，零磁盘重载），8B ClipProj 上卡编码（~2s）后回落 CPU RAM，
+      DiT 再回显存去噪；
+    - 32B 原版编码器在 < 64 GB RAM 或 4-bit < 48 GB VRAM 卡上使用“磁盘隔离”彻底释放内存峰值；
     - A100 80 GB 与 H100 80 GB 显存充裕，保持单阶段全常驻显存。
     """
     if not hardware.cuda_available or component_id not in _H3_DIT_IDS:
         return False
     if hardware.total_ram_gb < 64.0:
+        return True
+    if te_uses_clipproj and hardware.total_vram_gb < 36.0:
         return True
     return te_uses_bnb_4bit and hardware.total_vram_gb < 48.0
 
@@ -96,6 +102,53 @@ def _strip_offload_hooks(module: Any) -> None:
             delattr(module, "_h3_group_offload_applied")
 
 
+def _clear_pipe_component_slot(pipe: Any, pipe_attr_name: str) -> None:
+    """仅从 ModularPipeline 与 ComponentsManager 摘除组件引用，不销毁底层对象。"""
+    cm = getattr(pipe, "components_manager", None) or getattr(pipe, "_components_manager", None)
+    if cm is not None and hasattr(cm, "get_ids") and hasattr(cm, "remove"):
+        with contextlib.suppress(Exception):
+            for cid in list(cm.get_ids(names=pipe_attr_name) or ()):
+                with contextlib.suppress(Exception):
+                    cm.remove(cid)
+    if hasattr(pipe, "update_components"):
+        with contextlib.suppress(Exception):
+            pipe.update_components(**{pipe_attr_name: None})
+    for comp_dict_attr in ("_components", "components"):
+        comp_dict = getattr(pipe, comp_dict_attr, None)
+        if isinstance(comp_dict, dict) and pipe_attr_name in comp_dict:
+            with contextlib.suppress(Exception):
+                comp_dict[pipe_attr_name] = None
+    if hasattr(pipe, pipe_attr_name):
+        with contextlib.suppress(Exception):
+            setattr(pipe, pipe_attr_name, None)
+
+
+def demote_component_to_ram(
+    pipe: Any,
+    manager_entry: Any | None,
+    pipe_attr_name: str,
+    *,
+    flush_cuda_cache: Any,
+) -> None:
+    """摘除换页钩子并将组件从 CUDA 显存迁移至宿主机 CPU RAM，保留句柄免除磁盘重载。"""
+    target = (
+        manager_entry.handle
+        if manager_entry is not None and manager_entry.handle is not None
+        else getattr(pipe, pipe_attr_name, None)
+    )
+    if target is not None:
+        _strip_offload_hooks(target)
+        if hasattr(target, "move_to_device"):
+            with contextlib.suppress(Exception):
+                target.move_to_device("cpu")
+        elif hasattr(target, "to") and not _is_bnb_quantized(target):
+            with contextlib.suppress(Exception):
+                target.to("cpu")
+    _clear_pipe_component_slot(pipe, pipe_attr_name)
+    del target
+    flush_cuda_cache()
+
+
 def detach_and_purge_component(
     pipe: Any,
     manager_entry: Any | None,
@@ -114,23 +167,7 @@ def detach_and_purge_component(
     for target in targets:
         _strip_offload_hooks(target)
 
-    cm = getattr(pipe, "components_manager", None) or getattr(pipe, "_components_manager", None)
-    if cm is not None and hasattr(cm, "get_ids") and hasattr(cm, "remove"):
-        with contextlib.suppress(Exception):
-            for cid in list(cm.get_ids(names=pipe_attr_name) or ()):
-                with contextlib.suppress(Exception):
-                    cm.remove(cid)
-    if hasattr(pipe, "update_components"):
-        with contextlib.suppress(Exception):
-            pipe.update_components(**{pipe_attr_name: None})
-    for comp_dict_attr in ("_components", "components"):
-        comp_dict = getattr(pipe, comp_dict_attr, None)
-        if isinstance(comp_dict, dict) and pipe_attr_name in comp_dict:
-            with contextlib.suppress(Exception):
-                comp_dict[pipe_attr_name] = None
-    if hasattr(pipe, pipe_attr_name):
-        with contextlib.suppress(Exception):
-            setattr(pipe, pipe_attr_name, None)
+    _clear_pipe_component_slot(pipe, pipe_attr_name)
     if manager_entry is not None:
         manager_entry.handle = None
 
@@ -210,9 +247,20 @@ def run_h3_modular_two_phase(
     phase1_blocks = sub_items[: te_idx + 1]
     phase2_blocks = sub_items[te_idx + 1 :]
 
+    te_mode = getattr(plan, "h3_text_encoder_mode", H3TextEncoderMode.FULL_32B)
+    is_clipproj_mode = te_mode in (
+        H3TextEncoderMode.CLIPPROJ_8B,
+        H3TextEncoderMode.CLIPPROJ_4B,
+    )
+    te_mode_label = (
+        "8B ClipProj"
+        if te_mode == H3TextEncoderMode.CLIPPROJ_8B
+        else ("4B ClipProj" if te_mode == H3TextEncoderMode.CLIPPROJ_4B else "32B 原版")
+    )
+
     # 跨请求图 + 文多模态 Embedding 缓存（借鉴 ComfyUI 节点缓存）：
     # 纯文生图/文生视频以及已提供文件内容 SHA-256 指纹的多图修图/图生视频/首尾帧/Ref2VA，
-    # 换 Seed 或调分辨率/步数命中时直接 0 秒跳过 32B 编码器！
+    # 换 Seed 或调分辨率/步数命中时直接 0 秒跳过文本编码器！
     has_visual_te_inputs = any(
         k in safe_kwargs for k in ("references", "image", "last_image", "mask_image", "video")
     )
@@ -224,6 +272,7 @@ def run_h3_modular_two_phase(
     if can_use_phase1_cache:
         cache_extra: dict[str, Any] = {
             "do_cfg": float(safe_kwargs.get("guidance_scale", 1.0)) > 1.0,
+            "te_mode": te_mode.value,
         }
         if visual_fingerprint:
             cache_extra["visual_fp"] = visual_fingerprint
@@ -242,35 +291,70 @@ def run_h3_modular_two_phase(
             JobStage.ENCODE,
             0,
             steps,
-            "命中多模态提示词缓存，已跳过 32B 编码器直达去噪推理...",
+            f"命中多模态提示词缓存，已跳过 {te_mode_label} 编码器直达去噪推理...",
         )
         logger.info(
-            "H3 双阶段命中多模态 Embedding 缓存（%s，含参考素材=%s），跳过 32B 编码器载入与推理。",
+            "H3 双阶段命中多模态 Embedding 缓存（%s，编码器=%s，含参考素材=%s），跳过编码器推理。",
             primary_component_id.value,
+            te_mode.value,
             bool(visual_fingerprint),
         )
     else:
-        # 阶段 1 前：先释放 DiT 主干，确保 32B 文本编码器独占显存与宿主机内存
+        # 8B/4B ClipProj（5–9.4 GB）可与预量化/剪枝 DiT 同时驻留 53 GB RAM，
+        # 阶段 1 前仅将 DiT 迁回 CPU RAM（~0.5s），彻底省去 60s SSD 重载！
+        is_huge_unquantized_video_dit = primary_component_id in (
+            ComponentId.H3_PRO_FL2VA_33B,
+            ComponentId.H3_PRO_REF2VA_33B,
+        )
+        keep_dit_in_ram = (
+            is_clipproj_mode
+            and engine.hardware.total_ram_gb >= 32.0
+            and not (is_huge_unquantized_video_dit and engine.hardware.total_ram_gb < 64.0)
+        )
         if primary_entry.handle is not None:
-            engine._compiled_ids.discard(primary_component_id)
-            engine._detach_and_purge_component(pipe, primary_entry, transformer_key)
+            if keep_dit_in_ram:
+                demote_component_to_ram(
+                    pipe,
+                    primary_entry,
+                    transformer_key,
+                    flush_cuda_cache=engine._flush_cache,
+                )
+            else:
+                engine._compiled_ids.discard(primary_component_id)
+                engine._detach_and_purge_component(pipe, primary_entry, transformer_key)
 
-        te_uses_bnb_4bit = bool(getattr(engine, "_h3_text_encoder_uses_bnb_4bit", lambda: False)())
+        te_uses_bnb_4bit = (not is_clipproj_mode) and bool(
+            getattr(engine, "_h3_text_encoder_uses_bnb_4bit", lambda: False)()
+        )
         cm = getattr(pipe, "components_manager", None) or getattr(pipe, "_components_manager", None)
-        disabled_auto_offload_for_bnb = False
+        disabled_auto_offload = False
 
         try:
             if te_entry is not None:
-                if te_entry.handle is None:
+                # 若用户热切换了 H3 编码器模式（如 8b_clipproj <-> 32b_full），先同步替换句柄
+                if hasattr(engine, "_ensure_h3_text_encoder_for_mode"):
+                    engine._ensure_h3_text_encoder_for_mode(
+                        pipe=pipe,
+                        te_entry=te_entry,
+                        desired_mode=te_mode,
+                        needs_visual_encoder=has_visual_te_inputs,
+                        report=report,
+                        steps=steps,
+                    )
+                elif te_entry.handle is None:
                     load_tier = StorageTier.VRAM if te_uses_bnb_4bit else te_entry.tier
                     report(
                         JobStage.ENCODE,
                         0,
                         steps,
                         (
-                            "正在直载 32B 4-bit 编码器到显存（双阶段 1/2）..."
-                            if te_uses_bnb_4bit
-                            else "正在从本地高速盘载入 32B 编码器（低内存双阶段 1/2）..."
+                            f"正在载入 {te_mode_label} 编码器（双阶段 1/2）..."
+                            if is_clipproj_mode
+                            else (
+                                "正在直载 32B 4-bit 编码器到显存（双阶段 1/2）..."
+                                if te_uses_bnb_4bit
+                                else "正在从本地高速盘载入 32B 编码器（低内存双阶段 1/2）..."
+                            )
                         ),
                     )
                     try:
@@ -280,6 +364,7 @@ def run_h3_modular_two_phase(
                             te_entry.quant_mode,
                             report_loader_activity=False,
                             needs_visual_encoder=has_visual_te_inputs,
+                            h3_text_encoder_mode=te_mode,
                         )
                     except TypeError:
                         te_entry.handle = engine.load_component(
@@ -288,36 +373,52 @@ def run_h3_modular_two_phase(
                             te_entry.quant_mode,
                             report_loader_activity=False,
                         )
+
+                is_clipproj_handle = is_clipproj_encoder(te_entry.handle)
                 is_bnb_handle = _is_bnb_quantized(te_entry.handle)
-                if not is_bnb_handle:
-                    try:
-                        engine._ensure_h3_text_encoder_group_offload(
-                            te_entry.handle,
-                            needs_visual_encoder=has_visual_te_inputs,
-                        )
-                    except TypeError:
-                        engine._ensure_h3_text_encoder_group_offload(te_entry.handle)
-                uses_te_pbs = bool(getattr(te_entry.handle, "_h3_te_partial_block_swap", False))
-                # 4-bit 单卡直载或 Partial BlockSwap 编码器须暂停 ComponentsManager 自动卸载，
-                # 防止其在 phase1_blocks 前后调用 .to("cuda")/.to("cpu") 破坏布局或抛异常。
-                if (
-                    (is_bnb_handle or uses_te_pbs)
-                    and cm is not None
-                    and hasattr(cm, "disable_auto_cpu_offload")
-                ):
-                    with contextlib.suppress(Exception):
-                        cm.disable_auto_cpu_offload()
-                        disabled_auto_offload_for_bnb = True
+                if is_clipproj_handle:
+                    # ClipProj（5–9.4 GB）整块快速移入 CUDA 执行编码，暂停自动卸载避免二次搬运
+                    if cm is not None and hasattr(cm, "disable_auto_cpu_offload"):
+                        with contextlib.suppress(Exception):
+                            cm.disable_auto_cpu_offload()
+                            disabled_auto_offload = True
+                    te_entry.handle.move_to_device("cuda")
+                else:
+                    if not is_bnb_handle:
+                        try:
+                            engine._ensure_h3_text_encoder_group_offload(
+                                te_entry.handle,
+                                needs_visual_encoder=has_visual_te_inputs,
+                            )
+                        except TypeError:
+                            engine._ensure_h3_text_encoder_group_offload(te_entry.handle)
+                    uses_te_pbs = bool(getattr(te_entry.handle, "_h3_te_partial_block_swap", False))
+                    # 4-bit 单卡直载或 Partial BlockSwap 编码器须暂停 ComponentsManager 自动卸载，
+                    # 防止其在 phase1_blocks 前后调用 .to("cuda")/.to("cpu") 破坏布局或抛异常。
+                    if (
+                        (is_bnb_handle or uses_te_pbs)
+                        and cm is not None
+                        and hasattr(cm, "disable_auto_cpu_offload")
+                    ):
+                        with contextlib.suppress(Exception):
+                            cm.disable_auto_cpu_offload()
+                            disabled_auto_offload = True
+
                 stage1_update: dict[str, Any] = {"text_encoder": te_entry.handle}
                 if vae_entry is not None and vae_entry.handle is not None:
                     stage1_update["vae"] = vae_entry.handle
                 pipe.update_components(**stage1_update)
-                # 立即清空局部字典强引用，避免滞留到阶段 2 阻止 32B 编码器被 GC 回收
+                # 立即清空局部字典强引用，避免滞留到阶段 2 阻止编码器被释放
                 stage1_update.clear()
                 del stage1_update
 
-            report(JobStage.ENCODE, 0, steps, "正在编码提示词与参考素材（双阶段 1/2）...")
-            engine._log_memory_checkpoint("H3 双阶段 1/2 文本编码前")
+            report(
+                JobStage.ENCODE,
+                0,
+                steps,
+                f"正在使用 {te_mode_label} 编码提示词与参考素材（双阶段 1/2）...",
+            )
+            engine._log_memory_checkpoint(f"H3 双阶段 1/2 文本编码前（{te_mode_label}）")
             before_keys = (
                 set(state.intermediates.keys())
                 if isinstance(getattr(state, "intermediates", None), dict)
@@ -326,7 +427,7 @@ def run_h3_modular_two_phase(
             with torch_mod.no_grad():
                 for _blk_name, blk in phase1_blocks:
                     pipe, state = blk(pipe, state)
-            engine._log_memory_checkpoint("H3 双阶段 1/2 文本编码完成")
+            engine._log_memory_checkpoint(f"H3 双阶段 1/2 文本编码完成（{te_mode_label}）")
 
             if phase1_cache_key is not None and isinstance(
                 getattr(state, "intermediates", None), dict
@@ -340,17 +441,23 @@ def run_h3_modular_two_phase(
                     with contextlib.suppress(Exception):
                         engine._prompt_cache.put(phase1_cache_key, added)
         finally:
-            # 阶段隔离屏障：无论编码成功或异常，均立即释放 32B 文本编码器，清空显存与内存
+            # 阶段隔离屏障：
+            # - ClipProj 编码器：仅迁回宿主机 CPU RAM 常驻待命（~0.5s，零显存占用、下次秒用）；
+            # - 32B 原版编码器：彻底卸载并归还宿主机 RAM 与 CUDA 显存。
             if te_entry is not None:
-                engine._detach_and_purge_component(pipe, te_entry, "text_encoder")
-            if (
-                disabled_auto_offload_for_bnb
-                and cm is not None
-                and hasattr(cm, "enable_auto_cpu_offload")
-            ):
+                if is_clipproj_encoder(te_entry.handle):
+                    demote_component_to_ram(
+                        pipe,
+                        te_entry,
+                        "text_encoder",
+                        flush_cuda_cache=engine._flush_cache,
+                    )
+                else:
+                    engine._detach_and_purge_component(pipe, te_entry, "text_encoder")
+            if disabled_auto_offload and cm is not None and hasattr(cm, "enable_auto_cpu_offload"):
                 with contextlib.suppress(Exception):
                     cm.enable_auto_cpu_offload(device="cuda")
-            engine._log_memory_checkpoint("H3 双阶段 32B 编码器已释放")
+            engine._log_memory_checkpoint(f"H3 双阶段 {te_mode_label} 编码器已迁出显存")
 
     # 阶段 2：优先复用已驻留 DiT 主干，否则从本地缓存重加载后执行 vae_encoder + denoise + decode
     if primary_entry.handle is not None:
