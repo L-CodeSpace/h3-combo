@@ -10,7 +10,7 @@ from h3_combo.config import HardwareProfile
 
 logger = logging.getLogger(__name__)
 
-_BLOCK_ATTR_CANDIDATES = ("blocks", "transformer_blocks")
+_BLOCK_ATTR_CANDIDATES = ("blocks", "transformer_blocks", "layers")
 _ALIGN_BYTES = 16
 
 

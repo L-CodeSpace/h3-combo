@@ -136,15 +136,15 @@ COMPONENTS: dict[ComponentId, ComponentSpec] = {
         hardware_fallback_repo_id="unsloth/Qwen3-VL-32B-Instruct-unsloth-bnb-4bit",
         hardware_fallback_subfolder=None,
         hardware_fallback_download_gb=24.0,
-        hardware_fallback_min_vram_gb=20.0,
-        hardware_fallback_max_vram_gb=48.0,
+        hardware_fallback_min_vram_gb=38.0,
+        hardware_fallback_max_vram_gb=None,
         pinned=True,
         offload_vram_window_gb=4.0,
         description=(
             "MiniMax-H3 视频家族与 H3-Image 图像家族 100% 共享。"
-            "按显卡自动分流：H100/B200（80G+ 原生 FP8）直拉 Qwen 官方 FP8（33.1 GB），"
-            "L4/4090/A100（20–48G 或无原生 FP8）自动拉取 Unsloth 4-bit NF4"
-            "（约 24 GB，裁剪后 ~15 GB 直载显存）。"
+            "SM89+ FP8 显卡（L4/4090/H100）直拉 Qwen 官方 FP8（33.1 GB，L4/4090 自动启用"
+            "51层裁剪 + Partial BlockSwap 双槽显存常驻加速）；"
+            "A100（40G/80G 无原生 FP8）自动拉取 Unsloth 4-bit NF4（约 24 GB）。"
         ),
     ),
     ComponentId.H3_VIDEO_VAE: ComponentSpec(
@@ -835,11 +835,11 @@ def should_use_hardware_fallback(
     """判断组件是否应按硬件显存与 FP8 算力自动切换到 4-bit 回退仓库。
 
     分流策略：
-    - H100/H200/B200（`supports_fp8=True` 且 `total_vram_gb >= 48`）：走原生 FP8 吃满硬件算力；
-    - L4 22G / RTX 3090·4090 24G / A100 40G·80G（`total_vram_gb >= 20` 且无 FP8 或 `< 48 GB`）：
-      走 Unsloth 4-bit NF4（裁剪 51 层后约 15 GB，可直接整块上卡计算，提速 ~10×）；
-    - T4 16G 等过小显存（`< 20 GB`）或缺少 `bitsandbytes`：
-      回退 FP8 + `leaf_level` 低显存卸载防 OOM。
+    - SM89+ 原生 FP8 显卡（L4 22G / RTX 4090 24G / H100·H200·B200 80G+）：
+      直走 Qwen 官方 FP8（规避 transformers v5 Issue #43032 的 bnb-4bit 显存膨胀），
+      并在 22–24 GB 卡上通过 51 层裁剪 + Partial BlockSwap 吃满显存极速编码；
+    - A100 40G·80G（无原生 FP8 且显存 >= 38 GB）：自动切换 Unsloth 4-bit NF4；
+    - T4 16G 等过小显存（`< 38 GB`）或缺少 `bitsandbytes`：回退 FP8 + 低显存卸载防 OOM。
     """
     if (
         effective_quant == QuantMode.BF16

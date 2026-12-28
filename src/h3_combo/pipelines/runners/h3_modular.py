@@ -75,6 +75,10 @@ def _strip_offload_hooks(module: Any) -> None:
         return
     with contextlib.suppress(Exception):
         remove_partial_block_swap(module)
+    inner_lm = getattr(getattr(module, "model", None), "language_model", None)
+    if inner_lm is not None:
+        with contextlib.suppress(Exception):
+            remove_partial_block_swap(inner_lm)
     with contextlib.suppress(Exception):
         remove_chunked_feed_forward(module)
     with contextlib.suppress(Exception):
@@ -285,15 +289,25 @@ def run_h3_modular_two_phase(
                             report_loader_activity=False,
                         )
                 is_bnb_handle = _is_bnb_quantized(te_entry.handle)
-                if is_bnb_handle:
-                    # 4-bit 模型已单卡直载 cuda:0，暂停 ComponentsManager 自动 CPU 卸载，
-                    # 防止其在 phase1_blocks 前后调用 .to("cuda")/.to("cpu") 抛出 ValueError。
-                    if cm is not None and hasattr(cm, "disable_auto_cpu_offload"):
-                        with contextlib.suppress(Exception):
-                            cm.disable_auto_cpu_offload()
-                            disabled_auto_offload_for_bnb = True
-                else:
-                    engine._ensure_h3_text_encoder_group_offload(te_entry.handle)
+                if not is_bnb_handle:
+                    try:
+                        engine._ensure_h3_text_encoder_group_offload(
+                            te_entry.handle,
+                            needs_visual_encoder=has_visual_te_inputs,
+                        )
+                    except TypeError:
+                        engine._ensure_h3_text_encoder_group_offload(te_entry.handle)
+                uses_te_pbs = bool(getattr(te_entry.handle, "_h3_te_partial_block_swap", False))
+                # 4-bit 单卡直载或 Partial BlockSwap 编码器须暂停 ComponentsManager 自动卸载，
+                # 防止其在 phase1_blocks 前后调用 .to("cuda")/.to("cpu") 破坏布局或抛异常。
+                if (
+                    (is_bnb_handle or uses_te_pbs)
+                    and cm is not None
+                    and hasattr(cm, "disable_auto_cpu_offload")
+                ):
+                    with contextlib.suppress(Exception):
+                        cm.disable_auto_cpu_offload()
+                        disabled_auto_offload_for_bnb = True
                 stage1_update: dict[str, Any] = {"text_encoder": te_entry.handle}
                 if vae_entry is not None and vae_entry.handle is not None:
                     stage1_update["vae"] = vae_entry.handle

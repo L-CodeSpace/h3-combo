@@ -21,6 +21,7 @@ from h3_combo.acceleration import (
     apply_cache_and_compile,
     apply_chunked_feed_forward,
     apply_offload_engine,
+    apply_partial_block_swap,
     build_quantization_config,
     configure_cuda_global_flags,
     remove_chunked_feed_forward,
@@ -292,14 +293,15 @@ class H3CudaEngine:
             self._pipe_cache[cache_key] = pipe
             return pipe
 
-    def _ensure_h3_text_encoder_group_offload(self, te_model: Any) -> None:
-        """在显存 < 36 GB（如 L4 22 GB）时对 32B 文本编码器启用 leaf_level 分层流式卸载防 OOM。
+    def _ensure_h3_text_encoder_group_offload(
+        self, te_model: Any, *, needs_visual_encoder: bool = True
+    ) -> None:
+        """在显存 < 36 GB（如 L4 22 GB）时为 32B FP8 文本编码器启用最优显存常驻加速。
 
-        使用 `leaf_level` 而非 `block_level`：部分 Diffusers 版本在 `encoders.py` 中直接调用
-        `text_encoder.model(...)`（绕过顶层 `Qwen3VLForConditionalGeneration` 钩子），导致
-        `block_level` 下 `embed_tokens` 滞留 CPU；`leaf_level` 为每个叶子层（含 `embed_tokens`）
-        单独挂钩，无论上层怎么调用都能自动迁入 CUDA 并保持峰值显存 < 2 GB，同时原生被
-        `ComponentsManager._is_group_offload_enabled` 识别跳过整块搬运。
+        1. 优先对 `te_model.model.language_model`（51 层 `layers`）启用 Partial BlockSwap：
+           前 ~30/51 层 + `embed_tokens` + `visual` 常驻 CUDA，仅尾部 ~21 层双槽合并 DMA 换页，
+           告别 `leaf_level` 360 层同步搬运导致 L4 20 GB 显存空转 133 秒的瓶颈；
+        2. 仅在 Partial BlockSwap 不适用或小显存卡（< 18 GB）时回退 `leaf_level` 卸载。
         """
         if (
             te_model is None
@@ -309,6 +311,49 @@ class H3CudaEngine:
             or _is_bnb_quantized_model(te_model)
         ):
             return
+
+        # 优先路径：22–24 GB 卡上对 FP8 编码器 language_model 启用 Partial BlockSwap
+        if self.hardware.usable_vram_gb >= 18.0:
+            inner_model = getattr(te_model, "model", None)
+            lm = getattr(inner_model, "language_model", None) if inner_model is not None else None
+            visual = getattr(inner_model, "visual", None) if inner_model is not None else None
+            if lm is not None:
+                try:
+                    # Qwen3VLForConditionalGeneration 首个子模块为 model.visual，
+                    # 若留在 CPU 会让 text_encoder.device 返回 cpu 与 embed_tokens 冲突；
+                    # 将 visual（约 1.2 GB）一并放 cuda 并配合 5.5 GB 预留，保证设备一致。
+                    if visual is not None and hasattr(visual, "to"):
+                        visual.to("cuda")
+                    te_reserve = 5.5
+                    swap_plan = apply_partial_block_swap(
+                        lm,
+                        self.hardware,
+                        reserve_vram_gb=te_reserve,
+                    )
+                    if swap_plan is not None:
+                        te_model._h3_group_offload_applied = True
+                        te_model._h3_te_partial_block_swap = True
+                        logger.info(
+                            "已为 32B FP8 共享文本编码器启用 Partial BlockSwap："
+                            "前 %d/%d 层常驻 cuda（%.2f GB），尾部 %d 层（%.2f GB）合并 DMA 换页"
+                            "（visual=cuda，预留 %.1f GB）",
+                            swap_plan.resident_blocks,
+                            swap_plan.total_blocks,
+                            swap_plan.resident_blocks_gb + swap_plan.non_block_gb,
+                            swap_plan.swapped_blocks,
+                            swap_plan.swapped_blocks_gb,
+                            te_reserve,
+                        )
+                        return
+                except Exception as pbs_exc:
+                    logger.warning(
+                        "32B 编码器 Partial BlockSwap 挂载失败（%s），回退 leaf_level 分层卸载。",
+                        pbs_exc,
+                    )
+                    with contextlib.suppress(Exception):
+                        remove_partial_block_swap(lm)
+                    _flush_cuda_cache()
+
         try:
             torch_mod = importlib.import_module("torch")
             hooks_mod = importlib.import_module("diffusers.hooks")
@@ -645,19 +690,26 @@ class H3CudaEngine:
             is_bnb_4bit_te = component_id == ComponentId.H3_TEXT_ENCODER and _is_bnb_4bit_source(
                 source
             )
-            # 在 < 48 GB 显存卡（L4 22G / 4090 24G / A100 40G）的初始载入期，
-            # 4-bit 编码器仅需确认落盘，不在 RAM 阶段抢占 15 GB 显存，待阶段 1/2 编码时直载 CUDA。
-            if (
-                is_bnb_4bit_te
+            # 在低内存容器（< 64 GB RAM）或 4-bit < 48 GB 显存卡的初始载入期，
+            # 32B 编码器仅需确认落盘，不在初始 load_feature 阶段抢占 25 GB RAM 或 15 GB 显存，
+            # 待阶段 1/2 编码时按需加载并在编码后即时释放（初始切模型可立省 30–40 秒）。
+            defer_te_load = (
+                component_id == ComponentId.H3_TEXT_ENCODER
                 and self.hardware.cuda_available
-                and self.hardware.total_vram_gb < 48.0
+                and report_loader_activity
                 and tier != StorageTier.VRAM
-            ):
+                and (
+                    self.hardware.total_ram_gb < 64.0
+                    or (is_bnb_4bit_te and self.hardware.total_vram_gb < 48.0)
+                )
+            )
+            if defer_te_load:
                 logger.info(
-                    "32B 4-bit 文本编码器已完成本地磁盘就绪（%s，显存 %.1f GB < 48 GB），"
-                    "将在阶段 1/2 编码时直载 CUDA 并在编码后即时释放。",
+                    "32B 文本编码器已完成本地磁盘就绪（%s，VRAM=%.1f GB / RAM=%.1f GB），"
+                    "将在阶段 1/2 编码时按需载入并在编码后即时释放。",
                     source.repo_id,
                     self.hardware.total_vram_gb,
+                    self.hardware.total_ram_gb,
                 )
                 return None
 
@@ -916,6 +968,10 @@ class H3CudaEngine:
             return
         with contextlib.suppress(Exception):
             remove_partial_block_swap(mod)
+        inner_lm = getattr(getattr(mod, "model", None), "language_model", None)
+        if inner_lm is not None:
+            with contextlib.suppress(Exception):
+                remove_partial_block_swap(inner_lm)
         with contextlib.suppress(Exception):
             remove_chunked_feed_forward(mod)
         with contextlib.suppress(Exception):
