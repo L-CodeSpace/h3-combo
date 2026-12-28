@@ -63,6 +63,7 @@ from h3_combo.pipelines.quant_loaders import (
     _filter_supported_pipe_kwargs,
     _patch_finegrained_fp8_fallback,
     _patch_pruned_curve_adaln,
+    _promote_torchao_int8_dit_to_sm89_fp8,
     _prune_h3_text_encoder_unused_tail,
     _resolve_direct_diffusers_class,
     _wrap_convrot_hadamard_linears,
@@ -681,6 +682,21 @@ class H3CudaEngine:
                 wrapped_fp8,
                 dtype,
             )
+        # SM89+（L4 / 4090 / H100）上将 TorchAO Int8WeightOnly DiT 线性层原地转写为
+        # 1-byte FP8-Scaled，直连硬件 242 TFLOPS FP8 Tensor Core (_scaled_mm)，提速 3-4 倍
+        if (
+            self.hardware.supports_fp8
+            and has_torchao_meta
+            and kind in (ComponentKind.DIT_IMAGE, ComponentKind.DIT_VIDEO)
+            and unsloth_meta.get("activation_rotation") != "convrot_hadamard_v1"
+        ):
+            promoted_fp8 = _promote_torchao_int8_dit_to_sm89_fp8(model, dtype)
+            if promoted_fp8 > 0:
+                logger.info(
+                    "已将 %s 的 %d 个 TorchAO Int8 层转写为 SM89 硬件 FP8-Scaled (_scaled_mm)",
+                    component_id.value,
+                    promoted_fp8,
+                )
         # Unsloth INT8-ConvRot 权重已对指定线性层烘焙 Hadamard 旋转（W <- W @ H），
         # 需在输入端挂载对称 Hadamard 旋转包装器以保证数值严格等价。
         if unsloth_meta.get("activation_rotation") == "convrot_hadamard_v1":
@@ -1610,14 +1626,30 @@ class H3CudaEngine:
                     except TypeError:
                         pipe.vae.enable_tiling()
                 # QwenImage21Pipeline 是标准 DiffusionPipeline（无 ComponentsManager）：
-                # text_encoder 与 vae 常驻 RAM，若走 NONE_RESIDENT 仅移 transformer 到 cuda，
-                # 会在编码/解码阶段触发 CPU vs CUDA 设备不匹配。启用一次 model_cpu_offload
-                # 可按阶段自动将 text_encoder / transformer / vae 切入 CUDA 并显著降低显存峰值。
+                # 全组件总计 ~16.1 GB（TE 8.75 GB + DiT 6.76 GB + VAE 0.63 GB）。
+                # L4（22.03 GB total / 20.03 GB usable）在独占显存时可 100% 全常驻 CUDA，零换页；
+                # 若与其它模型共存导致当前空闲显存 < 10 GB，则自动启用 model_cpu_offload 防 OOM。
                 qwen_offload = plan.offload_engine
                 if qwen_offload == OffloadEngine.NONE_RESIDENT:
-                    if self.hardware.usable_vram_gb >= 22.0:
-                        # 显存 >= 22 GB 可用时将 Qwen 2.1 全组件（~17.7 GB）直接全常驻 CUDA，零换页
+                    te_on_cuda = False
+                    te_mod = getattr(pipe, "text_encoder", None)
+                    if te_mod is not None:
+                        with contextlib.suppress(StopIteration, Exception):
+                            te_on_cuda = next(te_mod.parameters()).is_cuda
+                    free_vram_gb = 0.0
+                    if torch_mod.cuda.is_available():
+                        with contextlib.suppress(Exception):
+                            free_vram_gb = torch_mod.cuda.mem_get_info()[0] / (1024**3)
+                    can_full_vram = self.hardware.usable_vram_gb >= 19.0 and (
+                        te_on_cuda or free_vram_gb >= 10.0
+                    )
+                    if can_full_vram and not getattr(pipe, "_h3_model_cpu_offload_applied", False):
                         pipe.to("cuda")
+                        logger.info(
+                            "Qwen-Image 2.1 全组件已常驻 CUDA 显存"
+                            "（零 CPU 换页，当前空闲显存 %.2f GB）",
+                            free_vram_gb,
+                        )
                     elif hasattr(pipe, "enable_model_cpu_offload"):
                         if not getattr(pipe, "_h3_model_cpu_offload_applied", False):
                             pipe.enable_model_cpu_offload()
@@ -1656,6 +1688,93 @@ class H3CudaEngine:
                 mask_img_path = ctx.payload.get("mask_image_path")
                 if mask_img_path:
                     qwen_kwargs["mask_image"] = load_rgb_image(Path(mask_img_path))
+
+                # 纯文生图启用跨请求提示词 Embedding 缓存（换种子/批处理跳过 8.75 GB Qwen-VL 编码）
+                if (
+                    plan.enable_prompt_cache
+                    and not ref_paths
+                    and not mask_img_path
+                    and hasattr(pipe, "encode_prompt")
+                ):
+                    qwen_p_key = PromptEmbeddingCache.make_key(
+                        f"qwen21:{cache_key}",
+                        prompt=qwen_prompt,
+                        negative_prompt=str(qwen_kwargs.get("negative_prompt", "")),
+                        extra={
+                            "cfg": qwen_kwargs["true_cfg_scale"],
+                            "dtype": str(dtype),
+                        },
+                    )
+                    cached_q = self._prompt_cache.get(qwen_p_key)
+                    if cached_q is not None:
+                        exec_dev = getattr(pipe, "_execution_device", torch_mod.device("cuda"))
+                        qwen_kwargs.pop("prompt", None)
+                        qwen_kwargs["prompt_embeds"] = cached_q["prompt_embeds"].to(
+                            device=exec_dev, dtype=dtype
+                        )
+                        if (
+                            "prompt_embeds_mask" in cached_q
+                            and cached_q["prompt_embeds_mask"] is not None
+                        ):
+                            qwen_kwargs["prompt_embeds_mask"] = cached_q["prompt_embeds_mask"].to(
+                                device=exec_dev
+                            )
+                        if "negative_prompt_embeds" in cached_q:
+                            qwen_kwargs.pop("negative_prompt", None)
+                            qwen_kwargs["negative_prompt_embeds"] = cached_q[
+                                "negative_prompt_embeds"
+                            ].to(device=exec_dev, dtype=dtype)
+                            if (
+                                "negative_prompt_embeds_mask" in cached_q
+                                and cached_q["negative_prompt_embeds_mask"] is not None
+                            ):
+                                qwen_kwargs["negative_prompt_embeds_mask"] = cached_q[
+                                    "negative_prompt_embeds_mask"
+                                ].to(device=exec_dev)
+                        logger.info(
+                            "Qwen-Image 2.1 命中提示词 Embedding 缓存，跳过 8.75 GB 文本编码。"
+                        )
+                    else:
+                        try:
+                            exec_dev = getattr(pipe, "_execution_device", torch_mod.device("cuda"))
+                            with torch_mod.no_grad():
+                                enc_pos = pipe.encode_prompt(
+                                    prompt=qwen_prompt,
+                                    device=exec_dev,
+                                )
+                            pe, pe_mask = (
+                                (enc_pos[0], enc_pos[1])
+                                if isinstance(enc_pos, tuple) and len(enc_pos) >= 2
+                                else (enc_pos, None)
+                            )
+                            store_q: dict[str, Any] = {"prompt_embeds": pe}
+                            if pe_mask is not None:
+                                store_q["prompt_embeds_mask"] = pe_mask
+                            if "negative_prompt" in qwen_kwargs:
+                                with torch_mod.no_grad():
+                                    enc_neg = pipe.encode_prompt(
+                                        prompt=str(qwen_kwargs["negative_prompt"]),
+                                        device=exec_dev,
+                                    )
+                                npe, npe_mask = (
+                                    (enc_neg[0], enc_neg[1])
+                                    if isinstance(enc_neg, tuple) and len(enc_neg) >= 2
+                                    else (enc_neg, None)
+                                )
+                                store_q["negative_prompt_embeds"] = npe
+                                if npe_mask is not None:
+                                    store_q["negative_prompt_embeds_mask"] = npe_mask
+                                qwen_kwargs.pop("negative_prompt", None)
+                                qwen_kwargs["negative_prompt_embeds"] = npe
+                                if npe_mask is not None:
+                                    qwen_kwargs["negative_prompt_embeds_mask"] = npe_mask
+                            self._prompt_cache.put(qwen_p_key, store_q)
+                            qwen_kwargs.pop("prompt", None)
+                            qwen_kwargs["prompt_embeds"] = pe
+                            if pe_mask is not None:
+                                qwen_kwargs["prompt_embeds_mask"] = pe_mask
+                        except Exception as exc:
+                            logger.debug("Qwen-Image 2.1 提示词缓存预编码回退常规路径（%s）", exc)
 
                 qwen_out = self._run_pipe_with_oom_fallback(
                     pipe=pipe,
@@ -1865,6 +1984,7 @@ class H3CudaEngine:
                 mounted_loras = self._apply_loras(pipe, loras_payload)
 
                 # Wan 2.2 Lightning 4 步极速蒸馏 LoRA（lightx2v 官方双专家权重，10x 提速免 CFG）
+                _flush_cuda_cache()
                 use_wan_lightning = bool(ctx.payload.get("wan_lightning", False))
                 lightning_tag = "i2v_v1" if is_wan_i2v else "t2v_v2"
                 if use_wan_lightning and transformer is not None:

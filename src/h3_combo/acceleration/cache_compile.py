@@ -188,7 +188,7 @@ def apply_cache_and_compile(
     match compile_mode:
         case CompileMode.OFF:
             pass
-        case CompileMode.SAFE_NO_CUDAGRAPHS | CompileMode.REDUCE_OVERHEAD:
+        case CompileMode.DEFAULT | CompileMode.SAFE_NO_CUDAGRAPHS | CompileMode.REDUCE_OVERHEAD:
             try:
                 torch_mod = importlib.import_module("torch")
                 transformer = torch_mod.compile(transformer, mode=compile_mode.value)

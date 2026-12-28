@@ -95,6 +95,7 @@ export const COMPILE_OPTIONS: ReadonlyArray<{
   label: string;
 }> = [
   { value: "off", label: "关闭" },
+  { value: "default", label: "default (快速图融合 · 推荐)" },
   {
     value: "max-autotune-no-cudagraphs",
     label: "max-autotune-no-cudagraphs",

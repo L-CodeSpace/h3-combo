@@ -281,6 +281,7 @@ export type CacheStrategy =
 
 export type CompileMode =
   | "off"
+  | "default"
   | "max-autotune-no-cudagraphs"
   | "reduce-overhead";
 

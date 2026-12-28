@@ -110,6 +110,14 @@ class ResourceBudgetCalculator:
         size_gb = get_component_size_gb(spec, quant_mode)
         match tier:
             case StorageTier.VRAM:
+                # Wan 2.2 双专家在可用显存 < 45 GB（如 L4 / A100 40G）上推理必走 model_cpu_offload，
+                # 切入低噪专家时高噪专家（14.3 GB）会完整落入系统 RAM，必须在预算阶段计入 RAM，
+                # 确保 smart_load 自动把休眠旧模型卸载到磁盘，彻底杜绝 53 GB 容器 RAM OOM (502)。
+                if (
+                    component_id in (ComponentId.WAN22_T2V_HIGH_14B, ComponentId.WAN22_I2V_HIGH_14B)
+                    and self.max_vram_gb < 45.0
+                ):
+                    return size_gb, size_gb, size_gb
                 return size_gb, size_gb, 0.0
             case StorageTier.RAM:
                 return size_gb, 0.0, size_gb

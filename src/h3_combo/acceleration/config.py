@@ -45,6 +45,7 @@ class CompileMode(StrEnum):
     """安全的 torch.compile 图编译模式。"""
 
     OFF = "off"
+    DEFAULT = "default"
     SAFE_NO_CUDAGRAPHS = "max-autotune-no-cudagraphs"
     REDUCE_OVERHEAD = "reduce-overhead"
 
