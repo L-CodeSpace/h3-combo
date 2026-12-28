@@ -1,6 +1,5 @@
 import {
   AlertTriangle,
-  ArrowDownToLine,
   ArrowUpFromLine,
   ChevronDown,
   ChevronUp,
@@ -67,13 +66,6 @@ function actionMeta(kind: SmartActionKind): {
         badgeClass:
           "border-sky-500/40 bg-sky-500/12 text-sky-700 dark:text-sky-300",
         icon: <ArrowUpFromLine className="size-3.5 text-sky-500" />,
-      };
-    case "DEMOTE_TO_RAM":
-      return {
-        label: "暂时收起（可快切回）",
-        badgeClass:
-          "border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300",
-        icon: <ArrowDownToLine className="size-3.5 text-amber-500" />,
       };
     case "UNLOAD_TO_DISK":
       return {

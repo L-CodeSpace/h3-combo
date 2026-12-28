@@ -25,7 +25,6 @@ class SmartActionKind(StrEnum):
     LOAD_TO_VRAM = "LOAD_TO_VRAM"
     LOAD_TO_OFFLOAD = "LOAD_TO_OFFLOAD"
     PROMOTE_TO_VRAM = "PROMOTE_TO_VRAM"
-    DEMOTE_TO_RAM = "DEMOTE_TO_RAM"
     UNLOAD_TO_DISK = "UNLOAD_TO_DISK"
     DRAIN_AND_UNLOAD = "DRAIN_AND_UNLOAD"
 
@@ -233,6 +232,76 @@ def plan_smart_load(
         # 第一步：判断 VRAM 是否超限；若超限则直接按 LRU 卸载旧模型到硬盘（取消 RAM 热待命堆积）。
         # 配合 Direct-to-GPU 直载与 Linux Page Cache，重切旧模型仍仅需 5-15s 且杜绝内存 OOM。
         trial = _eval(sim_features, sim_tiers)
+
+        def _group_evict_sort_key(
+            item: tuple[ComponentId, list[FeatureId]],
+        ) -> tuple[int, float, str]:
+            _, fids = item
+            busy = (
+                1
+                if any(
+                    (feat_info_map[f].pending_jobs + feat_info_map[f].running_jobs) > 0
+                    for f in fids
+                )
+                else 0
+            )
+            newest_mono = max((manager.get_feature_last_used(f)[0] or -1.0) for f in fids)
+            return (busy, newest_mono, item[0].value)
+
+        def _evict_group_to_disk(
+            prim_id: ComponentId,
+            group_fids: list[FeatureId],
+            *,
+            from_tier: StorageTier,
+            reason_prefix: str,
+            busy_reason: str,
+            idle_reason: str,
+        ) -> None:
+            nonlocal trial, requires_drain_wait
+            prev_trial = trial
+            for gf in group_fids:
+                sim_features.discard(gf)
+            sim_tiers.pop(prim_id, None)
+            trial = _eval(sim_features, sim_tiers)
+
+            v_delta = round(trial.static_vram_gb - prev_trial.static_vram_gb, 2)
+            r_delta = round(trial.static_ram_gb - prev_trial.static_ram_gb, 2)
+            rep_fid = sorted(group_fids, key=_lru_sort_key)[0]
+            rep_info = feat_info_map[rep_fid]
+            has_jobs = any(
+                (feat_info_map[f].pending_jobs + feat_info_map[f].running_jobs) > 0
+                for f in group_fids
+            )
+            act_kind = (
+                SmartActionKind.DRAIN_AND_UNLOAD if has_jobs else SmartActionKind.UNLOAD_TO_DISK
+            )
+            if has_jobs:
+                requires_drain_wait = True
+                warnings.append(
+                    f"【{rep_info.display_name}】仍有排队/运行任务，确认后将先置为 DRAINING，"
+                    "待存量队列全部跑完后自动卸载并接续加载新模型。"
+                )
+            for gf in group_fids:
+                action_by_feat[gf] = act_kind
+            actions.append(
+                SmartLoadAction(
+                    kind=act_kind,
+                    feature_id=rep_fid,
+                    feature_name=" / ".join(FEATURES[f].display_name for f in group_fids),
+                    component_id=prim_id,
+                    from_tier=from_tier,
+                    to_tier=StorageTier.DISK,
+                    vram_delta_gb=v_delta,
+                    ram_delta_gb=r_delta,
+                    idle_seconds=rep_info.idle_seconds,
+                    has_active_jobs=has_jobs,
+                    reason=(
+                        f"{reason_prefix}（{_format_idle_label(rep_info.idle_seconds)}），"
+                        + (busy_reason if has_jobs else idle_reason)
+                    ),
+                )
+            )
+
         if trial.vram_overflow_gb > 0:
             # 按主干组件分组（同底模的功能如 image_t2i & image_edit 会一起卸载）
             vram_groups: dict[ComponentId, list[FeatureId]] = defaultdict(list)
@@ -245,70 +314,16 @@ def plan_smart_load(
                 if sim_tiers.get(prim) in (StorageTier.VRAM, StorageTier.OFFLOAD_STREAM):
                     vram_groups[prim].append(fid)
 
-            def _group_sort_key(
-                item: tuple[ComponentId, list[FeatureId]],
-            ) -> tuple[int, float, str]:
-                _, fids = item
-                busy = (
-                    1
-                    if any(
-                        (feat_info_map[f].pending_jobs + feat_info_map[f].running_jobs) > 0
-                        for f in fids
-                    )
-                    else 0
-                )
-                newest_mono = max((manager.get_feature_last_used(f)[0] or -1.0) for f in fids)
-                return (busy, newest_mono, item[0].value)
-
-            for prim_id, group_fids in sorted(vram_groups.items(), key=_group_sort_key):
+            for prim_id, group_fids in sorted(vram_groups.items(), key=_group_evict_sort_key):
                 if trial.vram_overflow_gb <= 0:
                     break
-                old_tier = sim_tiers[prim_id]
-                prev_trial = trial
-                for gf in group_fids:
-                    sim_features.discard(gf)
-                sim_tiers.pop(prim_id, None)
-                trial = _eval(sim_features, sim_tiers)
-                v_delta = round(trial.static_vram_gb - prev_trial.static_vram_gb, 2)
-                r_delta = round(trial.static_ram_gb - prev_trial.static_ram_gb, 2)
-                rep_fid = sorted(group_fids, key=_lru_sort_key)[0]
-                rep_info = feat_info_map[rep_fid]
-                has_jobs = any(
-                    (feat_info_map[f].pending_jobs + feat_info_map[f].running_jobs) > 0
-                    for f in group_fids
-                )
-                act_kind = (
-                    SmartActionKind.DRAIN_AND_UNLOAD if has_jobs else SmartActionKind.UNLOAD_TO_DISK
-                )
-                if has_jobs:
-                    requires_drain_wait = True
-                    warnings.append(
-                        f"【{rep_info.display_name}】仍有排队/运行任务，确认后将先置为 DRAINING，"
-                        "待存量队列全部跑完后自动卸载并接续加载新模型。"
-                    )
-                for gf in group_fids:
-                    action_by_feat[gf] = act_kind
-                actions.append(
-                    SmartLoadAction(
-                        kind=act_kind,
-                        feature_id=rep_fid,
-                        feature_name=" / ".join(FEATURES[f].display_name for f in group_fids),
-                        component_id=prim_id,
-                        from_tier=old_tier,
-                        to_tier=StorageTier.DISK,
-                        vram_delta_gb=v_delta,
-                        ram_delta_gb=r_delta,
-                        idle_seconds=rep_info.idle_seconds,
-                        has_active_jobs=has_jobs,
-                        reason=(
-                            f"显存切换腾挪（{_format_idle_label(rep_info.idle_seconds)}），"
-                            + (
-                                "待队列排空后卸载至硬盘"
-                                if has_jobs
-                                else "直接卸载至硬盘（零内存堆积，依赖系统盘缓存秒切）"
-                            )
-                        ),
-                    )
+                _evict_group_to_disk(
+                    prim_id,
+                    group_fids,
+                    from_tier=sim_tiers[prim_id],
+                    reason_prefix="显存切换腾挪",
+                    busy_reason="待队列排空后卸载至硬盘",
+                    idle_reason="直接卸载至硬盘（零内存堆积，依赖系统盘缓存秒切）",
                 )
 
             # 清空全部显存旧底模仍装不下（如 24GB L4 跑 33B）时，自动改用异步换页
@@ -332,67 +347,17 @@ def plan_smart_load(
                     continue
                 ram_groups[prim].append(fid)
 
-            def _ram_group_key(item: tuple[ComponentId, list[FeatureId]]) -> tuple[int, float, str]:
-                _, fids = item
-                busy = (
-                    1
-                    if any(
-                        (feat_info_map[f].pending_jobs + feat_info_map[f].running_jobs) > 0
-                        for f in fids
-                    )
-                    else 0
-                )
-                newest_mono = max((manager.get_feature_last_used(f)[0] or -1.0) for f in fids)
-                return (busy, newest_mono, item[0].value)
-
-            for prim_id, group_fids in sorted(ram_groups.items(), key=_ram_group_key):
+            for prim_id, group_fids in sorted(ram_groups.items(), key=_group_evict_sort_key):
                 if trial.ram_overflow_gb <= 0:
                     break
-                # 若该组此前规划了“降级到 RAM”，现在内存也不够了，直接升级为“卸载到硬盘”
                 actions = [a for a in actions if a.component_id != prim_id]
-
-                prev_trial = trial
-                for gf in group_fids:
-                    sim_features.discard(gf)
-                sim_tiers.pop(prim_id, None)
-                trial = _eval(sim_features, sim_tiers)
-
-                v_delta = round(trial.static_vram_gb - prev_trial.static_vram_gb, 2)
-                r_delta = round(trial.static_ram_gb - prev_trial.static_ram_gb, 2)
-                rep_fid = sorted(group_fids, key=_lru_sort_key)[0]
-                rep_info = feat_info_map[rep_fid]
-                has_jobs = any(
-                    (feat_info_map[f].pending_jobs + feat_info_map[f].running_jobs) > 0
-                    for f in group_fids
-                )
-                act_kind = (
-                    SmartActionKind.DRAIN_AND_UNLOAD if has_jobs else SmartActionKind.UNLOAD_TO_DISK
-                )
-                if has_jobs:
-                    requires_drain_wait = True
-                    warnings.append(
-                        f"【{rep_info.display_name}】仍有排队/运行任务，确认后将先置为 DRAINING，"
-                        "待存量队列全部跑完后自动卸载并接续加载新模型。"
-                    )
-                for gf in group_fids:
-                    action_by_feat[gf] = act_kind
-                actions.append(
-                    SmartLoadAction(
-                        kind=act_kind,
-                        feature_id=rep_fid,
-                        feature_name=" / ".join(FEATURES[f].display_name for f in group_fids),
-                        component_id=prim_id,
-                        from_tier=tiers.get(prim_id, StorageTier.RAM),
-                        to_tier=StorageTier.DISK,
-                        vram_delta_gb=v_delta,
-                        ram_delta_gb=r_delta,
-                        idle_seconds=rep_info.idle_seconds,
-                        has_active_jobs=has_jobs,
-                        reason=(
-                            f"内存超红线，{_format_idle_label(rep_info.idle_seconds)}，"
-                            + ("需等待队列排空后卸载至硬盘" if has_jobs else "淘汰卸载至硬盘")
-                        ),
-                    )
+                _evict_group_to_disk(
+                    prim_id,
+                    group_fids,
+                    from_tier=tiers.get(prim_id, StorageTier.RAM),
+                    reason_prefix="内存超红线",
+                    busy_reason="需等待队列排空后卸载至硬盘",
+                    idle_reason="淘汰卸载至硬盘",
                 )
 
         # 添加目标功能自身的载入/提升动作
@@ -439,7 +404,6 @@ def plan_smart_load(
             for a in actions
             if a.kind
             in (
-                SmartActionKind.DEMOTE_TO_RAM,
                 SmartActionKind.UNLOAD_TO_DISK,
                 SmartActionKind.DRAIN_AND_UNLOAD,
             )
@@ -459,9 +423,7 @@ def plan_smart_load(
             f"{'异步换页显存' if resolved_tier == StorageTier.OFFLOAD_STREAM else '显存'}"
         ]
         for a in eviction_actions:
-            if a.kind == SmartActionKind.DEMOTE_TO_RAM:
-                summary_parts.append(f"降级【{a.feature_name}】到内存热待命")
-            elif a.kind == SmartActionKind.UNLOAD_TO_DISK:
+            if a.kind == SmartActionKind.UNLOAD_TO_DISK:
                 summary_parts.append(f"卸载【{a.feature_name}】到硬盘")
             elif a.kind == SmartActionKind.DRAIN_AND_UNLOAD:
                 summary_parts.append(f"排空队列后卸载【{a.feature_name}】到硬盘")

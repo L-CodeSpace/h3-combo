@@ -1,0 +1,441 @@
+from __future__ import annotations
+
+import contextlib
+import importlib
+import logging
+from pathlib import Path
+from typing import Any
+
+from h3_combo.acceleration import OffloadEngine, apply_offload_engine
+from h3_combo.catalog import ComponentId, FeatureId
+from h3_combo.pipelines.media_io import align_dimension, load_rgb_image, save_png_with_metadata
+from h3_combo.pipelines.prompt_cache import PromptEmbeddingCache
+from h3_combo.pipelines.prompt_compilers import compile_flux3_layout_prompt, compile_qwen21_prompt
+from h3_combo.pipelines.runners.context import RunnerContext, RunnerResult
+from h3_combo.scheduler.queue import JobStage
+
+logger = logging.getLogger(__name__)
+
+
+def run_h3_image(engine: Any, rc: RunnerContext) -> RunnerResult:
+    """执行 MiniMax-H3-Image 33B 文生图与多图参考编辑。"""
+    assert engine._manager is not None
+    ctx = rc.ctx
+    rc.report(JobStage.ENCODE, 0, rc.steps, "正在复用 MiniMax-H3-Image 模块化流水线...")
+    pipe = engine._get_or_build_pipeline(
+        cache_key="image",
+        repo_id="MiniMaxAI/MiniMax-H3-Image",
+        workflow=None,
+        dtype=rc.dtype,
+    )
+    te_entry = engine._manager.get_component_entry(ComponentId.H3_TEXT_ENCODER)
+    vae_entry = engine._manager.get_component_entry(ComponentId.H3_IMAGE_VAE)
+    mounted_loras: list[str] = []
+    transformer = rc.transformer
+
+    if not rc.isolate_h3_phases:
+        update_map: dict[str, Any] = {"transformer": transformer}
+        if te_entry is not None and te_entry.handle is not None:
+            engine._ensure_h3_text_encoder_group_offload(te_entry.handle)
+            update_map["text_encoder"] = te_entry.handle
+        if vae_entry is not None and vae_entry.handle is not None:
+            update_map["vae"] = vae_entry.handle
+        pipe.update_components(**update_map)
+        mounted_loras = engine._apply_loras(pipe, rc.loras_payload)
+
+    if rc.plan.enable_tiled_vae and hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+        try:
+            pipe.vae.enable_tiling(tile_decode_batch_size=8)
+        except TypeError:
+            pipe.vae.enable_tiling()
+    if not rc.isolate_h3_phases:
+        apply_offload_engine(pipe, transformer, rc.plan.offload_engine, engine.hardware)
+
+    width = align_dimension(int(ctx.payload.get("width", 1024)))
+    height = align_dimension(int(ctx.payload.get("height", 1024)))
+    call_kwargs: dict[str, Any] = {
+        "prompt": rc.prompt,
+        "width": width,
+        "height": height,
+        "min_generation_area": width * height,
+        "num_inference_steps": rc.steps,
+        "guidance_scale": rc.guidance_scale,
+        "generator": rc.torch_mod.Generator("cuda").manual_seed(rc.seed),
+        "callback_on_step_end": engine._build_step_callback(
+            ctx, rc.report, rc.steps, rc.plan_summary
+        ),
+        "output": "images",
+    }
+    if rc.negative_prompt and rc.guidance_scale > 1.0:
+        call_kwargs["negative_prompt"] = rc.negative_prompt
+    ref_paths = [Path(p) for p in ctx.payload.get("reference_image_paths", ())]
+    if ref_paths:
+        loaded_refs = [load_rgb_image(p) for p in ref_paths]
+        call_kwargs["image"] = loaded_refs[0] if len(loaded_refs) == 1 else loaded_refs
+    mask_img_path = ctx.payload.get("mask_image_path")
+    if mask_img_path:
+        call_kwargs["mask_image"] = load_rgb_image(Path(mask_img_path))
+
+    if rc.isolate_h3_phases:
+        images, transformer, mounted_loras = engine._run_h3_modular_two_phase(
+            pipe=pipe,
+            primary_component_id=rc.spec.primary_component,
+            primary_entry=rc.primary_entry,
+            te_entry=te_entry,
+            vae_entry=vae_entry,
+            transformer_key="transformer",
+            call_kwargs=call_kwargs,
+            plan=rc.plan,
+            effective_loras=list(rc.loras_payload) if rc.loras_payload else [],
+            report=rc.report,
+            steps=rc.steps,
+        )
+    else:
+        images = engine._run_pipe_with_oom_fallback(
+            pipe=pipe,
+            transformer=transformer,
+            call_kwargs=call_kwargs,
+            current_offload=rc.plan.offload_engine,
+            report=rc.report,
+            steps=rc.steps,
+        )
+    rc.report(JobStage.DECODE, rc.steps, rc.steps, "正在保存生成的 PNG 图像...")
+    out_png = ctx.output_dir / "output.png"
+    save_png_with_metadata(images[0], out_png, rc.png_meta)
+    return RunnerResult(
+        artifacts=[out_png],
+        active_pipe=pipe,
+        mounted_loras=mounted_loras,
+        transformer=transformer,
+    )
+
+
+def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
+    """执行 Qwen-Image 2.1 标准版与 8 步 Turbo 版图像生成与多图修图。"""
+    assert engine._manager is not None
+    ctx = rc.ctx
+    torch_mod = rc.torch_mod
+    is_turbo = ctx.feature_id == FeatureId.IMAGE_QWEN_21_TURBO
+    qwen_repo = "unsloth/Qwen-Image-2.1-Turbo-FP8" if is_turbo else "unsloth/Qwen-Image-2.1"
+    cache_key = "qwen_image_21_turbo" if is_turbo else "qwen_image_21"
+    rc.report(JobStage.ENCODE, 0, rc.steps, f"正在准备 {rc.spec.display_name} 推理流水线...")
+
+    with engine._pipe_lock:
+        pipe = engine._pipe_cache.get(cache_key)
+        if pipe is None:
+            engine._ensure_ftfy()
+            diffusers_mod = importlib.import_module("diffusers")
+            te_entry = engine._manager.get_component_entry(ComponentId.QWEN_IMAGE_21_TEXT_ENCODER)
+            vae_entry = engine._manager.get_component_entry(ComponentId.QWEN_IMAGE_21_VAE)
+            pipe_kwargs: dict[str, Any] = {
+                "transformer": rc.transformer,
+                "torch_dtype": rc.dtype,
+                "cache_dir": str(engine.settings.cache_dir),
+                "token": engine.settings.hf_token,
+            }
+            if te_entry is not None and te_entry.handle is not None:
+                pipe_kwargs["text_encoder"] = te_entry.handle
+            if vae_entry is not None and vae_entry.handle is not None:
+                pipe_kwargs["vae"] = vae_entry.handle
+            pipe_cls = getattr(
+                diffusers_mod,
+                "QwenImage21Pipeline",
+                diffusers_mod.DiffusionPipeline,
+            )
+            pipe = pipe_cls.from_pretrained(qwen_repo, **pipe_kwargs)
+            engine._pipe_cache[cache_key] = pipe
+
+    mounted_loras = engine._apply_loras(pipe, rc.loras_payload)
+
+    if rc.plan.enable_tiled_vae and hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+        try:
+            pipe.vae.enable_tiling(tile_decode_batch_size=8)
+        except TypeError:
+            pipe.vae.enable_tiling()
+
+    qwen_offload = rc.plan.offload_engine
+    if qwen_offload == OffloadEngine.NONE_RESIDENT:
+        te_on_cuda = False
+        te_mod = getattr(pipe, "text_encoder", None)
+        if te_mod is not None:
+            with contextlib.suppress(StopIteration, Exception):
+                te_on_cuda = next(te_mod.parameters()).is_cuda
+        free_vram_gb = 0.0
+        if torch_mod.cuda.is_available():
+            with contextlib.suppress(Exception):
+                torch_mod.cuda.empty_cache()
+                free_vram_gb = torch_mod.cuda.mem_get_info()[0] / (1024**3)
+        can_full_vram = engine.hardware.usable_vram_gb >= 19.0 and (
+            te_on_cuda or free_vram_gb >= 10.0
+        )
+        if can_full_vram and not getattr(pipe, "_h3_model_cpu_offload_applied", False):
+            pipe.to("cuda")
+            logger.info(
+                "Qwen-Image 2.1 全组件已常驻 CUDA 显存（零 CPU 换页，当前空闲显存 %.2f GB）",
+                free_vram_gb,
+            )
+        elif hasattr(pipe, "enable_model_cpu_offload"):
+            if not getattr(pipe, "_h3_model_cpu_offload_applied", False):
+                pipe.enable_model_cpu_offload()
+                pipe._h3_model_cpu_offload_applied = True
+            qwen_offload = OffloadEngine.DIFFUSERS_AUTO_CPU
+    else:
+        apply_offload_engine(pipe, rc.transformer, qwen_offload, engine.hardware)
+
+    width = align_dimension(int(ctx.payload.get("width", 1024)))
+    height = align_dimension(int(ctx.payload.get("height", 1024)))
+    qwen_prompt = compile_qwen21_prompt(
+        rc.prompt,
+        transparent_background=bool(ctx.payload.get("transparent_background", False)),
+        qwen_layer_mode=str(ctx.payload.get("qwen_layer_mode", "none")),
+        poster_text=str(ctx.payload.get("poster_text", "")),
+    )
+    qwen_kwargs: dict[str, Any] = {
+        "prompt": qwen_prompt,
+        "width": width,
+        "height": height,
+        "num_inference_steps": rc.steps,
+        "true_cfg_scale": 1.0 if is_turbo else rc.guidance_scale,
+        "generator": torch_mod.Generator("cuda").manual_seed(rc.seed),
+        "callback_on_step_end": engine._build_step_callback(
+            ctx, rc.report, rc.steps, rc.plan_summary
+        ),
+    }
+    if not is_turbo and rc.guidance_scale > 1.0:
+        qwen_kwargs["negative_prompt"] = rc.negative_prompt or ""
+    ref_paths = [Path(p) for p in ctx.payload.get("reference_image_paths", ())]
+    if ref_paths:
+        loaded_refs = [load_rgb_image(p) for p in ref_paths]
+        qwen_kwargs["image"] = loaded_refs[0] if len(loaded_refs) == 1 else loaded_refs
+    mask_img_path = ctx.payload.get("mask_image_path")
+    if mask_img_path:
+        qwen_kwargs["mask_image"] = load_rgb_image(Path(mask_img_path))
+
+    if (
+        rc.plan.enable_prompt_cache
+        and not ref_paths
+        and not mask_img_path
+        and hasattr(pipe, "encode_prompt")
+    ):
+        _apply_qwen_prompt_cache(
+            engine=engine,
+            pipe=pipe,
+            cache_key=cache_key,
+            qwen_prompt=qwen_prompt,
+            qwen_kwargs=qwen_kwargs,
+            dtype=rc.dtype,
+            torch_mod=torch_mod,
+        )
+
+    qwen_out = engine._run_pipe_with_oom_fallback(
+        pipe=pipe,
+        transformer=rc.transformer,
+        call_kwargs=qwen_kwargs,
+        current_offload=qwen_offload,
+        report=rc.report,
+        steps=rc.steps,
+    )
+    out_images = getattr(qwen_out, "images", qwen_out)
+    rc.report(JobStage.DECODE, rc.steps, rc.steps, "正在保存 Qwen-Image 2.1 PNG 图像...")
+    out_png = ctx.output_dir / "output.png"
+    save_png_with_metadata(out_images[0], out_png, rc.png_meta)
+    return RunnerResult(
+        artifacts=[out_png],
+        active_pipe=pipe,
+        mounted_loras=mounted_loras,
+        transformer=rc.transformer,
+    )
+
+
+def _apply_qwen_prompt_cache(
+    *,
+    engine: Any,
+    pipe: Any,
+    cache_key: str,
+    qwen_prompt: str,
+    qwen_kwargs: dict[str, Any],
+    dtype: Any,
+    torch_mod: Any,
+) -> None:
+    qwen_p_key = PromptEmbeddingCache.make_key(
+        f"qwen21:{cache_key}",
+        prompt=qwen_prompt,
+        negative_prompt=str(qwen_kwargs.get("negative_prompt", "")),
+        extra={"cfg": qwen_kwargs["true_cfg_scale"], "dtype": str(dtype)},
+    )
+    cached_q = engine._prompt_cache.get(qwen_p_key)
+    if cached_q is not None:
+        exec_dev = getattr(pipe, "_execution_device", torch_mod.device("cuda"))
+        qwen_kwargs.pop("prompt", None)
+        qwen_kwargs["prompt_embeds"] = cached_q["prompt_embeds"].to(device=exec_dev, dtype=dtype)
+        if cached_q.get("prompt_embeds_mask") is not None:
+            qwen_kwargs["prompt_embeds_mask"] = cached_q["prompt_embeds_mask"].to(device=exec_dev)
+        if "negative_prompt_embeds" in cached_q:
+            qwen_kwargs.pop("negative_prompt", None)
+            qwen_kwargs["negative_prompt_embeds"] = cached_q["negative_prompt_embeds"].to(
+                device=exec_dev, dtype=dtype
+            )
+            if cached_q.get("negative_prompt_embeds_mask") is not None:
+                qwen_kwargs["negative_prompt_embeds_mask"] = cached_q[
+                    "negative_prompt_embeds_mask"
+                ].to(device=exec_dev)
+        logger.info("Qwen-Image 2.1 命中提示词 Embedding 缓存，跳过 8.75 GB 文本编码。")
+        return
+
+    try:
+        exec_dev = getattr(pipe, "_execution_device", torch_mod.device("cuda"))
+        with torch_mod.no_grad():
+            enc_pos = pipe.encode_prompt(prompt=qwen_prompt, device=exec_dev)
+        pe, pe_mask = (
+            (enc_pos[0], enc_pos[1])
+            if isinstance(enc_pos, tuple) and len(enc_pos) >= 2
+            else (enc_pos, None)
+        )
+        store_q: dict[str, Any] = {"prompt_embeds": pe}
+        if pe_mask is not None:
+            store_q["prompt_embeds_mask"] = pe_mask
+        if "negative_prompt" in qwen_kwargs:
+            with torch_mod.no_grad():
+                enc_neg = pipe.encode_prompt(
+                    prompt=str(qwen_kwargs["negative_prompt"]), device=exec_dev
+                )
+            npe, npe_mask = (
+                (enc_neg[0], enc_neg[1])
+                if isinstance(enc_neg, tuple) and len(enc_neg) >= 2
+                else (enc_neg, None)
+            )
+            store_q["negative_prompt_embeds"] = npe
+            if npe_mask is not None:
+                store_q["negative_prompt_embeds_mask"] = npe_mask
+            qwen_kwargs.pop("negative_prompt", None)
+            qwen_kwargs["negative_prompt_embeds"] = npe
+            if npe_mask is not None:
+                qwen_kwargs["negative_prompt_embeds_mask"] = npe_mask
+        engine._prompt_cache.put(qwen_p_key, store_q)
+        qwen_kwargs.pop("prompt", None)
+        qwen_kwargs["prompt_embeds"] = pe
+        if pe_mask is not None:
+            qwen_kwargs["prompt_embeds_mask"] = pe_mask
+    except Exception as exc:
+        logger.debug("Qwen-Image 2.1 提示词缓存预编码回退常规路径（%s）", exc)
+
+
+def run_flux3_klein(engine: Any, rc: RunnerContext) -> RunnerResult:
+    """执行 FLUX.3 Image Klein（5.6B · 16 步）免门禁模块化图像生成与坐标框编辑。"""
+    assert engine._manager is not None
+    ctx = rc.ctx
+    rc.report(JobStage.ENCODE, 0, rc.steps, "正在复用 FLUX.3 Image Klein 免门禁模块化流水线...")
+    flux_repo = "unsloth/flux-3-image-klein-FP8"
+    engine._log_memory_checkpoint("FLUX.3 Klein 推理开始")
+
+    with engine._pipe_lock:
+        pipe = engine._pipe_cache.get("flux3_klein")
+        if pipe is None:
+            diffusers_mod = importlib.import_module("diffusers")
+            transformers_mod = importlib.import_module("transformers")
+            components_manager = diffusers_mod.ComponentsManager()
+            if engine.hardware.usable_vram_gb < 16.0:
+                components_manager.enable_auto_cpu_offload(device="cuda")
+            logger.info("FLUX.3 Klein：正在初始化免门禁 ModularPipeline 骨架...")
+            pipe = diffusers_mod.ModularPipeline.from_pretrained(
+                flux_repo,
+                components_manager=components_manager,
+                cache_dir=str(engine.settings.cache_dir),
+                token=engine.settings.hf_token,
+                trust_remote_code=True,
+            )
+            for blocks_attr in ("blocks", "_blocks"):
+                blocks_obj = getattr(pipe, blocks_attr, None)
+                sub_blocks = getattr(blocks_obj, "sub_blocks", None)
+                if sub_blocks is not None and hasattr(sub_blocks, "pop"):
+                    sub_blocks.pop("prompt_upsampler", None)
+            config_only_names = [
+                name
+                for name in ("scheduler", "image_processor")
+                if name in (getattr(pipe, "component_names", None) or ())
+            ]
+            if config_only_names:
+                logger.info(
+                    "FLUX.3 Klein：本地构造轻量配置组件 %s",
+                    ", ".join(config_only_names),
+                )
+                pipe.load_components(names=config_only_names)
+            logger.info("FLUX.3 Klein：正在从免门禁仓库加载 AutoProcessor...")
+            proc = transformers_mod.AutoProcessor.from_pretrained(
+                flux_repo,
+                subfolder="text_encoder",
+                cache_dir=str(engine.settings.cache_dir),
+                token=engine.settings.hf_token,
+            )
+            pipe.update_components(tokenizer=proc)
+            engine._pipe_cache["flux3_klein"] = pipe
+
+    te_entry = engine._manager.get_component_entry(ComponentId.FLUX3_KLEIN_TEXT_ENCODER)
+    vae_entry = engine._manager.get_component_entry(ComponentId.FLUX3_KLEIN_VAE)
+    flux_update: dict[str, Any] = {"transformer": rc.transformer}
+    if te_entry is not None and te_entry.handle is not None:
+        flux_update["text_encoder"] = te_entry.handle
+    if vae_entry is not None and vae_entry.handle is not None:
+        flux_update["vae"] = vae_entry.handle
+    logger.info("FLUX.3 Klein：正在注入组件 %s", ", ".join(flux_update.keys()))
+    pipe.update_components(**flux_update)
+    mounted_loras = engine._apply_loras(pipe, rc.loras_payload)
+
+    if rc.plan.enable_tiled_vae and hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+        try:
+            pipe.vae.enable_tiling(tile_decode_batch_size=8)
+        except TypeError:
+            pipe.vae.enable_tiling()
+
+    flux_offload = rc.plan.offload_engine
+    if flux_offload == OffloadEngine.NONE_RESIDENT and engine.hardware.usable_vram_gb >= 16.0:
+        for comp_name in ("text_encoder", "transformer", "vae"):
+            comp_obj = getattr(pipe, comp_name, None)
+            if comp_obj is not None and hasattr(comp_obj, "to"):
+                comp_obj.to("cuda")
+    elif (
+        flux_offload == OffloadEngine.NONE_RESIDENT
+        and getattr(pipe, "components_manager", None) is not None
+    ):
+        flux_offload = OffloadEngine.DIFFUSERS_AUTO_CPU
+    else:
+        apply_offload_engine(pipe, rc.transformer, flux_offload, engine.hardware)
+
+    width = align_dimension(int(ctx.payload.get("width", 1024)))
+    height = align_dimension(int(ctx.payload.get("height", 1024)))
+    bboxes = ctx.payload.get("bounding_boxes", ())
+    flux_prompt = compile_flux3_layout_prompt(rc.prompt, bboxes)
+    flux_kwargs: dict[str, Any] = {
+        "prompt": flux_prompt,
+        "width": width,
+        "height": height,
+        "num_inference_steps": rc.steps,
+        "generator": rc.torch_mod.Generator("cuda").manual_seed(rc.seed),
+        "callback_on_step_end": engine._build_step_callback(
+            ctx, rc.report, rc.steps, rc.plan_summary
+        ),
+        "output": "images",
+    }
+    ref_paths = [Path(p) for p in ctx.payload.get("reference_image_paths", ())]
+    if ref_paths:
+        loaded_refs = [load_rgb_image(p) for p in ref_paths]
+        flux_kwargs["image"] = loaded_refs[0] if len(loaded_refs) == 1 else loaded_refs
+
+    engine._log_memory_checkpoint("FLUX.3 Klein 开始前向推理")
+    flux_images = engine._run_pipe_with_oom_fallback(
+        pipe=pipe,
+        transformer=rc.transformer,
+        call_kwargs=flux_kwargs,
+        current_offload=flux_offload,
+        report=rc.report,
+        steps=rc.steps,
+    )
+    rc.report(JobStage.DECODE, rc.steps, rc.steps, "正在保存 FLUX.3 Image Klein PNG 图像...")
+    out_png = ctx.output_dir / "output.png"
+    save_png_with_metadata(flux_images[0], out_png, rc.png_meta)
+    return RunnerResult(
+        artifacts=[out_png],
+        active_pipe=pipe,
+        mounted_loras=mounted_loras,
+        transformer=rc.transformer,
+    )

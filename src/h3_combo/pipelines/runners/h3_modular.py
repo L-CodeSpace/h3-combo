@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+import contextlib
+import importlib
+import logging
+from typing import Any
+
+from h3_combo.acceleration import (
+    CacheStrategy,
+    apply_attention_backend,
+    apply_cache_and_compile,
+    apply_offload_engine,
+    compute_dynamic_vram_reserve_gb,
+    remove_taylor_cache,
+    reset_taylor_cache,
+)
+from h3_combo.catalog import ComponentId
+from h3_combo.config import HardwareProfile
+from h3_combo.pipelines.prompt_cache import PromptEmbeddingCache
+from h3_combo.pipelines.quant_loaders import _filter_supported_pipe_kwargs
+from h3_combo.scheduler.queue import JobStage, ProgressReporter
+
+logger = logging.getLogger(__name__)
+
+_H3_DIT_IDS = (
+    ComponentId.H3_IMAGE_DIT_33B,
+    ComponentId.H3_FLASH_FL2VA_14B,
+    ComponentId.H3_FLASH_REF2VA_14B,
+    ComponentId.H3_PRUNED_FL2VA_20B,
+    ComponentId.H3_PRUNED_REF2VA_20B,
+    ComponentId.H3_PRO_FL2VA_33B,
+    ComponentId.H3_PRO_REF2VA_33B,
+    ComponentId.H3_VIGGLE_ANIMATE_20B,
+    ComponentId.H3_VIGGLE_REMAKE_20B,
+)
+
+
+def should_isolate_h3_phases(hardware: HardwareProfile, component_id: ComponentId) -> bool:
+    """在 53 GB 等小内存容器上，为共享 32B 编码器的 H3 家族启用双阶段内存隔离。
+
+    Colab L4 物理内存仅 53 GB，同时常驻 25 GB（裁剪后）32B 文本编码器与 15~19 GB DiT 主干
+    会在两者页面全部换入后逼近/触发容器 OOM Killer。双阶段模式在编码后立即释放 32B 编码器
+    再载入 DiT 主干，使全程内存峰值严格压低在 28 GB 以内。
+    """
+    return hardware.cuda_available and hardware.total_ram_gb < 64.0 and component_id in _H3_DIT_IDS
+
+
+def _strip_offload_hooks(module: Any) -> None:
+    """递归摘除 diffusers group_offloading / accelerate 钩子，打破 ModuleGroup 循环引用。"""
+    if module is None:
+        return
+    with contextlib.suppress(Exception):
+        hooks_mod = importlib.import_module("diffusers.hooks")
+        remove_fn = getattr(hooks_mod, "remove_group_offloading", None)
+        if callable(remove_fn):
+            remove_fn(module)
+    with contextlib.suppress(Exception):
+        acc_hooks = importlib.import_module("accelerate.hooks")
+        remove_acc = getattr(acc_hooks, "remove_hook_from_module", None)
+        if callable(remove_acc):
+            remove_acc(module, recurse=True)
+    if hasattr(module, "_h3_group_offload_applied"):
+        with contextlib.suppress(Exception):
+            delattr(module, "_h3_group_offload_applied")
+
+
+def detach_and_purge_component(
+    pipe: Any,
+    manager_entry: Any | None,
+    pipe_attr_name: str,
+    *,
+    flush_cuda_cache: Any,
+) -> None:
+    """从 ModularPipeline、ComponentsManager 与内存池句柄中彻底解绑重组件并归还宿主机内存。"""
+    targets: list[Any] = []
+    if manager_entry is not None and manager_entry.handle is not None:
+        targets.append(manager_entry.handle)
+    pipe_target = getattr(pipe, pipe_attr_name, None)
+    if pipe_target is not None and all(pipe_target is not t for t in targets):
+        targets.append(pipe_target)
+
+    for target in targets:
+        _strip_offload_hooks(target)
+
+    cm = getattr(pipe, "components_manager", None) or getattr(pipe, "_components_manager", None)
+    if cm is not None and hasattr(cm, "get_ids") and hasattr(cm, "remove"):
+        with contextlib.suppress(Exception):
+            for cid in list(cm.get_ids(names=pipe_attr_name) or ()):
+                with contextlib.suppress(Exception):
+                    cm.remove(cid)
+    if hasattr(pipe, "update_components"):
+        with contextlib.suppress(Exception):
+            pipe.update_components(**{pipe_attr_name: None})
+    for comp_dict_attr in ("_components", "components"):
+        comp_dict = getattr(pipe, comp_dict_attr, None)
+        if isinstance(comp_dict, dict) and pipe_attr_name in comp_dict:
+            with contextlib.suppress(Exception):
+                comp_dict[pipe_attr_name] = None
+    if hasattr(pipe, pipe_attr_name):
+        with contextlib.suppress(Exception):
+            setattr(pipe, pipe_attr_name, None)
+    if manager_entry is not None:
+        manager_entry.handle = None
+
+    # 必须在 gc.collect() / malloc_trim(0) 之前彻底清空本地强引用，否则模型无法被回收
+    targets.clear()
+    del targets, pipe_target
+    flush_cuda_cache()
+
+
+def run_h3_modular_two_phase(
+    engine: Any,
+    *,
+    pipe: Any,
+    primary_component_id: ComponentId,
+    primary_entry: Any,
+    te_entry: Any | None,
+    vae_entry: Any | None,
+    transformer_key: str,
+    call_kwargs: dict[str, Any],
+    plan: Any,
+    effective_loras: list[dict[str, Any]],
+    report: ProgressReporter,
+    steps: int,
+) -> tuple[Any, Any, list[str]]:
+    """在 <64 GB 内存容器上以两阶段内存隔离执行 MiniMax-H3 / H3-Image ModularPipeline。
+
+    阶段 1：先清空 DiT 主干内存 -> 仅运行 before_encode + text_encoder（峰值 ~28 GB）。
+    阶段隔离：立即释放 32B 文本编码器并触发 malloc_trim -> 内存回落至 ~4 GB。
+    阶段 2：从本地缓存重加载 DiT 主干 -> 运行 vae_encoder + denoise + decode（峰值 ~24 GB）。
+    """
+    blocks_obj = getattr(pipe, "_blocks", None)
+    sub_blocks = getattr(blocks_obj, "sub_blocks", None)
+    sub_items = list(sub_blocks.items()) if isinstance(sub_blocks, dict) else []
+    te_idx = next((i for i, (name, _) in enumerate(sub_items) if name == "text_encoder"), -1)
+    if te_idx < 0 or blocks_obj is None:
+        # 非标准分块结构回退常规执行
+        transformer = primary_entry.handle
+        if transformer is None:
+            transformer = engine.load_component(
+                primary_component_id, primary_entry.tier, primary_entry.quant_mode
+            )
+            primary_entry.handle = transformer
+        out = engine._run_pipe_with_oom_fallback(
+            pipe=pipe,
+            transformer=transformer,
+            call_kwargs=call_kwargs,
+            current_offload=plan.offload_engine,
+            report=report,
+            steps=steps,
+        )
+        return out, transformer, []
+
+    torch_mod = importlib.import_module("torch")
+    mp_mod = importlib.import_module("diffusers.modular_pipelines.modular_pipeline")
+    pipeline_state_cls = mp_mod.PipelineState
+
+    safe_kwargs = _filter_supported_pipe_kwargs(pipe, call_kwargs)
+    output_key = safe_kwargs.pop("output", None)
+
+    # 按 ModularPipeline.__call__ 相同语义填充 PipelineState
+    state = pipeline_state_cls()
+    passed_kwargs = dict(safe_kwargs)
+    for expected_input_param in getattr(blocks_obj, "inputs", ()):
+        name = expected_input_param.name
+        default = expected_input_param.default
+        kwargs_type = expected_input_param.kwargs_type
+        if name in passed_kwargs:
+            state.set(name, passed_kwargs.pop(name), kwargs_type)
+        elif kwargs_type is not None and kwargs_type in passed_kwargs:
+            kwargs_dict = passed_kwargs.pop(kwargs_type)
+            for k, v in kwargs_dict.items():
+                state.set(k, v, kwargs_type)
+        elif name is not None and name not in state.values and default is not None:
+            state.set(name, default, kwargs_type)
+
+    phase1_blocks = sub_items[: te_idx + 1]
+    phase2_blocks = sub_items[te_idx + 1 :]
+
+    # 跨请求提示词 Embedding 缓存：纯文生图/纯文生视频命中时，
+    # 直接跳过卸载 DiT + 重载 32B Qwen3-VL + 编码整套流程（单次省下 ~1-2 分钟）！
+    has_visual_te_inputs = any(
+        k in safe_kwargs for k in ("references", "image", "last_image", "mask_image", "video")
+    )
+    phase1_cache_key: str | None = None
+    cached_phase1: dict[str, Any] | None = None
+    if getattr(plan, "enable_prompt_cache", True) and not has_visual_te_inputs:
+        phase1_cache_key = PromptEmbeddingCache.make_key(
+            f"h3_phase1:{primary_component_id.value}:{transformer_key}",
+            prompt=str(safe_kwargs.get("prompt", "")),
+            negative_prompt=str(safe_kwargs.get("negative_prompt", "")),
+            extra={"do_cfg": float(safe_kwargs.get("guidance_scale", 1.0)) > 1.0},
+        )
+        cached_phase1 = engine._prompt_cache.get(phase1_cache_key)
+
+    if cached_phase1 is not None and hasattr(state, "intermediates"):
+        for k, v in cached_phase1.items():
+            state.intermediates[k] = v
+        report(
+            JobStage.ENCODE,
+            0,
+            steps,
+            "命中提示词缓存，已跳过 32B 编码器直达去噪推理...",
+        )
+        logger.info(
+            "H3 双阶段命中提示词 Embedding 缓存（%s），跳过 32B 文本编码器载入与推理。",
+            primary_component_id.value,
+        )
+    else:
+        # 阶段 1 前：先释放 DiT 主干，确保 32B 文本编码器独占宿主机内存
+        if primary_entry.handle is not None:
+            engine._compiled_ids.discard(primary_component_id)
+            engine._detach_and_purge_component(pipe, primary_entry, transformer_key)
+
+        try:
+            if te_entry is not None:
+                if te_entry.handle is None:
+                    report(
+                        JobStage.ENCODE,
+                        0,
+                        steps,
+                        "正在从本地高速盘载入 32B 编码器（低内存双阶段 1/2）...",
+                    )
+                    te_entry.handle = engine.load_component(
+                        ComponentId.H3_TEXT_ENCODER,
+                        te_entry.tier,
+                        te_entry.quant_mode,
+                        report_loader_activity=False,
+                    )
+                engine._ensure_h3_text_encoder_group_offload(te_entry.handle)
+                stage1_update: dict[str, Any] = {"text_encoder": te_entry.handle}
+                if vae_entry is not None and vae_entry.handle is not None:
+                    stage1_update["vae"] = vae_entry.handle
+                pipe.update_components(**stage1_update)
+                # 立即清空局部字典强引用，避免滞留到阶段 2 阻止 25 GB 32B 编码器被 GC 回收
+                stage1_update.clear()
+                del stage1_update
+
+            report(JobStage.ENCODE, 0, steps, "正在编码提示词与参考素材（低内存双阶段 1/2）...")
+            engine._log_memory_checkpoint("H3 双阶段 1/2 文本编码前")
+            before_keys = (
+                set(state.intermediates.keys())
+                if isinstance(getattr(state, "intermediates", None), dict)
+                else set()
+            )
+            with torch_mod.no_grad():
+                for _blk_name, blk in phase1_blocks:
+                    pipe, state = blk(pipe, state)
+            engine._log_memory_checkpoint("H3 双阶段 1/2 文本编码完成")
+
+            if phase1_cache_key is not None and isinstance(
+                getattr(state, "intermediates", None), dict
+            ):
+                added = {
+                    k: v
+                    for k, v in state.intermediates.items()
+                    if k not in before_keys and v is not None
+                }
+                if added:
+                    with contextlib.suppress(Exception):
+                        engine._prompt_cache.put(phase1_cache_key, added)
+        finally:
+            # 阶段隔离屏障：无论编码成功或异常，均立即释放 32B 文本编码器，将内存回落至 ~4 GB
+            if te_entry is not None:
+                engine._detach_and_purge_component(pipe, te_entry, "text_encoder")
+            engine._log_memory_checkpoint("H3 双阶段 32B 编码器已释放")
+
+    # 阶段 2：优先复用已驻留 DiT 主干，否则从本地缓存重加载后执行 vae_encoder + denoise + decode
+    if primary_entry.handle is not None:
+        transformer = primary_entry.handle
+    else:
+        report(JobStage.DENOISE, 0, steps, "正在载入 DiT 主干进入去噪推理（低内存双阶段 2/2）...")
+        transformer = engine.load_component(
+            primary_component_id,
+            primary_entry.tier,
+            primary_entry.quant_mode,
+            report_loader_activity=False,
+        )
+        primary_entry.handle = transformer
+    apply_attention_backend(transformer, plan.attention_backend)
+    if plan.cache_strategy != CacheStrategy.TAYLOR_SEER:
+        remove_taylor_cache(transformer)
+    if primary_component_id not in engine._compiled_ids:
+        transformer, _ = apply_cache_and_compile(
+            transformer,
+            cache_strategy=plan.cache_strategy,
+            cache_threshold=plan.cache_threshold,
+            compile_mode=plan.compile_mode,
+        )
+        if plan.compile_mode.value != "off":
+            engine._compiled_ids.add(primary_component_id)
+            primary_entry.handle = transformer
+    elif plan.cache_strategy == CacheStrategy.TAYLOR_SEER:
+        transformer, _ = apply_cache_and_compile(
+            transformer,
+            cache_strategy=plan.cache_strategy,
+            cache_threshold=plan.cache_threshold,
+            compile_mode=plan.compile_mode.OFF,
+        )
+    reset_taylor_cache(
+        transformer,
+        num_branches=2 if float(safe_kwargs.get("guidance_scale", 1.0)) > 1.0 else 1,
+    )
+
+    stage2_update: dict[str, Any] = {transformer_key: transformer}
+    if vae_entry is not None and vae_entry.handle is not None:
+        stage2_update["vae"] = vae_entry.handle
+    pipe.update_components(**stage2_update)
+    stage2_update.clear()
+    del stage2_update
+    mounted_loras = engine._apply_loras(pipe, effective_loras)
+    h3_reserve_gb = compute_dynamic_vram_reserve_gb(
+        is_video="num_frames" in safe_kwargs,
+        height=int(safe_kwargs.get("height", 1024)),
+        width=int(safe_kwargs.get("width", 1024)),
+        duration_sec=float(safe_kwargs.get("num_frames", 120)) / 24.0,
+    )
+    apply_offload_engine(
+        pipe, transformer, plan.offload_engine, engine.hardware, reserve_vram_gb=h3_reserve_gb
+    )
+
+    engine._log_memory_checkpoint("H3 双阶段 2/2 去噪开始")
+    try:
+        with torch_mod.no_grad():
+            for _blk_name, blk in phase2_blocks:
+                pipe, state = blk(pipe, state)
+    finally:
+        for component in getattr(pipe, "components", {}).values():
+            if hasattr(component, "_reset_stateful_cache"):
+                component._reset_stateful_cache()
+    engine._log_memory_checkpoint("H3 双阶段 2/2 去噪解码完成")
+
+    if output_key is None:
+        return state, transformer, mounted_loras
+    return state.get(output_key), transformer, mounted_loras

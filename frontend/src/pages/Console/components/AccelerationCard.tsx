@@ -329,7 +329,7 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
                   setDraft((prev) => ({ ...prev, use_light_vae: checked }))
                 }
               />
-              <span>极速解码（LightVAE）</span>
+              <span>VAE 切片省显存（支持时启轻量解码）</span>
             </label>
 
             <label className="flex cursor-pointer items-center gap-2 text-xs">

@@ -226,6 +226,40 @@ class ServerActivityTracker:
             )
             return self._broadcast_locked()
 
+    @staticmethod
+    def _build_loader_activity(
+        *,
+        phase: ActivityPhase,
+        message: str,
+        progress: float,
+        feature_id: FeatureId | None,
+        component_id: ComponentId | None,
+        component_name: str | None,
+        filename: str | None,
+        downloaded_gb: float | None,
+        total_gb: float | None,
+        speed_mb_s: float | None,
+        eta_seconds: float | None,
+        target_tier: StorageTier | None,
+        queued_loads: tuple[FeatureId, ...],
+    ) -> LoaderActivity:
+        return LoaderActivity(
+            phase=phase,
+            feature_id=feature_id,
+            component_id=component_id,
+            component_name=component_name,
+            filename=filename,
+            progress=min(max(progress, 0.0), 1.0),
+            downloaded_gb=round(downloaded_gb, 3) if downloaded_gb is not None else None,
+            total_gb=round(total_gb, 3) if total_gb is not None else None,
+            speed_mb_s=round(speed_mb_s, 1) if speed_mb_s is not None else None,
+            eta_seconds=round(eta_seconds, 1) if eta_seconds is not None else None,
+            target_tier=target_tier,
+            queued_loads=queued_loads,
+            message=message,
+            updated_at=datetime.now(UTC),
+        )
+
     def update_loader(
         self,
         *,
@@ -246,21 +280,20 @@ class ServerActivityTracker:
         """更新后台下载/载入/迁移/卸载通道的实时进度。"""
         with self._lock:
             self._last_error = None
-            self._loader = LoaderActivity(
+            self._loader = self._build_loader_activity(
                 phase=phase,
+                message=message,
+                progress=progress,
                 feature_id=feature_id,
                 component_id=component_id,
                 component_name=component_name,
                 filename=filename,
-                progress=min(max(progress, 0.0), 1.0),
-                downloaded_gb=round(downloaded_gb, 3) if downloaded_gb is not None else None,
-                total_gb=round(total_gb, 3) if total_gb is not None else None,
-                speed_mb_s=round(speed_mb_s, 1) if speed_mb_s is not None else None,
-                eta_seconds=round(eta_seconds, 1) if eta_seconds is not None else None,
+                downloaded_gb=downloaded_gb,
+                total_gb=total_gb,
+                speed_mb_s=speed_mb_s,
+                eta_seconds=eta_seconds,
                 target_tier=target_tier,
                 queued_loads=queued_loads,
-                message=message,
-                updated_at=datetime.now(UTC),
             )
             return self._broadcast_locked()
 
@@ -286,21 +319,20 @@ class ServerActivityTracker:
     ) -> ServerActivitySnapshot:
         """更新独立后台预下载通道的实时进度（不占用显存，不干扰推理）。"""
         with self._lock:
-            self._prefetch = LoaderActivity(
+            self._prefetch = self._build_loader_activity(
                 phase=ActivityPhase.DOWNLOADING,
+                message=message,
+                progress=progress,
                 feature_id=feature_id,
                 component_id=component_id,
                 component_name=component_name,
                 filename=filename,
-                progress=min(max(progress, 0.0), 1.0),
-                downloaded_gb=round(downloaded_gb, 3) if downloaded_gb is not None else None,
-                total_gb=round(total_gb, 3) if total_gb is not None else None,
-                speed_mb_s=round(speed_mb_s, 1) if speed_mb_s is not None else None,
-                eta_seconds=round(eta_seconds, 1) if eta_seconds is not None else None,
+                downloaded_gb=downloaded_gb,
+                total_gb=total_gb,
+                speed_mb_s=speed_mb_s,
+                eta_seconds=eta_seconds,
                 target_tier=StorageTier.DISK,
                 queued_loads=(),
-                message=message,
-                updated_at=datetime.now(UTC),
             )
             return self._broadcast_locked()
 

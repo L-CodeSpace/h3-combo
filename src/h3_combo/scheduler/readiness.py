@@ -24,7 +24,6 @@ from h3_combo.scheduler.smart_load import SmartActionKind, SmartLoadPlan, plan_s
 # 仅估算“下载完成后”的本地载入/切换吞吐速率（GB/s），按 L4 v0.1.29 实测校准：
 # - Direct-to-GPU safetensors 直载 DiT：约 3.0 GB/s（FLUX.3 6GB=1.0s, Qwen 6.8GB=1.6s）
 # - CPU/RAM 端文本编码器、VAE 与多专家卸载组件：约 0.45 GB/s（Qwen 总计 27s, Wan 2.2 总计 ~92s）
-_VRAM_TO_RAM_GB_S = 6.0
 _RAM_TO_VRAM_GB_S = 4.0
 _DIRECT_GPU_LOAD_GB_S = 3.0
 _DISK_TO_CPU_GB_S = 0.45
@@ -145,9 +144,7 @@ def _estimate_post_download_seconds(
     for act in plan.actions:
         spec = COMPONENTS[act.component_id]
         size_gb = get_component_size_gb(spec, spec.default_quant)
-        if act.kind == SmartActionKind.DEMOTE_TO_RAM:
-            total_sec += max(1.0, size_gb / _VRAM_TO_RAM_GB_S)
-        elif act.kind in (SmartActionKind.UNLOAD_TO_DISK, SmartActionKind.DRAIN_AND_UNLOAD):
+        if act.kind in (SmartActionKind.UNLOAD_TO_DISK, SmartActionKind.DRAIN_AND_UNLOAD):
             total_sec += 1.5
         elif act.kind == SmartActionKind.PROMOTE_TO_VRAM:
             total_sec += max(1.5, size_gb / _RAM_TO_VRAM_GB_S)
@@ -184,20 +181,12 @@ def _estimate_post_download_seconds(
 
 
 def _build_evict_summary(plan: SmartLoadPlan) -> str | None:
-    demoted = [
-        act.feature_name for act in plan.actions if act.kind == SmartActionKind.DEMOTE_TO_RAM
-    ]
     unloaded = [
         act.feature_name
         for act in plan.actions
         if act.kind in (SmartActionKind.UNLOAD_TO_DISK, SmartActionKind.DRAIN_AND_UNLOAD)
     ]
-    parts: list[str] = []
-    if demoted:
-        parts.append(f"降级 {'、'.join(demoted)} 到内存")
-    if unloaded:
-        parts.append(f"卸载 {'、'.join(unloaded)} 到硬盘")
-    return "，并".join(parts) if parts else None
+    return f"卸载 {'、'.join(unloaded)} 到硬盘" if unloaded else None
 
 
 def build_features_readiness(

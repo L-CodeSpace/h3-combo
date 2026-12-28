@@ -161,6 +161,37 @@ class AppSettings(BaseSettings):
             "可用于一键切换社区无审查/Abliterated 或镜像权重源。"
         ),
     )
+    cors_allow_origins: list[str] = Field(
+        default_factory=lambda: ["*"],
+        description=(
+            "允许跨域访问的源列表（环境变量 H3_CORS_ALLOW_ORIGINS，支持逗号分隔或 JSON 数组）；"
+            "默认 ['*'] 开放全站无限制跨域。"
+        ),
+    )
+
+    @field_validator("cors_allow_origins", mode="before")
+    @classmethod
+    def _parse_cors_allow_origins(cls, value: Any) -> list[str]:
+        if value is None or value == "":
+            return ["*"]
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return ["*"]
+            if text.startswith("["):
+                parsed = json.loads(text)
+                if not isinstance(parsed, list):
+                    msg = "H3_CORS_ALLOW_ORIGINS 的 JSON 值必须是字符串数组。"
+                    raise TypeError(msg)
+                items = [str(item).strip() for item in parsed if str(item).strip()]
+                return items or ["*"]
+            items = [part.strip() for part in text.split(",") if part.strip()]
+            return items or ["*"]
+        if isinstance(value, (list, tuple, set)):
+            items = [str(item).strip() for item in value if str(item).strip()]
+            return items or ["*"]
+        msg = "cors_allow_origins 必须是字符串列表或逗号分隔字符串。"
+        raise ValueError(msg)
 
     @field_validator("component_repo_overrides", mode="before")
     @classmethod

@@ -7,9 +7,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from h3_combo.catalog import (
-    COMPONENTS,
     FEATURES,
-    ComponentId,
     FeatureId,
     QualityPreset,
     QuantMode,
@@ -42,7 +40,6 @@ class _LoadTask:
     video_duration_sec: float | None
     already_reserved: bool = True
     wait_drain_features: tuple[FeatureId, ...] = ()
-    demote_components: tuple[ComponentId, ...] = ()
 
 
 class AsyncModelLoader:
@@ -190,7 +187,6 @@ class AsyncModelLoader:
 
             # 1. 先处理需要卸载/排空的功能组（将与目标主干同组的相关旧功能一并按引用计数安全处理）
             wait_drain: list[FeatureId] = []
-            demote_components: list[ComponentId] = []
 
             for act in plan.actions:
                 if act.kind in (
@@ -211,62 +207,35 @@ class AsyncModelLoader:
                         res = queue.request_unload_feature(gf, release_pinned=False)
                         if res.state == FeatureLifecycleState.DRAINING:
                             wait_drain.append(gf)
-                elif act.kind == SmartActionKind.DEMOTE_TO_RAM:
-                    loading_fids = [
-                        fid
-                        for fid in FeatureId
-                        if FEATURES[fid].primary_component == act.component_id
-                        and self._manager.get_feature_state(fid) == FeatureLifecycleState.LOADING
-                    ]
-                    if loading_fids:
-                        for lf in loading_fids:
-                            self._queue = deque(t for t in self._queue if t.feature_id != lf)
-                            self._manager.cancel_feature_loading(lf)
-                    else:
-                        demote_components.append(act.component_id)
 
-            # 2. 若无需等待排空，则立刻完成空闲显存底模的 RAM 降级，并原子预留目标 LOADING 状态
+            # 2. 若无需等待排空，则立刻原子预留目标 LOADING 状态并入队
             if not wait_drain:
-                busy_comps = queue.busy_components()
-                remaining_demotes: list[ComponentId] = []
-                for cid in demote_components:
-                    if cid in busy_comps:
-                        remaining_demotes.append(cid)
-                    else:
-                        entry = self._manager.get_component_entry(cid)
-                        if entry is not None and entry.tier != StorageTier.RAM:
-                            self._manager.set_component_tier(
-                                cid, StorageTier.RAM, busy_components=busy_comps
-                            )
+                reserved_info = self._manager.reserve_feature_loading(
+                    target,
+                    target_tier=plan.resolved_target_tier,
+                    quality_preset=quality_preset,
+                    video_duration_sec=video_duration_sec,
+                )
+                task = _LoadTask(
+                    feature_id=target,
+                    target_tier=plan.resolved_target_tier,
+                    quant_mode=None,
+                    quality_preset=quality_preset,
+                    video_duration_sec=video_duration_sec,
+                    already_reserved=True,
+                )
+                self._queue.append(task)
+                self._activity.record_event(
+                    level=ActivityEventLevel.INFO,
+                    phase=ActivityPhase.LOADING,
+                    feature_id=target,
+                    message=f"智能载入已启动：{plan.summary}",
+                    clear_last_error=True,
+                )
+                self._cond.notify_all()
+                return reserved_info, True
 
-                if not remaining_demotes:
-                    reserved_info = self._manager.reserve_feature_loading(
-                        target,
-                        target_tier=plan.resolved_target_tier,
-                        quality_preset=quality_preset,
-                        video_duration_sec=video_duration_sec,
-                    )
-                    task = _LoadTask(
-                        feature_id=target,
-                        target_tier=plan.resolved_target_tier,
-                        quant_mode=None,
-                        quality_preset=quality_preset,
-                        video_duration_sec=video_duration_sec,
-                        already_reserved=True,
-                    )
-                    self._queue.append(task)
-                    self._activity.record_event(
-                        level=ActivityEventLevel.INFO,
-                        phase=ActivityPhase.LOADING,
-                        feature_id=target,
-                        message=f"智能载入已启动：{plan.summary}",
-                        clear_last_error=True,
-                    )
-                    self._cond.notify_all()
-                    return reserved_info, True
-                demote_components = remaining_demotes
-
-            # 3. 存在需等待队列排空或等待当前推理结束的组件：交由后台加载线程依次等待并接续加载
+            # 3. 存在需等待队列排空的旧功能：交由后台加载线程依次等待并接续加载
             task = _LoadTask(
                 feature_id=target,
                 target_tier=plan.resolved_target_tier,
@@ -275,7 +244,6 @@ class AsyncModelLoader:
                 video_duration_sec=video_duration_sec,
                 already_reserved=False,
                 wait_drain_features=tuple(wait_drain),
-                demote_components=tuple(demote_components),
             )
             self._queue.append(task)
             self._activity.record_event(
@@ -288,75 +256,28 @@ class AsyncModelLoader:
             self._cond.notify_all()
             return self._manager.get_feature_info(target), True
 
-    def _wait_for_draining_and_demote(self, task: _LoadTask) -> None:
-        """等待排空中的旧功能释放完毕，并等待运行中组件当前 1 条任务结束后安全降级到 RAM。"""
+    def _wait_for_draining(self, task: _LoadTask) -> None:
+        """等待排空中的旧功能释放完毕后再继续加载新模型。"""
         spec = FEATURES[task.feature_id]
-        if task.wait_drain_features:
-            names = "、".join(FEATURES[f].display_name for f in task.wait_drain_features)
-            while not self._stop_event.is_set():
-                still_draining = [
-                    f
-                    for f in task.wait_drain_features
-                    if self._manager.get_feature_state(f) != FeatureLifecycleState.UNLOADED
-                ]
-                if not still_draining:
-                    break
-                self._activity.update_loader(
-                    phase=ActivityPhase.UNLOADING,
-                    feature_id=task.feature_id,
-                    target_tier=task.target_tier,
-                    progress=0.1,
-                    message=f"正在等待【{names}】存量队列排空后再载入【{spec.display_name}】...",
-                )
-                time.sleep(0.1)
-
-        if not task.demote_components:
+        if not task.wait_drain_features:
             return
-
-        held = set(task.demote_components)
-        if self._job_queue is not None:
-            # 临时暂停待降级底模的新任务派发（队列不丢失），确保当前跑完后立即搬进 RAM
-            self._job_queue.hold_components(held)
-        try:
-            for cid in task.demote_components:
-                if self._stop_event.is_set():
-                    return
-                if self._job_queue is not None:
-                    while (
-                        not self._stop_event.is_set() and cid in self._job_queue.busy_components()
-                    ):
-                        self._activity.update_loader(
-                            phase=ActivityPhase.MOVING,
-                            feature_id=task.feature_id,
-                            component_id=cid,
-                            component_name=COMPONENTS[cid].display_name,
-                            target_tier=StorageTier.RAM,
-                            progress=0.15,
-                            message=(
-                                f"正在等待【{COMPONENTS[cid].display_name}】当前运行任务安全收尾后"
-                                "降级到内存热待命..."
-                            ),
-                        )
-                        time.sleep(0.05)
-
-                entry = self._manager.get_component_entry(cid)
-                if entry is not None and entry.tier != StorageTier.RAM:
-                    self._activity.update_loader(
-                        phase=ActivityPhase.MOVING,
-                        feature_id=task.feature_id,
-                        component_id=cid,
-                        component_name=COMPONENTS[cid].display_name,
-                        target_tier=StorageTier.RAM,
-                        progress=0.25,
-                        message=f"正在将【{COMPONENTS[cid].display_name}】降级到内存热待命...",
-                    )
-                    busy_now = (
-                        self._job_queue.busy_components() if self._job_queue is not None else None
-                    )
-                    self._manager.set_component_tier(cid, StorageTier.RAM, busy_components=busy_now)
-        finally:
-            if self._job_queue is not None:
-                self._job_queue.release_held_components(held)
+        names = "、".join(FEATURES[f].display_name for f in task.wait_drain_features)
+        while not self._stop_event.is_set():
+            still_draining = [
+                f
+                for f in task.wait_drain_features
+                if self._manager.get_feature_state(f) != FeatureLifecycleState.UNLOADED
+            ]
+            if not still_draining:
+                break
+            self._activity.update_loader(
+                phase=ActivityPhase.UNLOADING,
+                feature_id=task.feature_id,
+                target_tier=task.target_tier,
+                progress=0.1,
+                message=f"正在等待【{names}】存量队列排空后再载入【{spec.display_name}】...",
+            )
+            time.sleep(0.1)
 
     def _worker_loop(self) -> None:
         """串行后台加载线程，逐个执行排空等待、下载与权重载入。"""
@@ -373,8 +294,8 @@ class AsyncModelLoader:
             spec = FEATURES[task.feature_id]
             reserved_ok = task.already_reserved
             try:
-                if task.wait_drain_features or task.demote_components:
-                    self._wait_for_draining_and_demote(task)
+                if task.wait_drain_features:
+                    self._wait_for_draining(task)
                     if self._stop_event.is_set():
                         return
 

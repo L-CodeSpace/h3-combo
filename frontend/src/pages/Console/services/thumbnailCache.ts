@@ -5,6 +5,26 @@ const THUMBNAIL_QUALITY = 0.72;
 const VISION_MAX_EDGE = 768;
 const VISION_JPEG_QUALITY = 0.82;
 
+function renderScaledDataUrl(
+  source: CanvasImageSource,
+  width: number,
+  height: number,
+  maxEdge: number,
+  quality: number
+): string | null {
+  if (!width || !height) return null;
+  const scale = Math.min(1, maxEdge / Math.max(width, height));
+  const targetW = Math.max(1, Math.round(width * scale));
+  const targetH = Math.max(1, Math.round(height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.drawImage(source, 0, 0, targetW, targetH);
+  return canvas.toDataURL("image/jpeg", quality);
+}
+
 export async function compressImageFileForVision(
   file: File
 ): Promise<string | null> {
@@ -15,25 +35,15 @@ export async function compressImageFileForVision(
       const img = new Image();
       img.onload = () => {
         try {
-          const w = img.naturalWidth || img.width;
-          const h = img.naturalHeight || img.height;
-          if (!w || !h) {
-            resolve(null);
-            return;
-          }
-          const scale = Math.min(1, VISION_MAX_EDGE / Math.max(w, h));
-          const targetW = Math.max(1, Math.round(w * scale));
-          const targetH = Math.max(1, Math.round(h * scale));
-          const canvas = document.createElement("canvas");
-          canvas.width = targetW;
-          canvas.height = targetH;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) {
-            resolve(null);
-            return;
-          }
-          ctx.drawImage(img, 0, 0, targetW, targetH);
-          resolve(canvas.toDataURL("image/jpeg", VISION_JPEG_QUALITY));
+          resolve(
+            renderScaledDataUrl(
+              img,
+              img.naturalWidth || img.width,
+              img.naturalHeight || img.height,
+              VISION_MAX_EDGE,
+              VISION_JPEG_QUALITY
+            )
+          );
         } catch {
           resolve(null);
         }
@@ -71,25 +81,15 @@ export async function extractVideoKeyframeForVision(
 
       const capture = () => {
         try {
-          const w = video.videoWidth;
-          const h = video.videoHeight;
-          if (!w || !h) {
-            finish(null);
-            return;
-          }
-          const scale = Math.min(1, VISION_MAX_EDGE / Math.max(w, h));
-          const targetW = Math.max(1, Math.round(w * scale));
-          const targetH = Math.max(1, Math.round(h * scale));
-          const canvas = document.createElement("canvas");
-          canvas.width = targetW;
-          canvas.height = targetH;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) {
-            finish(null);
-            return;
-          }
-          ctx.drawImage(video, 0, 0, targetW, targetH);
-          finish(canvas.toDataURL("image/jpeg", VISION_JPEG_QUALITY));
+          finish(
+            renderScaledDataUrl(
+              video,
+              video.videoWidth,
+              video.videoHeight,
+              VISION_MAX_EDGE,
+              VISION_JPEG_QUALITY
+            )
+          );
         } catch {
           finish(null);
         }

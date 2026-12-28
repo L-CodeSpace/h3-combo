@@ -1,10 +1,10 @@
-export const USER_ID_STORAGE_KEY = "h3_combo_user_id";
+export const USER_ID_OVERRIDE_STORAGE_KEY = "h3_combo_user_id_override";
 export const ADMIN_SECRET_STORAGE_KEY = "h3_combo_admin_secret";
 
 const VALID_USER_ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 
-let cachedUserId: string | null = null;
-let initPromise: Promise<string> | null = null;
+let cachedFingerprint: string | null = null;
+let fingerprintPromise: Promise<string> | null = null;
 
 function readStorageItem(key: string): string | null {
   try {
@@ -23,12 +23,71 @@ function writeStorageItem(key: string, value: string): void {
   }
 }
 
-function readValidStoredUserId(): string | null {
-  const raw = readStorageItem(USER_ID_STORAGE_KEY);
+function removeStorageItem(key: string): void {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function isValidUserId(raw: string): boolean {
+  return VALID_USER_ID_RE.test(raw.trim());
+}
+
+export function readCustomUserId(): string | null {
+  const raw = readStorageItem(USER_ID_OVERRIDE_STORAGE_KEY);
   if (raw && VALID_USER_ID_RE.test(raw)) {
     return raw;
   }
   return null;
+}
+
+export function isUsingCustomUserId(): boolean {
+  return readCustomUserId() !== null;
+}
+
+function detectBrowserFamily(ua: string): string {
+  const lower = ua.toLowerCase();
+  if (lower.includes("edg/") || lower.includes("edgios") || lower.includes("edga")) {
+    return "edge";
+  }
+  if (lower.includes("opr/") || lower.includes("opera")) {
+    return "opera";
+  }
+  if (lower.includes("firefox/") || lower.includes("fxios")) {
+    return "firefox";
+  }
+  if (lower.includes("chrome/") || lower.includes("crios")) {
+    return "chromium";
+  }
+  if (lower.includes("safari/")) {
+    return "safari";
+  }
+  return "other";
+}
+
+function detectOsFamily(platformRaw: string, ua: string): string {
+  const combined = `${platformRaw} ${ua}`.toLowerCase();
+  if (combined.includes("iphone") || combined.includes("ipad") || combined.includes("ios")) {
+    return "ios";
+  }
+  if (combined.includes("android")) {
+    return "android";
+  }
+  if (combined.includes("win")) {
+    return "windows";
+  }
+  if (combined.includes("mac")) {
+    return "macos";
+  }
+  if (combined.includes("cros")) {
+    return "chromeos";
+  }
+  if (combined.includes("linux")) {
+    return "linux";
+  }
+  return "other";
 }
 
 function collectWebglFingerprint(): string {
@@ -66,7 +125,7 @@ function collectCanvasFingerprint(): string {
     ctx.fillStyle = "#f2f4f8";
     ctx.fillRect(0, 0, 220, 48);
     ctx.fillStyle = "#1d4ed8";
-    ctx.fillText("H3-Combo FP v1 · 创作台", 8, 6);
+    ctx.fillText("H3-Combo FP v2 · 创作台", 8, 6);
     ctx.fillStyle = "rgba(16, 185, 129, 0.72)";
     ctx.beginPath();
     ctx.arc(192, 24, 14, 0, Math.PI * 2);
@@ -77,7 +136,12 @@ function collectCanvasFingerprint(): string {
   }
 }
 
-function collectFingerprintSignals(): string {
+/**
+ * 收集跨域名稳定的浏览器特征信号：
+ * 刻意剔除页面缩放（devicePixelRatio）、外接屏分辨率（screen.width/height）
+ * 与浏览器小版本号，避免每次跳转到新 gradio.live 域名时因缩放/升级导致指纹漂移。
+ */
+function collectStableFingerprintSignals(): string {
   const nav = navigator as Navigator & {
     deviceMemory?: number;
     userAgentData?: { platform?: string };
@@ -88,15 +152,17 @@ function collectFingerprintSignals(): string {
   } catch {
     tz = "";
   }
+  const ua = nav.userAgent ?? "";
+  const platformRaw = nav.userAgentData?.platform ?? nav.platform ?? "";
+  const primaryLang = (nav.language ?? "").split("-")[0]?.toLowerCase() ?? "";
+
   const parts = [
-    nav.userAgent ?? "",
-    nav.language ?? "",
-    Array.isArray(nav.languages) ? nav.languages.join(",") : "",
-    nav.userAgentData?.platform ?? nav.platform ?? "",
+    "h3-fp-v2",
+    detectOsFamily(platformRaw, ua),
+    detectBrowserFamily(ua),
+    primaryLang,
     String(nav.hardwareConcurrency ?? ""),
     String(nav.deviceMemory ?? ""),
-    `${window.screen?.width ?? 0}x${window.screen?.height ?? 0}x${window.screen?.colorDepth ?? 0}`,
-    String(window.devicePixelRatio ?? 1),
     tz,
     collectWebglFingerprint(),
     collectCanvasFingerprint(),
@@ -141,47 +207,51 @@ async function hashSignalsToId(signals: string): Promise<string> {
   return `fp_${fallbackHexHash64(signals)}`;
 }
 
-/**
- * 获取当前用户 ID：
- * 1) 绝对优先沿用 localStorage 中已有的旧 ID（确保换硬件/升级浏览器不丢失旧身份）；
- * 2) 首次访问无本地 ID 时按浏览器指纹计算确定性 fp_<16位哈希> 并落盘。
- */
-export async function getOrInitUserId(): Promise<string> {
-  const stored = readValidStoredUserId();
-  if (stored) {
-    cachedUserId = stored;
-    return stored;
+/** 计算当前浏览器的稳定确定性指纹 ID（不读写覆盖项）。 */
+export async function getBrowserFingerprint(): Promise<string> {
+  if (cachedFingerprint) {
+    return cachedFingerprint;
   }
-  if (cachedUserId) {
-    return cachedUserId;
-  }
-  if (!initPromise) {
-    initPromise = (async () => {
-      const recheck = readValidStoredUserId();
-      if (recheck) {
-        cachedUserId = recheck;
-        return recheck;
-      }
-      const signals = collectFingerprintSignals();
+  if (!fingerprintPromise) {
+    fingerprintPromise = (async () => {
+      const signals = collectStableFingerprintSignals();
       const generated = await hashSignalsToId(signals);
-      cachedUserId = generated;
-      writeStorageItem(USER_ID_STORAGE_KEY, generated);
+      cachedFingerprint = generated;
       return generated;
     })().finally(() => {
-      initPromise = null;
+      fingerprintPromise = null;
     });
   }
-  return initPromise;
+  return fingerprintPromise;
 }
 
-/** 同步读取当前已知用户 ID（优先读取 localStorage 最新值）。 */
-export function getCachedUserId(): string | null {
-  const stored = readValidStoredUserId();
-  if (stored) {
-    cachedUserId = stored;
-    return stored;
+/**
+ * 获取当前生效的用户身份 ID：
+ * 1) 若用户手动输入过恢复 ID，优先使用该覆盖 ID；
+ * 2) 否则实时返回跨域名稳定的浏览器指纹 fp_<16位哈希>。
+ */
+export async function getOrInitUserId(): Promise<string> {
+  const custom = readCustomUserId();
+  if (custom) {
+    return custom;
   }
-  return cachedUserId;
+  return getBrowserFingerprint();
+}
+
+/** 手动指定要恢复/查看的指纹 ID（用于换浏览器、无痕模式或找回旧版指纹产物）。 */
+export function setCustomUserId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!VALID_USER_ID_RE.test(trimmed)) {
+    throw new Error("身份 ID 格式无效，需为 6–64 位字母、数字、下划线或短横线。");
+  }
+  writeStorageItem(USER_ID_OVERRIDE_STORAGE_KEY, trimmed);
+  return trimmed;
+}
+
+/** 清除手动覆盖，恢复为当前浏览器的自动稳定指纹。 */
+export async function resetToBrowserFingerprint(): Promise<string> {
+  removeStorageItem(USER_ID_OVERRIDE_STORAGE_KEY);
+  return getBrowserFingerprint();
 }
 
 /** 每次动态读取控制台注入的管理员密钥（localStorage.setItem("h3_combo_admin_secret", "...")）。 */

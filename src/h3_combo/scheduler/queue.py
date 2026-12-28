@@ -2,10 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
-import json
 import logging
-import mimetypes
 import shutil
 import threading
 import time
@@ -13,12 +10,12 @@ import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from h3_combo.catalog import FEATURES, ComponentId, FeatureId, QualityPreset, StorageTier
 from h3_combo.pipelines.media_io import concat_video_segments_mp4, extract_video_frame
@@ -34,34 +31,17 @@ from h3_combo.scheduler.errors import (
     JobNotFoundError,
     ModelNotLoadedError,
 )
+from h3_combo.scheduler.history_store import (
+    cleanup_long_video_scratch,
+    cleanup_output_dirs,
+    guess_mime,
+    hash_file_sha256,
+    load_snapshot_from_disk,
+    persist_snapshot_meta,
+)
 from h3_combo.scheduler.manager import BudgetSnapshot, ModelManager, UnloadResult
 
 logger = logging.getLogger(__name__)
-
-
-_EXPLICIT_MIME_MAP: dict[str, str] = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-    ".mp4": "video/mp4",
-    ".webm": "video/webm",
-    ".mov": "video/quicktime",
-    ".wav": "audio/wav",
-    ".mp3": "audio/mpeg",
-    ".ogg": "audio/ogg",
-    ".flac": "audio/flac",
-    ".m4a": "audio/mp4",
-    ".txt": "text/plain; charset=utf-8",
-}
-
-
-def _guess_mime(filename: str) -> str:
-    ext = Path(filename).suffix.lower()
-    if ext in _EXPLICIT_MIME_MAP:
-        return _EXPLICIT_MIME_MAP[ext]
-    return mimetypes.guess_type(filename)[0] or "application/octet-stream"
 
 
 class JobStatus(StrEnum):
@@ -265,14 +245,6 @@ class _JobRecord:
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
-def _hash_file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 class VramPriorityJobQueue:
     """单卡串行推理队列：支持严格准入校验、显存模型优先调度与排空式安全卸载。"""
 
@@ -317,41 +289,16 @@ class VramPriorityJobQueue:
         ] = defaultdict(list)
         self._restore_persisted_jobs()
 
-    def _meta_path(self, output_dir: Path) -> Path:
-        return output_dir / "meta.json"
-
     def _persist_job_meta_locked(self, rec: _JobRecord) -> None:
         """将终态任务快照落盘到 outputs/<job_id>/meta.json，重启后仍可按 job_id 查回产物。"""
-        if not rec.output_dir.exists():
-            return
-        try:
-            snap = self._build_snapshot_locked(rec)
-            self._meta_path(rec.output_dir).write_text(
-                snap.model_dump_json(indent=2),
-                encoding="utf-8",
-            )
-        except OSError as exc:
-            logger.warning("持久化任务元数据失败（job=%s）：%s", rec.job_id, exc)
+        persist_snapshot_meta(rec.output_dir, rec.job_id, self._build_snapshot_locked(rec))
 
     def _load_job_from_disk_locked(self, job_id: str) -> _JobRecord | None:
+        loaded = load_snapshot_from_disk(self._output_root, job_id, JobProgressSnapshot)
+        if loaded is None:
+            return None
+        snap, valid_artifacts, artifact_paths = loaded
         job_dir = self._output_root / job_id
-        meta_file = self._meta_path(job_dir)
-        if not meta_file.is_file():
-            return None
-        try:
-            raw = json.loads(meta_file.read_text(encoding="utf-8"))
-            snap = JobProgressSnapshot.model_validate(raw)
-        except (OSError, json.JSONDecodeError, ValidationError) as exc:
-            logger.debug("忽略损坏的任务元数据 %s：%s", meta_file, exc)
-            return None
-
-        artifact_paths: dict[str, Path] = {}
-        valid_artifacts: list[ArtifactMeta] = []
-        for art in snap.artifacts:
-            fpath = job_dir / Path(art.filename).name
-            if fpath.is_file():
-                artifact_paths[art.filename] = fpath.resolve()
-                valid_artifacts.append(art)
 
         rec = _JobRecord(
             job_id=snap.job_id,
@@ -412,58 +359,19 @@ class VramPriorityJobQueue:
         if eff_ttl <= 0.0 and eff_max_gb <= 0.0:
             return []
 
-        removed_ids: list[str] = []
         with self._lock:
             active_ids = set(self._pending_ids)
             if self._running_job_id is not None:
                 active_ids.add(self._running_job_id)
-
-            candidates: list[tuple[datetime, str, Path, int]] = []
-            for entry in self._output_root.iterdir():
-                if not entry.is_dir() or entry.name in active_ids:
-                    continue
-                rec = self._jobs.get(entry.name)
-                if rec is not None and rec.status in (JobStatus.QUEUED, JobStatus.RUNNING):
-                    continue
-                ts = (
-                    rec.finished_at or rec.created_at
-                    if rec is not None
-                    else datetime.fromtimestamp(entry.stat().st_mtime, tz=UTC)
-                )
-                size_bytes = sum(f.stat().st_size for f in entry.rglob("*") if f.is_file())
-                candidates.append((ts, entry.name, entry, size_bytes))
-
-            candidates.sort(key=lambda item: item[0])
-            now = datetime.now(UTC)
-
-            # 1) 按 TTL 过期清理
-            remaining: list[tuple[datetime, str, Path, int]] = []
-            if eff_ttl > 0.0:
-                cutoff = now - timedelta(hours=eff_ttl)
-                for item in candidates:
-                    ts, jid, path, _size = item
-                    if ts < cutoff:
-                        shutil.rmtree(path, ignore_errors=True)
-                        self._jobs.pop(jid, None)
-                        removed_ids.append(jid)
-                    else:
-                        remaining.append(item)
-            else:
-                remaining = candidates
-
-            # 2) 按总容量配额（GB）从最老任务开始逐出
-            if eff_max_gb > 0.0:
-                max_bytes = int(eff_max_gb * 1024 * 1024 * 1024)
-                total_bytes = sum(item[3] for item in remaining)
-                for _ts, jid, path, size_bytes in remaining:
-                    if total_bytes <= max_bytes:
-                        break
-                    shutil.rmtree(path, ignore_errors=True)
-                    self._jobs.pop(jid, None)
-                    removed_ids.append(jid)
-                    total_bytes -= size_bytes
-
-        return removed_ids
+            return cleanup_output_dirs(
+                output_root=self._output_root,
+                jobs=self._jobs,
+                active_ids=active_ids,
+                active_statuses=(JobStatus.QUEUED, JobStatus.RUNNING),
+                ttl_hours=eff_ttl,
+                max_gb=eff_max_gb,
+                on_remove=lambda jid: self._jobs.pop(jid, None),
+            )
 
     def start(self) -> None:
         with self._lock:
@@ -671,9 +579,9 @@ class VramPriorityJobQueue:
         fname = resolved.name
         meta = ArtifactMeta(
             filename=fname,
-            content_type=_guess_mime(fname),
+            content_type=guess_mime(fname),
             size_bytes=resolved.stat().st_size,
-            sha256=_hash_file_sha256(resolved),
+            sha256=hash_file_sha256(resolved),
             download_url=f"/jobs/{rec.job_id}/artifacts/{fname}",
         )
         rec.artifacts = [a for a in rec.artifacts if a.filename != fname]
@@ -684,11 +592,7 @@ class VramPriorityJobQueue:
         rec.artifact_paths[fname] = resolved
 
     def _cleanup_long_video_scratch(self, output_dir: Path) -> None:
-        for entry in output_dir.glob("_seg_*"):
-            if entry.is_dir():
-                shutil.rmtree(entry, ignore_errors=True)
-            else:
-                entry.unlink(missing_ok=True)
+        cleanup_long_video_scratch(output_dir)
 
     def _merge_completed_segments_if_any(self, rec: _JobRecord) -> Path | None:
         seg_paths = [p for p in rec.completed_segment_paths if p.is_file()]
@@ -866,7 +770,7 @@ class VramPriorityJobQueue:
             path = rec.artifact_paths.get(filename)
             if path is None or not path.is_file():
                 raise ArtifactNotFoundError(job_id, filename)
-            content_type = _guess_mime(path.name)
+            content_type = guess_mime(path.name)
             return path, content_type
 
     def get_queue_summary(self) -> QueueSummary:

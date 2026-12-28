@@ -2,9 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   ADMIN_SECRET_STORAGE_KEY,
-  USER_ID_STORAGE_KEY,
+  USER_ID_OVERRIDE_STORAGE_KEY,
   getAdminSecret,
+  getBrowserFingerprint,
   getOrInitUserId,
+  isUsingCustomUserId,
+  resetToBrowserFingerprint,
+  setCustomUserId,
 } from "../services/clientIdentity";
 import {
   cancelJob,
@@ -109,9 +113,12 @@ function snapshotToStoredEntry(snap: JobProgressSnapshot): StoredJobEntry {
   };
 }
 
+const SERVER_PAGE_SIZE = 100;
+
 export function useJobMonitor(onJobTerminal: () => void) {
   const [storedJobs, setStoredJobs] = useState<StoredJobEntry[]>(readStoredJobs);
   const [serverJobs, setServerJobs] = useState<StoredJobEntry[]>([]);
+  const [serverTotal, setServerTotal] = useState<number>(0);
   const [jobCache, setJobCache] = useState<Record<string, JobCacheEntry>>({});
   const [fetchedWindowSize, setFetchedWindowSize] =
     useState<number>(RECENT_FETCH_LIMIT);
@@ -120,6 +127,12 @@ export function useJobMonitor(onJobTerminal: () => void) {
 
   const [viewerRole, setViewerRole] = useState<"user" | "admin">("user");
   const [viewerUserId, setViewerUserId] = useState<string | null>(null);
+  const [browserFingerprint, setBrowserFingerprint] = useState<string | null>(
+    null
+  );
+  const [isCustomUserId, setIsCustomUserId] = useState<boolean>(
+    isUsingCustomUserId
+  );
   const [serverOwners, setServerOwners] = useState<JobOwnerSummary[]>([]);
   const [adminOwnerFilter, setAdminOwnerFilterState] =
     useState<string>("__all__");
@@ -239,14 +252,21 @@ export function useJobMonitor(onJobTerminal: () => void) {
       const activeFilter = ownerFilterOverride ?? adminOwnerFilterRef.current;
       setIsSyncingServerJobs(true);
       try {
-        const uid = await getOrInitUserId();
+        const [nativeFp, uid] = await Promise.all([
+          getBrowserFingerprint(),
+          getOrInitUserId(),
+        ]);
+        setBrowserFingerprint(nativeFp);
         setViewerUserId(uid);
+        setIsCustomUserId(isUsingCustomUserId());
         const resp = await listServerJobs({
-          limit: 100,
+          limit: SERVER_PAGE_SIZE,
+          offset: 0,
           owner_id: activeFilter !== "__all__" ? activeFilter : null,
         });
         setViewerRole(resp.viewer_role);
         setViewerUserId(resp.viewer_user_id ?? uid);
+        setServerTotal(resp.total);
         setServerOwners(resp.owners);
 
         if (resp.admin_secret_invalid) {
@@ -351,7 +371,7 @@ export function useJobMonitor(onJobTerminal: () => void) {
     const handleStorageChange = (evt: StorageEvent) => {
       if (
         evt.key === ADMIN_SECRET_STORAGE_KEY ||
-        evt.key === USER_ID_STORAGE_KEY ||
+        evt.key === USER_ID_OVERRIDE_STORAGE_KEY ||
         evt.key === null
       ) {
         void syncServerJobs();
@@ -403,12 +423,21 @@ export function useJobMonitor(onJobTerminal: () => void) {
       }
     }
     for (const local of storedJobs) {
-      if (!seen.has(local.job_id)) {
+      if (seen.has(local.job_id)) continue;
+      if (local.source === "manual") {
         merged.push(local);
+        continue;
       }
+      if (viewerUserId && local.owner_id && local.owner_id !== viewerUserId) {
+        continue;
+      }
+      if (isCustomUserId && local.owner_id !== viewerUserId) {
+        continue;
+      }
+      merged.push(local);
     }
     return merged;
-  }, [viewerRole, serverJobs, storedJobs]);
+  }, [viewerRole, viewerUserId, isCustomUserId, serverJobs, storedJobs]);
 
   const registerSubmittedJob = useCallback(
     (
@@ -539,15 +568,97 @@ export function useJobMonitor(onJobTerminal: () => void) {
     [closeStream]
   );
 
+  const switchUserId = useCallback(
+    async (rawId: string): Promise<boolean> => {
+      try {
+        const nextId = setCustomUserId(rawId);
+        for (const close of activeStreamsRef.current.values()) {
+          close();
+        }
+        activeStreamsRef.current.clear();
+        setIsCustomUserId(true);
+        setViewerUserId(nextId);
+        setFetchedWindowSize(RECENT_FETCH_LIMIT);
+        setServerJobs([]);
+        setServerTotal(0);
+        setJobCache({});
+        await syncServerJobs();
+        toast.success(`已切换至指纹 ID：${nextId.slice(0, 14)}`);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "切换指纹 ID 失败";
+        toast.error("切换指纹 ID 失败", { description: msg });
+        return false;
+      }
+    },
+    [syncServerJobs]
+  );
+
+  const resetUserId = useCallback(async () => {
+    const nativeId = await resetToBrowserFingerprint();
+    for (const close of activeStreamsRef.current.values()) {
+      close();
+    }
+    activeStreamsRef.current.clear();
+    setIsCustomUserId(false);
+    setViewerUserId(nativeId);
+    setFetchedWindowSize(RECENT_FETCH_LIMIT);
+    setServerJobs([]);
+    setServerTotal(0);
+    setJobCache({});
+    await syncServerJobs();
+    toast.success(`已恢复本机浏览器指纹：${nativeId.slice(0, 14)}`);
+  }, [syncServerJobs]);
+
   const loadMoreHistory = useCallback(async () => {
     const start = fetchedWindowSize;
     const nextWindow = fetchedWindowSize + RECENT_FETCH_LIMIT;
     setFetchedWindowSize(nextWindow);
+
+    if (nextWindow > serverJobs.length && serverJobs.length < serverTotal) {
+      try {
+        const activeFilter = adminOwnerFilterRef.current;
+        const resp = await listServerJobs({
+          limit: SERVER_PAGE_SIZE,
+          offset: serverJobs.length,
+          owner_id: activeFilter !== "__all__" ? activeFilter : null,
+        });
+        setServerTotal(resp.total);
+        const mapped = resp.jobs.map(snapshotToStoredEntry);
+        setServerJobs((prev) => {
+          const seen = new Set(prev.map((item) => item.job_id));
+          const extra = mapped.filter((item) => !seen.has(item.job_id));
+          return extra.length > 0 ? [...prev, ...extra] : prev;
+        });
+        setJobCache((prev) => {
+          const next = { ...prev };
+          for (const snap of resp.jobs) {
+            next[snap.job_id] = { kind: "snapshot", snapshot: snap };
+          }
+          return next;
+        });
+        for (const snap of resp.jobs) {
+          if (snap.status === "queued" || snap.status === "running") {
+            watchJobStream(snap.job_id);
+          }
+        }
+      } catch {
+        // 服务端翻页失败时继续展示已缓存条目
+      }
+    }
+
     const slice = displayedJobs.slice(start, nextWindow);
     if (slice.length > 0) {
       await hydrateSlice(slice);
     }
-  }, [fetchedWindowSize, displayedJobs, hydrateSlice]);
+  }, [
+    fetchedWindowSize,
+    serverJobs.length,
+    serverTotal,
+    displayedJobs,
+    hydrateSlice,
+    watchJobStream,
+  ]);
 
   const clearHistory = useCallback(() => {
     for (const close of activeStreamsRef.current.values()) {
@@ -566,17 +677,22 @@ export function useJobMonitor(onJobTerminal: () => void) {
   return {
     storedJobs: displayedJobs,
     localStoredCount: storedJobs.length,
+    serverTotal,
     jobCache,
     fetchedWindowSize,
     lookupJobId,
     isLookingUp,
     viewerRole,
     viewerUserId,
+    browserFingerprint,
+    isCustomUserId,
     serverOwners,
     adminOwnerFilter,
     isSyncingServerJobs,
     setAdminOwnerFilter,
     syncServerJobs,
+    switchUserId,
+    resetUserId,
     clearLookup: () => setLookupJobId(""),
     registerSubmittedJob,
     lookupJob,

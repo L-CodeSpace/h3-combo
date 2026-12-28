@@ -68,6 +68,39 @@ def _link_or_copy_blob(blob_path: Path, snapshot_path: Path) -> None:
             shutil.copy2(blob_path, snapshot_path)
 
 
+def _resolve_hf_blob_meta(
+    hf_hub: Any,
+    *,
+    repo_id: str,
+    rfilename: str,
+    token: str | None,
+    file_size_bytes: int,
+    caller_label: str,
+) -> tuple[str, str, str, int] | None:
+    """拉取 HF Hub 文件元数据并规范化 `(etag, commit_hash, location, expected_size)`。"""
+    try:
+        hf_url = hf_hub.hf_hub_url(repo_id=repo_id, filename=rfilename)
+        meta = hf_hub.get_hf_file_metadata(url=hf_url, token=token)
+    except Exception as exc:
+        logger.debug(
+            "%s 获取 HF 文件元数据跳过（%s/%s）：%s",
+            caller_label,
+            repo_id,
+            rfilename,
+            exc,
+        )
+        return None
+
+    etag = str(getattr(meta, "etag", "") or "").strip().strip('"')
+    commit_hash = str(getattr(meta, "commit_hash", "") or "").strip()
+    location = str(getattr(meta, "location", "") or "").strip()
+    meta_size = int(getattr(meta, "size", 0) or 0)
+    expected_size = meta_size if meta_size > 0 else file_size_bytes
+    if not etag or not commit_hash or not location:
+        return None
+    return etag, commit_hash, location, expected_size
+
+
 def _try_aria2c_download_into_hf_cache(
     *,
     hf_hub: Any,
@@ -95,21 +128,17 @@ def _try_aria2c_download_into_hf_cache(
     if not (hasattr(hf_hub, "hf_hub_url") and hasattr(hf_hub, "get_hf_file_metadata")):
         return None
 
-    try:
-        hf_url = hf_hub.hf_hub_url(repo_id=repo_id, filename=rfilename)
-        meta = hf_hub.get_hf_file_metadata(url=hf_url, token=token)
-    except Exception as exc:
-        logger.debug("aria2c 获取 HF 文件元数据跳过（%s/%s）：%s", repo_id, rfilename, exc)
+    resolved = _resolve_hf_blob_meta(
+        hf_hub,
+        repo_id=repo_id,
+        rfilename=rfilename,
+        token=token,
+        file_size_bytes=file_size_bytes,
+        caller_label="aria2c",
+    )
+    if resolved is None:
         return None
-
-    etag = str(getattr(meta, "etag", "") or "").strip().strip('"')
-    commit_hash = str(getattr(meta, "commit_hash", "") or "").strip()
-    location = str(getattr(meta, "location", "") or "").strip()
-    meta_size = int(getattr(meta, "size", 0) or 0)
-    expected_size = meta_size if meta_size > 0 else file_size_bytes
-
-    if not etag or not commit_hash or not location:
-        return None
+    etag, commit_hash, location, expected_size = resolved
     if expected_size > 0 and expected_size < _ARIA2_MIN_FILE_BYTES:
         return None
 
@@ -315,20 +344,18 @@ def _try_parallel_range_download_into_hf_cache(
     if not (hasattr(hf_hub, "hf_hub_url") and hasattr(hf_hub, "get_hf_file_metadata")):
         return None
 
-    try:
-        hf_url = hf_hub.hf_hub_url(repo_id=repo_id, filename=rfilename)
-        meta = hf_hub.get_hf_file_metadata(url=hf_url, token=token)
-    except Exception as exc:
-        logger.debug("并发 Range 获取元数据跳过（%s/%s）：%s", repo_id, rfilename, exc)
+    resolved = _resolve_hf_blob_meta(
+        hf_hub,
+        repo_id=repo_id,
+        rfilename=rfilename,
+        token=token,
+        file_size_bytes=file_size_bytes,
+        caller_label="并发 Range",
+    )
+    if resolved is None:
         return None
-
-    etag = str(getattr(meta, "etag", "") or "").strip().strip('"')
-    commit_hash = str(getattr(meta, "commit_hash", "") or "").strip()
-    location = str(getattr(meta, "location", "") or "").strip()
-    meta_size = int(getattr(meta, "size", 0) or 0)
-    expected_size = meta_size if meta_size > 0 else file_size_bytes
-
-    if not etag or not commit_hash or not location or expected_size < _ARIA2_MIN_FILE_BYTES:
+    etag, commit_hash, location, expected_size = resolved
+    if expected_size < _ARIA2_MIN_FILE_BYTES:
         return None
 
     repo_folder = cache_dir / f"models--{repo_id.replace('/', '--')}"
@@ -366,7 +393,8 @@ def _try_parallel_range_download_into_hf_cache(
 
     def _refresh_url() -> str:
         with url_lock:
-            fresh = hf_hub.get_hf_file_metadata(url=hf_url, token=token)
+            refresh_hf_url = hf_hub.hf_hub_url(repo_id=repo_id, filename=rfilename)
+            fresh = hf_hub.get_hf_file_metadata(url=refresh_hf_url, token=token)
             new_loc = str(getattr(fresh, "location", "") or "").strip()
             if new_loc:
                 active_url[0] = new_loc

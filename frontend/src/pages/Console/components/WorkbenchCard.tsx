@@ -1,14 +1,4 @@
-import {
-  Clapperboard,
-  Film,
-  Image as ImageIcon,
-  Layers,
-  Loader2,
-  Mic,
-  Send,
-  Volume2,
-  Zap,
-} from "lucide-react";
+import { Film, Image as ImageIcon, Layers } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -19,15 +9,9 @@ import {
   type RefObject,
 } from "react";
 import { toast } from "sonner";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
-import { cn } from "@/lib/utils";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   DIMENSION_STEP,
   IMAGE_DIM_MAX,
@@ -72,32 +56,26 @@ import type {
   StoredJobEntry,
   StoredJobParams,
   VideoEditModelId,
-  VideoGenModelId,
   VideoModelId,
   WorkbenchTab,
 } from "../types";
-import { FileDropZone } from "./FileDropZone";
-import { ImageSpecialPanels } from "./ImageSpecialPanels";
-import { LoraPluginPicker } from "./LoraPluginPicker";
-import { ModelSelectorPanel } from "./ModelSelectorPanel";
-import { ParameterSlider, SeedField } from "./ParameterSlider";
+import { ImageWorkbenchTab } from "./ImageWorkbenchTab";
 import {
-  PromptMentionTextarea,
   type CachedMentionSource,
   type Fl2vaMentionHandlers,
   type Fl2vaPickedSource,
   type MentionMediaKind,
   type UploadedMentionSource,
 } from "./PromptMentionTextarea";
-import { ResolutionControl } from "./ResolutionControl";
-import { StoryboardBuilder } from "./StoryboardBuilder";
+import { VideoWorkbenchTab } from "./VideoWorkbenchTab";
+import { EnhancePromptAction, TabReadinessPill } from "./WorkbenchPrimitives";
 import {
-  AdvancedParamsCollapsible,
-  BatchCountPicker,
-  EnhancePromptAction,
-  ModelReadinessBanner,
-  TabReadinessPill,
-} from "./WorkbenchPrimitives";
+  getFallbackVideoDurationSpec,
+  isRef2vaModel,
+  isVideoGenModel,
+  isViggleModel,
+  isWan22Model,
+} from "./workbenchHelpers";
 
 export interface WorkbenchHandle {
   selectFeature: (featureId: FeatureId) => void;
@@ -132,99 +110,6 @@ interface WorkbenchCardProps {
     prompt: string,
     params: StoredJobParams
   ) => void;
-}
-
-const VIDEO_GEN_IDS = new Set<VideoGenModelId>([
-  "video_flash_fl2va",
-  "video_pruned_fl2va",
-  "video_pro_fl2va",
-  "video_wan22_t2v_a14b",
-  "video_wan22_i2v_a14b",
-]);
-
-function isVideoGenModel(id: VideoModelId): id is VideoGenModelId {
-  return VIDEO_GEN_IDS.has(id as VideoGenModelId);
-}
-
-function isWan22Model(id: VideoModelId): boolean {
-  return id === "video_wan22_t2v_a14b" || id === "video_wan22_i2v_a14b";
-}
-
-function getFallbackVideoDurationSpec(id: VideoModelId): {
-  minSec: number;
-  nativeMaxSec: number;
-  fps: number;
-  supportsLongVideo: boolean;
-  supportsAudio: boolean;
-} {
-  if (id === "video_wan22_t2v_a14b") {
-    return {
-      minSec: 2,
-      nativeMaxSec: 5,
-      fps: 16,
-      supportsLongVideo: true,
-      supportsAudio: false,
-    };
-  }
-  if (id === "video_wan22_i2v_a14b") {
-    return {
-      minSec: 2,
-      nativeMaxSec: 5,
-      fps: 16,
-      supportsLongVideo: true,
-      supportsAudio: false,
-    };
-  }
-  const isFl2va =
-    id === "video_flash_fl2va" ||
-    id === "video_pruned_fl2va" ||
-    id === "video_pro_fl2va";
-  return {
-    minSec: 5,
-    nativeMaxSec: 15,
-    fps: 24,
-    supportsLongVideo: isFl2va,
-    supportsAudio: true,
-  };
-}
-
-function planLongVideoSegments(
-  totalSec: number,
-  chunkSec = 15,
-  minSeg = 5
-): number[] {
-  const total = Math.max(minSeg, Math.round(totalSec));
-  if (total <= chunkSec) return [total];
-  const segs: number[] = [];
-  let rem = total;
-  while (rem > chunkSec) {
-    segs.push(chunkSec);
-    rem -= chunkSec;
-  }
-  if (rem > 0) {
-    if (rem < minSeg && segs.length > 0) {
-      const deficit = minSeg - rem;
-      const last = segs[segs.length - 1];
-      if (last !== undefined) {
-        segs[segs.length - 1] = last - deficit;
-      }
-      rem = minSeg;
-    }
-    segs.push(rem);
-  }
-  return segs;
-}
-
-function isViggleModel(id: VideoModelId): boolean {
-  return id === "video_viggle_animate" || id === "video_viggle_remake";
-}
-
-function isRef2vaModel(id: VideoModelId): boolean {
-  return (
-    id === "video_flash_ref2va" ||
-    id === "video_pruned_ref2va" ||
-    id === "video_pro_ref2va"
-  );
 }
 
 export function WorkbenchCard({
@@ -1570,709 +1455,142 @@ export function WorkbenchCard({
             )}
           </div>
 
-          {/* =============================================================== */}
-          {/* Tab 1: 🎬 视频（8 款模型统一入口 + 快捷场景 + 左右双栏 Studio） */}
-          {/* =============================================================== */}
-          <TabsContent value="video" className="space-y-4">
-            <ModelSelectorPanel
-              models={VIDEO_MODEL_CATALOG}
-              selectedId={videoModel}
-              onSelect={handleSelectVideoModel}
-              readinessMap={readinessMap}
-              anyPrefetchActive={anyPrefetchActive}
-              prefetchBusyId={prefetchBusyId}
-              onPrefetchFeature={onPrefetchFeature}
-            />
+          <VideoWorkbenchTab
+            videoModel={videoModel}
+            onSelectVideoModel={handleSelectVideoModel}
+            vPrompt={vPrompt}
+            setVPrompt={setVPrompt}
+            vNegPrompt={vNegPrompt}
+            setVNegPrompt={setVNegPrompt}
+            vWidth={vWidth}
+            vHeight={vHeight}
+            setVWidth={setVWidth}
+            setVHeight={setVHeight}
+            vDuration={vDuration}
+            setVDuration={setVDuration}
+            vSteps={vSteps}
+            setVSteps={setVSteps}
+            vSeed={vSeed}
+            setVSeed={setVSeed}
+            vAudio={vAudio}
+            setVAudio={setVAudio}
+            vWanLightning={vWanLightning}
+            setVWanLightning={setVWanLightning}
+            vGenInputMode={vGenInputMode}
+            setVGenInputMode={setVGenInputMode}
+            vFirstFrame={vFirstFrame}
+            setVFirstFrame={setVFirstFrame}
+            vLastFrame={vLastFrame}
+            setVLastFrame={setVLastFrame}
+            vRefImages={vRefImages}
+            setVRefImages={setVRefImages}
+            vRefVideos={vRefVideos}
+            setVRefVideos={setVRefVideos}
+            vRefAudios={vRefAudios}
+            setVRefAudios={setVRefAudios}
+            lipSyncMode={lipSyncMode}
+            onToggleLipSyncMode={handleToggleLipSyncMode}
+            vPromptMode={vPromptMode}
+            setVPromptMode={setVPromptMode}
+            onStoryboardPrompt={handleStoryboardPrompt}
+            vLoras={vLoras}
+            setVLoras={setVLoras}
+            batchCount={batchCount}
+            setBatchCount={setBatchCount}
+            advancedOpen={advancedOpen}
+            setAdvancedOpen={setAdvancedOpen}
+            isSubmitting={isSubmitting}
+            videoSubmitLabel={videoSubmitLabel}
+            isVideoEditKind={isVideoEditKind}
+            isViggle={isViggle}
+            isViggleAnimate={isViggleAnimate}
+            selectedVideoSpec={selectedVideoSpec}
+            featureMap={featureMap}
+            readinessMap={readinessMap}
+            busyFeatureId={busyFeatureId}
+            anyPrefetchActive={anyPrefetchActive}
+            prefetchBusyId={prefetchBusyId}
+            accelConfig={accelConfig}
+            isTogglingLightVae={isTogglingLightVae}
+            onToggleLightVae={onToggleLightVae}
+            onLightVaeSwitch={handleLightVaeSwitch}
+            onSmartLoad={onSmartLoad}
+            onPrefetchFeature={onPrefetchFeature}
+            onOpenModelsModal={onOpenModelsModal}
+            onSubmit={handleVideoSubmit}
+            renderEnhanceButton={renderEnhanceButton}
+            appendTag={appendTag}
+            videoUploadedMentions={videoUploadedMentions}
+            fl2vaUploadedMentions={fl2vaUploadedMentions}
+            cachedAllMentions={cachedAllMentions}
+            cachedImageMentions={cachedImageMentions}
+            fl2vaMentionHandlers={fl2vaMentionHandlers}
+            addFileToReferenceAndGetTag={addFileToReferenceAndGetTag}
+          />
 
-            {/* 创作者特色快捷模式栏：纯文字/首尾帧 ｜ 对口型口播/唱歌 ｜ 分镜短片 */}
-            <div className="flex flex-wrap items-center gap-2">
-              {isVideoGenModel(videoModel) &&
-                !lipSyncMode &&
-                !isWan22Model(videoModel) && (
-                  <div className="inline-flex items-center rounded-full border border-border bg-muted/40 p-0.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setVGenInputMode("text")}
-                    className={cn(
-                      "rounded-full px-3 py-0.5 text-xs font-medium transition-colors",
-                      vGenInputMode === "text"
-                        ? "bg-background text-foreground shadow-2xs ring-1 ring-border/70"
-                        : "text-muted-foreground hover:text-foreground"
-                    )}
-                  >
-                    纯文字生视频
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setVGenInputMode("frames")}
-                    className={cn(
-                      "inline-flex items-center gap-1 rounded-full px-3 py-0.5 text-xs font-medium transition-colors",
-                      vGenInputMode === "frames"
-                        ? "bg-background text-foreground shadow-2xs ring-1 ring-border/70"
-                        : "text-muted-foreground hover:text-foreground"
-                    )}
-                  >
-                    <span>首尾帧图生视频</span>
-                    {vFirstFrame.length + vLastFrame.length > 0 && (
-                      <span className="rounded-full bg-primary/15 px-1.5 font-mono text-[10px] text-primary">
-                        {vFirstFrame.length + vLastFrame.length}
-                      </span>
-                    )}
-                  </button>
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={handleToggleLipSyncMode}
-                className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
-                  lipSyncMode
-                    ? "border-primary bg-primary text-primary-foreground shadow-2xs"
-                    : "border-border bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground"
-                )}
-              >
-                <Mic className="size-3.5" />
-                <span>对口型口播 / 唱歌</span>
-                {lipSyncMode && (
-                  <span className="rounded bg-white/20 px-1 text-[10px]">
-                    已开启
-                  </span>
-                )}
-              </button>
-
-              {!lipSyncMode && !isViggleAnimate && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setVPromptMode((prev) =>
-                      prev === "storyboard" ? "single" : "storyboard"
-                    )
-                  }
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
-                    vPromptMode === "storyboard"
-                      ? "border-primary bg-primary text-primary-foreground shadow-2xs"
-                      : "border-border bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground"
-                  )}
-                >
-                  <Clapperboard className="size-3.5" />
-                  <span>分镜短片模式（多镜头自动剪辑）</span>
-                  {vPromptMode === "storyboard" && (
-                    <span className="rounded bg-white/20 px-1 text-[10px]">
-                      已开启
-                    </span>
-                  )}
-                </button>
-              )}
-            </div>
-
-            <ModelReadinessBanner
-              feature={featureMap.get(videoModel)}
-              readiness={readinessMap.get(videoModel)}
-              featureId={videoModel}
-              isBusy={busyFeatureId === videoModel}
-              anyPrefetchActive={anyPrefetchActive}
-              prefetchBusyId={prefetchBusyId}
-              onSmartLoad={(fid) => onSmartLoad(fid)}
-              onPrefetchFeature={onPrefetchFeature}
-              onOpenModelsModal={onOpenModelsModal}
-            />
-
-            <form
-              onSubmit={handleVideoSubmit}
-              className="grid items-start gap-5 lg:grid-cols-[minmax(0,1.22fr)_minmax(310px,0.78fr)]"
-            >
-              {/* 左栏：描述 / 分镜脚本与专属素材槽 */}
-              <div className="min-w-0 space-y-4">
-                {lipSyncMode ? (
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <Label
-                        htmlFor="v-lipsync-prompt"
-                        className="text-xs font-medium"
-                      >
-                        表情与镜头说明（可选 · 留空即可自动自然对口型）
-                      </Label>
-                      <Badge
-                        variant="secondary"
-                        className="h-5 text-[10px] font-normal"
-                      >
-                        自动匹配音频时长 · 0 额外显存
-                      </Badge>
-                    </div>
-                    <Textarea
-                      id="v-lipsync-prompt"
-                      value={vPrompt}
-                      onChange={(e) => setVPrompt(e.target.value)}
-                      placeholder="可不填；例如：人物面带微笑眼神交流，在暖光咖啡厅自然讲述，镜头轻微缓慢推进..."
-                      rows={2}
-                      className="bg-background"
-                    />
-                  </div>
-                ) : vPromptMode === "storyboard" && !isViggleAnimate ? (
-                  <StoryboardBuilder
-                    durationSec={vDuration}
-                    onPromptSynthesized={handleStoryboardPrompt}
-                  />
-                ) : isVideoEditKind && !isViggleAnimate ? (
-                  <PromptMentionTextarea
-                    id="v-prompt-mention"
-                    label={
-                      videoModel === "video_viggle_remake"
-                        ? "重拍修改说明（输入 @ 可引用素材或历史成片）"
-                        : "视频修改说明（输入 @ 可引用素材或历史成片）"
-                    }
-                    value={vPrompt}
-                    onChange={setVPrompt}
-                    placeholder={
-                      videoModel === "video_viggle_remake"
-                        ? "例如：保留原视频人物动作，把背景换成飘雪的东京街头，主角换成 <Picture 1> 的造型..."
-                        : "例如：保持 <Picture 1> 人物外观，跟着 <Video 1> 的动作在霓虹雨夜奔跑..."
-                    }
-                    rows={4}
-                    required={videoModel !== "video_viggle_remake"}
-                    headerAction={renderEnhanceButton(
-                      "video_edit",
-                      vPrompt,
-                      setVPrompt
-                    )}
-                    uploadedItems={videoUploadedMentions}
-                    cachedItems={cachedAllMentions}
-                    onSelectCached={(jobId, art, kind) =>
-                      addFileToReferenceAndGetTag(jobId, art, kind, "video")
-                    }
-                  />
-                ) : !isViggleAnimate ? (
-                  <PromptMentionTextarea
-                    id="v-prompt"
-                    label="画面与声音描述（输入 @ 可引用历史图片设为首尾帧或转多参考）"
-                    value={vPrompt}
-                    onChange={setVPrompt}
-                    placeholder="描述画面构图、人物动作、运镜方向与环境音效（如雨声、车流、风声）；输入 @ 可快速引用历史图片..."
-                    rows={4}
-                    required
-                    headerAction={renderEnhanceButton(
-                      "video_gen",
-                      vPrompt,
-                      setVPrompt
-                    )}
-                    uploadedItems={fl2vaUploadedMentions}
-                    cachedItems={cachedImageMentions}
-                    onSelectCached={async () => null}
-                    enableTagHighlight={false}
-                    fl2vaHandlers={fl2vaMentionHandlers}
-                  />
-                ) : (
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <Label htmlFor="v-prompt" className="text-xs font-medium">
-                        补充说明（可选 · 留空即可直接无缝换角）
-                      </Label>
-                    </div>
-                    <Textarea
-                      id="v-prompt"
-                      value={vPrompt}
-                      onChange={(e) => setVPrompt(e.target.value)}
-                      placeholder="可不填；如需调整光影氛围或细节可在此补充..."
-                      rows={2}
-                      className="bg-background"
-                    />
-                  </div>
-                )}
-
-                {/* 按所选模型动态切换素材槽 */}
-                {lipSyncMode ? (
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <FileDropZone
-                      label="人物照片（正脸或半身，必填）"
-                      accept="image/*"
-                      maxFiles={1}
-                      files={vRefImages}
-                      onChange={setVRefImages}
-                      required
-                    />
-                    <FileDropZone
-                      label="人声 / 歌曲音频（必填 · 自动适配时长）"
-                      accept="audio/*"
-                      maxFiles={1}
-                      files={vRefAudios}
-                      onChange={setVRefAudios}
-                      required
-                    />
-                  </div>
-                ) : videoModel === "video_viggle_animate" ? (
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <FileDropZone
-                      label="原动作视频（保留动作与镜头）"
-                      accept="video/*"
-                      maxFiles={1}
-                      files={vRefVideos}
-                      onChange={setVRefVideos}
-                      required
-                    />
-                    <FileDropZone
-                      label="目标人物图（要替换成谁）"
-                      accept="image/*"
-                      maxFiles={1}
-                      files={vRefImages}
-                      onChange={setVRefImages}
-                      required
-                    />
-                  </div>
-                ) : videoModel === "video_viggle_remake" ? (
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <FileDropZone
-                      label="原视频（保留动作与物理运动）"
-                      accept="video/*"
-                      maxFiles={1}
-                      files={vRefVideos}
-                      onChange={setVRefVideos}
-                      required
-                    />
-                    <FileDropZone
-                      label="替换参考图（角色 / 道具 / 场景，可选）"
-                      accept="image/*"
-                      multiple
-                      maxFiles={4}
-                      files={vRefImages}
-                      onChange={setVRefImages}
-                      tagPrefix="Picture"
-                      onInsertTag={(tag) => appendTag(setVPrompt, tag)}
-                    />
-                  </div>
-                ) : isVideoEditKind ? (
-                  <div className="grid gap-3 sm:grid-cols-3">
-                    <FileDropZone
-                      label="参考图片（人物/道具）"
-                      accept="image/*"
-                      multiple
-                      maxFiles={9}
-                      files={vRefImages}
-                      onChange={setVRefImages}
-                      tagPrefix="Picture"
-                      onInsertTag={(tag) => appendTag(setVPrompt, tag)}
-                    />
-                    <FileDropZone
-                      label="参考视频（动作/镜头）"
-                      accept="video/*"
-                      multiple
-                      maxFiles={3}
-                      files={vRefVideos}
-                      onChange={setVRefVideos}
-                      tagPrefix="Video"
-                      onInsertTag={(tag) => appendTag(setVPrompt, tag)}
-                    />
-                    <FileDropZone
-                      label="参考音频（人声/配乐）"
-                      accept="audio/*"
-                      multiple
-                      maxFiles={2}
-                      files={vRefAudios}
-                      onChange={setVRefAudios}
-                      tagPrefix="Audio"
-                      onInsertTag={(tag) => appendTag(setVPrompt, tag)}
-                    />
-                  </div>
-                ) : videoModel === "video_wan22_i2v_a14b" ||
-                  (!isWan22Model(videoModel) && vGenInputMode === "frames") ? (
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <FileDropZone
-                      label={
-                        videoModel === "video_wan22_i2v_a14b"
-                          ? "首帧画面（Wan 2.2 I2V 必填）"
-                          : "首帧画面（图生视频起点）"
-                      }
-                      accept="image/*"
-                      files={vFirstFrame}
-                      onChange={setVFirstFrame}
-                      required={videoModel === "video_wan22_i2v_a14b"}
-                    />
-                    <FileDropZone
-                      label="尾帧画面（可选 · 首尾帧过渡）"
-                      accept="image/*"
-                      files={vLastFrame}
-                      onChange={setVLastFrame}
-                    />
-                  </div>
-                ) : null}
-              </div>
-
-              {/* 右栏：出片参数面板 + 主提交按钮 */}
-              <div className="space-y-3.5 rounded-xl border border-border/80 bg-[var(--surface-subtle)] p-3.5">
-                <ResolutionControl
-                  mode="video"
-                  width={vWidth}
-                  height={vHeight}
-                  onChange={(w, h) => {
-                    setVWidth(w);
-                    setVHeight(h);
-                  }}
-                />
-
-                {(() => {
-                  const fallbackSpec = getFallbackVideoDurationSpec(videoModel);
-                  const rItem = readinessMap.get(videoModel);
-                  const minSec = Math.round(
-                    rItem?.native_min_duration_sec ?? fallbackSpec.minSec
-                  );
-                  const nativeMaxSec = Math.round(
-                    rItem?.native_max_duration_sec ?? fallbackSpec.nativeMaxSec
-                  );
-                  const fps = rItem?.native_fps ?? fallbackSpec.fps;
-                  const supportsLongVideo =
-                    rItem?.supports_long_video ?? fallbackSpec.supportsLongVideo;
-                  const maxSec = supportsLongVideo ? 60 : nativeMaxSec;
-                  const clampedDur = Math.min(
-                    maxSec,
-                    Math.max(minSec, vDuration)
-                  );
-                  const segs =
-                    supportsLongVideo && clampedDur > nativeMaxSec
-                      ? planLongVideoSegments(clampedDur, nativeMaxSec, minSec)
-                      : null;
-                  const segHint = segs
-                    ? `自动分 ${segs.length} 段（${segs.map((s) => `${s}s`).join("+")}）· 边出片边预览`
-                    : `${fps} 帧/秒 · ≤${nativeMaxSec}s 原生不分段`;
-                  return (
-                    <ParameterSlider
-                      label="视频时长"
-                      value={clampedDur}
-                      min={minSec}
-                      max={maxSec}
-                      step={1}
-                      unit="秒"
-                      hint={segHint}
-                      onChange={setVDuration}
-                    />
-                  );
-                })()}
-
-                {isWan22Model(videoModel) && (
-                  <label
-                    title="开启后自动挂载官方 lightx2v 4 步蒸馏 LoRA（免 CFG，速度提升约 10 倍；首次使用自动下载约 2.4 GB）"
-                    className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-primary/35 bg-primary/[0.06] px-3 py-2 text-xs"
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <Zap className="size-3.5 text-primary" />
-                      <span>极速 4 步蒸馏（Lightning · 10× 提速）</span>
-                    </span>
-                    <Switch
-                      size="sm"
-                      checked={vWanLightning}
-                      onCheckedChange={(checked) => {
-                        setVWanLightning(checked);
-                        if (checked && vSteps !== null && vSteps > 8) {
-                          setVSteps(4);
-                        }
-                      }}
-                    />
-                  </label>
-                )}
-
-                {!isWan22Model(videoModel) && (
-                  <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-3 py-2 text-xs">
-                    <span className="inline-flex items-center gap-2">
-                      <Volume2 className="size-3.5 text-primary" />
-                      <span>同步立体声配音与音效</span>
-                    </span>
-                    <Switch
-                      size="sm"
-                      checked={vAudio}
-                      onCheckedChange={setVAudio}
-                    />
-                  </label>
-                )}
-
-                {onToggleLightVae && !isWan22Model(videoModel) && (
-                  <label
-                    title="开启后启用轻量极速视频解码（LightVAE），大幅缩短成片出图时间"
-                    className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-3 py-2 text-xs"
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <Zap className="size-3.5 text-amber-500" />
-                      <span>极速解码（LightVAE）</span>
-                    </span>
-                    <Switch
-                      size="sm"
-                      disabled={isTogglingLightVae}
-                      checked={Boolean(accelConfig?.use_light_vae)}
-                      onCheckedChange={(checked) =>
-                        void handleLightVaeSwitch(checked)
-                      }
-                    />
-                  </label>
-                )}
-
-                <LoraPluginPicker
-                  modality="video"
-                  value={vLoras}
-                  onChange={setVLoras}
-                />
-
-                <BatchCountPicker
-                  unit="条"
-                  value={batchCount}
-                  onChange={setBatchCount}
-                />
-
-                <AdvancedParamsCollapsible
-                  open={advancedOpen}
-                  onOpenChange={setAdvancedOpen}
-                >
-                  <ParameterSlider
-                    label="画面精细度（步数）"
-                    value={vSteps}
-                    autoValue={selectedVideoSpec.defaultSteps}
-                    autoLabel={`自动 (${selectedVideoSpec.defaultSteps})`}
-                    min={1}
-                    max={60}
-                    step={1}
-                    onChange={setVSteps}
-                    onResetAuto={() => setVSteps(null)}
-                  />
-                  <SeedField value={vSeed} onChange={setVSeed} />
-                  {!selectedVideoSpec.isDistilled && !isViggle && (
-                    <div className="space-y-1">
-                      <Label
-                        htmlFor="v-neg-prompt"
-                        className="text-[11px] text-muted-foreground"
-                      >
-                        不希望出现的元素（可选）
-                      </Label>
-                      <Input
-                        id="v-neg-prompt"
-                        value={vNegPrompt}
-                        onChange={(e) => setVNegPrompt(e.target.value)}
-                        placeholder="例如：模糊、变形、文字水印、闪烁..."
-                        className="h-8 bg-background text-xs"
-                      />
-                    </div>
-                  )}
-                </AdvancedParamsCollapsible>
-
-                <Button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="h-10 w-full gap-2 text-sm font-medium"
-                >
-                  {isSubmitting ? (
-                    <Loader2 className="size-4 animate-spin" />
-                  ) : (
-                    <Send className="size-4" />
-                  )}
-                  <span>{videoSubmitLabel}</span>
-                </Button>
-              </div>
-            </form>
-          </TabsContent>
-
-          {/* =============================================================== */}
-          {/* Tab 2: 🖼️ 图片（H3-Image / Qwen-Image 2.1 / FLUX.3 Klein）       */}
-          {/* =============================================================== */}
-          <TabsContent value="image" className="space-y-4">
-            <ModelSelectorPanel
-              models={IMAGE_MODEL_CATALOG}
-              selectedId={imageModel}
-              onSelect={handleSelectImageModel}
-              readinessMap={readinessMap}
-              anyPrefetchActive={anyPrefetchActive}
-              prefetchBusyId={prefetchBusyId}
-              onPrefetchFeature={onPrefetchFeature}
-            />
-
-            <ModelReadinessBanner
-              feature={featureMap.get(effectiveImageFeatureId)}
-              readiness={readinessMap.get(effectiveImageFeatureId)}
-              featureId={effectiveImageFeatureId}
-              isBusy={busyFeatureId === effectiveImageFeatureId}
-              anyPrefetchActive={anyPrefetchActive}
-              prefetchBusyId={prefetchBusyId}
-              onSmartLoad={(fid) => onSmartLoad(fid)}
-              onPrefetchFeature={onPrefetchFeature}
-              onOpenModelsModal={onOpenModelsModal}
-            />
-
-            <form
-              onSubmit={handleImageSubmit}
-              className="grid items-start gap-5 lg:grid-cols-[minmax(0,1.22fr)_minmax(310px,0.78fr)]"
-            >
-              {/* 左栏：描述 + 画风预设 + 专属能力控制区 + 智能参考图区 */}
-              <div className="min-w-0 space-y-4">
-                <PromptMentionTextarea
-                  id="i-prompt-mention"
-                  label={
-                    iRefImages.length > 0
-                      ? "修图与融合说明（输入 @ 可直接选图或引用历史作品）"
-                      : "画面描述（不传图直接生图，传图后自动切换为多图修图）"
-                  }
-                  value={iPrompt}
-                  onChange={setIPrompt}
-                  placeholder={
-                    isQwenImageModel && iQwenLayerMode === "extract_subject"
-                      ? "可留空（默认完整抠出主体并透明化背景），也可指定需保留的主体，如：仅保留画面中央的橘猫..."
-                      : isFlux3ImageModel
-                        ? "例如：极简咖啡品牌海报，可开启下方坐标框精准画框排版、局部改写或消除物体..."
-                        : iRefImages.length > 0
-                          ? "例如：保持 <Picture 1> 人物长相不变，把背景换成日落雪山并增加暖色逆光..."
-                          : "例如：清晨阳光洒进木质咖啡馆窗边，热拿铁冒着轻烟，胶片电影质感，浅景深构图..."
-                  }
-                  rows={4}
-                  required={
-                    !(
-                      isQwenImageModel && iQwenLayerMode === "extract_subject"
-                    ) &&
-                    !(
-                      isFlux3ImageModel &&
-                      iBBoxEnabled &&
-                      iBoundingBoxes.length > 0
-                    )
-                  }
-                  headerAction={renderEnhanceButton(
-                    iRefImages.length > 0 ? "image_edit" : "image_t2i",
-                    iPrompt,
-                    setIPrompt
-                  )}
-                  uploadedItems={imageUploadedMentions}
-                  cachedItems={cachedImageMentions}
-                  onSelectCached={(jobId, art, kind) =>
-                    addFileToReferenceAndGetTag(jobId, art, kind, "image")
-                  }
-                />
-
-                <ImageSpecialPanels
-                  isQwenImageModel={isQwenImageModel}
-                  isFlux3ImageModel={isFlux3ImageModel}
-                  supportsMaskPaint={supportsMaskPaint}
-                  stylePreset={iStylePreset}
-                  onStylePresetChange={setIStylePreset}
-                  transparentBg={iTransparentBg}
-                  onTransparentBgChange={setITransparentBg}
-                  qwenLayerMode={iQwenLayerMode}
-                  onSelectQwenLayerMode={handleSelectQwenLayerMode}
-                  posterText={iPosterText}
-                  onPosterTextChange={setIPosterText}
-                  bboxEnabled={iBBoxEnabled}
-                  onBBoxEnabledChange={setIBBoxEnabled}
-                  boundingBoxes={iBoundingBoxes}
-                  onBoundingBoxesChange={setIBoundingBoxes}
-                  maskEnabled={iMaskEnabled}
-                  onMaskEnabledChange={setIMaskEnabled}
-                  onMaskChange={handleMaskChange}
-                  hasMask={Boolean(iMaskFile)}
-                  width={iWidth}
-                  height={iHeight}
-                  refImages={iRefImages}
-                />
-
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <Badge
-                      variant="outline"
-                      className={cn(
-                        "h-5.5 text-[11px] font-normal",
-                        iRefImages.length > 0
-                          ? "border-primary/40 bg-primary/8 text-primary"
-                          : "text-muted-foreground"
-                      )}
-                    >
-                      {iRefImages.length > 0
-                        ? `当前自动模式：多图修图与融合（已选 ${iRefImages.length} / ${imageMaxRefs} 张）`
-                        : "当前自动模式：文字生图（上传图片后自动变为修图）"}
-                    </Badge>
-                  </div>
-
-                  <FileDropZone
-                    label={`参考图片（可选 · 最多 ${imageMaxRefs} 张）`}
-                    hint="点缩略图插入 <Picture N>，支持左右调序"
-                    accept="image/*"
-                    multiple
-                    maxFiles={imageMaxRefs}
-                    files={iRefImages}
-                    onChange={setIRefImages}
-                    tagPrefix="Picture"
-                    onInsertTag={(tag) => appendTag(setIPrompt, tag)}
-                  />
-                </div>
-              </div>
-
-              {/* 右栏：出片参数面板 + 主提交按钮 */}
-              <div className="space-y-3.5 rounded-xl border border-border/80 bg-[var(--surface-subtle)] p-3.5">
-                <ResolutionControl
-                  mode="image"
-                  width={iWidth}
-                  height={iHeight}
-                  onChange={(w, h) => {
-                    setIWidth(w);
-                    setIHeight(h);
-                  }}
-                />
-
-                <LoraPluginPicker
-                  modality="image"
-                  value={iLoras}
-                  onChange={setILoras}
-                />
-
-                <BatchCountPicker
-                  unit="张"
-                  value={batchCount}
-                  onChange={setBatchCount}
-                />
-
-                <AdvancedParamsCollapsible
-                  open={advancedOpen}
-                  onOpenChange={setAdvancedOpen}
-                >
-                  <ParameterSlider
-                    label="画面精细度（步数）"
-                    value={iSteps}
-                    min={1}
-                    max={80}
-                    step={1}
-                    onChange={setISteps}
-                  />
-                  <ParameterSlider
-                    label="文字贴合度"
-                    value={iCfg}
-                    min={1.0}
-                    max={15.0}
-                    step={0.5}
-                    onChange={setICfg}
-                  />
-                  <SeedField value={iSeed} onChange={setISeed} />
-                  <div className="space-y-1">
-                    <Label
-                      htmlFor="i-neg-prompt"
-                      className="text-[11px] text-muted-foreground"
-                    >
-                      不希望出现的元素（可选）
-                    </Label>
-                    <Input
-                      id="i-neg-prompt"
-                      value={iNegPrompt}
-                      onChange={(e) => setINegPrompt(e.target.value)}
-                      placeholder="例如：低画质、模糊、水印、畸形手指..."
-                      className="h-8 bg-background text-xs"
-                    />
-                  </div>
-                </AdvancedParamsCollapsible>
-
-                <Button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="h-10 w-full gap-2 text-sm font-medium"
-                >
-                  {isSubmitting ? (
-                    <Loader2 className="size-4 animate-spin" />
-                  ) : (
-                    <Send className="size-4" />
-                  )}
-                  <span>{imageSubmitLabel}</span>
-                </Button>
-              </div>
-            </form>
-          </TabsContent>
+          <ImageWorkbenchTab
+            imageModel={imageModel}
+            effectiveImageFeatureId={effectiveImageFeatureId}
+            onSelectImageModel={handleSelectImageModel}
+            iPrompt={iPrompt}
+            setIPrompt={setIPrompt}
+            iNegPrompt={iNegPrompt}
+            setINegPrompt={setINegPrompt}
+            iStylePreset={iStylePreset}
+            setIStylePreset={setIStylePreset}
+            iWidth={iWidth}
+            iHeight={iHeight}
+            setIWidth={setIWidth}
+            setIHeight={setIHeight}
+            iSteps={iSteps}
+            setISteps={setISteps}
+            iCfg={iCfg}
+            setICfg={setICfg}
+            iSeed={iSeed}
+            setISeed={setISeed}
+            iRefImages={iRefImages}
+            setIRefImages={setIRefImages}
+            iMaskEnabled={iMaskEnabled}
+            setIMaskEnabled={setIMaskEnabled}
+            hasMask={Boolean(iMaskFile)}
+            onMaskChange={handleMaskChange}
+            iLoras={iLoras}
+            setILoras={setILoras}
+            iTransparentBg={iTransparentBg}
+            setITransparentBg={setITransparentBg}
+            iQwenLayerMode={iQwenLayerMode}
+            onSelectQwenLayerMode={handleSelectQwenLayerMode}
+            iPosterText={iPosterText}
+            setIPosterText={setIPosterText}
+            iBBoxEnabled={iBBoxEnabled}
+            setIBBoxEnabled={setIBBoxEnabled}
+            iBoundingBoxes={iBoundingBoxes}
+            setIBoundingBoxes={setIBoundingBoxes}
+            isQwenImageModel={isQwenImageModel}
+            isFlux3ImageModel={isFlux3ImageModel}
+            supportsMaskPaint={supportsMaskPaint}
+            imageMaxRefs={imageMaxRefs}
+            batchCount={batchCount}
+            setBatchCount={setBatchCount}
+            advancedOpen={advancedOpen}
+            setAdvancedOpen={setAdvancedOpen}
+            isSubmitting={isSubmitting}
+            imageSubmitLabel={imageSubmitLabel}
+            featureMap={featureMap}
+            readinessMap={readinessMap}
+            busyFeatureId={busyFeatureId}
+            anyPrefetchActive={anyPrefetchActive}
+            prefetchBusyId={prefetchBusyId}
+            onSmartLoad={onSmartLoad}
+            onPrefetchFeature={onPrefetchFeature}
+            onOpenModelsModal={onOpenModelsModal}
+            onSubmit={handleImageSubmit}
+            renderEnhanceButton={renderEnhanceButton}
+            appendTag={appendTag}
+            imageUploadedMentions={imageUploadedMentions}
+            cachedImageMentions={cachedImageMentions}
+            addFileToReferenceAndGetTag={addFileToReferenceAndGetTag}
+          />
         </Tabs>
       </CardContent>
     </Card>

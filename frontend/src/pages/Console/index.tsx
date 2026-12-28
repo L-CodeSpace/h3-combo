@@ -178,11 +178,16 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
           isLookingUp={jobMonitor.isLookingUp}
           viewerRole={jobMonitor.viewerRole}
           viewerUserId={jobMonitor.viewerUserId}
+          browserFingerprint={jobMonitor.browserFingerprint}
+          isCustomUserId={jobMonitor.isCustomUserId}
+          serverTotal={jobMonitor.serverTotal}
           serverOwners={jobMonitor.serverOwners}
           adminOwnerFilter={jobMonitor.adminOwnerFilter}
           isSyncingServerJobs={jobMonitor.isSyncingServerJobs}
           onAdminOwnerFilterChange={jobMonitor.setAdminOwnerFilter}
           onSyncServerJobs={() => jobMonitor.syncServerJobs()}
+          onSwitchUserId={jobMonitor.switchUserId}
+          onResetUserId={jobMonitor.resetUserId}
           onLookup={jobMonitor.lookupJob}
           onClearLookup={jobMonitor.clearLookup}
           onRefreshJob={jobMonitor.refreshOneJob}

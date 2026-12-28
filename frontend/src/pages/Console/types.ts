@@ -1,6 +1,6 @@
-export type EngineMode = "auto" | "cuda" | "mock";
+type EngineMode = "auto" | "cuda" | "mock";
 
-export type HardwareTier =
+type HardwareTier =
   | "L4_24G"
   | "A100_40G"
   | "A100_80G"
@@ -130,7 +130,7 @@ export type ActivityPhase =
 
 export type ActivityEventLevel = "info" | "success" | "warning" | "error";
 
-export interface LoaderActivity {
+interface LoaderActivity {
   phase: ActivityPhase;
   feature_id: FeatureId | null;
   component_id: ComponentId | null;
@@ -147,7 +147,7 @@ export interface LoaderActivity {
   updated_at: string;
 }
 
-export interface InferenceActivity {
+interface InferenceActivity {
   job_id: string;
   feature_id: FeatureId;
   feature_name: string;
@@ -161,7 +161,7 @@ export interface InferenceActivity {
   updated_at: string;
 }
 
-export interface ActivityEvent {
+interface ActivityEvent {
   event_id: string;
   timestamp: string;
   level: ActivityEventLevel;
@@ -184,7 +184,7 @@ export interface ServerActivitySnapshot {
   updated_at: string;
 }
 
-export type FeatureReadinessKind =
+type FeatureReadinessKind =
   | "READY_NOW"
   | "LOADING"
   | "PREFETCHING"
@@ -303,9 +303,9 @@ export type JobStage =
   | "failed"
   | "cancelled";
 
-export type PriorityTier = "VRAM_PRIORITY" | "RAM_WARM";
+type PriorityTier = "VRAM_PRIORITY" | "RAM_WARM";
 
-export interface HardwareProfile {
+interface HardwareProfile {
   cuda_available: boolean;
   effective_engine: EngineMode;
   device_name: string;
@@ -329,7 +329,7 @@ export interface LiveMemoryTelemetry {
   ram_available_gb: number;
 }
 
-export interface QueueSummary {
+interface QueueSummary {
   total_queued: number;
   vram_priority_queued: number;
   ram_warm_queued: number;
@@ -344,7 +344,7 @@ export interface SystemStatusResponse {
   activity?: ServerActivitySnapshot;
 }
 
-export interface ComponentUsage {
+interface ComponentUsage {
   component_id: ComponentId;
   display_name: string;
   effective_tier: StorageTier;
@@ -357,7 +357,7 @@ export interface ComponentUsage {
   shared_by_features: FeatureId[];
 }
 
-export interface BudgetCalculation {
+interface BudgetCalculation {
   features: FeatureId[];
   quality_preset: QualityPreset;
   video_duration_sec: number;
@@ -436,7 +436,7 @@ export interface AccelerationConfig {
   enable_late_cfg_skip: boolean;
 }
 
-export interface ResolvedAccelerationPlan {
+interface ResolvedAccelerationPlan {
   attention_backend: AttentionBackend;
   text_encoder_quant: QuantMode;
   dit_quant: QuantMode;
@@ -475,7 +475,7 @@ export interface ArtifactMeta {
   download_url: string;
 }
 
-export type JobPriority = "HIGH" | "NORMAL" | "LOW";
+type JobPriority = "HIGH" | "NORMAL" | "LOW";
 
 export interface JobProgressSnapshot {
   job_id: string;
@@ -785,11 +785,10 @@ export type SmartActionKind =
   | "LOAD_TO_VRAM"
   | "LOAD_TO_OFFLOAD"
   | "PROMOTE_TO_VRAM"
-  | "DEMOTE_TO_RAM"
   | "UNLOAD_TO_DISK"
   | "DRAIN_AND_UNLOAD";
 
-export interface SmartLoadAction {
+interface SmartLoadAction {
   kind: SmartActionKind;
   feature_id: FeatureId;
   feature_name: string;
@@ -803,7 +802,7 @@ export interface SmartLoadAction {
   reason: string;
 }
 
-export interface LoadedFeatureUsage {
+interface LoadedFeatureUsage {
   feature_id: FeatureId;
   display_name: string;
   state: FeatureLifecycleState;

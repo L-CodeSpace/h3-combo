@@ -1,6 +1,7 @@
 import {
   ChevronDown,
   Filter,
+  Fingerprint,
   History,
   Inbox,
   LayoutGrid,
@@ -45,6 +46,7 @@ import type {
 } from "../types";
 import { ArtifactLightbox } from "./ArtifactLightbox";
 import { JobCard, type JobCardLayout } from "./JobCard";
+import { UserIdentityDialog } from "./UserIdentityDialog";
 
 const GALLERY_LAYOUT_STORAGE_KEY = "h3_combo_gallery_layout";
 
@@ -66,11 +68,16 @@ interface JobsPanelProps {
   isLookingUp: boolean;
   viewerRole?: "user" | "admin";
   viewerUserId?: string | null;
+  browserFingerprint?: string | null;
+  isCustomUserId?: boolean;
+  serverTotal?: number;
   serverOwners?: JobOwnerSummary[];
   adminOwnerFilter?: string;
   isSyncingServerJobs?: boolean;
   onAdminOwnerFilterChange?: (ownerId: string) => void;
   onSyncServerJobs?: () => Promise<void>;
+  onSwitchUserId?: (nextId: string) => Promise<boolean>;
+  onResetUserId?: () => Promise<void>;
   onLookup: (jobId: string, saveToLocal: boolean) => Promise<void>;
   onClearLookup: () => void;
   onRefreshJob: (jobId: string) => Promise<void>;
@@ -102,11 +109,16 @@ export function JobsPanel({
   isLookingUp,
   viewerRole = "user",
   viewerUserId = null,
+  browserFingerprint = null,
+  isCustomUserId = false,
+  serverTotal = 0,
   serverOwners = [],
   adminOwnerFilter = "__all__",
   isSyncingServerJobs = false,
   onAdminOwnerFilterChange,
   onSyncServerJobs,
+  onSwitchUserId,
+  onResetUserId,
   onLookup,
   onClearLookup,
   onRefreshJob,
@@ -125,6 +137,7 @@ export function JobsPanel({
     null
   );
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [identityDialogOpen, setIdentityDialogOpen] = useState(false);
 
   // 本地缓存历史搜索、类型筛选与排版布局（卡片 / 列表）
   const [historyQuery, setHistoryQuery] = useState("");
@@ -167,8 +180,9 @@ export function JobsPanel({
       });
   }, [storedJobs, historyQuery, historyKind]);
 
+  const totalAvailable = Math.max(storedJobs.length, serverTotal);
   const fetchedCount = Math.min(storedJobs.length, fetchedWindowSize);
-  const remaining = Math.max(0, storedJobs.length - fetchedWindowSize);
+  const remaining = Math.max(0, totalAvailable - fetchedCount);
   const hasFilter = historyQuery.trim().length > 0 || historyKind !== "all";
 
   const handleLookupSubmit = async (evt: React.FormEvent) => {
@@ -189,7 +203,7 @@ export function JobsPanel({
                 variant="secondary"
                 className="font-mono text-[11px] tabular-nums"
               >
-                {storedJobs.length}
+                {totalAvailable}
               </Badge>
               {viewerRole === "admin" ? (
                 <Badge
@@ -201,21 +215,32 @@ export function JobsPanel({
                 </Badge>
               ) : (
                 viewerUserId && (
-                  <span
-                    title={`当前浏览器持久化身份 ID（换硬件优先沿用 localStorage）：${viewerUserId}`}
-                    className="hidden rounded border border-border/70 bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground sm:inline-flex"
+                  <button
+                    type="button"
+                    onClick={() => setIdentityDialogOpen(true)}
+                    title={`点击复制或粘贴旧指纹 ID 找回历史作品（当前：${viewerUserId}）`}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-normal transition-colors",
+                      isCustomUserId
+                        ? "border-primary/45 bg-primary/10 text-primary hover:bg-primary/15"
+                        : "border-border/70 bg-muted/50 text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                    )}
                   >
-                    ID: {viewerUserId.slice(0, 12)}
-                  </span>
+                    <Fingerprint className="size-3" />
+                    <span>
+                      {isCustomUserId ? "已恢复" : "ID"}:{" "}
+                      {viewerUserId.slice(0, 12)}
+                    </span>
+                  </button>
                 )
               )}
             </CardTitle>
             <div className="flex items-center gap-2">
-              {storedJobs.length > 0 && (
+              {totalAvailable > 0 && (
                 <span className="text-[11px] text-muted-foreground tabular-nums">
                   {viewerRole === "admin"
-                    ? `共 ${storedJobs.length} 条全员记录`
-                    : `已显示最近 ${fetchedCount} 条（共 ${storedJobs.length} 条）`}
+                    ? `共 ${totalAvailable} 条全员记录`
+                    : `已显示最近 ${fetchedCount} 条（共 ${totalAvailable} 条）`}
                 </span>
               )}
               {onSyncServerJobs && (
@@ -564,6 +589,20 @@ export function JobsPanel({
         artifact={previewArtifact}
         onClose={() => setPreviewArtifact(null)}
       />
+
+      {/* Browser Fingerprint Identity Copy / Restore Dialog */}
+      {onSwitchUserId && onResetUserId && (
+        <UserIdentityDialog
+          open={identityDialogOpen}
+          onOpenChange={setIdentityDialogOpen}
+          currentUserId={viewerUserId}
+          browserFingerprint={browserFingerprint}
+          isCustomUserId={isCustomUserId}
+          isSyncing={isSyncingServerJobs}
+          onSwitchUserId={onSwitchUserId}
+          onResetUserId={onResetUserId}
+        />
+      )}
 
       {/* Clear Local History Confirmation Dialog */}
       <Dialog open={confirmClearOpen} onOpenChange={setConfirmClearOpen}>
