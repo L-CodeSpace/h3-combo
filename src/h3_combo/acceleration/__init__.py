@@ -18,6 +18,7 @@ from h3_combo.acceleration.cache_compile import (
     resolve_cache_strategy,
     resolve_compile_mode,
     resolve_h3_text_encoder_mode,
+    unwrap_compiled_modules,
 )
 from h3_combo.acceleration.chunked_ffn import (
     apply_chunked_feed_forward,
@@ -83,4 +84,5 @@ __all__ = [
     "resolve_h3_text_encoder_mode",
     "resolve_offload_engine",
     "resolve_quant_mode",
+    "unwrap_compiled_modules",
 ]

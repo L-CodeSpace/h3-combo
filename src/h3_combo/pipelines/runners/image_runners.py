@@ -191,25 +191,37 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
     )
 
     qwen_offload = rc.plan.offload_engine
+    te_staged_to_cpu = False
     if qwen_offload == OffloadEngine.NONE_RESIDENT:
-        te_on_cuda = False
         te_mod = getattr(pipe, "text_encoder", None)
-        if te_mod is not None:
-            with contextlib.suppress(StopIteration, Exception):
-                te_on_cuda = next(te_mod.parameters()).is_cuda
-        free_vram_gb = 0.0
-        if torch_mod.cuda.is_available():
-            with contextlib.suppress(Exception):
-                torch_mod.cuda.empty_cache()
-                free_vram_gb = torch_mod.cuda.mem_get_info()[0] / (1024**3)
-        can_full_vram = engine.hardware.usable_vram_gb >= 19.0 and (
-            te_on_cuda or free_vram_gb >= 10.0
-        )
-        if can_full_vram and not getattr(pipe, "_h3_model_cpu_offload_applied", False):
+        tr_mod = getattr(pipe, "transformer", None)
+        vae_mod = getattr(pipe, "vae", None)
+        can_all_resident = engine.hardware.usable_vram_gb >= 32.0
+        if can_all_resident and not getattr(pipe, "_h3_model_cpu_offload_applied", False):
             pipe.to("cuda")
+            logger.info("Qwen-Image 2.1 全组件已常驻 CUDA 显存（>=32 GB 大显存零换页模式）")
+        elif (
+            engine.hardware.usable_vram_gb >= 14.0
+            and hasattr(pipe, "encode_prompt")
+            and not getattr(pipe, "_h3_model_cpu_offload_applied", False)
+        ):
+            # 22-24 GB 卡（L4 / 4090）：仅让 6.8 GB DiT + 0.63 GB VAE 永久常驻 CUDA
+            # （保留区域编译 0.85s/步 + 免分块 VAE 解码 14 GB 充裕余量），
+            # 8.8 GB text_encoder 仅在编码瞬间上卡、编完立即迁回 CPU，杜绝 VAE 解码 OOM。
+            if te_mod is not None and hasattr(te_mod, "to"):
+                with contextlib.suppress(Exception):
+                    te_mod.to("cpu")
+            if torch_mod.cuda.is_available():
+                with contextlib.suppress(Exception):
+                    torch_mod.cuda.empty_cache()
+            if tr_mod is not None and hasattr(tr_mod, "to"):
+                tr_mod.to("cuda")
+            if vae_mod is not None and hasattr(vae_mod, "to"):
+                vae_mod.to("cuda")
+            te_staged_to_cpu = True
             logger.info(
-                "Qwen-Image 2.1 全组件已常驻 CUDA 显存（零 CPU 换页，当前空闲显存 %.2f GB）",
-                free_vram_gb,
+                "Qwen-Image 2.1 已启用 DiT+VAE 常驻显存 / 文本编码器按需上卡模式"
+                "（保留区域编译极速去噪并为 VAE 解码预留 ~14 GB 余量）"
             )
         elif hasattr(pipe, "enable_model_cpu_offload"):
             if not getattr(pipe, "_h3_model_cpu_offload_applied", False):
@@ -256,13 +268,13 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
             enc_params = inspect.signature(pipe.encode_prompt).parameters
             encode_accepts_image = "image" in enc_params
 
-    if (
-        rc.plan.enable_prompt_cache
-        and not mask_img_path
+    can_preencode_qwen = (
+        not mask_img_path
         and hasattr(pipe, "encode_prompt")
-        and (not ref_paths or (encode_accepts_image and bool(qwen_visual_fp)))
-    ):
-        _apply_qwen_prompt_cache(
+        and (not ref_paths or encode_accepts_image)
+    )
+    if can_preencode_qwen and (rc.plan.enable_prompt_cache or te_staged_to_cpu):
+        preencoded = _apply_qwen_prompt_cache(
             engine=engine,
             pipe=pipe,
             cache_key=cache_key,
@@ -271,16 +283,47 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
             dtype=rc.dtype,
             torch_mod=torch_mod,
             visual_fingerprint=qwen_visual_fp,
+            use_prompt_cache=bool(
+                rc.plan.enable_prompt_cache and (not ref_paths or qwen_visual_fp)
+            ),
+            stage_text_encoder_on_cuda=te_staged_to_cpu,
         )
+        if te_staged_to_cpu and not preencoded:
+            # 极少数带不支持参数回退常规路径时，临时上卡 text_encoder 并在推理后迁回 CPU
+            te_mod_fb = getattr(pipe, "text_encoder", None)
+            if te_mod_fb is not None and hasattr(te_mod_fb, "to"):
+                te_mod_fb.to("cuda")
+            vae_mod_fb = getattr(pipe, "vae", None)
+            if vae_mod_fb is not None and hasattr(vae_mod_fb, "enable_tiling"):
+                with contextlib.suppress(Exception):
+                    vae_mod_fb.enable_tiling()
+    elif te_staged_to_cpu:
+        te_mod_fb = getattr(pipe, "text_encoder", None)
+        if te_mod_fb is not None and hasattr(te_mod_fb, "to"):
+            te_mod_fb.to("cuda")
+        vae_mod_fb = getattr(pipe, "vae", None)
+        if vae_mod_fb is not None and hasattr(vae_mod_fb, "enable_tiling"):
+            with contextlib.suppress(Exception):
+                vae_mod_fb.enable_tiling()
 
-    qwen_out = engine._run_pipe_with_oom_fallback(
-        pipe=pipe,
-        transformer=rc.transformer,
-        call_kwargs=qwen_kwargs,
-        current_offload=qwen_offload,
-        report=rc.report,
-        steps=rc.steps,
-    )
+    try:
+        qwen_out = engine._run_pipe_with_oom_fallback(
+            pipe=pipe,
+            transformer=rc.transformer,
+            call_kwargs=qwen_kwargs,
+            current_offload=qwen_offload,
+            report=rc.report,
+            steps=rc.steps,
+        )
+    finally:
+        if te_staged_to_cpu:
+            te_mod_end = getattr(pipe, "text_encoder", None)
+            if te_mod_end is not None and hasattr(te_mod_end, "to"):
+                with contextlib.suppress(Exception):
+                    te_mod_end.to("cpu")
+            if torch_mod.cuda.is_available():
+                with contextlib.suppress(Exception):
+                    torch_mod.cuda.empty_cache()
     out_images = getattr(qwen_out, "images", qwen_out)
     rc.report(JobStage.DECODE, rc.steps, rc.steps, "正在保存 Qwen-Image 2.1 PNG 图像...")
     out_png = ctx.output_dir / "output.png"
@@ -303,7 +346,9 @@ def _apply_qwen_prompt_cache(
     dtype: Any,
     torch_mod: Any,
     visual_fingerprint: str | None = None,
-) -> None:
+    use_prompt_cache: bool = True,
+    stage_text_encoder_on_cuda: bool = False,
+) -> bool:
     cache_extra: dict[str, Any] = {"cfg": qwen_kwargs["true_cfg_scale"], "dtype": str(dtype)}
     if visual_fingerprint:
         cache_extra["visual_fp"] = visual_fingerprint
@@ -313,9 +358,13 @@ def _apply_qwen_prompt_cache(
         negative_prompt=str(qwen_kwargs.get("negative_prompt", "")),
         extra=cache_extra,
     )
-    cached_q = engine._prompt_cache.get(qwen_p_key)
+    cached_q = engine._prompt_cache.get(qwen_p_key) if use_prompt_cache else None
     if cached_q is not None:
-        exec_dev = getattr(pipe, "_execution_device", torch_mod.device("cuda"))
+        exec_dev = (
+            torch_mod.device("cuda")
+            if torch_mod.cuda.is_available()
+            else getattr(pipe, "_execution_device", torch_mod.device("cpu"))
+        )
         qwen_kwargs.pop("prompt", None)
         qwen_kwargs["prompt_embeds"] = cached_q["prompt_embeds"].to(device=exec_dev, dtype=dtype)
         if cached_q.get("prompt_embeds_mask") is not None:
@@ -333,12 +382,19 @@ def _apply_qwen_prompt_cache(
             "Qwen-Image 2.1 命中多模态提示词缓存（含参考图=%s），跳过 8.8 GB 文本编码。",
             bool(visual_fingerprint),
         )
-        return
+        return True
 
+    te_mod = getattr(pipe, "text_encoder", None)
     try:
-        exec_dev = getattr(pipe, "_execution_device", torch_mod.device("cuda"))
+        exec_dev = (
+            torch_mod.device("cuda")
+            if torch_mod.cuda.is_available()
+            else getattr(pipe, "_execution_device", torch_mod.device("cpu"))
+        )
+        if stage_text_encoder_on_cuda and te_mod is not None and hasattr(te_mod, "to"):
+            te_mod.to(exec_dev)
         enc_extra: dict[str, Any] = {}
-        if visual_fingerprint and "image" in qwen_kwargs:
+        if "image" in qwen_kwargs:
             enc_extra["image"] = qwen_kwargs["image"]
         with torch_mod.no_grad():
             enc_pos = pipe.encode_prompt(prompt=qwen_prompt, device=exec_dev, **enc_extra)
@@ -367,13 +423,24 @@ def _apply_qwen_prompt_cache(
             qwen_kwargs["negative_prompt_embeds"] = npe
             if npe_mask is not None:
                 qwen_kwargs["negative_prompt_embeds_mask"] = npe_mask
-        engine._prompt_cache.put(qwen_p_key, store_q)
+        if use_prompt_cache:
+            engine._prompt_cache.put(qwen_p_key, store_q)
         qwen_kwargs.pop("prompt", None)
         qwen_kwargs["prompt_embeds"] = pe
         if pe_mask is not None:
             qwen_kwargs["prompt_embeds_mask"] = pe_mask
     except Exception as exc:
         logger.debug("Qwen-Image 2.1 提示词缓存预编码回退常规路径（%s）", exc)
+        return False
+    else:
+        return True
+    finally:
+        if stage_text_encoder_on_cuda and te_mod is not None and hasattr(te_mod, "to"):
+            with contextlib.suppress(Exception):
+                te_mod.to("cpu")
+            if torch_mod.cuda.is_available():
+                with contextlib.suppress(Exception):
+                    torch_mod.cuda.empty_cache()
 
 
 def run_flux3_klein(engine: Any, rc: RunnerContext) -> RunnerResult:

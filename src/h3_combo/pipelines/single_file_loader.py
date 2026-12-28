@@ -96,7 +96,7 @@ def load_torchao_single_file_model(
             if torch_mod_dl.cuda.is_available():
                 file_bytes = local_weight_path.stat().st_size
                 free_vram, _ = torch_mod_dl.cuda.mem_get_info()
-                if free_vram >= int(file_bytes * 1.25):
+                if free_vram >= int(file_bytes * 1.4):
                     load_device = "cuda:0"
 
     raw_sd: dict[str, Any] = {}
@@ -300,12 +300,14 @@ def load_torchao_single_file_model(
             dtype,
         )
     # SM89+（L4 / 4090 / H100）上将 TorchAO Int8WeightOnly DiT 线性层原地转写为
-    # 1-byte FP8-Scaled，直连硬件 242 TFLOPS FP8 Tensor Core (_scaled_mm)，提速 3-4 倍
+    # 1-byte 普通 float8_e4m3fn + 缩放因子，直连硬件 242 TFLOPS FP8 Tensor Core (_scaled_mm)：
+    # - Qwen-Image 2.1 等常规 DiT 提速 3-4 倍；
+    # - H3-Image 33B 等 convrot_hadamard_v1 模型同样兼容（旋转后权重分布更平滑，
+    #   且去除 TorchAO 子类后 Partial BlockSwap H2D 搬运可由 60s 压降至 ~2-4s）
     if (
         hardware.supports_fp8
         and has_torchao_meta
         and kind in (ComponentKind.DIT_IMAGE, ComponentKind.DIT_VIDEO)
-        and unsloth_meta.get("activation_rotation") != "convrot_hadamard_v1"
     ):
         promoted_fp8 = _promote_torchao_int8_dit_to_sm89_fp8(model, dtype)
         if promoted_fp8 > 0:

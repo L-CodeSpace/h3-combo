@@ -140,6 +140,7 @@ def apply_chunked_feed_forward(
 
 
 _SGL_KERNEL_PROBED: bool | None = None
+_INT8_GEMM_SELECTED: str | None = None
 
 
 def _probe_sgl_int8_scaled_mm_ready() -> bool:
@@ -156,12 +157,98 @@ def _probe_sgl_int8_scaled_mm_ready() -> bool:
     except Exception as exc:
         logger.warning(
             "检测到 sgl_kernel 已安装但当前 CUDA/PyTorch ABI 加载失败（%s），"
-            "将安全回退 Triton INT8 核。",
+            "将自动择优 PyTorch 原生 cuBLASLt (torch._int_mm) 或 Triton INT8 核。",
             exc,
         )
         ready = False
     _SGL_KERNEL_PROBED = ready
     return ready
+
+
+def _select_best_int8_gemm(int8_mods: list[Any]) -> str | None:
+    """选择当前 GPU 上最快的 W8A8 INT8 GEMM 后端（sgl > 实机 30ms 微基准择优 cublas vs triton）。"""
+    global _INT8_GEMM_SELECTED
+    if _INT8_GEMM_SELECTED is not None:
+        return _INT8_GEMM_SELECTED
+    if _probe_sgl_int8_scaled_mm_ready():
+        _INT8_GEMM_SELECTED = "sgl"
+        return "sgl"
+
+    try:
+        torch_mod = importlib.import_module("torch")
+    except ImportError:
+        return None
+    if not torch_mod.cuda.is_available() or not hasattr(torch_mod, "_int_mm"):
+        return None
+
+    probe_mod: Any = None
+    for im in int8_mods:
+        if callable(getattr(im, "_kernels", None)) and callable(
+            getattr(im, "set_kernel_options", None)
+        ):
+            probe_mod = im
+            break
+    if probe_mod is None:
+        return None
+
+    orig_choice = (
+        probe_mod.KERNEL_OPTIONS.get("int8_gemm", "auto")
+        if isinstance(getattr(probe_mod, "KERNEL_OPTIONS", None), dict)
+        else "auto"
+    )
+    try:
+        kernels = probe_mod._kernels()
+        if kernels is None or not callable(getattr(kernels, "int8_matmul", None)):
+            return None
+        dev = torch_mod.device("cuda")
+        # 典型 H3 Flash 线性层规模（4096×4096×4096，仅占 ~48 MB 显存，耗时 ~30ms）
+        a = torch_mod.randint(-127, 127, (4096, 4096), dtype=torch_mod.int8, device=dev)
+        b = torch_mod.randint(-127, 127, (4096, 4096), dtype=torch_mod.int8, device=dev)
+        sa = torch_mod.ones(4096, dtype=torch_mod.float32, device=dev)
+        sb = torch_mod.ones(4096, dtype=torch_mod.float32, device=dev)
+
+        def _time_backend(
+            name: str,
+            mat_a: Any,
+            mat_b: Any,
+            scale_a: Any,
+            scale_b: Any,
+        ) -> float:
+            probe_mod.set_kernel_options(int8_gemm=name)
+            with torch_mod.no_grad():
+                _ = kernels.int8_matmul(mat_a, mat_b, scale_a, scale_b)
+                torch_mod.cuda.synchronize()
+                start_evt = torch_mod.cuda.Event(enable_timing=True)
+                end_evt = torch_mod.cuda.Event(enable_timing=True)
+                start_evt.record()
+                for _ in range(3):
+                    _ = kernels.int8_matmul(mat_a, mat_b, scale_a, scale_b)
+                end_evt.record()
+                torch_mod.cuda.synchronize()
+            return float(start_evt.elapsed_time(end_evt)) / 3.0
+
+        triton_ms = _time_backend("triton", a, b, sa, sb)
+        cublas_ms = _time_backend("cublas", a, b, sa, sb)
+        del a, b, sa, sb
+        torch_mod.cuda.empty_cache()
+
+        chosen = "cublas" if cublas_ms < triton_ms * 0.98 else "triton"
+        _INT8_GEMM_SELECTED = chosen
+        logger.info(
+            "HyperFlow H3 Flash INT8 GEMM 启动微基准完成（4096³）："
+            "cublas=%.2fms vs triton=%.2fms -> 自动选用 %s",
+            cublas_ms,
+            triton_ms,
+            chosen,
+        )
+    except Exception as exc:
+        logger.debug("HyperFlow INT8 GEMM 微基准跳过（%s），保持默认策略。", exc)
+        return None
+    else:
+        return chosen
+    finally:
+        with contextlib.suppress(Exception):
+            probe_mod.set_kernel_options(int8_gemm=orig_choice)
 
 
 def apply_hyperflow_flash_optimizations(
@@ -197,10 +284,8 @@ def apply_hyperflow_flash_optimizations(
         return result
     result["is_hyperflow_flash"] = True
 
-    # 1) W8A8 INT8 Hadamard 旋转量化内核切至 factored（8.5 KiB 共享内存），
-    #    若环境已安装且 ABI 可用 sgl_kernel，自动启用 CUTLASS 融合 int8_scaled_mm（1.25×–1.45×）
-    has_sgl_kernel = _probe_sgl_int8_scaled_mm_ready()
-    desired_gemm = "sgl" if has_sgl_kernel else None
+    # 1) W8A8 INT8 Hadamard 旋转量化切至 factored（8.5 KiB 共享内存），
+    #    并自动选择当前 GPU 最快 INT8 GEMM（sgl > 实机择优 cublas vs triton）
     int8_mods: list[Any] = []
     int8_cls = getattr(model_mod, "Int8RotLinear", None)
     if int8_cls is not None:
@@ -210,6 +295,8 @@ def apply_hyperflow_flash_optimizations(
     pkg_int8 = sys.modules.get("hyperflow_h3_flash.int8")
     if pkg_int8 is not None and pkg_int8 not in int8_mods:
         int8_mods.append(pkg_int8)
+    desired_gemm = _select_best_int8_gemm(int8_mods) if int8_mods else None
+    logged_kernel_opt = False
     for im in int8_mods:
         set_ko = getattr(im, "set_kernel_options", None)
         if callable(set_ko):
@@ -226,12 +313,14 @@ def apply_hyperflow_flash_optimizations(
                     if desired_gemm is not None:
                         ko_kwargs["int8_gemm"] = desired_gemm
                     set_ko(**ko_kwargs)
-                    logger.info(
-                        "已启用 HyperFlow H3 Flash INT8 官方内核调优"
-                        "（rotate_quant=%s，int8_gemm=%s，8.5 KiB 共享内存高占用）",
-                        rotate_quant,
-                        desired_gemm or "auto",
-                    )
+                    if not logged_kernel_opt:
+                        logged_kernel_opt = True
+                        logger.info(
+                            "已启用 HyperFlow H3 Flash INT8 官方内核调优"
+                            "（rotate_quant=%s，int8_gemm=%s，8.5 KiB 共享内存高占用）",
+                            rotate_quant,
+                            desired_gemm or "auto",
+                        )
                 result["rotate_quant"] = rotate_quant
                 if desired_gemm is not None:
                     result["int8_gemm"] = desired_gemm

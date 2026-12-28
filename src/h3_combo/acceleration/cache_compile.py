@@ -184,6 +184,25 @@ def configure_cuda_global_flags(enable_tf32: bool) -> None:
         pass
 
 
+def unwrap_compiled_modules(model: Any) -> int:
+    """清除模块及子块上的 torch.compile 区域编译包装，防动态换页触发设备错配。"""
+    if model is None:
+        return 0
+    unwrapped = 0
+    modules_iter = model.modules() if hasattr(model, "modules") else (model,)
+    for mod in modules_iter:
+        if getattr(mod, "_compiled_call_impl", None) is not None:
+            mod._compiled_call_impl = None
+            unwrapped += 1
+    if unwrapped > 0:
+        logger.info(
+            "已卸载 %s 的 %d 个区域编译子模块包装，确保动态显存换页安全回退。",
+            type(model).__name__,
+            unwrapped,
+        )
+    return unwrapped
+
+
 def _is_regional_compile_unsafe(transformer: Any) -> bool:
     """识别不兼容 torch.compile 区域编译的自定义量化主干（防图断裂与重编译崩溃）。"""
     if transformer is None:

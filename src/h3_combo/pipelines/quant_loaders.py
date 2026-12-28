@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import importlib
 import inspect
 import json
@@ -471,6 +472,15 @@ def _promote_torchao_int8_dit_to_sm89_fp8(
         return 0
 
     scales: dict[str, Any] = {}
+    failed_layers: list[str] = []
+
+    def _quantize_to_fp8_tensor(raw_weight: Any) -> tuple[Any, Any]:
+        w_fp32 = raw_weight.dequantize().detach().to(dtype=torch_mod.float32)
+        amax = w_fp32.abs().amax().clamp(min=1e-12)
+        scale_w = (amax / 448.0).to(dtype=torch_mod.float32)
+        w_fp8 = (w_fp32 / scale_w).clamp(-448.0, 448.0).to(dtype=fp8_e4m3).contiguous()
+        del w_fp32, amax
+        return w_fp8, scale_w
 
     def _convert(parent: Any, prefix: str) -> None:
         for child_name, child in list(parent.named_children()):
@@ -488,17 +498,37 @@ def _promote_torchao_int8_dit_to_sm89_fp8(
                     and (child.out_features % 16 == 0)
                     and (child.in_features * child.out_features >= min_weight_elems)
                 ):
+                    orig_dev = weight.device
                     try:
-                        w_fp32 = weight.data.dequantize().detach().to(dtype=torch_mod.float32)
-                        amax = w_fp32.abs().amax().clamp(min=1e-12)
-                        scale_w = (amax / 448.0).to(dtype=torch_mod.float32)
-                        w_fp8 = (
-                            (w_fp32 / scale_w).clamp(-448.0, 448.0).to(dtype=fp8_e4m3).contiguous()
-                        )
+                        w_fp8, scale_w = _quantize_to_fp8_tensor(weight.data)
                         child.weight = nn_mod.Parameter(w_fp8, requires_grad=False)
                         scales[fqn] = scale_w
                     except Exception as exc:
-                        logger.debug("跳过 Int8->FP8 提升 %s：%s", fqn, exc)
+                        # 显存碎片/峰值 OOM 时自动清理显存并回落 CPU 完成转写，确保 100% 层全部晋升
+                        err_lower = f"{type(exc).__name__}: {exc}".lower()
+                        if ("out of memory" in err_lower or "outofmemory" in err_lower) and getattr(
+                            orig_dev, "type", ""
+                        ) == "cuda":
+                            with contextlib.suppress(Exception):
+                                torch_mod.cuda.empty_cache()
+                            try:
+                                cpu_q = weight.data.detach().to("cpu")
+                                child.weight = nn_mod.Parameter(
+                                    torch_mod.empty(0, device="cpu"), requires_grad=False
+                                )
+                                del weight
+                                torch_mod.cuda.empty_cache()
+                                w_fp8_cpu, scale_w_cpu = _quantize_to_fp8_tensor(cpu_q)
+                                del cpu_q
+                                child.weight = nn_mod.Parameter(
+                                    w_fp8_cpu.to(device=orig_dev), requires_grad=False
+                                )
+                                scales[fqn] = scale_w_cpu.to(device=orig_dev)
+                                continue
+                            except Exception as retry_exc:
+                                failed_layers.append(f"{fqn} ({retry_exc})")
+                        else:
+                            failed_layers.append(f"{fqn} ({exc})")
                 else:
                     try:
                         w_bf = (
@@ -506,11 +536,18 @@ def _promote_torchao_int8_dit_to_sm89_fp8(
                         )
                         child.weight = nn_mod.Parameter(w_bf, requires_grad=False)
                     except Exception as exc:
-                        logger.debug("跳过小层 Int8->BF16 展开 %s：%s", fqn, exc)
+                        failed_layers.append(f"{fqn} ({exc})")
                 continue
             _convert(child, fqn)
 
-    _convert(model, "")
+    with torch_mod.no_grad():
+        _convert(model, "")
+    if failed_layers:
+        logger.warning(
+            "有 %d 个 TorchAO Int8 层未能转写为 SM89 FP8（首项：%s），可能影响单步推理速度。",
+            len(failed_layers),
+            failed_layers[0],
+        )
     if not scales:
         return 0
     return _wrap_scaled_fp8_modules(
@@ -768,15 +805,24 @@ def _wrap_convrot_hadamard_linears(
             nn_mod.Module.__init__(self)
             self.in_features = orig.in_features
             self.out_features = orig.out_features
-            self.weight = orig.weight
-            self.bias = orig.bias
             self._convrot_group_size = grp_size
+            if getattr(orig, "_h3_fp8_cast_wrapped", False):
+                # 嵌套已提升的 SM89 FP8-Scaled 线性层：先做 Hadamard 旋转再走硬件 _scaled_mm
+                self._inner_linear: Any = orig
+                self.register_parameter("weight", None)
+                self.register_parameter("bias", None)
+            else:
+                self._inner_linear = None
+                self.weight = orig.weight
+                self.bias = orig.bias
 
         def forward(self, x: Any) -> Any:
             shape = x.shape
             grp = self._convrot_group_size
             mat = _get_convrot_hadamard(torch_mod, grp, x.device, x.dtype)
             rotated = torch_mod.matmul(x.reshape(-1, shape[-1] // grp, grp), mat).reshape(shape)
+            if self._inner_linear is not None:
+                return self._inner_linear(rotated)
             return f_mod.linear(rotated, self.weight, self.bias)
 
     wrapped = 0

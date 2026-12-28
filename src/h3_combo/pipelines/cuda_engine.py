@@ -32,6 +32,7 @@ from h3_combo.acceleration import (
     reset_taylor_cache,
     resolve_acceleration_plan,
     resolve_h3_text_encoder_mode,
+    unwrap_compiled_modules,
 )
 from h3_combo.catalog import (
     COMPONENTS,
@@ -1395,6 +1396,12 @@ class H3CudaEngine:
                 raise
 
             logger.warning("检测到 CUDA OOM，正在清理显存碎片并降级异步换页重试一次：%s", exc)
+            # 先卸除区域编译包装再挂 Group Offload，避免 torch._dynamo 触发 cuda/cpu 设备错配崩溃
+            unwrap_compiled_modules(transformer)
+            vae_mod = getattr(pipe, "vae", None)
+            if vae_mod is not None and hasattr(vae_mod, "enable_tiling"):
+                with contextlib.suppress(Exception):
+                    vae_mod.enable_tiling()
             _flush_cuda_cache()
             report(
                 JobStage.ENCODE,
