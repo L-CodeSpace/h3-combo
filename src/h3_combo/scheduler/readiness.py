@@ -21,10 +21,13 @@ from h3_combo.scheduler.manager import ModelManager
 from h3_combo.scheduler.prefetch import BackgroundPrefetchManager, PrefetchStatus
 from h3_combo.scheduler.smart_load import SmartActionKind, SmartLoadPlan, plan_smart_load
 
-# 仅估算“下载完成后”的本地载入/切换吞吐速率（GB/s），网络下载耗时另算
+# 仅估算“下载完成后”的本地载入/切换吞吐速率（GB/s），按 L4 v0.1.29 实测校准：
+# - Direct-to-GPU safetensors 直载 DiT：约 3.0 GB/s（FLUX.3 6GB=1.0s, Qwen 6.8GB=1.6s）
+# - CPU/RAM 端文本编码器、VAE 与多专家卸载组件：约 0.45 GB/s（Qwen 总计 27s, Wan 2.2 总计 ~92s）
 _VRAM_TO_RAM_GB_S = 6.0
 _RAM_TO_VRAM_GB_S = 4.0
-_DISK_TO_MEM_GB_S = 1.8
+_DIRECT_GPU_LOAD_GB_S = 3.0
+_DISK_TO_CPU_GB_S = 0.45
 
 
 class FeatureReadinessKind(StrEnum):
@@ -149,17 +152,33 @@ def _estimate_post_download_seconds(
         elif act.kind == SmartActionKind.PROMOTE_TO_VRAM:
             total_sec += max(1.5, size_gb / _RAM_TO_VRAM_GB_S)
         elif act.kind in (SmartActionKind.LOAD_TO_VRAM, SmartActionKind.LOAD_TO_OFFLOAD):
-            # 统计目标功能尚未载入内存/显存的所有依赖组件（按从磁盘读入估算）
-            deps = FEATURES[act.feature_id].dependencies
-            disk_read_gb = sum(
-                get_component_size_gb(COMPONENTS[cid], COMPONENTS[cid].default_quant)
-                for cid in deps
-                if cid not in loaded_components
-            )
-            if disk_read_gb <= 0.0:
+            # 区分 Direct-to-GPU 直载主干与 CPU 端加载组件，贴合真实 Colab SSD 载入耗时
+            feat_spec = FEATURES[act.feature_id]
+            deps = feat_spec.dependencies
+            direct_gpu_gb = 0.0
+            cpu_disk_gb = 0.0
+            for cid in deps:
+                if cid in loaded_components:
+                    continue
+                comp_spec = COMPONENTS[cid]
+                comp_gb = get_component_size_gb(comp_spec, comp_spec.default_quant)
+                is_direct_vram_dit = (
+                    act.kind == SmartActionKind.LOAD_TO_VRAM
+                    and cid == feat_spec.primary_component
+                    and comp_spec.weight_file is not None
+                    and cid not in (ComponentId.WAN22_T2V_HIGH_14B, ComponentId.WAN22_I2V_HIGH_14B)
+                )
+                if is_direct_vram_dit:
+                    direct_gpu_gb += comp_gb
+                else:
+                    cpu_disk_gb += comp_gb
+            if direct_gpu_gb <= 0.0 and cpu_disk_gb <= 0.0:
                 total_sec += 1.0
             else:
-                total_sec += max(3.0, disk_read_gb / _DISK_TO_MEM_GB_S + 2.0)
+                total_sec += max(
+                    3.0,
+                    direct_gpu_gb / _DIRECT_GPU_LOAD_GB_S + cpu_disk_gb / _DISK_TO_CPU_GB_S + 2.0,
+                )
 
     return max(1, math.ceil(total_sec))
 

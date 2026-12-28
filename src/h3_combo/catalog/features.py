@@ -121,7 +121,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description="基于 MiniMax-H3-Image 的原生高清文生图，最高直出 4K（16MP）。",
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
-        benchmark_h100_seconds=22,
+        benchmark_h100_seconds=16,
         benchmark_spec_label="1024×1024 · 6步",
     ),
     FeatureId.IMAGE_EDIT: FeatureSpec(
@@ -149,7 +149,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ),
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
-        benchmark_h100_seconds=25,
+        benchmark_h100_seconds=18,
         benchmark_spec_label="1024×1024 · 6步",
     ),
     FeatureId.IMAGE_QWEN_21: FeatureSpec(
@@ -175,7 +175,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
             "通义千问 7B 单流全能生图与编辑模型，原生支持透明通道 PNG 生成/主体抠图、"
             "精准海报文字渲染及最多 10 张参考图融合。"
         ),
-        benchmark_h100_seconds=28,
+        benchmark_h100_seconds=24,
         benchmark_spec_label="1024×1024 · 40步",
     ),
     FeatureId.IMAGE_QWEN_21_TURBO: FeatureSpec(
@@ -201,7 +201,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
             "Qwen-Image 2.1 官方 8 步极速加速版（CFG=1.0），同样完整支持原生透明通道、"
             "主体抠图与 10 图融合编辑。"
         ),
-        benchmark_h100_seconds=12,
+        benchmark_h100_seconds=5,
         benchmark_spec_label="1024×1024 · 8步",
     ),
     FeatureId.IMAGE_FLUX3_KLEIN: FeatureSpec(
@@ -227,7 +227,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
             "Black Forest Labs 5.6B 开源图像生成与精修模型，支持画框指定物体位置、"
             "框内局部改写、移动物体或一键消除，轻松与视频模型共存。"
         ),
-        benchmark_h100_seconds=14,
+        benchmark_h100_seconds=5,
         benchmark_spec_label="1024×1024 · 16步",
     ),
     # ------------------------------------------------------------------
@@ -258,7 +258,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ),
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
-        benchmark_h100_seconds=38,
+        benchmark_h100_seconds=32,
         benchmark_spec_label="5s 720p · 6步",
         native_min_duration_sec=5.0,
         native_max_duration_sec=15.0,
@@ -288,7 +288,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description="20B 剪枝均衡版文生/图生/首尾帧视频+立体声模型，兼顾速度与电影质感。",
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
-        benchmark_h100_seconds=95,
+        benchmark_h100_seconds=80,
         benchmark_spec_label="5s 720p · 20步",
         native_min_duration_sec=5.0,
         native_max_duration_sec=15.0,
@@ -320,7 +320,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ),
         min_recommended_vram_gb=40.0,
         min_recommended_ram_gb=80.0,
-        benchmark_h100_seconds=180,
+        benchmark_h100_seconds=150,
         benchmark_spec_label="5s 720p · 28步",
         native_min_duration_sec=5.0,
         native_max_duration_sec=15.0,
@@ -349,7 +349,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ephemeral=False,
         supports_editing=False,
         use_case="阿里通义万相 2.2 双专家 MoE 文生视频，超过 5s 自动按原生 5s 切段续写至 60s",
-        speed_hint="MoE · 40步",
+        speed_hint="MoE · 4/40步",
         recommended_for="电影质感 T2V",
         description=(
             "Wan 2.2 T2V A14B（高/低噪双 14B MoE 专家，Comfy-Org FP8 预量化），"
@@ -357,8 +357,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ),
         min_recommended_vram_gb=20.0,
         min_recommended_ram_gb=32.0,
-        benchmark_h100_seconds=90,
-        benchmark_spec_label="5s 720p · 40步",
+        benchmark_h100_seconds=32,
+        benchmark_spec_label="5s 480p · Lightning 4步",
         native_min_duration_sec=2.0,
         native_max_duration_sec=5.0,
         native_fps=16,
@@ -383,7 +383,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ephemeral=False,
         supports_editing=False,
         use_case="通义万相 2.2 双专家图生/首尾帧视频，超过 5s 自动按原生 5s 切段续写",
-        speed_hint="MoE · 40步",
+        speed_hint="MoE · 4/40步",
         recommended_for="高保真图生视频",
         description=(
             "Wan 2.2 I2V A14B（高/低噪双 14B MoE 专家，Comfy-Org FP8 预量化），"
@@ -391,8 +391,8 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ),
         min_recommended_vram_gb=20.0,
         min_recommended_ram_gb=32.0,
-        benchmark_h100_seconds=95,
-        benchmark_spec_label="5s 720p · 40步",
+        benchmark_h100_seconds=35,
+        benchmark_spec_label="5s 480p · Lightning 4步",
         native_min_duration_sec=2.0,
         native_max_duration_sec=5.0,
         native_fps=16,
@@ -424,7 +424,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description="4-8 步极速全能多参考视频生成与指令视频编辑，支持上传参考图片、视频与音频。",
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
-        benchmark_h100_seconds=42,
+        benchmark_h100_seconds=36,
         benchmark_spec_label="5s 720p · 6步",
     ),
     FeatureId.VIDEO_PRUNED_REF2VA: FeatureSpec(
@@ -449,7 +449,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description="20B 剪枝多参考视频生成与编辑模型，支持多图、参考视频与音频融合。",
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
-        benchmark_h100_seconds=105,
+        benchmark_h100_seconds=88,
         benchmark_spec_label="5s 720p · 20步",
     ),
     FeatureId.VIDEO_PRO_REF2VA: FeatureSpec(
@@ -476,7 +476,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         ),
         min_recommended_vram_gb=40.0,
         min_recommended_ram_gb=80.0,
-        benchmark_h100_seconds=195,
+        benchmark_h100_seconds=165,
         benchmark_spec_label="5s 720p · 28步",
     ),
     # ------------------------------------------------------------------
@@ -504,7 +504,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description="基于 MiniMax-H3 的 DMD 少步角色替换模型，保留原镜头动作精准替换人物。",
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
-        benchmark_h100_seconds=48,
+        benchmark_h100_seconds=40,
         benchmark_spec_label="5s 720p · 6步",
     ),
     FeatureId.VIDEO_VIGGLE_REMAKE: FeatureSpec(
@@ -529,7 +529,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         description="Viggle 全景重拍模型，支持多角色替换、道具增删、天气光影与整体风格重制。",
         min_recommended_vram_gb=36.0,
         min_recommended_ram_gb=64.0,
-        benchmark_h100_seconds=50,
+        benchmark_h100_seconds=42,
         benchmark_spec_label="5s 720p · 6步",
     ),
 }
@@ -624,7 +624,8 @@ def estimate_feature_generation_time(
     elif "A100" in name_upper or total_vram_gb >= 38.0:
         compute_factor = 1.35
     elif "L4" in name_upper or total_vram_gb >= 20.0:
-        compute_factor = 2.4
+        # 按 v0.1.29 SM89 FP8 + 区域编译 L4 实测校准（FLUX.3 10.6s / Qwen Turbo 11.3s）
+        compute_factor = 2.2
     else:
         compute_factor = 3.2
 
@@ -637,7 +638,7 @@ def estimate_feature_generation_time(
         if total_vram_gb >= 48.0 and not uses_offload_stream:
             penalty_pct = 100
         elif total_vram_gb >= 20.0 and total_ram_gb >= 32.0:
-            penalty_pct = 125
+            penalty_pct = 120
         else:
             penalty_pct = 240
     elif not needs_32b_te:
@@ -653,20 +654,21 @@ def estimate_feature_generation_time(
             penalty_pct = 100
         elif total_vram_gb >= 36.0 and total_ram_gb >= 64.0:
             if is_33b_pro_video:
-                penalty_pct = 180
+                penalty_pct = 160
             elif uses_offload_stream or total_vram_gb < 48.0:
                 penalty_pct = 130
             else:
                 penalty_pct = 100
         elif total_ram_gb >= 64.0:
-            penalty_pct = 280 if is_33b_pro_video else 220
+            penalty_pct = 250 if is_33b_pro_video else 200
         else:
+            # 53 GB 容器上双阶段隔离 + PartialBlockSwap v2 连续双槽换页实测倍率
             if spec.modality == FeatureModality.IMAGE:
-                penalty_pct = 550
+                penalty_pct = 380
             elif is_33b_pro_video:
-                penalty_pct = 530
+                penalty_pct = 420
             else:
-                penalty_pct = 400
+                penalty_pct = 320
 
     est_total = max(base_sec, round(base_sec * penalty_pct / 100.0))
     upgrade_recommended = penalty_pct >= 150
