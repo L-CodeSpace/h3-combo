@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -804,6 +805,44 @@ class JobArtifactsResponse(BaseModel):
     artifacts: tuple[ArtifactMeta, ...] = Field(description="该任务产出的文件元信息列表。")
 
 
+class JobOwnerSummary(BaseModel):
+    """管理员视角下的用户任务聚合摘要。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    owner_id: str = Field(description="用户标识（历史未标记任务为 __legacy__）。")
+    label: str = Field(description="面向界面的简短显示名称。")
+    job_count: int = Field(ge=0, description="该用户的任务总数。")
+    latest_at: datetime = Field(description="该用户最近一次提交任务的时间（UTC）。")
+
+
+class JobListResponse(BaseModel):
+    """按用户隔离或管理员全员视角的服务端任务列表响应。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    viewer_role: Literal["user", "admin"] = Field(
+        description="当前请求生效的查看权限（user=仅看本人，admin=可看全部用户）。"
+    )
+    viewer_user_id: str | None = Field(
+        default=None,
+        description="当前请求上报的用户 ID。",
+    )
+    admin_secret_invalid: bool = Field(
+        default=False,
+        description="前端携带了非空管理员密钥但服务端未配置或校验未通过时为 true。",
+    )
+    total: int = Field(ge=0, description="符合筛选条件的任务总数。")
+    jobs: tuple[JobProgressSnapshot, ...] = Field(
+        default=(),
+        description="当前页任务快照列表（按创建时间倒序）。",
+    )
+    owners: tuple[JobOwnerSummary, ...] = Field(
+        default=(),
+        description="仅管理员视角返回的全员用户聚合清单，用于筛选；普通用户恒为空。",
+    )
+
+
 __all__ = [
     "AccelerationConfig",
     "AccelerationStatusResponse",
@@ -823,6 +862,8 @@ __all__ = [
     "ImageEditRequest",
     "ImageGenerateRequest",
     "JobArtifactsResponse",
+    "JobListResponse",
+    "JobOwnerSummary",
     "JobPriority",
     "JobProgressSnapshot",
     "LoraAdapterSpec",

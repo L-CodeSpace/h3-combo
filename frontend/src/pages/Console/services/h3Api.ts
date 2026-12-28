@@ -12,6 +12,7 @@ import type {
   FeaturesReadinessSnapshot,
   ImageEditPayload,
   ImageGeneratePayload,
+  JobListResponse,
   JobProgressSnapshot,
   LogQueryResponse,
   LoraPresetInfo,
@@ -35,6 +36,7 @@ import type {
   VideoGeneratePayload,
   VideoUpscalePayload,
 } from "../types";
+import { getAdminSecret, getOrInitUserId } from "./clientIdentity";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -103,7 +105,17 @@ async function apiRequest<T>(
   url: string,
   init?: RequestInit
 ): Promise<{ status: number; data: T }> {
-  const resp = await fetch(url, init);
+  const headers = new Headers(init?.headers);
+  const userId = await getOrInitUserId();
+  if (userId && !headers.has("X-H3-User-Id")) {
+    headers.set("X-H3-User-Id", userId);
+  }
+  const adminSecret = getAdminSecret();
+  if (adminSecret && !headers.has("X-H3-Admin-Secret")) {
+    headers.set("X-H3-Admin-Secret", adminSecret);
+  }
+
+  const resp = await fetch(url, { ...init, headers });
   const text = await resp.text();
   let parsed: unknown = null;
   let parseFailed = false;
@@ -504,6 +516,30 @@ export async function submitVideoUpscale(
       body: JSON.stringify(payload),
     }
   );
+  return data;
+}
+
+export async function listServerJobs(params?: {
+  limit?: number;
+  offset?: number;
+  owner_id?: string | null;
+  modality?: "all" | "image" | "video";
+}): Promise<JobListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.limit !== undefined) {
+    qs.set("limit", String(params.limit));
+  }
+  if (params?.offset !== undefined) {
+    qs.set("offset", String(params.offset));
+  }
+  if (params?.owner_id && params.owner_id.trim()) {
+    qs.set("owner_id", params.owner_id.trim());
+  }
+  if (params?.modality && params.modality !== "all") {
+    qs.set("modality", params.modality);
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const { data } = await apiRequest<JobListResponse>(`/jobs${suffix}`);
   return data;
 }
 

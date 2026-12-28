@@ -94,6 +94,7 @@ function parseStoredEntry(value: unknown): StoredJobEntry | null {
   if (typeof record.job_id !== "string" || !record.job_id.trim()) return null;
   return {
     job_id: record.job_id,
+    owner_id: typeof record.owner_id === "string" ? record.owner_id : undefined,
     feature_id: typeof record.feature_id === "string" ? record.feature_id : "",
     prompt: typeof record.prompt === "string" ? record.prompt : "",
     source: record.source === "manual" ? "manual" : "local",

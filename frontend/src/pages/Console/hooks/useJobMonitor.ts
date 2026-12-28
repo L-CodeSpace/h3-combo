@@ -1,8 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import {
+  ADMIN_SECRET_STORAGE_KEY,
+  USER_ID_STORAGE_KEY,
+  getAdminSecret,
+  getOrInitUserId,
+} from "../services/clientIdentity";
 import {
   cancelJob,
   getJobProgress,
+  listServerJobs,
   subscribeJobEvents,
 } from "../services/h3Api";
 import {
@@ -16,21 +23,113 @@ import { generateImageThumbnail } from "../services/thumbnailCache";
 import type {
   CachedArtifactSummary,
   JobCacheEntry,
+  JobOwnerSummary,
   JobProgressSnapshot,
+  QualityPreset,
   StoredJobEntry,
   StoredJobParams,
 } from "../types";
 
+const VALID_QUALITY_PRESETS = new Set<QualityPreset>([
+  "480p",
+  "720p",
+  "1080p",
+  "1k",
+  "2k",
+  "4k",
+]);
+
+function snapshotToStoredParams(
+  snap: JobProgressSnapshot
+): StoredJobParams | undefined {
+  const raw = snap.params_summary;
+  if (!raw || typeof raw !== "object") return undefined;
+  const tab = snap.feature_id.startsWith("image") ? "image" : "video";
+  const params: StoredJobParams = {
+    tab,
+    model_variant: snap.feature_id,
+  };
+  if (typeof raw.negative_prompt === "string") {
+    params.negative_prompt = raw.negative_prompt;
+  }
+  if (typeof raw.width === "number" && Number.isFinite(raw.width)) {
+    params.width = raw.width;
+  }
+  if (typeof raw.height === "number" && Number.isFinite(raw.height)) {
+    params.height = raw.height;
+  }
+  if (
+    typeof raw.duration_sec === "number" &&
+    Number.isFinite(raw.duration_sec)
+  ) {
+    params.duration_sec = raw.duration_sec;
+  }
+  if (typeof raw.steps === "number" && Number.isFinite(raw.steps)) {
+    params.steps = raw.steps;
+  }
+  if (
+    typeof raw.guidance_scale === "number" &&
+    Number.isFinite(raw.guidance_scale)
+  ) {
+    params.guidance_scale = raw.guidance_scale;
+  }
+  if (typeof raw.generate_audio === "boolean") {
+    params.generate_audio = raw.generate_audio;
+  }
+  if (typeof raw.seed === "number" && Number.isFinite(raw.seed)) {
+    params.seed = raw.seed;
+  }
+  if (
+    typeof raw.quality_preset === "string" &&
+    VALID_QUALITY_PRESETS.has(raw.quality_preset as QualityPreset)
+  ) {
+    params.quality_preset = raw.quality_preset as QualityPreset;
+  }
+  return params;
+}
+
+function snapshotToStoredEntry(snap: JobProgressSnapshot): StoredJobEntry {
+  const artifacts: CachedArtifactSummary[] = snap.artifacts
+    .filter((a) => a.filename !== "thumb.webp")
+    .map((a) => ({
+      filename: a.filename,
+      content_type: a.content_type,
+      size_bytes: a.size_bytes,
+      download_url: a.download_url,
+    }));
+  return {
+    job_id: snap.job_id,
+    owner_id: snap.owner_id ?? null,
+    feature_id: snap.feature_id,
+    prompt: snap.prompt_preview ?? "",
+    source: "server",
+    saved_at: snap.created_at,
+    params: snapshotToStoredParams(snap),
+    artifacts: artifacts.length > 0 ? artifacts : undefined,
+  };
+}
+
 export function useJobMonitor(onJobTerminal: () => void) {
   const [storedJobs, setStoredJobs] = useState<StoredJobEntry[]>(readStoredJobs);
+  const [serverJobs, setServerJobs] = useState<StoredJobEntry[]>([]);
   const [jobCache, setJobCache] = useState<Record<string, JobCacheEntry>>({});
   const [fetchedWindowSize, setFetchedWindowSize] =
     useState<number>(RECENT_FETCH_LIMIT);
   const [lookupJobId, setLookupJobId] = useState<string>("");
   const [isLookingUp, setIsLookingUp] = useState(false);
 
+  const [viewerRole, setViewerRole] = useState<"user" | "admin">("user");
+  const [viewerUserId, setViewerUserId] = useState<string | null>(null);
+  const [serverOwners, setServerOwners] = useState<JobOwnerSummary[]>([]);
+  const [adminOwnerFilter, setAdminOwnerFilterState] =
+    useState<string>("__all__");
+  const [isSyncingServerJobs, setIsSyncingServerJobs] = useState(false);
+
   const activeStreamsRef = useRef<Map<string, () => void>>(new Map());
   const cachedThumbJobsRef = useRef<Set<string>>(new Set());
+  const warnedInvalidSecretRef = useRef<string | null>(null);
+  const adminOwnerFilterRef = useRef<string>("__all__");
+  adminOwnerFilterRef.current = adminOwnerFilter;
   const onJobTerminalRef = useRef(onJobTerminal);
   onJobTerminalRef.current = onJobTerminal;
 
@@ -135,6 +234,73 @@ export function useJobMonitor(onJobTerminal: () => void) {
     [cacheArtifactsForJob, watchJobStream]
   );
 
+  const syncServerJobs = useCallback(
+    async (ownerFilterOverride?: string) => {
+      const activeFilter = ownerFilterOverride ?? adminOwnerFilterRef.current;
+      setIsSyncingServerJobs(true);
+      try {
+        const uid = await getOrInitUserId();
+        setViewerUserId(uid);
+        const resp = await listServerJobs({
+          limit: 100,
+          owner_id: activeFilter !== "__all__" ? activeFilter : null,
+        });
+        setViewerRole(resp.viewer_role);
+        setViewerUserId(resp.viewer_user_id ?? uid);
+        setServerOwners(resp.owners);
+
+        if (resp.admin_secret_invalid) {
+          const curSecret = getAdminSecret() ?? "";
+          if (curSecret && warnedInvalidSecretRef.current !== curSecret) {
+            warnedInvalidSecretRef.current = curSecret;
+            toast.warning("管理员密钥未生效", {
+              description:
+                "服务端未配置 H3_ADMIN_SECRET 或密钥不匹配，当前仅展示本人产物。",
+            });
+          }
+        } else {
+          warnedInvalidSecretRef.current = null;
+        }
+
+        const mapped = resp.jobs.map(snapshotToStoredEntry);
+        setServerJobs(mapped);
+
+        setJobCache((prev) => {
+          const next = { ...prev };
+          for (const snap of resp.jobs) {
+            next[snap.job_id] = { kind: "snapshot", snapshot: snap };
+          }
+          return next;
+        });
+
+        for (const snap of resp.jobs) {
+          if (snap.status === "queued" || snap.status === "running") {
+            watchJobStream(snap.job_id);
+          } else if (
+            snap.status === "completed" &&
+            resp.viewer_role === "user"
+          ) {
+            cacheArtifactsForJob(snap);
+          }
+        }
+      } catch {
+        // 服务端离线或旧版无 /jobs 接口时平稳回退本地记录
+      } finally {
+        setIsSyncingServerJobs(false);
+      }
+    },
+    [cacheArtifactsForJob, watchJobStream]
+  );
+
+  const setAdminOwnerFilter = useCallback(
+    (nextFilter: string) => {
+      setAdminOwnerFilterState(nextFilter);
+      adminOwnerFilterRef.current = nextFilter;
+      void syncServerJobs(nextFilter);
+    },
+    [syncServerJobs]
+  );
+
   const hydrateSlice = useCallback(
     async (entries: StoredJobEntry[]) => {
       await Promise.all(
@@ -154,8 +320,9 @@ export function useJobMonitor(onJobTerminal: () => void) {
     [fetchJobSnapshot]
   );
 
-  // 首屏仅拉取近 5 条历史任务（省流保护），并自动响应分享链接 ?job_id=...
+  // 首屏初始化用户指纹 ID、同步服务端作品列表（含管理员全员视角），并兼容分享链接 ?job_id=...
   useEffect(() => {
+    void syncServerJobs("__all__");
     const initial = readStoredJobs().slice(0, RECENT_FETCH_LIMIT);
     if (initial.length > 0) {
       void hydrateSlice(initial);
@@ -180,14 +347,68 @@ export function useJobMonitor(onJobTerminal: () => void) {
           setIsLookingUp(false);
         });
     }
+
+    const handleStorageChange = (evt: StorageEvent) => {
+      if (
+        evt.key === ADMIN_SECRET_STORAGE_KEY ||
+        evt.key === USER_ID_STORAGE_KEY ||
+        evt.key === null
+      ) {
+        void syncServerJobs();
+      }
+    };
+    window.addEventListener("storage", handleStorageChange);
+
     const streams = activeStreamsRef.current;
     return () => {
+      window.removeEventListener("storage", handleStorageChange);
       for (const close of streams.values()) {
         close();
       }
       streams.clear();
     };
-  }, [fetchJobSnapshot, hydrateSlice]);
+  }, [fetchJobSnapshot, hydrateSlice, syncServerJobs]);
+
+  // 合并展示列表：管理员视角优先展示全员服务端产物（不污染本地 localStorage）；普通用户合并本地缓存与服务端本人产物
+  const displayedJobs = useMemo<StoredJobEntry[]>(() => {
+    const localById = new Map(storedJobs.map((item) => [item.job_id, item]));
+    if (viewerRole === "admin") {
+      return serverJobs.map((srv) => {
+        const local = localById.get(srv.job_id);
+        if (!local) return srv;
+        return {
+          ...srv,
+          prompt: srv.prompt || local.prompt,
+          params: local.params ?? srv.params,
+          artifacts: local.artifacts ?? srv.artifacts,
+        };
+      });
+    }
+
+    const merged: StoredJobEntry[] = [];
+    const seen = new Set<string>();
+    for (const srv of serverJobs) {
+      seen.add(srv.job_id);
+      const local = localById.get(srv.job_id);
+      if (local) {
+        merged.push({
+          ...local,
+          owner_id: srv.owner_id ?? local.owner_id,
+          prompt: local.prompt || srv.prompt,
+          params: local.params ?? srv.params,
+          artifacts: local.artifacts ?? srv.artifacts,
+        });
+      } else {
+        merged.push(srv);
+      }
+    }
+    for (const local of storedJobs) {
+      if (!seen.has(local.job_id)) {
+        merged.push(local);
+      }
+    }
+    return merged;
+  }, [viewerRole, serverJobs, storedJobs]);
 
   const registerSubmittedJob = useCallback(
     (
@@ -202,19 +423,32 @@ export function useJobMonitor(onJobTerminal: () => void) {
       setStoredJobs((prev) =>
         upsertStoredJob(prev, {
           job_id: snapshot.job_id,
+          owner_id: snapshot.owner_id ?? viewerUserId,
           feature_id: snapshot.feature_id,
           prompt,
           source: "local",
           params,
         })
       );
+      setServerJobs((prev) => {
+        const entry = snapshotToStoredEntry(snapshot);
+        const filtered = prev.filter((item) => item.job_id !== snapshot.job_id);
+        return [
+          {
+            ...entry,
+            prompt: prompt || entry.prompt,
+            params: params ?? entry.params,
+          },
+          ...filtered,
+        ];
+      });
       if (snapshot.status === "completed") {
         cacheArtifactsForJob(snapshot);
       } else if (snapshot.status === "queued" || snapshot.status === "running") {
         watchJobStream(snapshot.job_id);
       }
     },
-    [cacheArtifactsForJob, watchJobStream]
+    [cacheArtifactsForJob, viewerUserId, watchJobStream]
   );
 
   const lookupJob = useCallback(
@@ -229,9 +463,11 @@ export function useJobMonitor(onJobTerminal: () => void) {
           setStoredJobs((prev) =>
             upsertStoredJob(prev, {
               job_id: jobId,
+              owner_id: snap.owner_id ?? null,
               feature_id: snap.feature_id,
-              prompt: `外部查询 (${snap.feature_id})`,
+              prompt: snap.prompt_preview || `外部查询 (${snap.feature_id})`,
               source: "manual",
+              params: snapshotToStoredParams(snap),
             })
           );
           if (snap.status === "completed") {
@@ -307,11 +543,11 @@ export function useJobMonitor(onJobTerminal: () => void) {
     const start = fetchedWindowSize;
     const nextWindow = fetchedWindowSize + RECENT_FETCH_LIMIT;
     setFetchedWindowSize(nextWindow);
-    const slice = storedJobs.slice(start, nextWindow);
+    const slice = displayedJobs.slice(start, nextWindow);
     if (slice.length > 0) {
       await hydrateSlice(slice);
     }
-  }, [fetchedWindowSize, storedJobs, hydrateSlice]);
+  }, [fetchedWindowSize, displayedJobs, hydrateSlice]);
 
   const clearHistory = useCallback(() => {
     for (const close of activeStreamsRef.current.values()) {
@@ -328,11 +564,19 @@ export function useJobMonitor(onJobTerminal: () => void) {
   }, []);
 
   return {
-    storedJobs,
+    storedJobs: displayedJobs,
+    localStoredCount: storedJobs.length,
     jobCache,
     fetchedWindowSize,
     lookupJobId,
     isLookingUp,
+    viewerRole,
+    viewerUserId,
+    serverOwners,
+    adminOwnerFilter,
+    isSyncingServerJobs,
+    setAdminOwnerFilter,
+    syncServerJobs,
     clearLookup: () => setLookupJobId(""),
     registerSubmittedJob,
     lookupJob,

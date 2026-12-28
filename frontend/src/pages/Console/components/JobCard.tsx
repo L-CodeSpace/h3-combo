@@ -19,6 +19,7 @@ import {
   Sparkles,
   StepForward,
   Trash2,
+  User,
   Wand2,
 } from "lucide-react";
 import { motion } from "motion/react";
@@ -52,6 +53,8 @@ interface JobCardProps {
   cacheEntry?: JobCacheEntry;
   allowRemove?: boolean;
   unfetched?: boolean;
+  showOwnerBadge?: boolean;
+  viewerUserId?: string | null;
   onRefresh: (jobId: string) => Promise<void>;
   onCancel: (jobId: string) => Promise<void>;
   onRemove?: (jobId: string) => void;
@@ -161,6 +164,8 @@ export function JobCard({
   cacheEntry,
   allowRemove = true,
   unfetched = false,
+  showOwnerBadge = false,
+  viewerUserId = null,
   onRefresh,
   onCancel,
   onRemove,
@@ -509,6 +514,42 @@ export function JobCard({
   const snap = cacheEntry.snapshot;
   const pct = Math.round(Math.min(Math.max(snap.progress, 0), 1) * 100);
   const isActive = snap.status === "queued" || snap.status === "running";
+  const effectiveOwnerId = snap.owner_id ?? meta?.owner_id ?? null;
+  const renderOwnerBadge = () => {
+    if (!showOwnerBadge) return null;
+    if (!effectiveOwnerId) {
+      return (
+        <Badge
+          variant="outline"
+          title="历史未标记用户的任务"
+          className="h-5 gap-1 border-border/80 bg-muted/60 text-[10px] font-normal text-muted-foreground"
+        >
+          <User className="size-2.5" />
+          未标记
+        </Badge>
+      );
+    }
+    const isSelf = Boolean(viewerUserId && effectiveOwnerId === viewerUserId);
+    const shortId =
+      effectiveOwnerId.length > 12
+        ? `${effectiveOwnerId.slice(0, 12)}…`
+        : effectiveOwnerId;
+    return (
+      <Badge
+        variant="outline"
+        title={`归属用户 ID：${effectiveOwnerId}`}
+        className={cn(
+          "h-5 gap-1 font-mono text-[10px] font-medium",
+          isSelf
+            ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+            : "border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+        )}
+      >
+        <User className="size-2.5" />
+        {isSelf ? "本人" : shortId}
+      </Badge>
+    );
+  };
   const elapsedLabel = !isActive
     ? formatJobElapsed(snap.started_at, snap.finished_at, snap.created_at)
     : null;
@@ -925,6 +966,7 @@ export function JobCard({
                   : `${snap.completed_segments ?? 0}/${snap.total_segments} 段`}
               </Badge>
             )}
+            {renderOwnerBadge()}
             <span
               title={`作品编号：${jobId}`}
               className="ml-auto font-mono text-[10px] text-muted-foreground"
@@ -940,7 +982,7 @@ export function JobCard({
           {renderLongSegmentBar()}
 
           {/* 提示词与参数 */}
-          {meta?.prompt && meta.source === "local" && (
+          {meta?.prompt && meta.source !== "manual" && (
             <p
               title={meta.prompt}
               className="line-clamp-2 text-xs leading-relaxed text-foreground/90"
@@ -1205,6 +1247,7 @@ export function JobCard({
                   {isActive && snap.job_priority === "HIGH" ? " · 高优续写" : ""}
                 </Badge>
               )}
+              {renderOwnerBadge()}
               <span
                 title={`作品编号：${jobId}`}
                 className="font-mono text-[11px] text-muted-foreground"
@@ -1332,7 +1375,7 @@ export function JobCard({
           {renderLongSegmentBar()}
 
           {/* 提示词 */}
-          {meta?.prompt && meta.source === "local" && (
+          {meta?.prompt && meta.source !== "manual" && (
             <p className="line-clamp-3 text-xs leading-relaxed text-foreground/90">
               {meta.prompt}
             </p>

@@ -115,7 +115,21 @@ class JobProgressSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     job_id: str = Field(description="全局唯一任务 ID（UUID）。")
+    owner_id: str | None = Field(
+        default=None,
+        description=(
+            "提交该任务的用户标识（优先沿用 localStorage 旧 ID，首次访问按浏览器指纹生成）。"
+        ),
+    )
     feature_id: FeatureId = Field(description="该任务调用的 H3 功能 ID。")
+    prompt_preview: str = Field(
+        default="",
+        description="任务提示词摘要（最多 500 字），便于服务端作品库与管理员视角回显。",
+    )
+    params_summary: dict[str, Any] = Field(
+        default_factory=dict,
+        description="任务关键参数摘要（宽、高、时长、步数、CFG、Seed 等），便于跨刷新回显与复用。",
+    )
     status: JobStatus = Field(description="任务状态（queued/running/completed/failed/cancelled）。")
     stage: JobStage = Field(description="当前执行阶段（encode/denoise/decode/mux/done）。")
     step: int = Field(description="当前已完成去噪步数。")
@@ -207,6 +221,9 @@ class _JobRecord:
     video_duration_sec: float
     output_dir: Path
     created_at: datetime
+    owner_id: str | None = None
+    prompt_preview: str = ""
+    params_summary: dict[str, Any] = field(default_factory=dict)
     job_priority: JobPriority = JobPriority.NORMAL
     enqueue_seq: int = 0
     is_long_video: bool = False
@@ -330,6 +347,9 @@ class VramPriorityJobQueue:
             video_duration_sec=5.0,
             output_dir=job_dir,
             created_at=snap.created_at,
+            owner_id=snap.owner_id,
+            prompt_preview=snap.prompt_preview,
+            params_summary=dict(snap.params_summary),
             job_priority=snap.job_priority,
             is_long_video=snap.is_long_video,
             segment_durations=snap.segment_durations,
@@ -471,6 +491,38 @@ class VramPriorityJobQueue:
             self._held_components.difference_update(component_ids)
             self._cond.notify_all()
 
+    @staticmethod
+    def _extract_display_meta(
+        payload: dict[str, Any],
+        *,
+        quality_preset: QualityPreset,
+        video_duration_sec: float,
+    ) -> tuple[str, dict[str, Any]]:
+        prompt_preview = str(payload.get("prompt", "")).strip()[:500]
+        summary: dict[str, Any] = {"quality_preset": quality_preset.value}
+        for key in (
+            "width",
+            "height",
+            "duration_sec",
+            "steps",
+            "guidance_scale",
+            "seed",
+            "generate_audio",
+            "negative_prompt",
+        ):
+            val = payload.get(key)
+            if val is None:
+                continue
+            if key == "negative_prompt":
+                neg = str(val).strip()[:300]
+                if neg:
+                    summary[key] = neg
+            elif isinstance(val, (int, float, bool, str)):
+                summary[key] = val
+        if "duration_sec" not in summary and video_duration_sec > 0:
+            summary["duration_sec"] = video_duration_sec
+        return prompt_preview, summary
+
     def submit_job(
         self,
         *,
@@ -480,8 +532,9 @@ class VramPriorityJobQueue:
         video_duration_sec: float = 5.0,
         priority: JobPriority = JobPriority.NORMAL,
         segment_durations: tuple[float, ...] = (),
+        owner_id: str | None = None,
     ) -> JobProgressSnapshot:
-        """准入受控入队：支持显式优先级与多段长视频自动链式续写。"""
+        """准入受控入队：支持显式优先级、多段长视频自动链式续写与多用户归属绑定。"""
         with self._lock:
             state = self._manager.get_feature_state(feature_id)
             if state.value == "UNLOADED":
@@ -500,6 +553,11 @@ class VramPriorityJobQueue:
             eff_segments = segment_durations if is_long else ()
             first_seg_duration = eff_segments[0] if is_long else video_duration_sec
             self._enqueue_counter += 1
+            prompt_preview, params_summary = self._extract_display_meta(
+                payload,
+                quality_preset=quality_preset,
+                video_duration_sec=float(payload.get("duration_sec", video_duration_sec)),
+            )
 
             rec = _JobRecord(
                 job_id=job_id,
@@ -509,6 +567,9 @@ class VramPriorityJobQueue:
                 video_duration_sec=first_seg_duration,
                 output_dir=job_dir,
                 created_at=datetime.now(UTC),
+                owner_id=owner_id.strip() if owner_id and owner_id.strip() else None,
+                prompt_preview=prompt_preview,
+                params_summary=params_summary,
                 job_priority=priority,
                 enqueue_seq=self._enqueue_counter,
                 is_long_video=is_long,
@@ -528,6 +589,7 @@ class VramPriorityJobQueue:
             self._pending_ids.append(job_id)
             self._pending_counts[feature_id] += 1
             self._manager.touch_feature_used(feature_id)
+            self._persist_job_meta_locked(rec)
             snapshot = self._build_snapshot_locked(rec)
             self._cond.notify_all()
             return snapshot
@@ -712,6 +774,67 @@ class VramPriorityJobQueue:
                 raise JobNotFoundError(job_id)
             return self._build_snapshot_locked(rec)
 
+    def list_jobs(
+        self,
+        *,
+        owner_id: str | None = None,
+        include_all: bool = False,
+        modality: str = "all",
+        status_filter: JobStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[JobProgressSnapshot], int, list[tuple[str | None, int, datetime]]]:
+        """按归属用户或管理员全员视角分页查询任务列表（按创建时间倒序）。"""
+        with self._lock:
+            all_records = sorted(
+                self._jobs.values(),
+                key=lambda r: r.created_at,
+                reverse=True,
+            )
+
+            owner_stats: list[tuple[str | None, int, datetime]] = []
+            if include_all:
+                agg: dict[str | None, tuple[int, datetime]] = {}
+                for rec in all_records:
+                    prev = agg.get(rec.owner_id)
+                    if prev is None:
+                        agg[rec.owner_id] = (1, rec.created_at)
+                    else:
+                        agg[rec.owner_id] = (prev[0] + 1, max(prev[1], rec.created_at))
+                owner_stats = sorted(
+                    ((oid, cnt, latest) for oid, (cnt, latest) in agg.items()),
+                    key=lambda item: item[2],
+                    reverse=True,
+                )
+
+            if not include_all:
+                clean_owner = owner_id.strip() if owner_id else ""
+                if not clean_owner:
+                    return [], 0, []
+                filtered = [rec for rec in all_records if rec.owner_id == clean_owner]
+            else:
+                if owner_id is not None and owner_id.strip():
+                    target_owner = owner_id.strip()
+                    if target_owner == "__legacy__":
+                        filtered = [rec for rec in all_records if rec.owner_id is None]
+                    else:
+                        filtered = [rec for rec in all_records if rec.owner_id == target_owner]
+                else:
+                    filtered = all_records
+
+            if modality == "image":
+                filtered = [rec for rec in filtered if rec.feature_id.value.startswith("image")]
+            elif modality == "video":
+                filtered = [rec for rec in filtered if rec.feature_id.value.startswith("video")]
+
+            if status_filter is not None:
+                filtered = [rec for rec in filtered if rec.status == status_filter]
+
+            total = len(filtered)
+            page = filtered[offset : offset + limit]
+            snapshots = [self._build_snapshot_locked(rec) for rec in page]
+            return snapshots, total, owner_stats
+
     def get_job_artifacts(self, job_id: str) -> tuple[ArtifactMeta, ...]:
         with self._lock:
             rec = self._jobs.get(job_id) or self._load_job_from_disk_locked(job_id)
@@ -835,7 +958,10 @@ class VramPriorityJobQueue:
         )
         return JobProgressSnapshot(
             job_id=rec.job_id,
+            owner_id=rec.owner_id,
             feature_id=rec.feature_id,
+            prompt_preview=rec.prompt_preview,
+            params_summary=dict(rec.params_summary),
             status=rec.status,
             stage=rec.stage,
             step=rec.step,

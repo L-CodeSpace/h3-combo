@@ -121,7 +121,10 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
         activeView={activeView}
         onViewChange={setActiveView}
         isRefreshing={consoleData.isRefreshing}
-        onRefresh={() => void consoleData.refreshAll(false)}
+        onRefresh={() => {
+          void consoleData.refreshAll(false);
+          void jobMonitor.syncServerJobs();
+        }}
         onOpenModelsModal={() => openModelsModal("ready")}
         theme={theme}
         onThemeChange={onThemeChange}
@@ -173,6 +176,13 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
           fetchedWindowSize={jobMonitor.fetchedWindowSize}
           lookupJobId={jobMonitor.lookupJobId}
           isLookingUp={jobMonitor.isLookingUp}
+          viewerRole={jobMonitor.viewerRole}
+          viewerUserId={jobMonitor.viewerUserId}
+          serverOwners={jobMonitor.serverOwners}
+          adminOwnerFilter={jobMonitor.adminOwnerFilter}
+          isSyncingServerJobs={jobMonitor.isSyncingServerJobs}
+          onAdminOwnerFilterChange={jobMonitor.setAdminOwnerFilter}
+          onSyncServerJobs={() => jobMonitor.syncServerJobs()}
           onLookup={jobMonitor.lookupJob}
           onClearLookup={jobMonitor.clearLookup}
           onRefreshJob={jobMonitor.refreshOneJob}

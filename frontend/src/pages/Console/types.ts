@@ -452,7 +452,10 @@ export type JobPriority = "HIGH" | "NORMAL" | "LOW";
 
 export interface JobProgressSnapshot {
   job_id: string;
+  owner_id?: string | null;
   feature_id: FeatureId;
+  prompt_preview?: string;
+  params_summary?: Record<string, unknown>;
   status: JobStatus;
   stage: JobStage;
   step: number;
@@ -516,11 +519,28 @@ export interface CachedArtifactSummary {
   thumbnail_data_url?: string;
 }
 
+export interface JobOwnerSummary {
+  owner_id: string;
+  label: string;
+  job_count: number;
+  latest_at: string;
+}
+
+export interface JobListResponse {
+  viewer_role: "user" | "admin";
+  viewer_user_id: string | null;
+  admin_secret_invalid: boolean;
+  total: number;
+  jobs: JobProgressSnapshot[];
+  owners: JobOwnerSummary[];
+}
+
 export interface StoredJobEntry {
   job_id: string;
+  owner_id?: string | null;
   feature_id: string;
   prompt: string;
-  source: "local" | "manual";
+  source: "local" | "manual" | "server";
   saved_at: string;
   params?: StoredJobParams;
   artifacts?: CachedArtifactSummary[];

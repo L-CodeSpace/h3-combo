@@ -6,8 +6,11 @@ import {
   LayoutGrid,
   List,
   Loader2,
+  RefreshCw,
   Search,
+  ShieldCheck,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
@@ -37,6 +40,7 @@ import type {
   ArtifactReuseTarget,
   CachedArtifactSummary,
   JobCacheEntry,
+  JobOwnerSummary,
   StoredJobEntry,
 } from "../types";
 import { ArtifactLightbox } from "./ArtifactLightbox";
@@ -60,6 +64,13 @@ interface JobsPanelProps {
   fetchedWindowSize: number;
   lookupJobId: string;
   isLookingUp: boolean;
+  viewerRole?: "user" | "admin";
+  viewerUserId?: string | null;
+  serverOwners?: JobOwnerSummary[];
+  adminOwnerFilter?: string;
+  isSyncingServerJobs?: boolean;
+  onAdminOwnerFilterChange?: (ownerId: string) => void;
+  onSyncServerJobs?: () => Promise<void>;
   onLookup: (jobId: string, saveToLocal: boolean) => Promise<void>;
   onClearLookup: () => void;
   onRefreshJob: (jobId: string) => Promise<void>;
@@ -89,6 +100,13 @@ export function JobsPanel({
   fetchedWindowSize,
   lookupJobId,
   isLookingUp,
+  viewerRole = "user",
+  viewerUserId = null,
+  serverOwners = [],
+  adminOwnerFilter = "__all__",
+  isSyncingServerJobs = false,
+  onAdminOwnerFilterChange,
+  onSyncServerJobs,
   onLookup,
   onClearLookup,
   onRefreshJob,
@@ -139,10 +157,13 @@ export function JobsPanel({
         const matchPrompt = meta.prompt.toLowerCase().includes(q);
         const matchId = meta.job_id.toLowerCase().includes(q);
         const matchFeature = meta.feature_id.toLowerCase().includes(q);
+        const matchOwner = (meta.owner_id ?? "").toLowerCase().includes(q);
         const matchFile = (meta.artifacts ?? []).some((a) =>
           a.filename.toLowerCase().includes(q)
         );
-        return matchPrompt || matchId || matchFeature || matchFile;
+        return (
+          matchPrompt || matchId || matchFeature || matchOwner || matchFile
+        );
       });
   }, [storedJobs, historyQuery, historyKind]);
 
@@ -161,21 +182,62 @@ export function JobsPanel({
       <Card className="shadow-xs">
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <CardTitle className="flex items-center gap-2 text-sm font-semibold sm:text-base">
+            <CardTitle className="flex flex-wrap items-center gap-2 text-sm font-semibold sm:text-base">
               <History className="size-4 text-primary" />
-              <span>我的作品库</span>
+              <span>{viewerRole === "admin" ? "全员作品库" : "我的作品库"}</span>
               <Badge
                 variant="secondary"
                 className="font-mono text-[11px] tabular-nums"
               >
                 {storedJobs.length}
               </Badge>
+              {viewerRole === "admin" ? (
+                <Badge
+                  variant="outline"
+                  className="gap-1 border-violet-500/40 bg-violet-500/12 text-[11px] font-medium text-violet-700 dark:text-violet-300"
+                >
+                  <ShieldCheck className="size-3" />
+                  管理员视角 · 全部用户产物
+                </Badge>
+              ) : (
+                viewerUserId && (
+                  <span
+                    title={`当前浏览器持久化身份 ID（换硬件优先沿用 localStorage）：${viewerUserId}`}
+                    className="hidden rounded border border-border/70 bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground sm:inline-flex"
+                  >
+                    ID: {viewerUserId.slice(0, 12)}
+                  </span>
+                )
+              )}
             </CardTitle>
-            {storedJobs.length > 0 && (
-              <span className="text-[11px] text-muted-foreground tabular-nums">
-                已显示最近 {fetchedCount} 条（共 {storedJobs.length} 条）
-              </span>
-            )}
+            <div className="flex items-center gap-2">
+              {storedJobs.length > 0 && (
+                <span className="text-[11px] text-muted-foreground tabular-nums">
+                  {viewerRole === "admin"
+                    ? `共 ${storedJobs.length} 条全员记录`
+                    : `已显示最近 ${fetchedCount} 条（共 ${storedJobs.length} 条）`}
+                </span>
+              )}
+              {onSyncServerJobs && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={isSyncingServerJobs}
+                  onClick={() => void onSyncServerJobs()}
+                  title="同步服务端最新作品（控制台注入管理员密钥后点击立即生效）"
+                  className="h-7 gap-1 px-2 text-[11px]"
+                >
+                  <RefreshCw
+                    className={cn(
+                      "size-3",
+                      isSyncingServerJobs && "animate-spin"
+                    )}
+                  />
+                  同步
+                </Button>
+              )}
+            </div>
           </div>
         </CardHeader>
 
@@ -221,8 +283,8 @@ export function JobsPanel({
             </Button>
           </form>
 
-          {/* Local Cache Filter & Search Bar */}
-          {storedJobs.length > 0 && (
+          {/* Local Cache & Admin Owner Filter Bar */}
+          {(storedJobs.length > 0 || viewerRole === "admin") && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="relative w-full sm:max-w-xs sm:flex-1">
                 <Filter className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -230,8 +292,12 @@ export function JobsPanel({
                   type="text"
                   value={historyQuery}
                   onChange={(e) => setHistoryQuery(e.target.value)}
-                  placeholder="搜索提示词 / ID / 文件名..."
-                  aria-label="筛选本地缓存任务"
+                  placeholder={
+                    viewerRole === "admin"
+                      ? "搜索提示词 / ID / 用户 ID / 文件名..."
+                      : "搜索提示词 / ID / 文件名..."
+                  }
+                  aria-label="筛选任务记录"
                   className="h-7.5 bg-background pr-7 pl-8 text-xs"
                 />
                 {historyQuery && (
@@ -247,6 +313,34 @@ export function JobsPanel({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {viewerRole === "admin" &&
+                  serverOwners.length > 0 &&
+                  onAdminOwnerFilterChange && (
+                    <label className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/35 bg-violet-500/8 px-2 py-0.5 text-xs text-violet-800 dark:text-violet-200">
+                      <Users className="size-3.5 shrink-0" />
+                      <select
+                        aria-label="按用户筛选作品"
+                        value={adminOwnerFilter}
+                        onChange={(e) =>
+                          onAdminOwnerFilterChange(e.target.value)
+                        }
+                        className="h-6 bg-transparent pr-1 font-mono text-[11px] outline-none"
+                      >
+                        <option value="__all__" className="bg-background text-foreground">
+                          全部用户 ({serverOwners.length})
+                        </option>
+                        {serverOwners.map((owner) => (
+                          <option
+                            key={owner.owner_id}
+                            value={owner.owner_id}
+                            className="bg-background text-foreground"
+                          >
+                            {owner.label} ({owner.job_count})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
                 <div className="flex items-center gap-1 rounded-lg border border-border/70 bg-muted/50 p-0.5 text-xs">
                   {(
                     [
@@ -403,8 +497,12 @@ export function JobsPanel({
                       layout={layoutMode}
                       meta={meta}
                       cacheEntry={cacheEntry}
-                      allowRemove
+                      allowRemove={
+                        viewerRole !== "admin" || meta.source !== "server"
+                      }
                       unfetched={unfetched}
+                      showOwnerBadge={viewerRole === "admin"}
+                      viewerUserId={viewerUserId}
                       onRefresh={onRefreshJob}
                       onCancel={onCancelJob}
                       onRemove={onRemoveJob}

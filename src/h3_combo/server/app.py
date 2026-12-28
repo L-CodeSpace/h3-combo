@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import hmac
+import re
 import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import (
     Depends,
     FastAPI,
     File,
+    Header,
     HTTPException,
     Query,
     Request,
@@ -36,6 +40,7 @@ from h3_combo.scheduler import (
     FeatureLifecycleState,
     FeatureLoadingError,
     JobNotFoundError,
+    JobStatus,
     ModelNotLoadedError,
     PrefetchBusyError,
     build_features_readiness,
@@ -60,6 +65,8 @@ from h3_combo.server.schemas import (
     ImageEditRequest,
     ImageGenerateRequest,
     JobArtifactsResponse,
+    JobListResponse,
+    JobOwnerSummary,
     JobProgressSnapshot,
     LoraAdapterSpec,
     LoraPresetInfo,
@@ -121,6 +128,62 @@ def get_container(request: Request) -> AppContainer:
 
 
 ContainerDep = Annotated[AppContainer, Depends(get_container)]
+
+_VALID_USER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+@dataclass(frozen=True)
+class ClientIdentity:
+    """从请求头解析出的客户端用户标识与管理员密钥校验结果。"""
+
+    user_id: str | None
+    is_admin: bool
+    admin_secret_invalid: bool
+
+
+def _normalize_user_id(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or not _VALID_USER_ID_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+def get_client_identity(
+    container: ContainerDep,
+    x_h3_user_id: Annotated[str | None, Header(alias="X-H3-User-Id")] = None,
+    x_h3_admin_secret: Annotated[str | None, Header(alias="X-H3-Admin-Secret")] = None,
+) -> ClientIdentity:
+    """解析多用户 ID 与管理员密钥（使用恒定时间比对，留空配置时永不放行管理员视角）。"""
+    user_id = _normalize_user_id(x_h3_user_id)
+    configured_secret = container.settings.admin_secret.strip()
+    provided_secret = (x_h3_admin_secret or "").strip()
+
+    if configured_secret and provided_secret:
+        if hmac.compare_digest(
+            provided_secret.encode("utf-8"),
+            configured_secret.encode("utf-8"),
+        ):
+            return ClientIdentity(
+                user_id=user_id,
+                is_admin=True,
+                admin_secret_invalid=False,
+            )
+        return ClientIdentity(
+            user_id=user_id,
+            is_admin=False,
+            admin_secret_invalid=True,
+        )
+
+    return ClientIdentity(
+        user_id=user_id,
+        is_admin=False,
+        admin_secret_invalid=bool(provided_secret),
+    )
+
+
+ClientIdentityDep = Annotated[ClientIdentity, Depends(get_client_identity)]
 
 
 def _resolve_assets_or_404(container: AppContainer, asset_ids: tuple[str, ...]) -> list[str]:
@@ -270,7 +333,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：MiniMax H3 视频与图像全能加速套件",
-        version="0.1.18",
+        version="0.1.19",
         description=(
             "面向 Google Colab CUDA 的零鉴权 FastAPI OpenAPI 推理引擎，集成 MiniMax-H3 全家桶"
             "（HyperFlow Flash 14B 极速视频、MiniMax-H3 Pro 33B 旗舰视频+立体声、"
@@ -1156,6 +1219,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     def submit_image_generate_job(
         body: ImageGenerateRequest,
         container: ContainerDep,
+        identity: ClientIdentityDep,
     ) -> JobProgressSnapshot:
         """提交图像生成任务（H3-Image / Qwen-Image 2.1 / FLUX.3 Klein）。"""
         target_feature, prompt_clean = _resolve_image_feature_and_validate(
@@ -1172,6 +1236,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 feature_id=target_feature,
                 payload=payload,
                 quality_preset=body.quality_preset,
+                owner_id=identity.user_id,
             )
         except (ModelNotLoadedError, FeatureLoadingError, FeatureDrainingError) as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -1187,6 +1252,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     def submit_image_edit_job(
         body: ImageEditRequest,
         container: ContainerDep,
+        identity: ClientIdentityDep,
     ) -> JobProgressSnapshot:
         """提交多图参考编辑任务（H3-Image / Qwen-Image 2.1 / FLUX.3 Klein）。"""
         ref_paths = _resolve_assets_or_404(container, body.reference_asset_ids)
@@ -1205,6 +1271,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 feature_id=target_feature,
                 payload=payload,
                 quality_preset=body.quality_preset,
+                owner_id=identity.user_id,
             )
         except (ModelNotLoadedError, FeatureLoadingError, FeatureDrainingError) as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -1220,6 +1287,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     def submit_video_generate_job(
         body: VideoGenerateRequest,
         container: ContainerDep,
+        identity: ClientIdentityDep,
     ) -> JobProgressSnapshot:
         """支持 FL2VA（14B/20B/33B）文生、图生与首尾帧视频+立体声生成。"""
         allowed_variants = (
@@ -1278,6 +1346,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 video_duration_sec=budget_dur,
                 priority=body.priority,
                 segment_durations=segments,
+                owner_id=identity.user_id,
             )
         except (ModelNotLoadedError, FeatureLoadingError, FeatureDrainingError) as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -1293,6 +1362,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     def submit_video_edit_job(
         body: VideoEditRequest,
         container: ContainerDep,
+        identity: ClientIdentityDep,
     ) -> JobProgressSnapshot:
         """支持 Ref2VA（14B/20B/33B）、Viggle Animate（免文字换角）与 Viggle Remake 重拍。"""
         allowed_variants = (
@@ -1399,6 +1469,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 },
                 quality_preset=body.quality_preset,
                 video_duration_sec=body.duration_sec,
+                owner_id=identity.user_id,
             )
         except (ModelNotLoadedError, FeatureLoadingError, FeatureDrainingError) as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -1414,6 +1485,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     def submit_video_upscale_job(
         body: VideoUpscaleRequest,
         container: ContainerDep,
+        identity: ClientIdentityDep,
     ) -> JobProgressSnapshot:
         """零上传复用已有视频产物，交由 20B 或 33B 主力模型执行二次高清细节精修。"""
         if body.target_variant not in (
@@ -1455,13 +1527,88 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 },
                 quality_preset=body.quality_preset,
                 video_duration_sec=body.duration_sec,
+                owner_id=identity.user_id,
             )
         except (ModelNotLoadedError, FeatureLoadingError, FeatureDrainingError) as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     # ------------------------------------------------------------------
-    # 任务进度监控与按 job_id 隔离获取产物
+    # 任务列表（按用户隔离 / 管理员全员视角）、进度监控与按 job_id 隔离获取产物
     # ------------------------------------------------------------------
+    @app.get(
+        "/jobs",
+        response_model=JobListResponse,
+        operation_id="listJobs",
+        summary="按用户身份查询本人任务，或凭管理员密钥查看全部用户产物",
+        tags=["进度监控"],
+    )
+    def list_jobs(
+        container: ContainerDep,
+        identity: ClientIdentityDep,
+        limit: Annotated[int, Query(ge=1, le=200, description="单页返回条数上限。")] = 50,
+        offset: Annotated[int, Query(ge=0, description="分页偏移量。")] = 0,
+        owner_id: Annotated[
+            str | None,
+            Query(description="仅管理员生效：按指定用户 ID 筛选（__legacy__ 表示历史未标记）。"),
+        ] = None,
+        modality: Annotated[
+            Literal["all", "image", "video"],
+            Query(description="按产物类型筛选：all / image / video。"),
+        ] = "all",
+        job_status: Annotated[
+            JobStatus | None,
+            Query(alias="status", description="可选：按任务状态筛选。"),
+        ] = None,
+    ) -> JobListResponse:
+        """普通用户仅返回归属本人的任务；管理员密钥校验通过后可查看并筛选所有用户产物。"""
+        if identity.is_admin:
+            snapshots, total, owner_stats = container.queue.list_jobs(
+                owner_id=owner_id,
+                include_all=True,
+                modality=modality,
+                status_filter=job_status,
+                limit=limit,
+                offset=offset,
+            )
+            owners = tuple(
+                JobOwnerSummary(
+                    owner_id=oid if oid is not None else "__legacy__",
+                    label=(
+                        "历史未标记"
+                        if oid is None
+                        else ("本人 (" + oid + ")" if oid == identity.user_id else oid)
+                    ),
+                    job_count=cnt,
+                    latest_at=latest_at,
+                )
+                for oid, cnt, latest_at in owner_stats
+            )
+            return JobListResponse(
+                viewer_role="admin",
+                viewer_user_id=identity.user_id,
+                admin_secret_invalid=False,
+                total=total,
+                jobs=tuple(snapshots),
+                owners=owners,
+            )
+
+        snapshots, total, _ = container.queue.list_jobs(
+            owner_id=identity.user_id,
+            include_all=False,
+            modality=modality,
+            status_filter=job_status,
+            limit=limit,
+            offset=offset,
+        )
+        return JobListResponse(
+            viewer_role="user",
+            viewer_user_id=identity.user_id,
+            admin_secret_invalid=identity.admin_secret_invalid,
+            total=total,
+            jobs=tuple(snapshots),
+            owners=(),
+        )
+
     @app.get(
         "/jobs/{job_id}",
         response_model=JobProgressSnapshot,

@@ -102,6 +102,13 @@ class AppSettings(BaseSettings):
     host: str = Field(default="0.0.0.0", description="FastAPI 服务监听地址。")
     port: int = Field(default=8000, ge=1, le=65535, description="FastAPI 服务监听端口。")
     hf_token: str | None = Field(default=None, description="可选的 Hugging Face 访问令牌。")
+    admin_secret: str = Field(
+        default="",
+        description=(
+            "可选的管理员全员视角密钥（环境变量 H3_ADMIN_SECRET）。"
+            "留空时禁用全员产物视角；非空时浏览器通过 localStorage 注入后可查看全部用户产物。"
+        ),
+    )
     output_ttl_hours: float = Field(
         default=0.0,
         ge=0.0,
