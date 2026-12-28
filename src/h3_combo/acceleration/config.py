@@ -45,6 +45,7 @@ class CompileMode(StrEnum):
     """安全的 torch.compile 图编译模式。"""
 
     OFF = "off"
+    REGIONAL_DEFAULT = "regional_default"
     DEFAULT = "default"
     SAFE_NO_CUDAGRAPHS = "max-autotune-no-cudagraphs"
     REDUCE_OVERHEAD = "reduce-overhead"
@@ -89,8 +90,11 @@ class AccelerationConfig(BaseModel):
         description="FirstBlockCache / MagCache 的残差变化跳过阈值。",
     )
     compile_mode: CompileMode = Field(
-        default=CompileMode.OFF,
-        description="torch.compile 模式（启用动态换页时自动禁用 CUDA Graphs 防崩溃）。",
+        default=CompileMode.REGIONAL_DEFAULT,
+        description=(
+            "torch.compile 模式：regional_default 对全显存 DiT 区域编译单个重复块"
+            "（~10s 冷启提速 1.3-1.5x），动态换页时自动关闭防重编译。"
+        ),
     )
     enable_tf32: bool = Field(
         default=True,

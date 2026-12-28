@@ -6,6 +6,7 @@ from h3_combo.acceleration.attention import (
 from h3_combo.acceleration.block_swap import (
     PartialBlockSwapPlan,
     apply_partial_block_swap,
+    compute_dynamic_vram_reserve_gb,
     compute_partial_block_swap_plan,
     find_transformer_blocks,
     remove_partial_block_swap,
@@ -52,6 +53,7 @@ __all__ = [
     "apply_partial_block_swap",
     "apply_taylor_residual_cache",
     "build_quantization_config",
+    "compute_dynamic_vram_reserve_gb",
     "compute_partial_block_swap_plan",
     "configure_cuda_global_flags",
     "find_transformer_blocks",

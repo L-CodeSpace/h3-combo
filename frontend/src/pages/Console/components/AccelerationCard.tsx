@@ -50,7 +50,7 @@ const DEFAULT_CONFIG: AccelerationConfig = {
   offload_engine: "auto",
   cache_strategy: "none",
   cache_threshold: 0.08,
-  compile_mode: "off",
+  compile_mode: "regional_default",
   enable_tf32: true,
   enable_tiled_vae: true,
   use_light_vae: false,

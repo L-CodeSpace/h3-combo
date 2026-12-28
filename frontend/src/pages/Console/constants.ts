@@ -94,8 +94,9 @@ export const COMPILE_OPTIONS: ReadonlyArray<{
   value: CompileMode;
   label: string;
 }> = [
+  { value: "regional_default", label: "regional_default (区域编译 · 推荐)" },
   { value: "off", label: "关闭" },
-  { value: "default", label: "default (快速图融合 · 推荐)" },
+  { value: "default", label: "default (全图快速融合)" },
   {
     value: "max-autotune-no-cudagraphs",
     label: "max-autotune-no-cudagraphs",

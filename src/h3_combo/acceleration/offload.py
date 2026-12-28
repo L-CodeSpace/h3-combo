@@ -75,6 +75,8 @@ def apply_offload_engine(
     transformer: Any | None,
     engine: OffloadEngine,
     hardware: HardwareProfile,
+    *,
+    reserve_vram_gb: float = 4.0,
 ) -> str:
     """将选定的显存换页引擎挂载到 Diffusers 推理流水线或 DiT 主干上。"""
     # Diffusers group_offload 的 use_stream=True 会把全部参数 pin_memory() 为不可换出锁页内存，
@@ -88,7 +90,9 @@ def apply_offload_engine(
         case OffloadEngine.PARTIAL_BLOCK_SWAP:
             target = transformer if transformer is not None else pipe
             try:
-                swap_plan = apply_partial_block_swap(target, hardware)
+                swap_plan = apply_partial_block_swap(
+                    target, hardware, reserve_vram_gb=reserve_vram_gb
+                )
                 if swap_plan is not None:
                     return (
                         f"partial_block_swap:{swap_plan.resident_blocks}/{swap_plan.total_blocks}"
@@ -99,13 +103,21 @@ def apply_offload_engine(
                     exc,
                 )
             return apply_offload_engine(
-                pipe, transformer, OffloadEngine.DIFFUSERS_GROUP_STREAM, hardware
+                pipe,
+                transformer,
+                OffloadEngine.DIFFUSERS_GROUP_STREAM,
+                hardware,
+                reserve_vram_gb=reserve_vram_gb,
             )
         case OffloadEngine.MMGP:
             # ModularPipeline 由 ComponentsManager 托管，优先走 Partial BlockSwap
             if _is_modular_pipeline(pipe):
                 return apply_offload_engine(
-                    pipe, transformer, OffloadEngine.PARTIAL_BLOCK_SWAP, hardware
+                    pipe,
+                    transformer,
+                    OffloadEngine.PARTIAL_BLOCK_SWAP,
+                    hardware,
+                    reserve_vram_gb=reserve_vram_gb,
                 )
             try:
                 offload_mod = importlib.import_module("mmgp.offload")
@@ -127,7 +139,11 @@ def apply_offload_engine(
                     exc,
                 )
                 return apply_offload_engine(
-                    pipe, transformer, OffloadEngine.PARTIAL_BLOCK_SWAP, hardware
+                    pipe,
+                    transformer,
+                    OffloadEngine.PARTIAL_BLOCK_SWAP,
+                    hardware,
+                    reserve_vram_gb=reserve_vram_gb,
                 )
             else:
                 return f"mmgp:{profile}"

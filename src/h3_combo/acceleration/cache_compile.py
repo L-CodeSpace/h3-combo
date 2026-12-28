@@ -8,6 +8,7 @@ from h3_combo.acceleration.attention import (
     probe_available_attention_backends,
     resolve_attention_backend,
 )
+from h3_combo.acceleration.block_swap import find_transformer_blocks
 from h3_combo.acceleration.config import (
     AccelerationConfig,
     AttentionBackend,
@@ -47,7 +48,12 @@ def resolve_compile_mode(
     *,
     offload_engine: OffloadEngine,
 ) -> tuple[CompileMode, str | None]:
-    """安全护栏：动态显存卸载时禁止混用 CUDA Graphs（reduce-overhead），防止非法访存崩溃。"""
+    """安全护栏：动态显存卸载时禁止混用 CUDA Graphs 或自动区域编译，防止重编译与钩子冲突。"""
+    if requested == CompileMode.REGIONAL_DEFAULT and offload_engine != OffloadEngine.NONE_RESIDENT:
+        return (
+            CompileMode.OFF,
+            "当前已启用动态显存换页，已自动关闭区域编译（regional_default）以避免换页钩子重编译开销。",
+        )
     if requested == CompileMode.REDUCE_OVERHEAD and offload_engine != OffloadEngine.NONE_RESIDENT:
         return (
             CompileMode.SAFE_NO_CUDAGRAPHS,
@@ -188,6 +194,33 @@ def apply_cache_and_compile(
     match compile_mode:
         case CompileMode.OFF:
             pass
+        case CompileMode.REGIONAL_DEFAULT:
+            try:
+                if hasattr(transformer, "compile_repeated_blocks"):
+                    try:
+                        transformer.compile_repeated_blocks(mode="default", fullgraph=False)
+                    except TypeError:
+                        transformer.compile_repeated_blocks(fullgraph=False)
+                    applied.append("regional_compile(compile_repeated_blocks)")
+                    logger.info(
+                        "已为 %s 启用 Diffusers 区域编译（compile_repeated_blocks, mode=default）",
+                        type(transformer).__name__,
+                    )
+                else:
+                    found = find_transformer_blocks(transformer)
+                    if found is not None:
+                        _, block_list = found
+                        for blk in block_list:
+                            if hasattr(blk, "compile"):
+                                blk.compile(mode="default", fullgraph=False)
+                        applied.append(f"regional_compile(blocks={len(block_list)})")
+                        logger.info(
+                            "已为 %s 的 %d 个重复 Block 启用区域编译（mode=default）",
+                            type(transformer).__name__,
+                            len(block_list),
+                        )
+            except Exception as exc:
+                logger.warning("区域编译失败（%s），将回退为即时模式执行。", exc)
         case CompileMode.DEFAULT | CompileMode.SAFE_NO_CUDAGRAPHS | CompileMode.REDUCE_OVERHEAD:
             try:
                 torch_mod = importlib.import_module("torch")

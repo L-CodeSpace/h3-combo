@@ -21,6 +21,7 @@ from h3_combo.acceleration import (
     apply_cache_and_compile,
     apply_offload_engine,
     build_quantization_config,
+    compute_dynamic_vram_reserve_gb,
     configure_cuda_global_flags,
     remove_partial_block_swap,
     remove_taylor_cache,
@@ -488,10 +489,13 @@ class H3CudaEngine:
         source: ResolvedComponentSource,
         local_weight_path: Path,
         dtype: Any,
+        target_tier: StorageTier = StorageTier.RAM,
     ) -> Any:
         """直接反序列化 Unsloth 预量化 TorchAO 单文件（Int8Tensor / Float8Tensor）并注入空壳模型。
 
-        全程零 BF16 下载、零运行时二次量化，直接复原原生 Diffusers / Transformers 键名权重。
+        借鉴 ComfyUI Direct-to-GPU 策略：当目标层级为 VRAM 且实时空闲显存充裕时，
+        直接通过 `safe_open(..., device='cuda')` 流式直载到显存，并在 GPU 上完成 TorchAO
+        解包与 SM89 Int8->FP8 原地转写（省去 CPU 拷贝与慢速反量化，6-14 GB 加载压到 5-15 秒）。
         """
         accelerate_mod = importlib.import_module("accelerate")
         hf_hub = importlib.import_module("huggingface_hub")
@@ -500,16 +504,50 @@ class H3CudaEngine:
         cfg_repo = source.config_repo_id or source.repo_id
         cfg_sub = source.config_subfolder
 
-        # 0. 先读取单文件权重与元数据（需提前获知 adaln_form / curve_dim 才能构建正确骨架）
+        # 0. 先读取单文件权重与元数据；全显存目标且实时空闲显存足够时直载 CUDA
         _prewarm_file_page_cache(local_weight_path)
+        load_device = "cpu"
+        if (
+            target_tier == StorageTier.VRAM
+            and self.hardware.cuda_available
+            and component_id not in (ComponentId.WAN22_T2V_HIGH_14B, ComponentId.WAN22_I2V_HIGH_14B)
+        ):
+            with contextlib.suppress(Exception):
+                torch_mod_dl = importlib.import_module("torch")
+                if torch_mod_dl.cuda.is_available():
+                    file_bytes = local_weight_path.stat().st_size
+                    free_vram, _ = torch_mod_dl.cuda.mem_get_info()
+                    if free_vram >= int(file_bytes * 1.25):
+                        load_device = "cuda:0"
+
         raw_sd: dict[str, Any] = {}
         metadata: dict[str, str] = {}
-        with safetensors_mod.safe_open(
-            str(local_weight_path), framework="pt", device="cpu"
-        ) as handle:
-            metadata = dict(handle.metadata() or {})
-            for key in handle.keys():  # noqa: SIM118
-                raw_sd[key] = handle.get_tensor(key)
+        try:
+            with safetensors_mod.safe_open(
+                str(local_weight_path), framework="pt", device=load_device
+            ) as handle:
+                metadata = dict(handle.metadata() or {})
+                for key in handle.keys():  # noqa: SIM118
+                    raw_sd[key] = handle.get_tensor(key)
+            if load_device.startswith("cuda"):
+                logger.info(
+                    "已启用 ComfyUI 风格 safetensors 直载 GPU（%s -> %s）",
+                    component_id.value,
+                    load_device,
+                )
+        except Exception as exc:
+            if load_device != "cpu":
+                logger.warning("Direct-to-GPU 直载失败（%s），自动回退 CPU 加载。", exc)
+                raw_sd.clear()
+                _flush_cuda_cache()
+                with safetensors_mod.safe_open(
+                    str(local_weight_path), framework="pt", device="cpu"
+                ) as handle:
+                    metadata = dict(handle.metadata() or {})
+                    for key in handle.keys():  # noqa: SIM118
+                        raw_sd[key] = handle.get_tensor(key)
+            else:
+                raise
 
         unsloth_meta: dict[str, Any] = {}
         raw_umeta = metadata.get("unsloth_metadata")
@@ -821,13 +859,6 @@ class H3CudaEngine:
                         token=self.settings.hf_token,
                     )
                 )
-            model = self._load_torchao_single_file_model(
-                component_id=component_id,
-                kind=spec.kind,
-                source=source,
-                local_weight_path=downloaded_single_file,
-                dtype=dtype,
-            )
             # Wan 2.2 双专家在可用显存 < 45 GB（如 L4 / A100 40G）上推理阶段必走 model_cpu_offload，
             # 加载期保留在 CPU 内存可避免先拷 14.3 GB 上卡再被 offload 踢回 CPU 的冗余往返。
             effective_load_tier = tier
@@ -837,6 +868,14 @@ class H3CudaEngine:
                 and self.hardware.usable_vram_gb < 45.0
             ):
                 effective_load_tier = StorageTier.RAM
+            model = self._load_torchao_single_file_model(
+                component_id=component_id,
+                kind=spec.kind,
+                source=source,
+                local_weight_path=downloaded_single_file,
+                dtype=dtype,
+                target_tier=effective_load_tier,
+            )
             return self.move_component(component_id, model, effective_load_tier)
 
         if component_id in (ComponentId.H3_FLASH_FL2VA_14B, ComponentId.H3_FLASH_REF2VA_14B):
@@ -1398,7 +1437,15 @@ class H3CudaEngine:
             stage2_update["vae"] = vae_entry.handle
         pipe.update_components(**stage2_update)
         mounted_loras = self._apply_loras(pipe, effective_loras)
-        apply_offload_engine(pipe, transformer, plan.offload_engine, self.hardware)
+        h3_reserve_gb = compute_dynamic_vram_reserve_gb(
+            is_video="num_frames" in safe_kwargs,
+            height=int(safe_kwargs.get("height", 1024)),
+            width=int(safe_kwargs.get("width", 1024)),
+            duration_sec=float(safe_kwargs.get("num_frames", 120)) / 24.0,
+        )
+        apply_offload_engine(
+            pipe, transformer, plan.offload_engine, self.hardware, reserve_vram_gb=h3_reserve_gb
+        )
 
         self._log_memory_checkpoint("H3 双阶段 2/2 去噪开始")
         try:
@@ -2423,7 +2470,19 @@ class H3CudaEngine:
                 pipe.vae.enable_tiling()
             self._try_enable_light_vae(pipe, plan.use_light_vae)
             if not isolate_h3_phases:
-                apply_offload_engine(pipe, transformer, plan.offload_engine, self.hardware)
+                vid_reserve_gb = compute_dynamic_vram_reserve_gb(
+                    is_video=True,
+                    height=int(ctx.payload.get("height", 768)),
+                    width=int(ctx.payload.get("width", 1280)),
+                    duration_sec=float(ctx.payload.get("duration_sec", 5.0)),
+                )
+                apply_offload_engine(
+                    pipe,
+                    transformer,
+                    plan.offload_engine,
+                    self.hardware,
+                    reserve_vram_gb=vid_reserve_gb,
+                )
 
             width = align_dimension(int(ctx.payload.get("width", 1280)))
             height = align_dimension(int(ctx.payload.get("height", 768)))
