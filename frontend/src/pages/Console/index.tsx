@@ -149,6 +149,8 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
         <div className={activeView === "studio" ? "space-y-5" : "hidden"}>
         {/* 聚焦主工作台：创作生成 & 编辑 */}
         <WorkbenchCard
+          system={consoleData.systemStatus}
+          refresh={() => void consoleData.refreshAll(true)}
           features={consoleData.budgetSnapshot?.features ?? []}
           readinessItems={consoleData.readinessSnapshot?.features ?? []}
           anyPrefetchActive={anyPrefetchActive}

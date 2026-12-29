@@ -55,6 +55,7 @@ import type {
   SmartLoadContext,
   StoredJobEntry,
   StoredJobParams,
+  SystemStatusResponse,
   VideoEditModelId,
   VideoModelId,
   WorkbenchTab,
@@ -67,6 +68,7 @@ import {
   type MentionMediaKind,
   type UploadedMentionSource,
 } from "./PromptMentionTextarea";
+import { TelaTab, type TelaDraft } from "./TelaTab";
 import { VideoWorkbenchTab } from "./VideoWorkbenchTab";
 import { EnhancePromptAction, TabReadinessPill } from "./WorkbenchPrimitives";
 import {
@@ -89,6 +91,8 @@ export interface WorkbenchHandle {
 }
 
 interface WorkbenchCardProps {
+  system: SystemStatusResponse | null;
+  refresh: () => void;
   features: FeatureRuntimeInfo[];
   readinessItems?: FeatureReadinessItem[];
   anyPrefetchActive?: boolean;
@@ -113,6 +117,8 @@ interface WorkbenchCardProps {
 }
 
 export function WorkbenchCard({
+  system,
+  refresh,
   features,
   readinessItems = [],
   anyPrefetchActive = false,
@@ -131,7 +137,11 @@ export function WorkbenchCard({
   const serverAssetMapRef = useRef<WeakMap<File, string>>(new WeakMap());
   const pendingArtifactRefsRef = useRef<Set<string>>(new Set());
 
-  const [activeTab, setActiveTab] = useState<WorkbenchTab>("video");
+  const [activeTab, setActiveTab] = useState<WorkbenchTab>("tela");
+  const [tela, setTela] = useState<TelaDraft>({
+    prompt: "", seed: "42", resolution: "720p", batch: false,
+  });
+  const mock = system?.hardware.effective_engine === "mock";
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [enhancingMode, setEnhancingMode] = useState<PromptEnhanceMode | null>(
     null
@@ -763,7 +773,13 @@ export function WorkbenchCard({
             ? String(p.seed)
             : undefined;
 
-        if (isImg) {
+        if (p?.tab === "tela") {
+          setActiveTab("tela");
+          setTela({
+            prompt: entry.prompt ?? "", seed: nextSeed ?? "42", recipe: p.tela_recipe,
+            resolution: p.quality_preset === "480p" ? "480p" : "720p", batch: false,
+          });
+        } else if (isImg) {
           setActiveTab("image");
           const nextImgModel: ImageModelId =
             entry.feature_id === "image_qwen_21" ||
@@ -1435,20 +1451,25 @@ export function WorkbenchCard({
     <Card ref={cardRef} className="scroll-mt-20 shadow-xs">
       <CardContent className="p-4 sm:p-5">
         <Tabs
-          value={activeTab}
+          value={mock && activeTab === "tela" ? "video" : activeTab}
           onValueChange={(val) => setActiveTab(val as WorkbenchTab)}
           className="gap-4"
         >
-          {/* 顶部 2 大创作者入口：视频 ｜ 图片 */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <TabsList className="grid w-full max-w-md grid-cols-2 gap-1 p-1 group-data-horizontal/tabs:h-auto">
+            <TabsList className={`grid w-full max-w-xl gap-1 p-1 group-data-horizontal/tabs:h-auto ${mock ? "grid-cols-2" : "grid-cols-3"}`}>
+              {!mock && (
+                <TabsTrigger value="tela" className="h-9 gap-1.5 text-sm font-medium">
+                  <Film className="hidden size-4 sm:block" />
+                  Tela 视频
+                </TabsTrigger>
+              )}
               <TabsTrigger
                 value="video"
                 className="h-9 gap-1.5 text-sm font-medium"
               >
                 <Film className="size-4" />
-                <span>视频</span>
-                <TabReadinessPill item={readinessMap.get(videoModel)} />
+                <span>{mock ? "视频" : "更多视频"}</span>
+                <span className="hidden sm:contents"><TabReadinessPill item={readinessMap.get(videoModel)} /></span>
               </TabsTrigger>
               <TabsTrigger
                 value="image"
@@ -1476,6 +1497,15 @@ export function WorkbenchCard({
             )}
           </div>
 
+          {!mock && (
+            <TelaTab
+              draft={tela}
+              onChange={setTela}
+              system={system}
+              refresh={refresh}
+              onSubmit={onJobSubmitted}
+            />
+          )}
           <VideoWorkbenchTab
             videoModel={videoModel}
             onSelectVideoModel={handleSelectVideoModel}

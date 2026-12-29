@@ -299,6 +299,7 @@ export type JobStatus =
 export type JobStage =
   | "queued"
   | "benchmark"
+  | "tela"
   | "encode"
   | "denoise"
   | "decode"
@@ -334,6 +335,9 @@ export interface LiveMemoryTelemetry {
 }
 
 interface QueueSummary {
+  tela_resident: boolean;
+  tela_idle_s: number;
+  tela_idle_remaining_s: number | null;
   total_queued: number;
   vram_priority_queued: number;
   ram_warm_queued: number;
@@ -482,6 +486,7 @@ type JobPriority = "HIGH" | "NORMAL" | "LOW";
 export type RecipeField = "model" | "encoder" | "sampler" | "attention" | "spectral" | "decoder" | "refiner";
 export type VideoRecipe = Record<RecipeField, string>;
 export interface RecipeCatalog {
+  default_tela: VideoRecipe;
   choices: VideoRecipe[];
   labels: Record<string, string>;
   max_groups: number;
@@ -495,6 +500,13 @@ export interface ComparisonPayload {
 }
 
 export interface InferenceMetrics {
+  engine_reused?: boolean;
+  session_run?: number;
+  load_s?: number;
+  elapsed_s?: number;
+  total_s?: number;
+  tela_peak_gib?: number;
+  stage_wall_s?: Record<string, number>;
   summary?: {
     case: string;
     name: string;
@@ -564,7 +576,7 @@ export interface JobProgressSnapshot {
   error: string | null;
 }
 
-export type WorkbenchTab = "video" | "image";
+export type WorkbenchTab = "video" | "image" | "tela";
 
 export type ArtifactReuseTarget =
   | "image-edit"
@@ -577,6 +589,7 @@ export type ArtifactReuseTarget =
 
 export interface StoredJobParams {
   tab: WorkbenchTab;
+  tela_recipe?: VideoRecipe;
   model_variant?: string;
   negative_prompt?: string;
   style_preset?: string;

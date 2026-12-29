@@ -99,6 +99,7 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         manager=manager,
         output_root=cfg.output_dir,
         executor=pipeline_service.execute_job,
+        tela_idle_s=cfg.tela_idle_s,
         max_vram_streak=cfg.max_vram_streak,
         output_ttl_hours=cfg.output_ttl_hours,
         output_max_gb=cfg.output_max_gb,

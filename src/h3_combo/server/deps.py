@@ -31,11 +31,15 @@ ContainerDep = Annotated[AppContainer, Depends(get_container)]
 
 
 @contextmanager
-def model_admission(container: AppContainer) -> Iterator[None]:
+def model_admission(container: AppContainer, *, tela: bool = False) -> Iterator[None]:
     """串行化测试和模型操作的准入检查与入队，不在加载、下载或推理期间持锁。"""
     with container.admission_lock:
         if container.queue.benchmark_active:
             raise HTTPException(status.HTTP_409_CONFLICT, "正在执行对比测试，请稍后再试。")
+        if not tela:
+            if container.queue.tela_active:
+                raise HTTPException(409, "Tela 视频正在生成或排队，请完成后再切换模型。")
+            container.queue.release_idle_tela()
         yield
 
 

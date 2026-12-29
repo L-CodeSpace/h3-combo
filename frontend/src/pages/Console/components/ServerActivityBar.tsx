@@ -105,6 +105,7 @@ function ElapsedTime({ startedAt }: { startedAt: string }) {
 }
 
 function inferenceTitle(inference: NonNullable<ServerActivitySnapshot["inference"]>) {
+  if (inference.stage === "tela") return "Tela 文生视频";
   if (inference.stage === "benchmark") return inference.feature_name;
   const name = FEATURE_CREATOR_LABELS[inference.feature_id] ?? inference.feature_name;
   const stage = {
@@ -159,7 +160,7 @@ export function ServerActivityBar({ activity }: ServerActivityBarProps) {
   const progressLabel = isBenchmark ? "已校验" : "去噪";
   const progressLabelForActivity = inference ? progressLabel : friendlyHeadline;
   const showSteps = inference && (isBenchmark || inference.stage === "denoise");
-  const showProgress = pct !== null && (!inference || showSteps);
+  const showProgress = pct !== null && (!inference || showSteps || stageProgress !== null);
 
   // 独立不截断的下载数值指标（优先取主加载器，否则取后台预下载）
   const activeTransfer = isLoaderDownloading ? loader : !activity?.inference ? prefetch : null;

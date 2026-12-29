@@ -37,6 +37,7 @@ import type {
   UnloadResult,
   VideoEditPayload,
   VideoGeneratePayload,
+  VideoRecipe,
   VideoUpscalePayload,
 } from "../types";
 import { getAdminSecret, getOrInitUserId } from "./clientIdentity";
@@ -153,6 +154,23 @@ async function apiRequest<T>(
 
 export async function getRecipeCatalog(): Promise<RecipeCatalog> {
   return (await apiRequest<RecipeCatalog>("/benchmarks/options")).data;
+}
+
+export async function submitTelaVideo(payload: {
+  prompt: string;
+  seed: number;
+  recipe: VideoRecipe;
+  resolution: ComparisonPayload["resolution"];
+}): Promise<JobProgressSnapshot> {
+  return (await apiRequest<JobProgressSnapshot>("/jobs/video/tela", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })).data;
+}
+
+export async function releaseTela() {
+  return (await apiRequest<{ released: boolean }>("/models/tela/unload", { method: "POST" })).data;
 }
 
 export async function submitComparison(payload: ComparisonPayload): Promise<JobProgressSnapshot> {

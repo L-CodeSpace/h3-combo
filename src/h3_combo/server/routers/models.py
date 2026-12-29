@@ -325,6 +325,7 @@ def unload_all_idle_features(
     """一键释放所有无排队/运行任务的空闲功能到硬盘。"""
     req = body or MaintenanceUnloadRequest()
     pending_map, running_map = container.queue.get_feature_job_counts()
+    tela_released = container.queue.release_idle_tela()
     unloaded, released, skipped = container.manager.unload_all_idle_features(
         pending_by_feature=pending_map,
         running_by_feature=running_map,
@@ -337,6 +338,8 @@ def unload_all_idle_features(
     )
     if skipped:
         msg += f"（已安全跳过 {len(skipped)} 个有任务或加载中的功能）"
+    if tela_released:
+        msg = "已释放 Tela 引擎" + (f"，{msg}" if unloaded or released else "")
     return MaintenanceUnloadIdleResponse(
         unloaded_features=unloaded,
         released_components=released,
@@ -379,3 +382,16 @@ def set_component_tier(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+
+@router.post(
+    "/models/tela/unload",
+    operation_id="releaseTela",
+    summary="释放空闲 Tela 引擎",
+    tags=["模型管理"],
+)
+def release_tela(container: ContainerDep) -> dict[str, bool]:
+    with container.admission_lock:
+        if container.queue.tela_active:
+            raise HTTPException(409, "请等待 Tela 视频队列完成。")
+        return {"released": container.queue.release_idle_tela()}

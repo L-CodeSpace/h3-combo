@@ -10,7 +10,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from h3_combo.benchmark import COMPARISONS
 from h3_combo.benchmark_recipes import RecipeCatalog
-from h3_combo.catalog import FEATURES, FeatureId
+from h3_combo.catalog import FEATURES, FeatureId, QualityPreset
 from h3_combo.config import EngineMode
 from h3_combo.pipelines import plan_long_video_segments
 from h3_combo.scheduler import (
@@ -40,6 +40,7 @@ from h3_combo.server.schemas import (
     JobListResponse,
     JobOwnerSummary,
     JobProgressSnapshot,
+    TelaVideoRequest,
     VideoEditRequest,
     VideoGenerateRequest,
     VideoUpscaleRequest,
@@ -184,6 +185,44 @@ def submit_image_edit_job(
         )
     except (ModelNotLoadedError, FeatureLoadingError, FeatureDrainingError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.post(
+    "/jobs/video/tela",
+    status_code=status.HTTP_202_ACCEPTED,
+    operation_id="submitTelaVideo",
+    summary="提交 Tela 连续文生视频任务",
+    tags=["任务提交"],
+)
+def submit_tela_video(
+    body: TelaVideoRequest, container: ContainerDep, identity: ClientIdentityDep
+) -> JobProgressSnapshot:
+    if container.hardware.effective_engine != EngineMode.CUDA:
+        raise HTTPException(409, "Tela 视频需要真实 CUDA 环境。")
+    width, height = (1280, 768) if body.resolution == "720p" else (832, 480)
+    with model_admission(container, tela=True):
+        prefetch = container.prefetcher.get_status()
+        if container.loader.busy or prefetch.active or prefetch.queued_features:
+            raise HTTPException(409, "请等待模型加载和预下载完成。")
+        try:
+            return container.queue.submit_job(
+                feature_id=FeatureId.VIDEO_PRUNED_FL2VA,
+                owner_id=identity.user_id,
+                quality_preset=QualityPreset(body.resolution),
+                tela_recipe=body.recipe,
+                payload={
+                    "prompt": body.prompt,
+                    "seed": body.seed,
+                    "width": width,
+                    "height": height,
+                    "duration_sec": 5,
+                    "steps": body.recipe.steps,
+                    "guidance_scale": 1.0,
+                    "generate_audio": True,
+                },
+            )
+        except BenchmarkBusyError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
 
 @router.post(

@@ -9,6 +9,7 @@
 - **全模态 H3 全家桶（生成 + 编辑）**：
   - **图像生成 & 编辑**：`MiniMaxAI/MiniMax-H3-Image`（文生图原生最高 4K + 1–16 张参考图 `<Picture N>` 编辑，支持自定义 32px 步长宽高）。
   - **视频 + 原生 32kHz 立体声音频生成 & 编辑**：
+    - **默认文生视频** 使用 [Tela 连续创作](#tela-连续创作)，支持选配各推理阶段。
     - **极速抽卡档（14B，4–8 步，CFG=1.0）**：`VideoRebirthAI/hyperflow-h3-flash`（`fl2va_int8_convrot` 文生/图生/首尾帧；`ref2va_int8_convrot` 多参考视频编辑）。
     - **旗舰电影档（33B，20–30 步）**：`MiniMaxAI/MiniMax-H3`（`fl2va` / `ref2va`）。
 - **最高 60s 自动分段长视频 + 显式优先级续写队列**：
@@ -62,10 +63,33 @@ uv run --locked --extra colab h3-combo
 
 Cell 3 的 `PRELOAD_FEATURES`、`COMPONENT_REPO_OVERRIDES` 也可通过同名 Secret 指定。Cell 4 仅在选择 ngrok 时读取 `NGROK_AUTHTOKEN`。已有的润色配置优先于启动参数，如已在创作台保存过配置，请在设置中核对当前使用的地址和模型。
 
+### Tela 连续创作
+
+Linux x86_64 CUDA 创作台默认打开 **Tela 视频**。使用 H3 Pruned INT8、Qwen3-VL 32B W4A8、AnyFlow 2.0 四步、Spark + Spectral、INT8 VAE、自动精炼器驻留。默认 720p（1280×768），可切换 480p（832×480）。每条约 5 秒，124 帧、24 fps、32 kHz 立体声。图生视频、长视频、HyperFlow 和 Wan 等功能仍在 **更多视频**，原有 `/jobs/video/generate` 的参数和默认模型保持兼容。
+
+1. 保持模型池空闲，使用 Tela 时将 Cell 3 的 `PRELOAD_FEATURES` 留空，并确认未通过同名 Secret 启用预加载。首次提交时自动准备权重和引擎。模型池已有模型时请先卸载，正在加载、预下载或对比时请等待完成。
+2. 输入提示词后点击 **生成视频**。下一条可直接排队，也可在第一条完成后再提交。勾选 **每行生成一条视频** 可按非空行依次提交最多 10 条，使用相同组合、分辨率和种子。每条有独立任务 ID、进度、日志、取消操作和 MP4。提交中途报错会停止继续提交，请先核对作品库。
+3. **自定义技术组合** 与组合测试共用兼容列表，创作入口仅显示 Tela 方案。相同完整组合和分辨率复用同一个子进程和原生引擎。提示词、种子可变，文本缓存关闭。改变组合或分辨率会在对应任务开始时释放旧引擎再装载。
+4. 任务卡可查看是否复用、会话序号及耗时。队列空闲后默认保留 600 秒，可通过服务环境变量 `H3_TELA_IDLE_S` 调整，设为 0 时队列一空就释放。可点击 **释放驻留引擎**，也可使用模型管理的卸载全部空闲功能。通过工作台启动组合测试、加载其他模型或预下载时会释放空闲 Tela。队列仍有 Tela 任务时拒绝这些操作。取消运行中的任务、引擎异常或服务退出会回收子进程，后续任务按需重新装载。
+
+**API 示例**　连续向 `POST /jobs/video/tela` 发送以下两个独立 JSON 请求。沿用现有 `X-H3-User-Id`、HTTP 202、进度订阅、产物和取消接口。
+
+```json
+{"prompt":"一辆黄色电车经过雨夜的街角，车轮溅起积水，伴随电铃声。","seed":42}
+```
+
+```json
+{"prompt":"晨光照进厨房，面包师将面团抛起再接住，面粉在光线中飘散。","seed":43}
+```
+
+可选字段 `resolution` 为 `720p` 或 `480p`。可选的 `recipe` 取自 `GET /benchmarks/options` 的 `choices` 中模型为 `tela-int8` 或 `tela-w4a8` 的一项，省略时采用 `default_tela`。用 `GET /jobs/{job_id}` 核对 `params_summary.tela_recipe` 和 `metrics`。第二条相同配置的任务应显示 `engine_reused=true`、`session_run=2`（从空闲未装载开始）、`load_s=0`、`cache_hit=false`。检查两条成片是否分别符合各自提示词。原生推理返回后才有 `step_s` 和 `stage_wall_s`。字段 `elapsed_s` 含推理与封装，`total_s` 包括本次装载、校验和成片落盘，不含排队。引擎报告的 `tela_peak_gib` 与组合测试采样的整卡峰值口径不同。
+
+`GET /system/status` 的 `queue.tela_resident` 表示引擎是否驻留，`tela_idle_remaining_s` 表示空闲回收剩余秒数。手动释放使用 `POST /models/tela/unload`。该引擎独立于 Diffusers 模型池，运行时及权重要求见[视频组合测试](#视频组合测试)。
+
 ### Colab 一键实测
 
 - Cell 2 在 CPU 上调用 HyperFlow 的实际采样模块，核对 4、6、8 步的音视频时间表，无需下载模型。Flash 已经计算过偏移，视频和音频调度器均显式使用 `shift_provided_sigmas=False`。预检通过后仍需在 GPU 上验证完整生成。
-- 运行 Cell 1–3，服务就绪后直接运行 Cell 5，点击「开始 CUDA 实测」。可以跳过 Cell 4。勾选 `AUTO_RUN` 后执行 Cell 5 会直接运行 `PROFILE` 指定的方案，每组两轮。留空沿用 `flash-480p`。保活模式和测试按钮分开使用。
+- 使用独立测试前请先释放已驻留的 Tela 创作引擎。运行 Cell 1–3，服务就绪后直接运行 Cell 5，点击「开始 CUDA 实测」。可以跳过 Cell 4。勾选 `AUTO_RUN` 后执行 Cell 5 会直接运行 `PROFILE` 指定的方案，每组两轮。留空沿用 `flash-480p`。保活模式和测试按钮分开使用。
 - 也可以在项目根目录的另一终端执行 `uv run --locked --extra colab python -m h3_combo.benchmark --port 8000 --profile flash-480p --runs 2 --output /content/h3_benchmarks`。Notebook 自动预览并下载 ZIP，命令行保留报告目录。若测试中途失败，检查报告中的 `error` 和已完成的轮次。
 - 首次可能下载数十 GB 权重，请预留磁盘和 GPU 额度。若权重受限，需先取得模型访问权限并设置 Colab 密钥 `HF_TOKEN`。Drive 缓存建议预留 200 GB。测试遇到正在运行的任务、需要卸载其它模型、预算不足或 Mock 引擎时停止。
 - 默认 `flash-480p` 连跑两次 832×480、5 秒、4 步，固定提示词且每轮种子递增。另可选 `flash-720p`、`wan-480p` 和 `h3-image`。测试会新增正常任务和成片，不会切换全局加速配置。
@@ -118,7 +142,7 @@ curl -fsS "$BASE/jobs/benchmark" -H 'Content-Type: application/json' \
   -d '{"profile":"tela-ab"}'
 ```
 
-- 提交返回 HTTP 202 和现有任务快照。可沿用 `X-H3-User-Id` 关联作品库。`tela-ab` 和 `custom` 默认每组 1 轮，可选 1–5 轮。其它方案和缓存测试默认每组 2 轮，可选 2–5 轮。默认按轮次切换提示词，各组同轮使用相同输入。非 CUDA、排队或推理中、模型加载或预下载中、已有驻留组件时返回 409。测试不会主动卸载工作台模型。
+- 提交返回 HTTP 202 和现有任务快照。可沿用 `X-H3-User-Id` 关联作品库。`tela-ab` 和 `custom` 默认每组 1 轮，可选 1–5 轮。其它方案和缓存测试默认每组 2 轮，可选 2–5 轮。默认按轮次切换提示词，各组同轮使用相同输入。非 CUDA、排队或推理中、模型加载或预下载中、模型池已有驻留组件时返回 409。测试不会主动卸载模型池的模型，会释放空闲的 Tela 创作引擎。
 - 默认 `prompt_mode="varied"`，种子固定为 1729，每轮使用不同场景。可通过 `prompts` 指定与轮数相同的互异提示词，例如 `{"profile":"tela-480p","runs":2,"prompts":["黄出租车穿过雨夜的霓虹街道，路面有积水。","白围裙厨师抛起煎饼后用平底锅接住。"]}`。省略时使用内置样本。首轮生成可能含延迟初始化开销，后续轮次复用模型。普通对比向 Tela 传入 `encode-cache=off`，避免同一提示词在后续组跳过编码。
 - 仅缓存对照使用 `prompt_mode="cache"`，固定提示词并从 1729 起逐轮递增种子。每个 Tela 组使用独立临时缓存目录，组内启用提示词缓存。可提供一条提示词，省略时使用内置湖面场景。API 以外的 Tela 对比默认也会切换场景，原有 CUDA 单项缓存测试保持不变。
 - 整个方案占用队列中一个任务位。用 `GET /jobs/{job_id}` 查状态、`GET /jobs/{job_id}/events` 订阅进度，或在 `GET /system/logs` 中查任务 ID 前八位。运行阶段为 `benchmark`，`step/total_steps` 表示已校验和计划的轮数。顶部进度栏区分已校验轮数与当前阶段。下载按已传输字节显示，基线去噪按已完成步数显示。Tela 原生推理期间显示计划步数和任务用时，逐步计时在引擎返回后写入报告。任务按首个基线的 `feature_id` 归类，具体方案见 `params_summary.benchmark_profile`。
@@ -139,7 +163,7 @@ curl -fsS "$BASE/jobs/benchmark" -H 'Content-Type: application/json' \
 
 若使用独立命令行或 Cell 5，可直接选择上表方案。独立入口只检查工作台状态，不创建工作台对比任务，结果导出到独立目录。运行期间请保持工作台空闲。
 
-仅 `tela-*` 方案按驱动选择 [Tela 0.6.1](https://github.com/sfumato-ai/tela/releases/tag/v0.6.1) 的 Linux 预编译包（R570 起使用 cu128，R580 起使用 cu134），校验 SHA256、GPU 内核和 C ABI。程序缓存于 `~/.cache/h3-combo/tela`。模型按[固定版本清单](src/h3_combo/tela_assets.py)下载到 Hugging Face 缓存，使用临时链接共享文件。仅 Tela 侧，`tela-ab` 首次约 39 GiB（其中 [W4A8 文本编码器](https://github.com/sfumato-ai/tela/blob/v0.6.1/README.md#optional-4-bit-qwen3-vl-32b-text-encoders) 约 13.71 GiB），quick 首次约 50 GiB，全套去重约 102 GiB，另需 Diffusers 基线、uv 环境和临时空间。建议 quick 预留 100 GiB，全套预留 240 GiB，实际取决于缓存命中。使用须遵守 [Tela 许可](https://github.com/sfumato-ai/tela/blob/v0.6.1/LICENSE) 和相应模型许可。
+Tela 创作和含 Tela 的对比方案按驱动选择 [Tela 0.6.1](https://github.com/sfumato-ai/tela/releases/tag/v0.6.1) 的 Linux 预编译包（R570 起使用 cu128，R580 起使用 cu134），校验 SHA256、GPU 内核和 C ABI。程序缓存于 `~/.cache/h3-combo/tela`。模型按[固定版本清单](src/h3_combo/tela_assets.py)下载到 Hugging Face 缓存，使用临时链接共享文件。仅 Tela 侧，`tela-ab` 首次约 39 GiB（其中 [W4A8 文本编码器](https://github.com/sfumato-ai/tela/blob/v0.6.1/README.md#optional-4-bit-qwen3-vl-32b-text-encoders) 约 13.71 GiB），quick 首次约 50 GiB，全套去重约 102 GiB，另需 Diffusers 基线、uv 环境和临时空间。建议 quick 预留 100 GiB，全套预留 240 GiB，实际取决于缓存命中。使用须遵守 [Tela 许可](https://github.com/sfumato-ai/tela/blob/v0.6.1/LICENSE) 和相应模型许可。
 
 **读报告。** API 导出的 ZIP 使用分组前缀文件名，例如 `A-01-output.mp4`，独立入口按分组建目录。ZIP 包含 `report.json`、`summary.csv` 和各组所有通过校验的成片。预检失败可能仅有 JSON。单组失败会记录错误，空闲条件仍满足时继续后续组，最终标记整体失败并导出已有结果。每轮的提示词、种子与成片文件名见 `groups[].results[]`。建议按同轮比较运动连续性、细节、音画同步和耗时，自动校验只覆盖媒体规格及可解码性。
 

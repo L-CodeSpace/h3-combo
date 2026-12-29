@@ -10,7 +10,7 @@ from h3_combo.acceleration import (
     ResolvedAccelerationPlan,
 )
 from h3_combo.benchmark import COMPARISONS, default_runs
-from h3_combo.benchmark_recipes import MAX_RECIPES, SUPPORTED, VideoRecipe
+from h3_combo.benchmark_recipes import DEFAULT_TELA, MAX_RECIPES, SUPPORTED, VideoRecipe
 from h3_combo.catalog import (
     ComponentId,
     FeatureId,
@@ -48,6 +48,24 @@ class SystemStatusResponse(BaseModel):
     activity: ServerActivitySnapshot = Field(
         description="类 WanGP 的服务器实时活动状态（下载/载入/推理步数与时间线）。"
     )
+
+
+class TelaVideoRequest(BaseModel):
+    """独立文生视频，按完整组合和分辨率复用单卡会话。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+    recipe: VideoRecipe = DEFAULT_TELA
+    resolution: Literal["480p", "720p"] = "720p"
+    seed: int = Field(default=42, ge=0, le=2**53 - 1, strict=True)
+
+    @model_validator(mode="after")
+    def validate_tela(self) -> TelaVideoRequest:
+        if self.recipe.model == "hyperflow" or self.recipe not in SUPPORTED:
+            raise ValueError("仅支持兼容的 Tela 组合")
+        if "\x00" in self.prompt:
+            raise ValueError("提示词不支持空字符")
+        return self
 
 
 class BenchmarkRequest(BaseModel):

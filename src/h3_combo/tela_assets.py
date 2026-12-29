@@ -1,4 +1,4 @@
-"""P0 专用的 Tela Linux 发行包及固定版本模型。只在显式选择对比测试时使用。"""
+"""Tela 创作与组合测试共用的 Linux 发行包及固定版本模型。"""
 
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ def prepare_runtime(
     root: Path, report: dict[str, Any], *, check_cancel: Callable[[], None] | None = None
 ) -> Path:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
-        raise RuntimeError("Tela 对比仅支持 Linux x86_64 CUDA 环境")
+        raise RuntimeError("Tela 仅支持 Linux x86_64 CUDA 环境")
     if not shutil.which("nvidia-smi"):
         raise RuntimeError("缺少 nvidia-smi，请使用带 GPU 的 Colab 运行时")
     driver = subprocess.check_output(

@@ -70,7 +70,7 @@ class InferenceActivity(BaseModel):
     feature_id: FeatureId = Field(description="当前正在执行的功能 ID。")
     feature_name: str = Field(description="当前功能的中文展示名称。")
     prompt_preview: str = Field(description="截断后的任务提示词预览。")
-    stage: str = Field(description="当前推理阶段（encode/denoise/decode/mux/benchmark）。")
+    stage: str = Field(description="当前推理阶段（encode/denoise/decode/mux/tela/benchmark）。")
     started_at: datetime | None = Field(default=None, description="任务实际开始执行时间（UTC）。")
     detail: str = Field(default="", description="当前阶段的实时执行情况。")
     stage_progress: float | None = Field(

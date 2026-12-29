@@ -135,6 +135,8 @@ def _inspect(data: bytes, width: int, height: int, fps: int) -> dict[str, Any]:
 def _check_idle(status: dict[str, Any]) -> None:
     queue = status["queue"]
     activity = status["activity"]
+    if queue.get("tela_resident"):
+        raise RuntimeError("请先在创作台释放驻留的 Tela 引擎，再运行独立测试。")
     if (
         queue["total_queued"]
         or queue["running_feature"]

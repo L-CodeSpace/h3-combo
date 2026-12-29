@@ -269,7 +269,7 @@ export function JobCard({
       }
     : null;
 
-  const statusLabel = isActive
+  const statusLabel = isActive && snap.stage !== "tela"
     ? `${JOB_STATUS_LABELS[snap.status]} · ${JOB_STAGE_LABELS[snap.stage]} (${pct}%)`
     : JOB_STATUS_LABELS[snap.status];
 
@@ -303,7 +303,7 @@ export function JobCard({
         <div className="flex flex-1 flex-col gap-2.5 p-3">
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge variant="secondary" className="h-5 text-[10px] font-medium">
-              {FEATURE_CREATOR_LABELS[snap.feature_id] ?? snap.feature_id}
+              {snap.params_summary?.tela_recipe ? "Tela 文生视频" : FEATURE_CREATOR_LABELS[snap.feature_id] ?? snap.feature_id}
             </Badge>
             <Badge
               variant="outline"
@@ -596,7 +596,7 @@ export function JobCard({
                 variant="secondary"
                 className="h-5 text-[11px] font-medium"
               >
-                {FEATURE_CREATOR_LABELS[snap.feature_id] ?? snap.feature_id}
+                {snap.params_summary?.tela_recipe ? "Tela 文生视频" : FEATURE_CREATOR_LABELS[snap.feature_id] ?? snap.feature_id}
               </Badge>
               <Badge
                 variant="outline"

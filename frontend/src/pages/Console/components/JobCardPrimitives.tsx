@@ -52,6 +52,19 @@ function processorCounts(counts?: Record<string, number>) {
 
 export function JobBackendDetails({ metrics }: { metrics?: InferenceMetrics }) {
   if (!metrics) return null;
+  if (metrics.engine_reused != null) {
+    const stages = metrics.stage_wall_s;
+    const time = (n?: number) => n == null ? "—" : n.toFixed(1) + "s";
+    return (
+      <details className="text-xs text-muted-foreground">
+        <summary className="cursor-pointer">
+          Tela · {metrics.engine_reused ? "已复用引擎" : "新装载"} · 第 {metrics.session_run} 条 · 生成 {time(metrics.elapsed_s)}
+        </summary>
+        <p>装载 {time(metrics.load_s)} · 文本 {time(stages?.encode)} · DiT {time(stages?.dit)} · 解码 {time(stages?.decode)} · 封装 {time(stages?.mux)}</p>
+        <p>执行合计 {time(metrics.total_s)} · 引擎峰值 {metrics.tela_peak_gib?.toFixed(2)} GiB</p>
+      </details>
+    );
+  }
   const segments = Object.keys(metrics)
     .filter((key) => /^segment_\d+$/.test(key))
     .map((key) => Number(key.slice(8)))
@@ -531,23 +544,23 @@ export function JobActiveProgress({
 }) {
   return (
     <div className="space-y-1.5">
-      <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--meter-track)] ring-1 ring-border/50">
+      {snap.stage !== "tela" && <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--meter-track)] ring-1 ring-border/50">
         <motion.div
           className="h-full rounded-full bg-gradient-to-r from-primary to-sky-400"
           initial={false}
           animate={{ width: `${pct}%` }}
           transition={{ type: "spring", stiffness: 220, damping: 26 }}
         />
-      </div>
+      </div>}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
         <span>
-          {(snap.is_long_video || snap.stage === "benchmark") && snap.message
+          {(snap.is_long_video || snap.stage === "benchmark" || snap.stage === "tela") && snap.message
             ? snap.message
             : snap.status === "queued" && snap.queue_position !== null
               ? `前面还有 ${Math.max(snap.queue_position - 1, 0)} 个作品排队中...`
               : JOB_STAGE_LABELS[snap.stage]}
         </span>
-        {snap.status === "running" && snap.total_steps > 0 && (
+        {snap.status === "running" && snap.stage !== "tela" && snap.total_steps > 0 && (
           <span className="font-mono">
             {snap.stage === "benchmark" ? "已校验" : "第"} {snap.step}/{snap.total_steps}{" "}
             {snap.stage === "benchmark" ? "轮" : "步"}

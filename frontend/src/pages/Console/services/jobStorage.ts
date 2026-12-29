@@ -10,7 +10,19 @@ const STORAGE_KEY = "h3_combo_recent_jobs_v1";
 const MAX_STORED_JOBS = 50;
 export const RECENT_FETCH_LIMIT = 5;
 
-const VALID_TABS = new Set<WorkbenchTab>(["video", "image"]);
+export function readTelaRecipe(value: unknown) {
+  if (!value || typeof value !== "object") return;
+  const r: Record<string, unknown> = Object.fromEntries(Object.entries(value));
+  const { model, encoder, sampler, attention, spectral, decoder, refiner } = r;
+  if (typeof model === "string" && typeof encoder === "string" &&
+      typeof sampler === "string" && typeof attention === "string" &&
+      typeof spectral === "string" && typeof decoder === "string" &&
+      typeof refiner === "string") {
+    return { model, encoder, sampler, attention, spectral, decoder, refiner };
+  }
+}
+
+const VALID_TABS = new Set<WorkbenchTab>(["video", "image", "tela"]);
 
 const VALID_PRESETS = new Set<QualityPreset>([
   "480p",
@@ -28,6 +40,7 @@ function parseParams(value: unknown): StoredJobParams | undefined {
     return undefined;
   }
   const params: StoredJobParams = { tab: r.tab as WorkbenchTab };
+  if (params.tab === "tela") params.tela_recipe = readTelaRecipe(r.tela_recipe);
   if (typeof r.model_variant === "string") params.model_variant = r.model_variant;
   if (typeof r.negative_prompt === "string") params.negative_prompt = r.negative_prompt;
   if (typeof r.width === "number" && Number.isFinite(r.width)) params.width = r.width;

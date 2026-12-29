@@ -20,6 +20,7 @@ import {
   RECENT_FETCH_LIMIT,
   mergeStoredJobArtifacts,
   readStoredJobs,
+  readTelaRecipe,
   upsertStoredJob,
   writeStoredJobs,
 } from "../services/jobStorage";
@@ -53,6 +54,11 @@ function snapshotToStoredParams(
     tab,
     model_variant: snap.feature_id,
   };
+  const recipe = readTelaRecipe(raw.tela_recipe);
+  if (recipe) {
+    params.tab = "tela";
+    params.tela_recipe = recipe;
+  }
   if (typeof raw.negative_prompt === "string") {
     params.negative_prompt = raw.negative_prompt;
   }

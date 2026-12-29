@@ -20,6 +20,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from h3_combo.benchmark_recipes import VideoRecipe
 from h3_combo.catalog import FEATURES, ComponentId, FeatureId, QualityPreset, StorageTier
 from h3_combo.config import EngineMode
 from h3_combo.pipelines.media_io import concat_video_segments_mp4, extract_video_frame
@@ -44,6 +45,7 @@ from h3_combo.scheduler.history_store import (
     persist_snapshot_meta,
 )
 from h3_combo.scheduler.manager import BudgetSnapshot, ModelManager, UnloadResult
+from h3_combo.tela_session import TelaSession
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +65,7 @@ class JobStage(StrEnum):
 
     QUEUED = "queued"
     BENCHMARK = "benchmark"
+    TELA = "tela"
     ENCODE = "encode"
     DENOISE = "denoise"
     DECODE = "decode"
@@ -132,7 +135,7 @@ class JobProgressSnapshot(BaseModel):
     )
     status: JobStatus = Field(description="任务状态（queued/running/completed/failed/cancelled）。")
     stage: JobStage = Field(
-        description="当前执行阶段（encode/denoise/decode/mux/benchmark/done）。"
+        description="当前执行阶段（encode/denoise/decode/mux/tela/benchmark/done）。"
     )
     step: int = Field(description="已完成去噪步数或对比测试轮次。")
     total_steps: int = Field(description="总去噪步数或对比测试轮次。")
@@ -190,6 +193,9 @@ class QueueSummary(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    tela_resident: bool = False
+    tela_idle_s: int = 0
+    tela_idle_remaining_s: float | None = None
     total_queued: int = Field(description="当前总排队任务数。")
     vram_priority_queued: int = Field(description="显存优先队列中的等待任务数。")
     ram_warm_queued: int = Field(description="内存热待命队列中的等待任务数。")
@@ -275,11 +281,14 @@ class _JobRecord:
     artifact_paths: dict[str, Path] = field(default_factory=dict)
     error: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    tela_recipe: VideoRecipe | None = None
     benchmark: BenchmarkRunner | None = None
     stage_progress: float | None = None
 
     @property
     def display_name(self) -> str:
+        if self.tela_recipe:
+            return self.tela_recipe.label
         if self.benchmark is not None:
             if self.params_summary["benchmark_profile"] == "custom":
                 return "视频组合测试"
@@ -296,6 +305,7 @@ class VramPriorityJobQueue:
         output_root: Path,
         executor: JobExecutorFn,
         *,
+        tela_idle_s: int = 600,
         max_vram_streak: int = 0,
         output_ttl_hours: float = 0.0,
         output_max_gb: float = 0.0,
@@ -305,6 +315,7 @@ class VramPriorityJobQueue:
         self._output_root = output_root
         self._output_root.mkdir(parents=True, exist_ok=True)
         self._executor = executor
+        self._tela = TelaSession(tela_idle_s)
         self._max_vram_streak = max_vram_streak
         self._output_ttl_hours = output_ttl_hours
         self._output_max_gb = output_max_gb
@@ -492,6 +503,20 @@ class VramPriorityJobQueue:
                 return True
             return any(self._jobs[j].benchmark is not None for j in self._pending_ids)
 
+    @property
+    def tela_active(self) -> bool:
+        with self._lock:
+            if self._running_job_id and self._jobs[self._running_job_id].tela_recipe:
+                return True
+            return any(self._jobs[j].tela_recipe is not None for j in self._pending_ids)
+
+    def release_idle_tela(self) -> bool:
+        with self._lock:
+            if self.tela_active or not self._tela.key:
+                return False
+            self._tela.close()
+            return True
+
     def submit_job(
         self,
         *,
@@ -502,11 +527,22 @@ class VramPriorityJobQueue:
         priority: JobPriority = JobPriority.NORMAL,
         segment_durations: tuple[float, ...] = (),
         owner_id: str | None = None,
+        tela_recipe: VideoRecipe | None = None,
         benchmark: BenchmarkRunner | None = None,
     ) -> JobProgressSnapshot:
         """准入受控入队：支持显式优先级、多段长视频自动链式续写与多用户归属绑定。"""
         with self._lock:
-            if benchmark is not None:
+            if tela_recipe is not None:
+                budget = self.get_budget_snapshot()
+                if (
+                    self.benchmark_active
+                    or budget.budget.components
+                    or any(f.state.value != "UNLOADED" for f in budget.features)
+                ):
+                    raise BenchmarkBusyError(
+                        "请等待对比结束并卸载模型池中的模型后再生成 Tela 视频。"
+                    )
+            elif benchmark is not None:
                 budget = self.get_budget_snapshot()
                 if (
                     self._running_job_id
@@ -541,7 +577,10 @@ class VramPriorityJobQueue:
 
             if benchmark is not None:
                 params_summary = dict(payload)
+            if tela_recipe:
+                params_summary["tela_recipe"] = tela_recipe.model_dump()
             rec = _JobRecord(
+                tela_recipe=tela_recipe,
                 benchmark=benchmark,
                 job_id=job_id,
                 feature_id=feature_id,
@@ -572,7 +611,7 @@ class VramPriorityJobQueue:
             self._jobs[job_id] = rec
             self._pending_ids.append(job_id)
             self._pending_counts[feature_id] += 1
-            if benchmark is None:
+            if benchmark is None and tela_recipe is None:
                 self._manager.touch_feature_used(feature_id)
             self._persist_job_meta_locked(rec)
             snapshot = self._build_snapshot_locked(rec)
@@ -857,7 +896,15 @@ class VramPriorityJobQueue:
                 if self._running_job_id and self._running_job_id in self._jobs
                 else None
             )
+            tela_active = self.tela_active
+            resident = bool(self._tela.key) if tela_active else self._tela.ready
+            remaining = None
+            if resident and not tela_active:
+                remaining = max(0.0, self._tela.idle_s - (time.monotonic() - self._tela.last_used))
             return QueueSummary(
+                tela_resident=resident,
+                tela_idle_remaining_s=remaining,
+                tela_idle_s=self._tela.idle_s,
                 total_queued=len(self._pending_ids),
                 vram_priority_queued=vram_q,
                 ram_warm_queued=ram_q,
@@ -1019,6 +1066,7 @@ class VramPriorityJobQueue:
         pct = round(rec.progress * 100.0, 1)
         stage_label = {
             JobStage.BENCHMARK: rec.message,
+            JobStage.TELA: rec.message,
             JobStage.ENCODE: "文本/参考编码",
             JobStage.DENOISE: f"去噪第 {rec.step}/{max(rec.total_steps, 1)} 步",
             JobStage.DECODE: "VAE 解码",
@@ -1164,6 +1212,43 @@ class VramPriorityJobQueue:
                         message=f"任务已取消 {rec.job_id[:8]}",
                     )
 
+    def _run_tela(self, rec: _JobRecord, recipe: VideoRecipe) -> None:
+        report = self._make_progress_reporter(rec)
+
+        def notify(message: str, fraction: float | None) -> None:
+            logger.info("Tela [%s] %s", rec.job_id[:8], message)
+            with self._lock:
+                rec.stage_progress = fraction
+                report(JobStage.TELA, 0, rec.total_steps, message)
+
+        output = rec.output_dir / "output.mp4"
+        try:
+            metrics = self._tela.generate(
+                recipe,
+                rec.quality_preset.value,
+                rec.payload["prompt"],
+                rec.payload["seed"],
+                output,
+                rec.cancel_event,
+                notify,
+            )
+        except InterruptedError:
+            if not rec.cancel_event.is_set():
+                raise
+            self._finish_single_job(rec, [])
+            return
+        logger.info(
+            "Tela [%s] 会话第 %s 条 · 装载 %ss · 生成 %ss · 阶段 %s",
+            rec.job_id[:8],
+            metrics["session_run"],
+            metrics["load_s"],
+            metrics["elapsed_s"],
+            metrics["stage_wall_s"],
+        )
+        with self._lock:
+            rec.metrics = metrics
+        self._finish_single_job(rec, [output])
+
     def _run_benchmark(self, rec: _JobRecord, run: BenchmarkRunner) -> None:
         report = self._make_progress_reporter(rec)
 
@@ -1183,8 +1268,10 @@ class VramPriorityJobQueue:
         while True:
             with self._lock:
                 while not self._ordered_pending_ids_locked() and not self._stop_event.is_set():
+                    self._tela.expire()
                     self._cond.wait(timeout=0.2)
                 if self._stop_event.is_set():
+                    self._tela.close()
                     return
                 rec = self._pick_next_job_locked()
                 if rec is None:
@@ -1203,6 +1290,9 @@ class VramPriorityJobQueue:
                     if rec.is_long_video
                     else "正在准备显存中的模型..."
                 )
+                if rec.tela_recipe:
+                    rec.stage = JobStage.TELA
+                    rec.message = "准备 Tela 视频生成"
                 if rec.benchmark:
                     rec.message = "正在准备对比测试..."
                 self._publish_locked(self._build_snapshot_locked(rec))
@@ -1223,6 +1313,9 @@ class VramPriorityJobQueue:
 
             merging = False
             try:
+                if rec.tela_recipe is not None:
+                    self._run_tela(rec, rec.tela_recipe)
+                    continue
                 if rec.benchmark is not None:
                     self._run_benchmark(rec, rec.benchmark)
                     continue

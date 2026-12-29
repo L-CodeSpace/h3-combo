@@ -115,7 +115,7 @@ export function ConsoleHeader({
                 <Layers className="size-3.5" />
               )}
               <span>
-                可用模型 · {readyNow}/{totalModels} 立即创作
+                {queue?.tela_resident ? "Tela 已驻留 · 模型管理" : `模型池 · ${readyNow}/${totalModels} 已就绪`}
               </span>
               {isPrefetching && (
                 <span

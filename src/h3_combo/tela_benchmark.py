@@ -1,4 +1,4 @@
-"""仅用于 Colab P0 对比的临时单卡 Tela 进程。"""
+"""独立进程内共享的 Tela 引擎装载、单条推理与组合测试。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ import importlib
 import math
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -175,21 +176,53 @@ def _write_media(out: Outputs, inputs: Inputs, path: Path) -> None:
     mux_video_and_audio_mp4(frames, pcm, out.rate, path)
 
 
-def run_native(
+Progress = Callable[[str, float | None], None]
+
+
+@dataclass(frozen=True)
+class NativeEngine:
+    lib: ct.CDLL
+    handle: int
+    case: NativeCase
+    frames: int
+
+    def generate(
+        self, prompt: str, seed: int, path: Path, progress: Progress
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        case = self.case
+        inputs = Inputs(
+            prompt=prompt.encode("utf-8"),
+            width=case.width,
+            height=case.height,
+            frames=self.frames,
+            cfg=1.0,
+            seed=seed,
+        )
+        progress(f"原生推理 · {case.steps} 步 · {case.width}×{case.height}", None)
+        start = time.monotonic()
+        out = render(self.lib, self.handle, inputs)
+        rendered = time.monotonic()
+        metrics = _metrics(out, case.steps)
+        progress("正在封装成片", None)
+        _write_media(out, inputs, path)
+        end = time.monotonic()
+        metrics.update(elapsed_s=round(end - start, 4), render_s=round(rendered - start, 4))
+        image = self.frames == 1
+        metrics["stage_wall_s"]["save" if image else "mux"] = round(end - rendered, 4)
+        progress("正在校验成片", None)
+        media = _inspect(path.read_bytes(), case.width, case.height, 0 if image else 24)
+        return metrics, media
+
+
+@contextmanager
+def native_session(
     binary: Path,
     models: Path,
+    case: NativeCase,
     report: dict[str, Any],
-    folder: Path,
-    runs: int,
-    check_idle: Callable[[], None],
-    checkpoint: Callable[[], None],
-) -> None:
-    if "recipe" in report:
-        case = NativeCase.from_recipe(
-            VideoRecipe.model_validate(report["recipe"]), report["resolution"]
-        )
-    else:
-        case = CASES[report["case"]]
+    progress: Progress,
+    check_idle: Callable[[], None] | None = None,
+) -> Iterator[NativeEngine]:
     image = case.checkpoint == assets.IMAGE
     frames = 1 if image else align_h3_num_frames(5)
     body = {
@@ -211,57 +244,61 @@ def run_native(
     opts = [f"models={models}", f"tokenizer={release / 'assets/qwen2-tokenizer'}", *options]
     start = time.monotonic()
 
+    assets.prepare_weights(models, case.weights(), report["weights"], progress)
+    report["fetch_s"] = round(time.monotonic() - start, 3)
+    if check_idle:
+        check_idle()
+    progress("正在初始化 Tela 引擎", None)
+    start = time.monotonic()
+    with open_engine(lib, opts) as engine:
+        report["load_s"] = round(time.monotonic() - start, 3)
+        print(f"Tela 就绪 {report['load_s']} 秒", flush=True)
+        yield NativeEngine(lib, engine, case, frames)
+
+
+def run_native(
+    binary: Path,
+    models: Path,
+    report: dict[str, Any],
+    folder: Path,
+    runs: int,
+    check_idle: Callable[[], None],
+    checkpoint: Callable[[], None],
+) -> None:
+    if "recipe" in report:
+        case = NativeCase.from_recipe(
+            VideoRecipe.model_validate(report["recipe"]), report["resolution"]
+        )
+    else:
+        case = CASES[report["case"]]
+
     def progress(message: str, fraction: float | None = None) -> None:
         report["stage"] = message
         report["stage_progress"] = fraction
         checkpoint()
 
-    assets.prepare_weights(models, case.weights(), report["weights"], progress)
-    report["fetch_s"] = round(time.monotonic() - start, 3)
-    check_idle()
-    progress("正在初始化 Tela 引擎")
-    start = time.monotonic()
-    with open_engine(lib, opts) as engine:
-        report["load_s"] = round(time.monotonic() - start, 3)
-        print(f"Tela 就绪 {report['load_s']} 秒", flush=True)
+    def stage(message: str, fraction: float | None) -> None:
+        progress(f"第 {len(report['results'])}/{runs} 轮 · {message}", fraction)
+
+    with native_session(binary, models, case, report, progress, check_idle) as engine:
         for idx in range(runs):
             check_idle()
             sample = report["inputs"][idx]
-            seed = sample["seed"]
             row: dict[str, Any] = {"round": idx + 1, **sample}
             report["results"].append(row)
-            progress(
-                f"第 {idx + 1}/{runs} 轮 · 原生推理 · {case.steps} 步 · {case.width}×{case.height}"
-            )
-            print(f"Tela {report['case']} · 第 {idx + 1} 轮 · seed {seed}", flush=True)
-            filename = f"{idx + 1:02d}-output." + ("png" if image else "mp4")
-            path = folder / filename
-            inputs = Inputs(
-                prompt=sample["prompt"].encode("utf-8"),
-                width=case.width,
-                height=case.height,
-                frames=frames,
-                cfg=1.0,
-                seed=seed,
-            )
-            start = time.monotonic()
-            out = render(lib, engine, inputs)
-            rendered = time.monotonic()
-            row["metrics"] = metrics = _metrics(out, case.steps)
-            progress(f"第 {idx + 1}/{runs} 轮 · 正在封装成片")
+            filename = f"{idx + 1:02d}-output." + ("png" if engine.frames == 1 else "mp4")
             temp = models.parent / filename
-            _write_media(out, inputs, temp)
-            end = time.monotonic()
-            metrics.update(elapsed_s=round(end - start, 4), render_s=round(rendered - start, 4))
-            metrics["stage_wall_s"]["save" if image else "mux"] = round(end - rendered, 4)
-            progress(f"第 {idx + 1}/{runs} 轮 · 正在校验成片")
-            media = temp.read_bytes()
-            row["media"] = _inspect(media, case.width, case.height, 0 if image else 24)
-            path.write_bytes(media)
+            metrics, media = engine.generate(sample["prompt"], sample["seed"], temp, stage)
+            data = temp.read_bytes()
+            (folder / filename).write_bytes(data)
             temp.unlink()
             row.update(
-                output=filename, status="completed", sha256=hashlib.sha256(media).hexdigest()
+                output=filename,
+                status="completed",
+                sha256=hashlib.sha256(data).hexdigest(),
+                metrics=metrics,
+                media=media,
             )
-            progress(f"第 {idx + 1}/{runs} 轮 · 已校验 · {metrics['elapsed_s']}s")
+            stage(f"已校验 · {metrics['elapsed_s']}s", None)
             print(f"推理 {metrics['elapsed_s']} 秒 · 阶段 {metrics['stage_wall_s']}", flush=True)
     report["passed"] = True

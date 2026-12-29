@@ -109,6 +109,9 @@ class AppSettings(BaseSettings):
             "留空时禁用全员产物视角；非空时浏览器通过 localStorage 注入后可查看全部用户产物。"
         ),
     )
+    tela_idle_s: int = Field(
+        default=600, ge=0, description="空闲多久后释放 Tela 引擎，0 为不保留。"
+    )
     output_ttl_hours: float = Field(
         default=0.0,
         ge=0.0,

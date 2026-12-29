@@ -134,6 +134,14 @@ export function useConsoleData() {
     void refreshAll(true);
   }, [refreshAll]);
 
+  // 空闲回收不会触发推理阶段变化，届时重新核对驻留状态。
+  useEffect(() => {
+    const remaining = systemStatus?.queue.tela_idle_remaining_s;
+    if (remaining == null) return;
+    const timer = window.setTimeout(() => void refreshAll(true), Math.min(remaining * 1000 + 1000, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [systemStatus, refreshAll]);
+
   // 订阅服务器全局活动流（下载 / 异步载入 / 推理步数），加载完成自动刷新模型池预算
   useEffect(() => {
     const unsubscribe = subscribeActivityEvents((snap) => {
