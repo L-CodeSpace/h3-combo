@@ -40,6 +40,7 @@ from h3_combo.server.schemas import (
     JobListResponse,
     JobOwnerSummary,
     JobProgressSnapshot,
+    TelaImageRequest,
     TelaVideoRequest,
     VideoEditRequest,
     VideoGenerateRequest,
@@ -185,6 +186,48 @@ def submit_image_edit_job(
         )
     except (ModelNotLoadedError, FeatureLoadingError, FeatureDrainingError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.post(
+    "/jobs/image/tela", status_code=202, operation_id="submitTelaImages", tags=["任务提交"]
+)
+def submit_tela_images(
+    body: TelaImageRequest, container: ContainerDep, identity: ClientIdentityDep
+) -> list[JobProgressSnapshot]:
+    """按同一组合提交 1～10 张独立 PNG，省略组合时使用对应尺寸的极速档。"""
+    if container.hardware.effective_engine != EngineMode.CUDA:
+        raise HTTPException(409, "Tela 生图需要真实 CUDA 环境。")
+    pixels, longest = body.width * body.height, max(body.width, body.height)
+    preset = QualityPreset.IMG_1K
+    if pixels >= 9_000_000 or longest >= 3072:
+        preset = QualityPreset.IMG_4K
+    elif pixels >= 2_500_000 or longest >= 1600:
+        preset = QualityPreset.IMG_2K
+    with model_admission(container, tela=True):
+        prefetch = container.prefetcher.get_status()
+        if container.loader.busy or prefetch.active or prefetch.queued_features:
+            raise HTTPException(409, "请等待模型加载和预下载完成。")
+        try:
+            return [
+                container.queue.submit_job(
+                    feature_id=FeatureId.IMAGE_T2I,
+                    owner_id=identity.user_id,
+                    quality_preset=preset,
+                    video_duration_sec=0,
+                    tela_recipe=body.resolved_recipe,
+                    payload={
+                        "prompt": body.prompt,
+                        "seed": body.seed + i,
+                        "width": body.width,
+                        "height": body.height,
+                        "steps": 6,
+                        "guidance_scale": 1.0,
+                    },
+                )
+                for i in range(body.count)
+            ]
+        except BenchmarkBusyError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
 
 @router.post(

@@ -10,7 +10,16 @@ from h3_combo.acceleration import (
     ResolvedAccelerationPlan,
 )
 from h3_combo.benchmark import COMPARISONS, default_runs
-from h3_combo.benchmark_recipes import DEFAULT_TELA, MAX_RECIPES, SUPPORTED, VideoRecipe
+from h3_combo.benchmark_recipes import (
+    DEFAULT_TELA,
+    IMAGE_FAST,
+    IMAGE_FAST_LARGE,
+    IMAGE_SPARK_MIN_PIXELS,
+    MAX_RECIPES,
+    SUPPORTED,
+    ImageRecipe,
+    VideoRecipe,
+)
 from h3_combo.catalog import (
     ComponentId,
     FeatureId,
@@ -48,6 +57,39 @@ class SystemStatusResponse(BaseModel):
     activity: ServerActivitySnapshot = Field(
         description="类 WanGP 的服务器实时活动状态（下载/载入/推理步数与时间线）。"
     )
+
+
+class TelaImageRequest(BaseModel):
+    """Tela 文生图。每张返回独立任务，按顺序递增种子。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+    width: int = Field(default=1024, ge=256, le=4736, multiple_of=32, strict=True)
+    height: int = Field(default=1024, ge=256, le=4736, multiple_of=32, strict=True)
+    seed: int = Field(default=42, ge=0, le=2**53 - 1, strict=True)
+    count: int = Field(default=1, ge=1, le=10, strict=True)
+    recipe: ImageRecipe | None = None
+
+    @property
+    def resolved_recipe(self) -> ImageRecipe:
+        if self.recipe is not None:
+            return self.recipe
+        return (
+            IMAGE_FAST_LARGE if self.width * self.height >= IMAGE_SPARK_MIN_PIXELS else IMAGE_FAST
+        )
+
+    @model_validator(mode="after")
+    def validate_image(self) -> TelaImageRequest:
+        if "\x00" in self.prompt:
+            raise ValueError("提示词不支持空字符")
+        if self.seed + self.count > 2**53:
+            raise ValueError("批量种子超出安全整数范围")
+        pixels = self.width * self.height
+        if pixels > 3552 * 4736:
+            raise ValueError("Tela 图片最大支持 16.82 MP")
+        if pixels < IMAGE_SPARK_MIN_PIXELS and self.resolved_recipe.attention == "spark":
+            raise ValueError("图像不足 17 个稀疏块，请使用 Dense 或增大尺寸")
+        return self
 
 
 class TelaVideoRequest(BaseModel):

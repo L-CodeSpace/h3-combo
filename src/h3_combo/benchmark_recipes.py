@@ -10,6 +10,27 @@ from pydantic import BaseModel, ConfigDict, Field
 MAX_RECIPES = 8
 TelaAttention = Literal["dense", "spark", "spark-full"]
 
+# H3-Image 每个视觉 token 覆盖 32×32 像素，Spark 至少需要 17 个 64-token 块。
+IMAGE_SPARK_MIN_PIXELS = 17 * 64 * 32 * 32
+
+
+class ImageRecipe(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model: Literal["tela-image"] = "tela-image"
+    encoder: Literal["text-w4a8", "text-int8"] = "text-w4a8"
+    attention: Literal["dense", "spark"] = "dense"
+    spectral: Literal["off", "on"] = "off"
+
+    @property
+    def label(self) -> str:
+        return " · ".join(LABELS[v] for v in self.model_dump().values())
+
+
+IMAGE_QUALITY = ImageRecipe()
+IMAGE_FAST = ImageRecipe(spectral="on")
+IMAGE_FAST_LARGE = ImageRecipe(attention="spark", spectral="on")
+
 
 class VideoRecipe(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -34,6 +55,7 @@ class VideoRecipe(BaseModel):
 
 
 LABELS = {
+    "tela-image": "Tela H3-Image INT8",
     "hyperflow": "HyperFlow 14B",
     "tela-int8": "Tela INT8",
     "tela-w4a8": "Tela W4A8",
@@ -140,6 +162,10 @@ DEFAULT_TELA = FAST_TELA
 
 
 class RecipeCatalog(BaseModel):
+    image_fast: ImageRecipe = IMAGE_FAST
+    image_fast_large: ImageRecipe = IMAGE_FAST_LARGE
+    image_quality: ImageRecipe = IMAGE_QUALITY
+    image_spark_min_pixels: int = IMAGE_SPARK_MIN_PIXELS
     default_tela: VideoRecipe = DEFAULT_TELA
     fast_tela: VideoRecipe = FAST_TELA
     quality_tela: VideoRecipe = QUALITY_TELA

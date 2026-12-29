@@ -38,7 +38,7 @@ def model_admission(container: AppContainer, *, tela: bool = False) -> Iterator[
             raise HTTPException(status.HTTP_409_CONFLICT, "正在执行对比测试，请稍后再试。")
         if not tela:
             if container.queue.tela_active:
-                raise HTTPException(409, "Tela 视频正在生成或排队，请完成后再切换模型。")
+                raise HTTPException(409, "Tela 任务正在生成或排队，请完成后再切换模型。")
             container.queue.release_idle_tela()
         yield
 

@@ -588,7 +588,7 @@ wheels = [
 
 [[package]]
 name = "h3-combo"
-version = "0.1.62"
+version = "0.1.63"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },

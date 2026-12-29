@@ -393,5 +393,5 @@ def set_component_tier(
 def release_tela(container: ContainerDep) -> dict[str, bool]:
     with container.admission_lock:
         if container.queue.tela_active:
-            raise HTTPException(409, "请等待 Tela 视频队列完成。")
+            raise HTTPException(409, "请等待 Tela 任务队列完成。")
         return {"released": container.queue.release_idle_tela()}

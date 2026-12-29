@@ -18,7 +18,7 @@ from PIL import Image
 
 from h3_combo import tela_assets as assets
 from h3_combo.benchmark import _inspect
-from h3_combo.benchmark_recipes import TelaAttention, VideoRecipe
+from h3_combo.benchmark_recipes import ImageRecipe, TelaAttention, VideoRecipe
 from h3_combo.pipelines.media_io import align_h3_num_frames, mux_video_and_audio_mp4
 from h3_combo.tela_native import Inputs, Outputs, load_library, open_engine, render
 
@@ -35,6 +35,19 @@ class NativeCase:
     text_encoder: assets.Weight = assets.TEXT
     video_decoder: assets.Weight = assets.VIDEO
     host_refiner: bool = False
+
+    @classmethod
+    def from_image(cls, recipe: ImageRecipe, width: int, height: int) -> NativeCase:
+        return cls(
+            width,
+            height,
+            6,
+            assets.IMAGE,
+            None,
+            attention=recipe.attention,
+            spectral=recipe.spectral == "on",
+            text_encoder=assets.TEXT_INT4 if recipe.encoder == "text-w4a8" else assets.TEXT,
+        )
 
     @classmethod
     def from_recipe(cls, recipe: VideoRecipe, resolution: str) -> NativeCase:
@@ -87,6 +100,8 @@ class NativeCase:
             "one-shot=off",
         ]
         if self.checkpoint == assets.IMAGE:
+            if self.attention == "spark":
+                opts.append("spark-min-rows=0")
             return [
                 *opts,
                 "audio=none",

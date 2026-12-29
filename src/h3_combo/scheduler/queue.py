@@ -20,7 +20,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from h3_combo.benchmark_recipes import VideoRecipe
+from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
 from h3_combo.catalog import FEATURES, ComponentId, FeatureId, QualityPreset, StorageTier
 from h3_combo.config import EngineMode
 from h3_combo.pipelines.media_io import concat_video_segments_mp4, extract_video_frame
@@ -281,7 +281,7 @@ class _JobRecord:
     artifact_paths: dict[str, Path] = field(default_factory=dict)
     error: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
-    tela_recipe: VideoRecipe | None = None
+    tela_recipe: VideoRecipe | ImageRecipe | None = None
     benchmark: BenchmarkRunner | None = None
     stage_progress: float | None = None
 
@@ -532,7 +532,7 @@ class VramPriorityJobQueue:
         priority: JobPriority = JobPriority.NORMAL,
         segment_durations: tuple[float, ...] = (),
         owner_id: str | None = None,
-        tela_recipe: VideoRecipe | None = None,
+        tela_recipe: VideoRecipe | ImageRecipe | None = None,
         benchmark: BenchmarkRunner | None = None,
     ) -> JobProgressSnapshot:
         """准入受控入队：支持显式优先级、多段长视频自动链式续写与多用户归属绑定。"""
@@ -544,9 +544,7 @@ class VramPriorityJobQueue:
                     or budget.budget.components
                     or any(f.state.value != "UNLOADED" for f in budget.features)
                 ):
-                    raise BenchmarkBusyError(
-                        "请等待对比结束并卸载模型池中的模型后再生成 Tela 视频。"
-                    )
+                    raise BenchmarkBusyError("请等待对比结束并卸载模型池中的模型后再使用 Tela。")
             elif benchmark is not None:
                 budget = self.get_budget_snapshot()
                 if (
@@ -1217,7 +1215,7 @@ class VramPriorityJobQueue:
                         message=f"任务已取消 {rec.job_id[:8]}",
                     )
 
-    def _run_tela(self, rec: _JobRecord, recipe: VideoRecipe) -> None:
+    def _run_tela(self, rec: _JobRecord, recipe: VideoRecipe | ImageRecipe) -> None:
         report = self._make_progress_reporter(rec)
 
         def notify(message: str, fraction: float | None) -> None:
@@ -1226,16 +1224,20 @@ class VramPriorityJobQueue:
                 rec.stage_progress = fraction
                 report(JobStage.TELA, 0, rec.total_steps, message)
 
-        output = rec.output_dir / "output.mp4"
+        image = isinstance(recipe, ImageRecipe)
+        output = rec.output_dir / ("output.png" if image else "output.mp4")
         try:
             metrics = self._tela.generate(
                 recipe,
-                rec.quality_preset.value,
+                (rec.payload["width"], rec.payload["height"])
+                if image
+                else rec.quality_preset.value,
                 rec.payload["prompt"],
                 rec.payload["seed"],
                 output,
                 rec.cancel_event,
                 notify,
+                owner_id=rec.owner_id,
             )
         except InterruptedError:
             if not rec.cancel_event.is_set():
@@ -1297,7 +1299,7 @@ class VramPriorityJobQueue:
                 )
                 if rec.tela_recipe:
                     rec.stage = JobStage.TELA
-                    rec.message = "准备 Tela 视频生成"
+                    rec.message = "准备 Tela 生成"
                 if rec.benchmark:
                     rec.message = "正在准备对比测试..."
                 self._publish_locked(self._build_snapshot_locked(rec))
