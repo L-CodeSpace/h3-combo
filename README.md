@@ -48,6 +48,20 @@ uv run --locked --extra colab h3-combo
 
 **维护者更新流程**为修改源码、验证后推送到 `main`。调整依赖时执行 `uv lock` 并连同 `pyproject.toml` 提交 `uv.lock`，可用 `uv lock --check` 验证一致性。前端有变更时执行下方前端构建，并提交生成的 `src/h3_combo/web/index.html`。普通代码和依赖更新无需改动 Notebook 或另行发布安装包。
 
+### Colab Secret 自动读取
+
+在 Colab 左侧的密钥面板添加下列名称，并开启当前笔记本的访问权限。表单中手填的值优先，留空或仅含空格时才尝试读取对应的 Secret。没有配置时沿用环境变量或服务默认值。拒绝访问或超时时只提示名称和错误类型，不输出密钥值。
+
+| Secret 名称 | Notebook 表单 | 生效位置 |
+| --- | --- | --- |
+| `HF_TOKEN` | `HF_TOKEN` | Cell 1，Hugging Face 模型下载 |
+| `BASE_URL` | `PROMPT_LLM_BASE_URL` | Cell 3，润色服务地址 |
+| `API_KEY` | `PROMPT_LLM_API_KEY` | Cell 3，润色服务密钥 |
+| `MODEL` | `PROMPT_LLM_MODEL` | Cell 3，润色模型 |
+| `ADMIN_SECRET` | `ADMIN_SECRET` | Cell 3，管理员视角 |
+
+Cell 3 的 `PRELOAD_FEATURES`、`COMPONENT_REPO_OVERRIDES` 也可通过同名 Secret 指定。Cell 4 仅在选择 ngrok 时读取 `NGROK_AUTHTOKEN`。已有的润色配置优先于启动参数，如已在创作台保存过配置，请在设置中核对当前使用的地址和模型。
+
 ### Colab 一键实测
 
 - 运行 Cell 1–3，服务就绪后直接运行 Cell 5，点击「开始 CUDA 实测」。可以跳过 Cell 4。选择 `AUTO_RUN` 后执行 Cell 5 会直接运行默认方案。保活模式和测试按钮分开使用。
