@@ -24,6 +24,7 @@ import httpx
 import psutil
 
 from h3_combo.benchmark import COMPARISONS, _check_idle, _run, comparison_inputs
+from h3_combo.benchmark_recipes import VideoRecipe, recipe_ids, stacking_results
 from h3_combo.tela_assets import prepare_runtime
 from h3_combo.tela_benchmark import run_native
 
@@ -95,7 +96,12 @@ def _baseline(
     from h3_combo.config import AppSettings, EngineMode
     from h3_combo.server import create_app
 
-    report["profile"] = BASELINES[report["case"]]
+    if "recipe" in report:
+        recipe = VideoRecipe.model_validate(report["recipe"])
+        report["profile"] = "flash-" + report["resolution"]
+        report["recipe_steps"] = recipe.steps
+    else:
+        report["profile"] = BASELINES[report["case"]]
     settings = AppSettings(
         engine_mode=EngineMode.CUDA,
         output_dir=root / "output",
@@ -140,7 +146,7 @@ def _worker(case: str, folder: Path, runs: int, binary: Path, url: str) -> None:
 
             check_idle()
             root = Path(tmp)
-            if case in BASELINES:
+            if case in BASELINES or report.get("recipe", {}).get("model") == "hyperflow":
                 _baseline(report, folder, runs, root, check_idle, checkpoint)
             else:
                 run_native(binary, root / "models", report, folder, runs, check_idle, checkpoint)
@@ -296,7 +302,7 @@ def _summarize(report: dict[str, Any], directory: Path) -> None:
         summary.append(
             {
                 "case": case,
-                "name": LABELS[case],
+                "name": group["name"] if "recipe" in group else LABELS[case],
                 "prompt_mode": report.get("prompt_mode"),
                 "passed": group["passed"],
                 "valid": len(times),
@@ -315,6 +321,8 @@ def _summarize(report: dict[str, Any], directory: Path) -> None:
             }
         )
     report["summary"] = summary
+    if report.get("combinations"):
+        report["stacking"] = stacking_results(report["groups"])
     # 仅同一套权重和相同采样设置的开关对照允许给出相对耗时。
     report["paired"] = [
         {
@@ -340,7 +348,8 @@ def compare(
     *,
     managed: ManagedRun | None = None,
 ) -> None:
-    cases = COMPARISONS[report["profile"]]
+    recipes = [VideoRecipe.model_validate(v) for v in report.get("combinations", [])]
+    cases = recipe_ids(len(recipes)) if recipes else COMPARISONS[report["profile"]]
     mode = report.setdefault("prompt_mode", "varied")
     inputs = comparison_inputs(report, runs)
     report.update(
@@ -352,29 +361,37 @@ def compare(
         raise ValueError("对比测试需要工作台状态检查或队列独占执行")
     if managed:
         managed.check()
-        managed.notify(0, "正在准备并校验 Tela 运行环境", None)
+        managed.notify(0, "正在准备并校验对比环境", None)
     if sys.platform != "linux":
-        raise RuntimeError("Tela 需要 Linux x86_64 Colab GPU 运行时")
+        raise RuntimeError("对比测试需要 Linux x86_64 CUDA 运行时")
     root = Path.home() / ".cache/h3-combo/tela"
     root.mkdir(parents=True, exist_ok=True)
     lock = importlib.import_module("fcntl")
     with (root / "benchmark.lock").open("a") as handle:
         lock.flock(handle, lock.LOCK_EX | lock.LOCK_NB)
-        binary = prepare_runtime(root, report, check_cancel=managed.check if managed else None)
+        binary = Path()
+        if not recipes or any(recipe.model != "hyperflow" for recipe in recipes):
+            binary = prepare_runtime(root, report, check_cancel=managed.check if managed else None)
         for position, case in enumerate(cases, 1):
+            recipe = recipes[position - 1] if recipes else None
+            name = recipe.label if recipe else LABELS[case]
+            spec: dict[str, Any] = {}
+            if recipe:
+                spec.update(recipe=recipe.model_dump(), resolution=report["resolution"])
             if client is not None:
                 _check_service(client)
             if managed:
                 managed.check()
-                managed.group_label = f"第 {position}/{len(cases)} 组 · {case} {LABELS[case]}"
+                managed.group_label = f"第 {position}/{len(cases)} 组 · {case} {name}"
                 managed.notify(managed.completed, f"{managed.group_label} · 准备模型", None)
-            print(f"\n=== {case} · {LABELS[case]} ===", flush=True)
+            print(f"\n=== {case} · {name} ===", flush=True)
             folder = directory / case
             folder.mkdir()
-            _save(folder / "inputs.json", {"prompt_mode": mode, "inputs": inputs})
+            _save(folder / "inputs.json", {"prompt_mode": mode, "inputs": inputs, **spec})
             group: dict[str, Any] = {
                 "case": case,
-                "name": LABELS[case],
+                "name": name,
+                **spec,
                 "passed": False,
                 "results": [],
             }

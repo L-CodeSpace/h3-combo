@@ -7,6 +7,7 @@ import {
   ConsoleHeader,
   type ConsoleViewMode,
 } from "./components/ConsoleHeader";
+import { BenchmarkLab } from "./components/BenchmarkLab";
 import { JobsPanel } from "./components/JobsPanel";
 import { LogsPage } from "./components/LogsPage";
 import {
@@ -128,6 +129,18 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
 
         {/* 顶部实时服务器活动条（推理步数 + 后台加载 + 0 显存预下载） */}
         <ServerActivityBar activity={consoleData.activity} />
+
+        <BenchmarkLab
+          active={activeView === "lab"}
+          cuda={consoleData.systemStatus?.hardware.effective_engine === "cuda"}
+          jobs={jobMonitor.storedJobs}
+          cache={jobMonitor.jobCache}
+          onCancel={jobMonitor.cancelOneJob}
+          onSubmit={(snap, title) => {
+            jobMonitor.registerSubmittedJob(snap, title);
+            void consoleData.refreshAll(true);
+          }}
+        />
 
         {/* 独立彩色实时日志页面 */}
         {activeView === "logs" && <LogsPage active={activeView === "logs"} />}

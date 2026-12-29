@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from sse_starlette.sse import EventSourceResponse
 
 from h3_combo.benchmark import COMPARISONS
+from h3_combo.benchmark_recipes import RecipeCatalog
 from h3_combo.catalog import FEATURES, FeatureId
 from h3_combo.config import EngineMode
 from h3_combo.pipelines import plan_long_video_segments
@@ -47,6 +48,12 @@ from h3_combo.server.schemas import (
 router = APIRouter()
 
 
+@router.get("/benchmarks/options", operation_id="listBenchmarkOptions", tags=["任务提交"])
+def list_benchmark_options() -> RecipeCatalog:
+    """返回有公开数据的阶段组合、显示名称及资料链接。"""
+    return RecipeCatalog()
+
+
 @router.get("/benchmarks/profiles", operation_id="listBenchmarkProfiles", tags=["任务提交"])
 def list_benchmark_profiles() -> dict[str, tuple[str, ...]]:
     """获取可用的固定 Tela 测试方案及分组顺序。"""
@@ -57,7 +64,7 @@ def list_benchmark_profiles() -> dict[str, tuple[str, ...]]:
     "/jobs/benchmark",
     status_code=status.HTTP_202_ACCEPTED,
     operation_id="submitBenchmarkJob",
-    summary="提交独占 GPU 的 Tela 对比测试",
+    summary="提交独占 GPU 的固定方案或自定义视频组合测试",
     tags=["任务提交"],
 )
 def submit_benchmark_job(
@@ -67,10 +74,19 @@ def submit_benchmark_job(
 
     if container.hardware.effective_engine != EngineMode.CUDA:
         raise HTTPException(status.HTTP_409_CONFLICT, "对比测试需要真实 CUDA 环境。")
-    cases = COMPARISONS[body.profile]
-    baseline = {"I0": FeatureId.IMAGE_T2I, "C0": FeatureId.VIDEO_PRUNED_FL2VA}.get(
-        cases[0], FeatureId.VIDEO_FLASH_FL2VA
-    )
+    if body.combinations:
+        count = len(body.combinations)
+        baseline = (
+            FeatureId.VIDEO_FLASH_FL2VA
+            if body.combinations[0].model == "hyperflow"
+            else FeatureId.VIDEO_PRUNED_FL2VA
+        )
+    else:
+        cases = COMPARISONS[body.profile]
+        count = len(cases)
+        baseline = {"I0": FeatureId.IMAGE_T2I, "C0": FeatureId.VIDEO_PRUNED_FL2VA}.get(
+            cases[0], FeatureId.VIDEO_FLASH_FL2VA
+        )
     with model_admission(container):
         prefetch = container.prefetcher.get_status()
         if container.loader.busy or prefetch.active or prefetch.queued_features:
@@ -83,7 +99,7 @@ def submit_benchmark_job(
                     "benchmark_profile": body.profile,
                     "runs": body.runs,
                     "prompt_mode": body.prompt_mode,
-                    "steps": len(cases) * body.runs,
+                    "steps": count * body.runs,
                 },
                 benchmark=partial(
                     run_comparison,
@@ -92,6 +108,8 @@ def submit_benchmark_job(
                     container.hardware,
                     prompt_mode=body.prompt_mode,
                     prompts=body.prompts,
+                    combinations=body.combinations,
+                    resolution=body.resolution,
                 ),
             )
         except BenchmarkBusyError as exc:

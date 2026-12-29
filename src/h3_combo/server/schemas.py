@@ -10,6 +10,7 @@ from h3_combo.acceleration import (
     ResolvedAccelerationPlan,
 )
 from h3_combo.benchmark import COMPARISONS, default_runs
+from h3_combo.benchmark_recipes import MAX_RECIPES, SUPPORTED, VideoRecipe
 from h3_combo.catalog import (
     ComponentId,
     FeatureId,
@@ -52,7 +53,11 @@ class SystemStatusResponse(BaseModel):
 class BenchmarkRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    profile: str = Field(default="tela-quick", json_schema_extra={"enum": list(COMPARISONS)})
+    profile: str = Field(default="tela-quick", json_schema_extra={"enum": [*COMPARISONS, "custom"]})
+    combinations: tuple[VideoRecipe, ...] | None = Field(
+        default=None, min_length=1, max_length=MAX_RECIPES
+    )
+    resolution: Literal["480p", "720p"] | None = None
     prompt_mode: Literal["varied", "cache"] = Field(
         default="varied", description="varied 固定种子逐轮换提示词，cache 固定提示词逐轮换种子。"
     )
@@ -63,7 +68,7 @@ class BenchmarkRequest(BaseModel):
         ge=1,
         le=5,
         strict=True,
-        description="tela-ab 默认单轮，其余方案与缓存测试至少两轮。",
+        description="tela-ab 和 custom 默认单轮，其余方案与缓存测试至少两轮。",
     )
     prompts: (
         tuple[
@@ -80,10 +85,20 @@ class BenchmarkRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_comparison(self) -> BenchmarkRequest:
-        if self.profile not in COMPARISONS:
+        if self.profile == "custom":
+            if not self.combinations or not self.resolution:
+                raise ValueError("自定义测试需要指定分辨率和组合")
+            if len(set(self.combinations)) != len(self.combinations):
+                raise ValueError("存在重复组合，请修改或移除")
+            for i, recipe in enumerate(self.combinations, 1):
+                if recipe not in SUPPORTED:
+                    raise ValueError(f"第 {i} 组的推理阶段不兼容")
+        elif self.combinations is not None or self.resolution is not None:
+            raise ValueError("仅自定义测试可设置组合或分辨率")
+        elif self.profile not in COMPARISONS:
             raise ValueError("未知的 Tela 对比方案")
         if self.runs < default_runs(self.profile, self.prompt_mode):
-            raise ValueError("仅 tela-ab 非缓存测试允许每组一轮")
+            raise ValueError("仅 tela-ab 和 custom 非缓存测试允许每组一轮")
         if self.prompts is not None:
             expected = 1 if self.prompt_mode == "cache" else self.runs
             if len(self.prompts) != expected or len(set(self.prompts)) != expected:

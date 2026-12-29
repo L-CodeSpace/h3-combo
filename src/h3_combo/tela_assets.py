@@ -131,6 +131,7 @@ H3 = "Comfy-Org/MiniMax-H3"
 REV = "7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e"
 TEXT = Weight(H3, REV, "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", 27141342152)
 VIDEO = Weight(H3, REV, "vae/minimax_h3_video_vae_int8_convrot.safetensors", 2811065184)
+VIDEO_FP16 = Weight(H3, REV, "vae/minimax_h3_video_vae_fp16.safetensors", 5207808496)
 AUDIO = Weight(H3, REV, "vae/minimax_h3_audio_vae_fp32.safetensors", 605254808)
 INT8 = Weight(
     H3, REV, "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors", 20970379616

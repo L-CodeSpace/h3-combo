@@ -72,7 +72,42 @@ Cell 3 的 `PRELOAD_FEATURES`、`COMPONENT_REPO_OVERRIDES` 也可通过同名 Se
 - 结果包包含 `report.json` 和已校验的成片。报告区分模型加载等待与推理墙钟时间，记录分阶段耗时、PyTorch 峰值显存、缓存命中和媒体规格。首轮可能已有缓存或包含编译开销，后续相对首轮倍率不能视作跨版本提速率。流式解码会核对帧数，H3 还核对 32 kHz 双声道。5 秒 H3 单段实际为 124 帧（约 5.17 秒）。
 - 20B/33B FL2VA 的内置 Turbo 预设绑定 4 或 8 次去噪和 CFG 1.0。当前 H3 标准流水线不接收源视频和重绘强度。CUDA 模式隐藏高清精修按钮，直接通过 API 提交的精修任务会明确报错，避免丢弃原片重新生成。
 
-### Tela 性能对比（P0）
+### 视频组合测试
+
+进入工作台顶部的 **组合测试**。使用 Linux x86_64 CUDA 环境，先卸载创作台已加载的模型，关闭预加载。每次只提交当前列表，串行执行 1–8 组，不会把所有选项逐一跑遍。每组使用新进程，组内连续生成，结束后释放资源。普通创作的加速设置不受影响。
+
+- **双引擎对比** 默认用 HyperFlow 14B 6 步和 Tela INT8 + W4A8 文本编码器 + AnyFlow 2.0 4 步 + Spark 各生成一条，比较完整方案。
+- **编码器对比** 固定 Tela INT8 主干、AnyFlow 4 步和 Spark，仅更换 32B 文本编码器的量化。
+- **Spark × Spectral** 依次运行 Dense、仅 Spark、仅 Spectral、两者同时启用。也可以复制基线，自行构建两个单项及其组合。第一组作为基线，蓝色标出改动，前面的选择决定后续可用项。历史结果可复用组合和分辨率。
+
+选择 480p 或 720p，每行一个不同的提示词，最多 5 条。留空随机抽取一个场景。各组共用同轮输入和种子，生成 124 帧带音频的文生视频。若关注加载复用，填写两行即可。当前仅支持文本输入，不支持参考视频或图片。首次可能需要下载数十 GiB 权重，成片和报告会保存在该任务下。
+
+| 引擎与主干 | 文本编码 | 采样 | 注意力及驻留 | 解码 |
+| --- | --- | --- | --- | --- |
+| Tela INT8 或 W4A8（C++ / CUDA） | 32B INT8 或 W4A8 | AnyFlow 4 / 6 步、Turbo 4 步 | Dense / Spark，可叠加 Spectral。文本精炼器自动放置或放在主机 | 原版 INT8 / FP16 |
+| Tela INT8 | 32B INT8 或 W4A8 | π-Flow 2 步 | Dense / Spark，自动驻留 | DWD 直出 |
+| HyperFlow 14B（Diffusers） | ClipProj 4B / 8B | Flash 4 / 6 步 | 自动 | Light 12 层、Sol 24 层、原版 36 层 |
+
+工作台的“技术来源与适用范围”列出公开测试出处。单项有数据不代表任意搭配都能在本机加速。以报告中的引擎参数、实际耗时与成片判断。HyperFlow 的编码器、步数或解码器回退时标记该组失败。Tela 记录传给原生库的参数，内核是否逐步使用稀疏路径由引擎决定。
+
+**API 使用**　`GET /benchmarks/options` 返回 `choices` 中的合法组合、名称与来源。`POST /jobs/benchmark` 接收 `profile="custom"`、`resolution`、`combinations` 和可选 `runs`、`prompts`。例如下列请求仅执行四组各一条。自定义配置在工作台和项目 API 可用，独立 CLI 和 Colab Cell 5 仍使用固定方案。
+
+```json
+{
+  "profile": "custom",
+  "resolution": "720p",
+  "combinations": [
+    {"model":"tela-int8","encoder":"text-w4a8","sampler":"anyflow4","attention":"dense","spectral":"off","decoder":"vae-int8"},
+    {"model":"tela-int8","encoder":"text-w4a8","sampler":"anyflow4","attention":"spark","spectral":"off","decoder":"vae-int8"},
+    {"model":"tela-int8","encoder":"text-w4a8","sampler":"anyflow4","attention":"dense","spectral":"on","decoder":"vae-int8"},
+    {"model":"tela-int8","encoder":"text-w4a8","sampler":"anyflow4","attention":"spark","spectral":"on","decoder":"vae-int8"}
+  ]
+}
+```
+
+`metrics.stacking` 比较各组所有场景的生成时间之和，不含装载和退出。`vs_base_pct` 为相对基线的耗时降幅，`vs_best_single_pct` 为相对更快单项的降幅，正数表明本次叠加进一步省时，负数表明变慢。只有基线、两个各改一个字段的单项和对应叠加组全部成功且无已报告的提示词缓存命中时才计算。单次抽样不能证明稳定增益，质量需查看各组成片。分组下载、装载和退出时间另见结果表及报告。
+
+### 固定方案与共用任务接口
 
 **直接使用项目 API。** 在 Linux x86_64 CUDA 实例启动项目并打开所需访问入口即可，无需执行 Cell 5。预加载列表、同名 Secret 和预加载快捷选项保持关闭或留空。快速比较 720p 选 `tela-ab`，每组生成一条，共两条视频。首次验证 480p 可选 `tela-quick`，每组两轮。请求使用服务的实际根地址，遇到域名跳转时请向跳转后的地址发送 POST。
 
@@ -83,7 +118,7 @@ curl -fsS "$BASE/jobs/benchmark" -H 'Content-Type: application/json' \
   -d '{"profile":"tela-ab"}'
 ```
 
-- 提交返回 HTTP 202 和现有任务快照。可沿用 `X-H3-User-Id` 关联作品库。`tela-ab` 默认每组 1 轮，可选 1–5 轮。其它方案和缓存测试默认每组 2 轮，可选 2–5 轮。默认按轮次切换提示词，各组同轮使用相同输入。非 CUDA、排队或推理中、模型加载或预下载中、已有驻留组件时返回 409。测试不会主动卸载工作台模型。
+- 提交返回 HTTP 202 和现有任务快照。可沿用 `X-H3-User-Id` 关联作品库。`tela-ab` 和 `custom` 默认每组 1 轮，可选 1–5 轮。其它方案和缓存测试默认每组 2 轮，可选 2–5 轮。默认按轮次切换提示词，各组同轮使用相同输入。非 CUDA、排队或推理中、模型加载或预下载中、已有驻留组件时返回 409。测试不会主动卸载工作台模型。
 - 默认 `prompt_mode="varied"`，种子固定为 1729，每轮使用不同场景。可通过 `prompts` 指定与轮数相同的互异提示词，例如 `{"profile":"tela-480p","runs":2,"prompts":["黄出租车穿过雨夜的霓虹街道，路面有积水。","白围裙厨师抛起煎饼后用平底锅接住。"]}`。省略时使用内置样本。首轮生成可能含延迟初始化开销，后续轮次复用模型。普通对比向 Tela 传入 `encode-cache=off`，避免同一提示词在后续组跳过编码。
 - 仅缓存对照使用 `prompt_mode="cache"`，固定提示词并从 1729 起逐轮递增种子。每个 Tela 组使用独立临时缓存目录，组内启用提示词缓存。可提供一条提示词，省略时使用内置湖面场景。API 以外的 Tela 对比默认也会切换场景，原有 CUDA 单项缓存测试保持不变。
 - 整个方案占用队列中一个任务位。用 `GET /jobs/{job_id}` 查状态、`GET /jobs/{job_id}/events` 订阅进度，或在 `GET /system/logs` 中查任务 ID 前八位。运行阶段为 `benchmark`，`step/total_steps` 表示已校验和计划的轮数。顶部进度栏区分已校验轮数与当前阶段。下载按已传输字节显示，基线去噪按已完成步数显示。Tela 原生推理期间显示计划步数和任务用时，逐步计时在引擎返回后写入报告。任务按首个基线的 `feature_id` 归类，具体方案见 `params_summary.benchmark_profile`。

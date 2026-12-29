@@ -422,7 +422,7 @@ export const JOB_STATUS_LABELS: Record<JobStatus, string> = {
 
 export const JOB_STAGE_LABELS: Record<JobStage, string> = {
   queued: "等待开始",
-  benchmark: "Tela 性能对比",
+  benchmark: "性能对比",
   encode: "理解画面与素材",
   denoise: "正在绘制画面",
   decode: "精修成片画质",

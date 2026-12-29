@@ -39,7 +39,7 @@ PROFILE_NAMES = (*PROFILES, *COMPARISONS)
 
 
 def default_runs(profile: str, prompt_mode: str = "varied") -> int:
-    return 1 if profile == "tela-ab" and prompt_mode == "varied" else 2
+    return 1 if profile in ("tela-ab", "custom") and prompt_mode == "varied" else 2
 
 
 PROMPT = (
@@ -76,6 +76,10 @@ def comparison_inputs(report: dict[str, Any], runs: int) -> list[dict[str, Any]]
     if report.get("prompt_mode") == "cache":
         prompt = custom[0] if custom else PROMPT
         return [{"prompt": prompt, "seed": 1729 + i} for i in range(runs)]
+    if report["profile"] == "custom" and not custom:
+        import random
+
+        custom = random.sample(VARIED_PROMPTS, runs)
     offset = _PROFILE_OFFSETS.get(report["profile"], 0)
     return [
         {
@@ -163,7 +167,15 @@ def _run(
     if hardware["effective_engine"] != "cuda":
         raise RuntimeError("需要真实 CUDA 环境，仿真引擎不生成性能成绩。")
     _check_idle(status)
-    report["acceleration"] = config = get("/acceleration")["config"]
+    config = get("/acceleration")["config"]
+    if recipe := report.get("recipe"):
+        config.update(
+            h3_text_encoder_mode=recipe["encoder"],
+            h3_video_vae_mode=recipe["decoder"],
+            enable_prompt_cache=report["prompt_mode"] == "cache",
+        )
+        config = client.put("/acceleration", json=config).raise_for_status().json()["config"]
+    report["acceleration"] = config
     cache_test = report["prompt_mode"] == "cache"
     if cache_test and not config["enable_prompt_cache"]:
         raise RuntimeError("本次测试需要已开启提示词缓存。")
@@ -172,6 +184,8 @@ def _run(
         feature, width, height, quality, steps = ("video_pruned_fl2va", 832, 480, "480p", 4)
     else:
         feature, width, height, quality, steps = PROFILES[report["profile"]]
+        if recipe:
+            steps = report["recipe_steps"]
     fps = 24
     if feature == "image_t2i":
         fps = 0
@@ -304,6 +318,15 @@ def _run(
             raise RuntimeError(job.get("error") or job["message"])
         if m.get("engine") != "cuda" or not m.get("elapsed_s"):
             raise RuntimeError("服务缺少 CUDA 指标，请确认安装并启动了本次构建。")
+        if recipe and (
+            m.get("vae") != recipe["decoder"]
+            or m.get("encoder") != recipe["encoder"]
+            or m.get("steps") != steps
+        ):
+            raise RuntimeError(
+                f"实际执行配置与所选组合不符，编码器 {m.get('encoder')}，"
+                f"解码器 {m.get('vae')}，步数 {m.get('steps')}"
+            )
         meta = next(a for a in job["artifacts"] if a["filename"] == filename)
         data = client.get(f"/jobs/{job_id}/artifacts/{filename}").raise_for_status().content
         if len(data) != meta["size_bytes"] or hashlib.sha256(data).hexdigest() != meta["sha256"]:

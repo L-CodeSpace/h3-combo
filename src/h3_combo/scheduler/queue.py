@@ -281,6 +281,8 @@ class _JobRecord:
     @property
     def display_name(self) -> str:
         if self.benchmark is not None:
+            if self.params_summary["benchmark_profile"] == "custom":
+                return "视频组合测试"
             return f"Tela 对比 · {self.params_summary['benchmark_profile']}"
         return FEATURES[self.feature_id].display_name
 

@@ -12,6 +12,7 @@ from typing import Any
 
 from h3_combo.benchmark import COMPARISONS, new_report
 from h3_combo.benchmark_compare import ManagedRun, _save, compare
+from h3_combo.benchmark_recipes import VideoRecipe, recipe_ids
 from h3_combo.config import HardwareProfile
 from h3_combo.scheduler.history_store import hash_file_sha256
 from h3_combo.scheduler.queue import BenchmarkResult
@@ -24,6 +25,11 @@ def _public_error(error: object) -> str:
 
 def _collect_media(report: dict[str, Any], work: Path, output: Path) -> list[Path]:
     media = []
+    allowed = (
+        recipe_ids(len(report["combinations"]))
+        if report["profile"] == "custom"
+        else COMPARISONS[report["profile"]]
+    )
     for group in report.get("groups", []):
         case = group["case"]
         if "error" in group:
@@ -32,9 +38,7 @@ def _collect_media(report: dict[str, Any], work: Path, output: Path) -> list[Pat
             name = row.get("output")
             if not name:
                 continue
-            if case not in COMPARISONS[report["profile"]] or not re.fullmatch(
-                r"\d{2}-output\.(?:mp4|png)", name
-            ):
+            if case not in allowed or not re.fullmatch(r"\d{2}-output\.(?:mp4|png)", name):
                 raise ValueError("未知的对比测试产物")
             source = work / case / name
             if source.is_symlink() or hash_file_sha256(source) != row["sha256"]:
@@ -55,10 +59,15 @@ def run_comparison(
     *,
     prompt_mode: str,
     prompts: tuple[str, ...] | None,
+    combinations: tuple[VideoRecipe, ...] | None = None,
+    resolution: str | None = None,
 ) -> BenchmarkResult:
     report = new_report(profile)
     report["hardware"] = hardware.model_dump(mode="json")
     report["prompt_mode"] = prompt_mode
+    if combinations:
+        report["combinations"] = [recipe.model_dump() for recipe in combinations]
+        report["resolution"] = resolution
     if prompts is not None:
         report["prompts"] = prompts
     with tempfile.TemporaryDirectory(dir=output) as tmp:
@@ -84,7 +93,17 @@ def run_comparison(
         artifacts.append(bundle)
     metrics: dict[str, Any] = {
         key: report[key]
-        for key in ("profile", "runs", "prompt_mode", "passed", "summary", "paired")
+        for key in (
+            "profile",
+            "runs",
+            "prompt_mode",
+            "passed",
+            "summary",
+            "paired",
+            "stacking",
+            "resolution",
+            "combinations",
+        )
         if key in report
     }
     error = None if report["passed"] else report.get("error", "对比测试未完成")

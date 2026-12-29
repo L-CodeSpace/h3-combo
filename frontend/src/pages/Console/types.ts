@@ -479,7 +479,46 @@ export interface ArtifactMeta {
 
 type JobPriority = "HIGH" | "NORMAL" | "LOW";
 
+export type RecipeField = "model" | "encoder" | "sampler" | "attention" | "spectral" | "decoder" | "refiner";
+export type VideoRecipe = Record<RecipeField, string>;
+export interface RecipeCatalog {
+  choices: VideoRecipe[];
+  labels: Record<string, string>;
+  max_groups: number;
+  sources: Record<string, string>;
+}
+export interface ComparisonPayload {
+  resolution: "480p" | "720p";
+  combinations: VideoRecipe[];
+  runs: number;
+  prompts?: string[];
+}
+
 export interface InferenceMetrics {
+  summary?: {
+    case: string;
+    name: string;
+    passed: boolean;
+    load_s: number | null;
+    first_encode_s: number | null;
+    first_dit_s: number | null;
+    first_decode_s: number | null;
+    first_mux_s: number | null;
+    first_s: number | null;
+    warm_median_s: number | null;
+    release_s: number | null;
+    total_s: number | null;
+    device_peak_gib: number | null;
+  }[];
+  stacking?: {
+    base: string;
+    singles: string[];
+    case: string;
+    vs_base_pct: number;
+    vs_best_single_pct: number;
+  }[];
+  combinations?: VideoRecipe[];
+  resolution?: "480p" | "720p";
   attention_requested?: string;
   attention_planned?: string;
   attention?: string | null;

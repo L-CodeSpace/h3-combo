@@ -17,6 +17,7 @@ from PIL import Image
 
 from h3_combo import tela_assets as assets
 from h3_combo.benchmark import _inspect
+from h3_combo.benchmark_recipes import VideoRecipe
 from h3_combo.pipelines.media_io import align_h3_num_frames, mux_video_and_audio_mp4
 from h3_combo.tela_native import Inputs, Outputs, load_library, open_engine, render
 
@@ -31,6 +32,31 @@ class NativeCase:
     spark: bool = False
     spectral: bool = False
     text_encoder: assets.Weight = assets.TEXT
+    video_decoder: assets.Weight = assets.VIDEO
+    host_refiner: bool = False
+
+    @classmethod
+    def from_recipe(cls, recipe: VideoRecipe, resolution: str) -> NativeCase:
+        width, height = {"480p": (832, 480), "720p": (1280, 768)}[resolution]
+        checkpoint = {"tela-int8": assets.INT8, "tela-w4a8": assets.INT4}[recipe.model]
+        adapter = {
+            "anyflow4": assets.ANYFLOW,
+            "anyflow6": assets.ANYFLOW,
+            "turbo4": assets.TURBO,
+            "piflow2": assets.DWD[2],
+        }[recipe.sampler]
+        return cls(
+            width,
+            height,
+            recipe.steps,
+            checkpoint,
+            adapter,
+            spark=recipe.attention == "spark",
+            spectral=recipe.spectral == "on",
+            text_encoder=assets.TEXT_INT4 if recipe.encoder == "text-w4a8" else assets.TEXT,
+            video_decoder=assets.VIDEO_FP16 if recipe.decoder == "vae-fp16" else assets.VIDEO,
+            host_refiner=recipe.refiner == "host",
+        )
 
     def weights(self) -> list[tuple[str, assets.Weight]]:
         files = [("diffusion_models", self.checkpoint), ("text_encoders", self.text_encoder)]
@@ -41,7 +67,7 @@ class NativeCase:
         else:
             files.append(("vae", assets.AUDIO))
             if self.adapter not in assets.DWD.values():
-                files.append(("vae", assets.VIDEO))
+                files.append(("vae", self.video_decoder))
         return files
 
     def options(self) -> list[str]:
@@ -73,6 +99,10 @@ class NativeCase:
                 "sampler=piflow",
                 f"dwd-adapter={assets.DWD[self.steps].name}",
             ]
+        if self.video_decoder == assets.VIDEO_FP16:
+            opts.append("quant=vae-video-dec=fp16")
+        if self.host_refiner:
+            opts.append("refiner-residency=host")
         assert self.adapter is not None
         mode = "branch" if int4 else "fold"
         return [*opts, "sampler=euler", f"lora={self.adapter.name}:1.0:{mode}"]
@@ -154,7 +184,12 @@ def run_native(
     check_idle: Callable[[], None],
     checkpoint: Callable[[], None],
 ) -> None:
-    case = CASES[report["case"]]
+    if "recipe" in report:
+        case = NativeCase.from_recipe(
+            VideoRecipe.model_validate(report["recipe"]), report["resolution"]
+        )
+    else:
+        case = CASES[report["case"]]
     image = case.checkpoint == assets.IMAGE
     frames = 1 if image else align_h3_num_frames(5)
     body = {

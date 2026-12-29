@@ -4,6 +4,8 @@ import type {
   AssetRecord,
   BudgetExceededDetail,
   BudgetSnapshot,
+  ComparisonPayload,
+  RecipeCatalog,
   ComponentId,
   ComponentTierResponse,
   DryRunResult,
@@ -147,6 +149,19 @@ async function apiRequest<T>(
   }
 
   return { status: resp.status, data: parsed as T };
+}
+
+export async function getRecipeCatalog(): Promise<RecipeCatalog> {
+  return (await apiRequest<RecipeCatalog>("/benchmarks/options")).data;
+}
+
+export async function submitComparison(payload: ComparisonPayload): Promise<JobProgressSnapshot> {
+  const { data } = await apiRequest<JobProgressSnapshot>("/jobs/benchmark", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ profile: "custom", ...payload }),
+  });
+  return data;
 }
 
 export async function getSystemStatus(): Promise<SystemStatusResponse> {

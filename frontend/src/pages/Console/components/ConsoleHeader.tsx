@@ -1,6 +1,7 @@
 import {
   CloudDownload,
   Layers,
+  FlaskConical,
   Monitor,
   Moon,
   RefreshCw,
@@ -25,7 +26,7 @@ import type {
   SystemStatusResponse,
 } from "../types";
 
-export type ConsoleViewMode = "studio" | "logs";
+export type ConsoleViewMode = "studio" | "logs" | "lab";
 
 interface ConsoleHeaderProps {
   systemStatus: SystemStatusResponse | null;
@@ -141,6 +142,17 @@ export function ConsoleHeader({
             >
               <Terminal className="size-3.5" />
               <span>{activeView === "logs" ? "返回创作台" : "实时日志"}</span>
+            </Button>
+
+            <Button
+              type="button"
+              size="xs"
+              variant={activeView === "lab" ? "default" : "outline"}
+              onClick={() => onViewChange(activeView === "lab" ? "studio" : "lab")}
+              className="h-7 gap-1.5 rounded-full px-3 text-xs font-medium"
+            >
+              <FlaskConical className="size-3.5" />
+              {activeView === "lab" ? "返回创作台" : "组合测试"}
             </Button>
 
             {queue && queue.total_queued > 0 && (
