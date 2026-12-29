@@ -9,6 +9,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.request
 from datetime import UTC, datetime
@@ -38,6 +39,12 @@ class ColabRuntime:
         self.server: subprocess.Popen[bytes] | None = None
         self.tunnel: subprocess.Popen[bytes] | None = None
         self.port = 0
+        self.control: tempfile.TemporaryDirectory[str] | None = None
+
+    def active_root(self) -> Path:
+        if self.control is None:
+            return ROOT
+        return (Path(self.control.name) / "active").resolve(strict=True)
 
     def prepare(self) -> None:
         subprocess.run(["uv", "sync", "--locked", "--extra", "colab"], cwd=ROOT, check=True)
@@ -59,6 +66,9 @@ class ColabRuntime:
                 raise RuntimeError("服务正在处理任务，请等待空闲后再更新或重启。")
         _stop(self.tunnel)
         _stop(self.server)
+        if self.control:
+            self.control.cleanup()
+            self.control = None
 
     def start(self, env: dict[str, str]) -> subprocess.Popen[bytes]:
         self.stop()
@@ -66,11 +76,12 @@ class ColabRuntime:
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1", self.port)) == 0:
                 raise RuntimeError(f"端口 {self.port} 已被占用，请检查已有服务。")
+        self.control = tempfile.TemporaryDirectory(prefix="h3-control-", dir=ROOT.parent)
         with self.server_log.open("w", encoding="utf-8") as log:
             self.server = subprocess.Popen(
-                [*UV_RUN, "h3-combo"],
+                [str(ROOT / ".venv/bin/python"), "-m", "h3_combo.colab_gateway"],
                 cwd=ROOT,
-                env=env,
+                env={**env, "H3_CONTROL_DIR": self.control.name},
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -153,14 +164,14 @@ class ColabRuntime:
         profiles = json.loads(
             subprocess.check_output(
                 [*UV_RUN, "python", "-m", "h3_combo.colab", "--profiles"],
-                cwd=ROOT,
+                cwd=self.active_root(),
             )
         )
         selected = profile_name.strip() or profiles[0]
         if selected not in profiles:
             raise ValueError(f"未知测试方案 {selected}，可选 {profiles}")
         if auto_run:
-            run_benchmark(port, selected, 1 if selected == "tela-ab" else 2)
+            run_benchmark(port, selected, 1 if selected == "tela-ab" else 2, runtime=self)
             return
         ui = importlib.import_module("IPython.display")
         widgets = importlib.import_module("ipywidgets")
@@ -181,7 +192,7 @@ class ColabRuntime:
             try:
                 with panel:
                     panel.clear_output()
-                    run_benchmark(port, profile.value, runs.value)
+                    run_benchmark(port, profile.value, runs.value, runtime=self)
             finally:
                 button.disabled = False
 
@@ -192,11 +203,16 @@ class ColabRuntime:
         ui.display(profile, runs, button, panel)
 
 
-def run_benchmark(port: int, profile: str, runs: int) -> None:
+def run_benchmark(
+    port: int, profile: str, runs: int, *, runtime: ColabRuntime | None = None
+) -> None:
     ui = importlib.import_module("IPython.display")
 
     output = BENCHMARK_DIR / datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
     # 独立进程与服务使用同一解释器，避免 notebook 内核中已导入的模块影响成绩。
+    env = os.environ.copy()
+    if runtime and runtime.control:
+        env["H3_BENCHMARK_CONTROL"] = runtime.control.name
     proc = subprocess.run(
         [
             *UV_RUN,
@@ -212,7 +228,8 @@ def run_benchmark(port: int, profile: str, runs: int) -> None:
             "--output",
             str(output),
         ],
-        cwd=ROOT,
+        cwd=runtime.active_root() if runtime else ROOT,
+        env=env,
         check=False,
     )
     report = next(output.glob("*/report.json"), None)

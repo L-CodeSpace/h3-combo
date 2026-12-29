@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
 from h3_combo.catalog import FeatureId, StorageTier
 from h3_combo.config import sample_live_memory
+from h3_combo.deployment import git
 from h3_combo.server.deps import ContainerDep
 from h3_combo.server.log_store import LogQueryResponse
 from h3_combo.server.schemas import (
@@ -23,6 +27,23 @@ WEB_DIR = Path(__file__).resolve().parent.parent.parent / "web"
 REDOC_V3_JS_URL = "https://cdn.redoc.ly/redoc/v3.x/bundles/redoc.standalone.js"
 
 router = APIRouter()
+
+
+_STARTED = datetime.now(UTC)
+_COMMIT = git(Path.cwd(), "rev-parse", "HEAD") if os.getenv("H3_SERVICE_SOCKET") else None
+
+
+class Version(BaseModel):
+    commit: str | None
+    started_at: datetime
+    busy: bool
+
+
+@router.get("/system/version", operation_id="getServiceVersion", response_model=Version)
+def service_version(container: ContainerDep) -> Version:
+    """监管进程在停止旧服务前复核真实队列、装载和预取状态。"""
+    busy = container.queue.busy or container.loader.busy or container.prefetcher.busy
+    return Version(commit=_COMMIT, started_at=_STARTED, busy=busy)
 
 
 @router.get("/", include_in_schema=False)

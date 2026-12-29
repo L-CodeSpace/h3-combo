@@ -497,6 +497,11 @@ class VramPriorityJobQueue:
         return prompt_preview, summary
 
     @property
+    def busy(self) -> bool:
+        with self._lock:
+            return self._running_job_id is not None or bool(self._pending_ids)
+
+    @property
     def benchmark_active(self) -> bool:
         with self._lock:
             if self._running_job_id and self._jobs[self._running_job_id].benchmark:

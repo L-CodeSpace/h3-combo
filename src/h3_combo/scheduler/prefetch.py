@@ -291,6 +291,11 @@ class BackgroundPrefetchManager:
             return True
         return False
 
+    @property
+    def busy(self) -> bool:
+        with self._lock:
+            return self._active_thread is not None or bool(self._queued_features)
+
     def get_status(self) -> PrefetchStatus:
         with self._lock:
             return self._status

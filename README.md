@@ -35,11 +35,11 @@
 | Cell 4 | 按需打开 Cloudflare、Gradio、Colab 内置代理或 ngrok。首次使用 Cloudflare 时会下载客户端。 |
 | Cell 5 | 运行原有 CUDA 单项测试或选择 Tela 独立对比，自动预览并下载 ZIP。仅测试时可跳过 Cell 4。 |
 
-**获取更新**时，在服务空闲后重新运行 Cell 2 和 3。Cell 2 检查仓库来源、分支和本地修改，支持快进更新。运行中或排队的任务、加载或预取会阻止自动重启。更新后按需重跑 Cell 4 或 5。源码目录与 Cell 1 的缓存、产物目录分开，更新代码不需要重新配置模型缓存。Colab 临时磁盘会随运行时回收。
+**首次启用管理 API** 或更新监管进程本身时，等任务结束后重新运行 Cell 2、3，按需重跑 Cell 4、5。Cell 2 检查仓库来源、分支和本地修改，只允许快进。Cell 3 启动独立监管进程，它监听原端口，推理服务通过私有 Unix socket 接入。后续更新推理代码使用下方管理 API，Cell 4 隧道无需重开，Cell 5 再次运行时跟随当前生效版本。缓存、上传和产物目录与代码分开，沿用原有清理策略。Colab 回收实例后需要重新运行 Notebook。
 
 项目使用 [.python-version](.python-version) 选择 Python，由 [pyproject.toml](pyproject.toml) 维护 `colab` 依赖组和 HyperFlow 固定提交，由 [uv.lock](uv.lock) 固定解析结果。Notebook 内核负责交互、预览、下载和 Colab 内置代理。服务、外部代理、环境检查与测试命令均使用项目的 `.venv`。需要访问 GitHub 和 Python 包索引，首次同步可能下载 PyTorch 与 CUDA 依赖。锁文件缺失或与项目声明不一致时停止启动。
 
-在项目根目录中，等价的环境准备和服务启动命令如下。Notebook 会另外应用所选配置并在后台运行服务。
+在项目根目录中可以单独启动推理服务。下列命令不带 Colab 监管进程，管理操作返回 409。
 
 ```bash
 uv sync --locked --extra colab
@@ -48,6 +48,24 @@ uv run --locked --extra colab h3-combo
 ```
 
 **维护者更新流程**为修改源码、验证后推送到 `main`。调整依赖时执行 `uv lock` 并连同 `pyproject.toml` 提交 `uv.lock`，可用 `uv lock --check` 验证一致性。前端有变更时执行下方前端构建，并提交生成的 `src/h3_combo/web/index.html`。普通代码和依赖更新无需改动 Notebook 或另行发布安装包。
+
+### Colab 更新和紧急重启
+
+除版本查询外，下列接口均要求请求头 `X-H3-Admin-Secret` 与 Cell 3 的管理员密钥匹配，未设置密钥时禁用管理操作。请求使用现有服务地址。不接受远程仓库、分支或命令参数。
+
+| 接口 | 行为 |
+| --- | --- |
+| `GET /system/version` | 查看推理进程启动时间、提交号及队列、加载、预取是否忙碌。独立启动时提交号为空。 |
+| `GET /system/update/check` | 查看当前提交和 Cell 2 指定仓库的远端 main 提交。 |
+| `POST /system/update` | 暂停接单，等待在途和排队任务完成后更新。可传 `{"expected_commit":"完整的 40 位提交号"}`，若 main 已变化则停止更新。同版本不重启。 |
+| `POST /system/restart` | 等现有工作完成，按原配置重启当前版本。 |
+| `POST /system/stop` | **紧急强制重启**。即使推理进程卡死，也直接中断运行、排队、预加载、预取和正在进行的更新。终止当前实例的推理和测试子进程，释放其内存及显存，启动最后通过检查的版本，本次跳过预加载。 |
+| `POST /system/rollback` | 等现有工作完成，切换到本次会话保留的上一版。 |
+| `GET /system/update/status` | 监管进程报告当前或最近一次操作的编号、阶段、当前和目标提交、上一版及错误。 |
+
+管理 POST 返回 202 和 `operation_id` 后，轮询状态并核对编号。重复的在途请求返回同一个编号，冲突操作返回 409。紧急停止优先于普通操作。正常更新期间暂停新的写入请求（503），排队阶段仍可查询进度和下载已完成的产物。监管进程在独立目录按锁文件准备候选环境，切换期间推理接口短暂不可用。只有健康检查和提交号核对均通过才返回 `succeeded`。准备失败时原服务继续运行（`failed`），启动失败时恢复旧版（`rolled_back`）。若恢复也失败（`unavailable`），检查 `/content/h3_combo_server.log` 后重试紧急重启或重新运行 Cell 2、3。
+
+**紧急停止会丢失未完成的工作**。重启后中断任务在历史中标为失败，需要重新提交。已完成的成片、磁盘权重缓存和配置保留。此操作不重启 Colab 内核，不回收其他程序或驱动占用的内存和显存。监管进程及入口必须可达。
 
 ### Colab Secret 自动读取
 

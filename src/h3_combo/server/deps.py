@@ -61,6 +61,16 @@ def _normalize_user_id(raw: str | None) -> str | None:
     return cleaned
 
 
+def valid_admin_secret(secret: str, supplied: str | None) -> bool:
+    configured = secret.strip()
+    provided = (supplied or "").strip()
+    return bool(
+        configured
+        and provided
+        and hmac.compare_digest(provided.encode("utf-8"), configured.encode("utf-8"))
+    )
+
+
 def get_client_identity(
     container: ContainerDep,
     x_h3_user_id: Annotated[str | None, Header(alias="X-H3-User-Id")] = None,
@@ -68,29 +78,11 @@ def get_client_identity(
 ) -> ClientIdentity:
     """解析多用户 ID 与管理员密钥（使用恒定时间比对，留空配置时永不放行管理员视角）。"""
     user_id = _normalize_user_id(x_h3_user_id)
-    configured_secret = container.settings.admin_secret.strip()
-    provided_secret = (x_h3_admin_secret or "").strip()
-
-    if configured_secret and provided_secret:
-        if hmac.compare_digest(
-            provided_secret.encode("utf-8"),
-            configured_secret.encode("utf-8"),
-        ):
-            return ClientIdentity(
-                user_id=user_id,
-                is_admin=True,
-                admin_secret_invalid=False,
-            )
-        return ClientIdentity(
-            user_id=user_id,
-            is_admin=False,
-            admin_secret_invalid=True,
-        )
-
+    admin = valid_admin_secret(container.settings.admin_secret, x_h3_admin_secret)
     return ClientIdentity(
         user_id=user_id,
-        is_admin=False,
-        admin_secret_invalid=bool(provided_secret),
+        is_admin=admin,
+        admin_secret_invalid=bool((x_h3_admin_secret or "").strip()) and not admin,
     )
 
 
