@@ -18,7 +18,7 @@ from PIL import Image
 
 from h3_combo import tela_assets as assets
 from h3_combo.benchmark import _inspect
-from h3_combo.benchmark_recipes import VideoRecipe
+from h3_combo.benchmark_recipes import TelaAttention, VideoRecipe
 from h3_combo.pipelines.media_io import align_h3_num_frames, mux_video_and_audio_mp4
 from h3_combo.tela_native import Inputs, Outputs, load_library, open_engine, render
 
@@ -30,7 +30,7 @@ class NativeCase:
     steps: int
     checkpoint: assets.Weight
     adapter: assets.Weight | None
-    spark: bool = False
+    attention: TelaAttention = "dense"
     spectral: bool = False
     text_encoder: assets.Weight = assets.TEXT
     video_decoder: assets.Weight = assets.VIDEO
@@ -38,6 +38,8 @@ class NativeCase:
 
     @classmethod
     def from_recipe(cls, recipe: VideoRecipe, resolution: str) -> NativeCase:
+        if recipe.attention == "auto":
+            raise ValueError("Tela 需要明确的注意力模式")
         width, height = {"480p": (832, 480), "720p": (1280, 768)}[resolution]
         checkpoint = {"tela-int8": assets.INT8, "tela-w4a8": assets.INT4}[recipe.model]
         adapter = {
@@ -52,7 +54,7 @@ class NativeCase:
             recipe.steps,
             checkpoint,
             adapter,
-            spark=recipe.attention == "spark",
+            attention=recipe.attention,
             spectral=recipe.spectral == "on",
             text_encoder=assets.TEXT_INT4 if recipe.encoder == "text-w4a8" else assets.TEXT,
             video_decoder=assets.VIDEO_FP16 if recipe.decoder == "vae-fp16" else assets.VIDEO,
@@ -79,7 +81,7 @@ class NativeCase:
             "quant=text=w4a8" if self.text_encoder == assets.TEXT_INT4 else "quant=text=int8",
             f"text-encoder={self.text_encoder.name}",
             "preview=off",
-            "spark=on" if self.spark else "spark=off",
+            "spark=off" if self.attention == "dense" else "spark=on",
             "spectral=on" if self.spectral else "spectral=off",
             f"steps={self.steps}",
             "one-shot=off",
@@ -94,6 +96,9 @@ class NativeCase:
             ]
         opts.extend(["shift=12/3", "audio=generate"])
         if self.adapter in assets.DWD.values():
+            if self.attention == "spark-full":
+                # Tela 默认 ceil(0.2 × 2) 会让第一步走 Dense。
+                opts.extend(["spark-warmup=0", "spark-topk=0.2"])
             return [
                 *opts,
                 "lora=none",
@@ -113,11 +118,11 @@ CASES = {
     "C": NativeCase(832, 480, 4, assets.INT8, assets.TURBO),
     "D": NativeCase(832, 480, 4, assets.INT4, assets.TURBO),
     "E0": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW),
-    "E": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW, spark=True),
+    "E": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW, attention="spark"),
     "S": NativeCase(
-        1280, 768, 4, assets.INT8, assets.ANYFLOW, spark=True, text_encoder=assets.TEXT_INT4
+        1280, 768, 4, assets.INT8, assets.ANYFLOW, attention="spark", text_encoder=assets.TEXT_INT4
     ),
-    "F": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW, spark=True, spectral=True),
+    "F": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW, attention="spark", spectral=True),
     "G": NativeCase(832, 480, 2, assets.INT8, assets.DWD[2]),
     "H": NativeCase(832, 480, 4, assets.INT8, assets.DWD[4]),
     "I": NativeCase(1024, 1024, 6, assets.IMAGE, None),

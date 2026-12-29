@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 MAX_RECIPES = 8
+TelaAttention = Literal["dense", "spark", "spark-full"]
 
 
 class VideoRecipe(BaseModel):
@@ -16,7 +17,7 @@ class VideoRecipe(BaseModel):
     model: Literal["tela-int8", "tela-w4a8", "hyperflow"]
     encoder: Literal["text-w4a8", "text-int8", "8b_clipproj", "4b_clipproj"]
     sampler: Literal["anyflow4", "anyflow6", "turbo4", "piflow2", "flash4", "flash6"]
-    attention: Literal["dense", "spark", "auto"]
+    attention: TelaAttention | Literal["auto"]
     spectral: Literal["off", "on"]
     decoder: Literal["vae-int8", "vae-fp16", "dwd", "light_12l", "sol_24l", "stock_36l"]
     refiner: Literal["auto", "host"] = "auto"
@@ -49,6 +50,7 @@ LABELS = {
     "auto": "自动",
     "host": "主机内存",
     "spark": "Spark",
+    "spark-full": "Spark 全程稀疏",
     "dense": "Dense",
     "on": "Spectral",
     "off": "原分辨率",
@@ -68,12 +70,14 @@ def _supported() -> tuple[VideoRecipe, ...]:
         ("tela-int8", "tela-w4a8"),
         ("text-w4a8", "text-int8"),
         ("anyflow4", "anyflow6", "turbo4", "piflow2"),
-        ("spark", "dense"),
+        ("spark", "dense", "spark-full"),
         ("off", "on"),
         ("vae-int8", "vae-fp16", "dwd"),
         ("auto", "host"),
     ):
         if (sampler == "piflow2") != (decoder == "dwd"):
+            continue
+        if attention == "spark-full" and sampler != "piflow2":
             continue
         if sampler == "piflow2" and (
             model != "tela-int8" or spectral != "off" or refiner != "auto"
@@ -151,6 +155,7 @@ class RecipeCatalog(BaseModel):
         "Sol VAE": "https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE",
         "VAE 精度对照": "https://huggingface.co/indhic-ai/MiniMax-H3-CrispVAE",
         "π-Flow": "https://huggingface.co/Lakonik/pi-H3",
+        "π-H3 两步全程 Spark": "https://github.com/Lakonik/ComfyUI-piFlow/blob/main/workflows/pi-H3-1_5-DWD.json",
         "Turbo": "https://huggingface.co/lightx2v/Minimax-h3-Turbo",
     }
 
