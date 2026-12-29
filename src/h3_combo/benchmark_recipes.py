@@ -131,8 +131,8 @@ FAST_TELA = VideoRecipe(
     model="tela-int8",
     encoder="text-w4a8",
     sampler="piflow2",
-    attention="spark",
-    spectral="off",
+    attention="spark-full",
+    spectral="on",
     decoder="dwd",
 )
 
