@@ -369,6 +369,15 @@ class ImageGenerateRequest(BaseModel):
         le=15.0,
         description="CFG 引导强度（留空时按所选图像模型自动采用推荐值）。",
     )
+    creativity: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "随机创意度（0=严格确定性复现；调高在前 40% 构图步注入方差守恒微扰动以衍生"
+            "更多未描述细节，不失效提示词与编译缓存，Turbo/Flash 等免 CFG 模型同样生效）。"
+        ),
+    )
     seed: int = Field(default=42, ge=0, description="随机种子。")
     quality_preset: QualityPreset = Field(
         default=QualityPreset.IMG_2K, description="对应的激活显存估算档位。"
@@ -454,6 +463,15 @@ class ImageEditRequest(BaseModel):
         le=15.0,
         description="CFG 引导强度（留空时按所选模型自动采用推荐值）。",
     )
+    creativity: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "随机创意度（0=严格确定性复现；调高在前 40% 构图步注入方差守恒微扰动以衍生"
+            "更多未描述细节，不失效提示词与编译缓存，Turbo/Flash 等免 CFG 模型同样生效）。"
+        ),
+    )
     seed: int = Field(default=42, ge=0, description="随机种子。")
     quality_preset: QualityPreset = Field(
         default=QualityPreset.IMG_2K, description="对应的激活显存估算档位。"
@@ -518,6 +536,15 @@ class VideoGenerateRequest(BaseModel):
         ge=1.0,
         le=15.0,
         description="CFG 引导强度，留空时按所选模型自动采用推荐值。",
+    )
+    creativity: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "随机创意度（0=严格确定性复现；调高在前 40% 构图步注入方差守恒微扰动以衍生"
+            "更多未描述细节，不失效提示词与编译缓存，Turbo/Flash 等免 CFG 模型同样生效）。"
+        ),
     )
     generate_audio: bool = Field(
         default=True,
@@ -592,6 +619,15 @@ class VideoEditRequest(BaseModel):
     steps: int | None = Field(default=None, ge=1, le=60, description="采样步数（留空自动）。")
     guidance_scale: float | None = Field(
         default=None, ge=1.0, le=15.0, description="CFG 引导强度（留空自动）。"
+    )
+    creativity: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "随机创意度（0=严格确定性复现；调高在前 40% 构图步注入方差守恒微扰动以衍生"
+            "更多未描述细节，不失效提示词与编译缓存，Turbo/Flash 等免 CFG 模型同样生效）。"
+        ),
     )
     generate_audio: bool = Field(default=True, description="是否同步生成 32kHz 立体声音轨。")
     seed: int = Field(default=42, ge=0, description="随机种子。")

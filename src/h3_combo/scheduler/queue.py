@@ -418,6 +418,7 @@ class VramPriorityJobQueue:
             "duration_sec",
             "steps",
             "guidance_scale",
+            "creativity",
             "seed",
             "generate_audio",
             "negative_prompt",
@@ -429,6 +430,9 @@ class VramPriorityJobQueue:
                 neg = str(val).strip()[:300]
                 if neg:
                     summary[key] = neg
+            elif key == "creativity":
+                if isinstance(val, (int, float)) and float(val) > 0.0:
+                    summary[key] = round(float(val), 3)
             elif isinstance(val, (int, float, bool, str)):
                 summary[key] = val
         if "duration_sec" not in summary and video_duration_sec > 0:

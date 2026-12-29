@@ -152,6 +152,7 @@ export function WorkbenchCard({
   const [vHeight, setVHeight] = useState(768);
   const [vDuration, setVDuration] = useState(5);
   const [vSteps, setVSteps] = useState<number | null>(null);
+  const [vCreativity, setVCreativity] = useState<number>(0);
   const [vSeed, setVSeed] = useState("42");
   const [vAudio, setVAudio] = useState(true);
   // Wan 2.2 4 步极速蒸馏 LoRA（LightX2V 官方双专家，免 CFG 提速 10 倍，默认开启）
@@ -184,6 +185,7 @@ export function WorkbenchCard({
   const [iHeight, setIHeight] = useState(1024);
   const [iSteps, setISteps] = useState(6);
   const [iCfg, setICfg] = useState(1.0);
+  const [iCreativity, setICreativity] = useState<number>(0);
   const [iSeed, setISeed] = useState("42");
   const [iRefImages, setIRefImages] = useState<File[]>([]);
   const [iMaskEnabled, setIMaskEnabled] = useState(false);
@@ -805,6 +807,9 @@ export function WorkbenchCard({
           }
           if (typeof p?.steps === "number") setISteps(p.steps);
           if (typeof p?.guidance_scale === "number") setICfg(p.guidance_scale);
+          setICreativity(
+            typeof p?.creativity === "number" ? p.creativity : 0
+          );
           if (nextSeed) setISeed(nextSeed);
         } else {
           setActiveTab("video");
@@ -826,6 +831,9 @@ export function WorkbenchCard({
           if (typeof p?.duration_sec === "number")
             setVDuration(Math.max(5, p.duration_sec));
           if (p && "steps" in p) setVSteps(p.steps ?? null);
+          setVCreativity(
+            typeof p?.creativity === "number" ? p.creativity : 0
+          );
           if (nextSeed) setVSeed(nextSeed);
           if (typeof p?.generate_audio === "boolean")
             setVAudio(p.generate_audio);
@@ -1097,6 +1105,7 @@ export function WorkbenchCard({
               duration_sec: effectiveDuration,
               steps: effectiveSteps,
               guidance_scale: null,
+              creativity: vCreativity,
               generate_audio: effectiveAudio,
               wan_lightning: useWanLightning,
               seed: seedNum,
@@ -1111,6 +1120,7 @@ export function WorkbenchCard({
               height: vHeight,
               duration_sec: effectiveDuration,
               steps: effectiveSteps,
+              creativity: vCreativity > 0 ? vCreativity : undefined,
               generate_audio: effectiveAudio,
               seed: seedNum,
               quality_preset: qualityPreset,
@@ -1204,6 +1214,7 @@ export function WorkbenchCard({
             duration_sec: vDuration,
             steps: vSteps,
             guidance_scale: null,
+            creativity: vCreativity,
             generate_audio: vAudio,
             seed: seedNum,
             quality_preset: qualityPreset,
@@ -1225,6 +1236,7 @@ export function WorkbenchCard({
               height: vHeight,
               duration_sec: vDuration,
               steps: vSteps,
+              creativity: vCreativity > 0 ? vCreativity : undefined,
               generate_audio: vAudio,
               seed: seedNum,
               quality_preset: qualityPreset,
@@ -1321,6 +1333,7 @@ export function WorkbenchCard({
                   height: iHeight,
                   steps: iSteps,
                   guidance_scale: iCfg,
+                  creativity: iCreativity,
                   seed: seedNum,
                   quality_preset: qualityPreset,
                 })
@@ -1334,6 +1347,7 @@ export function WorkbenchCard({
                   height: iHeight,
                   steps: iSteps,
                   guidance_scale: iCfg,
+                  creativity: iCreativity,
                   seed: seedNum,
                   quality_preset: qualityPreset,
                 });
@@ -1358,6 +1372,7 @@ export function WorkbenchCard({
               height: iHeight,
               steps: iSteps,
               guidance_scale: iCfg,
+              creativity: iCreativity > 0 ? iCreativity : undefined,
               seed: seedNum,
               quality_preset: qualityPreset,
             }
@@ -1470,6 +1485,8 @@ export function WorkbenchCard({
             setVDuration={setVDuration}
             vSteps={vSteps}
             setVSteps={setVSteps}
+            vCreativity={vCreativity}
+            setVCreativity={setVCreativity}
             vSeed={vSeed}
             setVSeed={setVSeed}
             vAudio={vAudio}
@@ -1546,6 +1563,8 @@ export function WorkbenchCard({
             setISteps={setISteps}
             iCfg={iCfg}
             setICfg={setICfg}
+            iCreativity={iCreativity}
+            setICreativity={setICreativity}
             iSeed={iSeed}
             setISeed={setISeed}
             iRefImages={iRefImages}

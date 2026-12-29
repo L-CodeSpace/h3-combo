@@ -541,6 +541,7 @@ export interface StoredJobParams {
   duration_sec?: number;
   steps?: number | null;
   guidance_scale?: number | null;
+  creativity?: number;
   generate_audio?: boolean;
   seed?: number;
   quality_preset?: QualityPreset;
@@ -617,6 +618,7 @@ export interface ImageGeneratePayload {
   height: number;
   steps: number;
   guidance_scale: number;
+  creativity?: number;
   seed: number;
   quality_preset: QualityPreset;
 }
@@ -637,6 +639,7 @@ export interface ImageEditPayload {
   height: number;
   steps: number;
   guidance_scale: number;
+  creativity?: number;
   seed: number;
   quality_preset: QualityPreset;
 }
@@ -653,6 +656,7 @@ export interface VideoGeneratePayload {
   duration_sec: number;
   steps: number | null;
   guidance_scale: number | null;
+  creativity?: number;
   generate_audio: boolean;
   wan_lightning?: boolean;
   seed: number;
@@ -673,6 +677,7 @@ export interface VideoEditPayload {
   duration_sec: number;
   steps: number | null;
   guidance_scale: number | null;
+  creativity?: number;
   generate_audio: boolean;
   wan_lightning?: boolean;
   seed: number;

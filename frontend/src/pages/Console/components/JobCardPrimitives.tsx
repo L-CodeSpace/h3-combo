@@ -93,6 +93,9 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
   if (typeof params.guidance_scale === "number") {
     chips.push(`CFG ${params.guidance_scale}`);
   }
+  if (typeof params.creativity === "number" && params.creativity > 0) {
+    chips.push(`创意 ${params.creativity.toFixed(2)}`);
+  }
   if (typeof params.seed === "number") {
     chips.push(`Seed ${params.seed}`);
   }

@@ -30,6 +30,7 @@ class RunnerContext:
     png_meta: dict[str, str]
     report: ProgressReporter
     torch_mod: Any
+    creativity: float = 0.0
 
 
 @dataclass(slots=True)

@@ -45,6 +45,9 @@ function parseParams(value: unknown): StoredJobParams | undefined {
   } else if (r.guidance_scale === null) {
     params.guidance_scale = null;
   }
+  if (typeof r.creativity === "number" && Number.isFinite(r.creativity)) {
+    params.creativity = Math.min(1, Math.max(0, r.creativity));
+  }
   if (typeof r.generate_audio === "boolean") params.generate_audio = r.generate_audio;
   if (typeof r.seed === "number" && Number.isFinite(r.seed)) params.seed = r.seed;
   if (

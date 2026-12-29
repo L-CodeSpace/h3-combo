@@ -1378,12 +1378,20 @@ class H3CudaEngine:
         current_offload: OffloadEngine,
         report: ProgressReporter,
         steps: int,
+        creativity: float = 0.0,
+        seed: int = 42,
     ) -> Any:
         """执行推理，自动过滤流水线不支持的多余参数，并在 CUDA OOM 时降级换页重试一次。"""
         step_callback = call_kwargs.get("callback_on_step_end")
         safe_kwargs = _filter_supported_pipe_kwargs(pipe, call_kwargs)
         try:
-            with track_scheduler_step_progress(pipe, step_callback):
+            with track_scheduler_step_progress(
+                pipe,
+                step_callback,
+                creativity=creativity,
+                total_steps=steps,
+                seed=seed,
+            ):
                 return pipe(**safe_kwargs)
         except Exception as exc:
             if not is_cuda_oom_error(exc):
@@ -1419,7 +1427,13 @@ class H3CudaEngine:
                 OffloadEngine.DIFFUSERS_GROUP_STREAM,
                 self.hardware,
             )
-            with track_scheduler_step_progress(pipe, step_callback):
+            with track_scheduler_step_progress(
+                pipe,
+                step_callback,
+                creativity=creativity,
+                total_steps=steps,
+                seed=seed,
+            ):
                 return pipe(**safe_kwargs)
 
     def _h3_text_encoder_uses_bnb_4bit(self) -> bool:
@@ -1483,6 +1497,8 @@ class H3CudaEngine:
         report: ProgressReporter,
         steps: int,
         visual_fingerprint: str | None = None,
+        creativity: float = 0.0,
+        seed: int = 42,
     ) -> tuple[Any, Any, list[str]]:
         """委托 runners.h3_modular 执行 H3 双阶段内存隔离推理。"""
         return run_h3_modular_two_phase(
@@ -1499,6 +1515,8 @@ class H3CudaEngine:
             report=report,
             steps=steps,
             visual_fingerprint=visual_fingerprint,
+            creativity=creativity,
+            seed=seed,
         )
 
     def execute(
@@ -1578,6 +1596,7 @@ class H3CudaEngine:
             apply_chunked_feed_forward(transformer)
 
         seed = int(ctx.payload.get("seed", 42))
+        creativity = max(0.0, min(1.0, float(ctx.payload.get("creativity", 0.0))))
         prompt = str(ctx.payload.get("prompt", ""))
         negative_prompt = str(ctx.payload.get("negative_prompt", "")).strip()
         loras_payload = ctx.payload.get("loras", ())
@@ -1610,6 +1629,7 @@ class H3CudaEngine:
                 png_meta=png_meta,
                 report=report,
                 torch_mod=torch_mod,
+                creativity=creativity,
             )
             if ctx.feature_id in (FeatureId.IMAGE_T2I, FeatureId.IMAGE_EDIT):
                 res = run_h3_image(self, rc)

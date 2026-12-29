@@ -202,6 +202,7 @@ def submit_video_generate_job(
                     if use_wan_lightning
                     else (body.guidance_scale if body.guidance_scale is not None else default_cfg)
                 ),
+                "creativity": round(float(body.creativity), 3),
                 "generate_audio": effective_audio,
                 "wan_lightning": use_wan_lightning,
                 "seed": body.seed,
@@ -327,6 +328,7 @@ def submit_video_edit_job(
                     if body.guidance_scale is not None
                     else spec.default_guidance_scale
                 ),
+                "creativity": round(float(body.creativity), 3),
                 "generate_audio": body.generate_audio,
                 "seed": body.seed,
             },

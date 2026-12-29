@@ -48,6 +48,8 @@ interface ImageWorkbenchTabProps extends WorkbenchTabCommonProps {
   setISteps: (val: number) => void;
   iCfg: number;
   setICfg: (val: number) => void;
+  iCreativity: number;
+  setICreativity: (val: number) => void;
   iSeed: string;
   setISeed: (val: string) => void;
   iRefImages: File[];
@@ -94,6 +96,8 @@ export function ImageWorkbenchTab({
   setISteps,
   iCfg,
   setICfg,
+  iCreativity,
+  setICreativity,
   iSeed,
   setISeed,
   iRefImages,
@@ -303,6 +307,15 @@ export function ImageWorkbenchTab({
               max={15.0}
               step={0.5}
               onChange={setICfg}
+            />
+            <ParameterSlider
+              label="随机创意度"
+              value={iCreativity}
+              min={0}
+              max={1}
+              step={0.05}
+              hint="0 严格复现；调高在构图前段注入微扰动以衍生更多未描述细节（不失效缓存，Turbo/Flash 也生效）"
+              onChange={setICreativity}
             />
             <SeedField value={iSeed} onChange={setISeed} />
             <div className="space-y-1">

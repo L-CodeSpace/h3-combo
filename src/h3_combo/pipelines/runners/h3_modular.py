@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import logging
+import math
 import traceback
 from collections.abc import Iterator
 from typing import Any
@@ -206,24 +207,104 @@ def _clear_pipe_component_slot(pipe: Any, pipe_attr_name: str) -> None:
             setattr(pipe, pipe_attr_name, None)
 
 
+def _apply_early_creativity_churn(
+    out: Any,
+    *,
+    scheduler: Any,
+    step_idx: int,
+    total_steps: int,
+    creativity: float,
+    seed: int,
+) -> Any:
+    """在构图前 40% 去噪步注入方差守恒的轻量 SDE 潜空间扰动，不破坏后 60% 细节与缓存。"""
+    eff_total = max(int(total_steps), len(getattr(scheduler, "timesteps", ()) or ()), 1)
+    churn_cutoff = max(1, int(eff_total * 0.4))
+    if step_idx >= churn_cutoff:
+        return out
+
+    if hasattr(out, "prev_sample"):
+        prev_sample = out.prev_sample
+    elif isinstance(out, tuple) and len(out) > 0:
+        prev_sample = out[0]
+    else:
+        prev_sample = out
+
+    if (
+        prev_sample is None
+        or not hasattr(prev_sample, "is_floating_point")
+        or not prev_sample.is_floating_point()
+    ):
+        return out
+
+    try:
+        torch_mod = importlib.import_module("torch")
+        sigmas = getattr(scheduler, "sigmas", None)
+        if sigmas is not None and step_idx + 1 < len(sigmas):
+            sigma_next = float(sigmas[step_idx + 1])
+        else:
+            sigma_next = max(0.05, 1.0 - (step_idx + 1) / float(eff_total))
+        sigma_next = max(0.05, min(0.95, sigma_next))
+
+        # 按扰动步数开方归一化，保证 4/6/8 步蒸馏与 40 步标准模型的累计创意幅度一致
+        gamma = (creativity * 0.24 / math.sqrt(churn_cutoff)) * sigma_next
+        if gamma <= 1e-6:
+            return out
+
+        gen = torch_mod.Generator(device=prev_sample.device).manual_seed(
+            (int(seed) + 10007 * (step_idx + 1)) & 0x7FFFFFFF
+        )
+        noise = torch_mod.randn(
+            prev_sample.shape,
+            generator=gen,
+            device=prev_sample.device,
+            dtype=torch_mod.float32,
+        )
+        prev_f32 = prev_sample.float()
+        std_cur = prev_f32.std().clamp(min=0.1)
+        scale_norm = 1.0 / math.sqrt(1.0 + gamma * gamma)
+        mixed = ((prev_f32 + noise * (gamma * std_cur)) * scale_norm).to(dtype=prev_sample.dtype)
+    except Exception as exc:
+        logger.debug("随机创意度微扰动回退跳过（step=%d，%s）", step_idx, exc)
+        return out
+    else:
+        if hasattr(out, "prev_sample"):
+            out.prev_sample = mixed
+            if isinstance(out, dict):
+                out["prev_sample"] = mixed
+            return out
+        if isinstance(out, tuple) and len(out) > 0:
+            return (mixed, *out[1:])
+        return mixed
+
+
 @contextlib.contextmanager
 def track_scheduler_step_progress(
     pipe: Any,
     step_callback: Any | None,
+    *,
+    creativity: float = 0.0,
+    total_steps: int = 0,
+    seed: int = 42,
 ) -> Iterator[None]:
-    """为不支持 callback_on_step_end 的 ModularPipeline 注入逐歩进度上报与取消拦截。
+    """为流水线注入逐步进度上报、取消拦截以及可选的前段方差守恒随机创意度扰动。
 
-    MiniMax-H3-Image、MiniMax-H3 视频、HyperFlow Flash 与 FLUX.3 Klein 等 ModularPipeline
-    在每个去噪步结束时均严格调用一次 `pipe.scheduler.step(...)`。拦截此方法可实时推送
-    `第 1/N → 2/N → … → N/N 步` 与每步 ETA，并支持中途立即取消；退出时自动还原。
+    MiniMax-H3-Image、MiniMax-H3 视频、HyperFlow Flash、Qwen-Image 2.1、FLUX.3 Klein
+    与 Wan 2.2 在每个去噪步结束时均调用 `pipe.scheduler.step(...)`。拦截此方法可实时推送
+    `第 1/N → 2/N → … → N/N 步` 与每步 ETA，支持中途立即取消，并在 `creativity > 0` 时
+    为构图前 40% 步注入方差守恒微扰动（不失效任何提示词或编译缓存）；退出时自动还原。
     """
     reset_timer_fn = getattr(step_callback, "reset_timer", None)
     if callable(reset_timer_fn):
         reset_timer_fn()
 
+    eff_creativity = max(0.0, min(1.0, float(creativity)))
     scheduler = getattr(pipe, "scheduler", None)
     orig_step = getattr(scheduler, "step", None)
-    if step_callback is None or scheduler is None or not callable(orig_step):
+    if (
+        (step_callback is None and eff_creativity <= 1e-4)
+        or scheduler is None
+        or not callable(orig_step)
+    ):
         yield
         return
 
@@ -233,7 +314,17 @@ def track_scheduler_step_progress(
         out = orig_step(*args, **kwargs)
         idx = step_counter[0]
         step_counter[0] += 1
-        step_callback(pipe, idx, None, {})
+        if eff_creativity > 1e-4:
+            out = _apply_early_creativity_churn(
+                out,
+                scheduler=scheduler,
+                step_idx=idx,
+                total_steps=total_steps,
+                creativity=eff_creativity,
+                seed=seed,
+            )
+        if step_callback is not None:
+            step_callback(pipe, idx, None, {})
         return out
 
     scheduler.step = _wrapped_step
@@ -337,6 +428,8 @@ def run_h3_modular_two_phase(
     report: ProgressReporter,
     steps: int,
     visual_fingerprint: str | None = None,
+    creativity: float = 0.0,
+    seed: int = 42,
 ) -> tuple[Any, Any, list[str]]:
     """在 <64 GB 内存容器上以两阶段内存隔离执行 MiniMax-H3 / H3-Image ModularPipeline。
 
@@ -363,6 +456,8 @@ def run_h3_modular_two_phase(
             current_offload=plan.offload_engine,
             report=report,
             steps=steps,
+            creativity=creativity,
+            seed=seed,
         )
         return out, transformer, []
 
@@ -728,7 +823,16 @@ def run_h3_modular_two_phase(
     def _run_blocks_once(blocks_seq: list[tuple[str, Any]], cur_state: Any) -> Any:
         nonlocal pipe
         try:
-            with torch_mod.no_grad(), track_scheduler_step_progress(pipe, step_callback):
+            with (
+                torch_mod.no_grad(),
+                track_scheduler_step_progress(
+                    pipe,
+                    step_callback,
+                    creativity=creativity,
+                    total_steps=steps,
+                    seed=seed,
+                ),
+            ):
                 for _blk_name, blk in blocks_seq:
                     pipe, cur_state = blk(pipe, cur_state)
             return cur_state

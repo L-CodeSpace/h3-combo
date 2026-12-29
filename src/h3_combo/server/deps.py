@@ -244,6 +244,7 @@ def build_image_job_payload(
         "guidance_scale": (
             body.guidance_scale if body.guidance_scale is not None else spec.default_guidance_scale
         ),
+        "creativity": round(float(body.creativity), 3),
         "seed": body.seed,
     }
     if ref_paths:

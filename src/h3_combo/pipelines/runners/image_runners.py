@@ -22,6 +22,176 @@ from h3_combo.scheduler.queue import JobStage
 
 logger = logging.getLogger(__name__)
 
+_QWEN_PROMPT_BUCKETS: tuple[int, ...] = (64, 128, 256, 512, 1024)
+
+
+def _pad_prompt_embeds_to_bucket(
+    embeds: Any,
+    mask: Any | None,
+    torch_mod: Any,
+    *,
+    buckets: tuple[int, ...] = _QWEN_PROMPT_BUCKETS,
+) -> tuple[Any, Any | None]:
+    """将 Qwen-Image 2.1 文本条件右侧零填充到固定分桶长度并同步补零 mask。
+
+    上游 `QwenImage21Transformer2DModel` 原生依据 `encoder_hidden_states_mask` 将右侧
+    padding 位置从注意力 key 中屏蔽，因此数学结果与未填充完全等价；同时令不同长度的
+    提示词复用同一张 `torch.compile` 计算图，彻底消除新提示词 ~12.5s 二次编译开销。
+    """
+    if embeds is None or not hasattr(embeds, "ndim") or embeds.ndim != 3:
+        return embeds, mask
+    batch_size, seq_len, hidden_dim = embeds.shape
+    if seq_len <= 0:
+        return embeds, mask
+
+    target_len = next((b for b in buckets if b >= seq_len), ((seq_len + 127) // 128) * 128)
+    if target_len <= seq_len:
+        return embeds, mask
+
+    pad_len = target_len - seq_len
+    if mask is not None and (
+        not hasattr(mask, "ndim")
+        or mask.ndim != 2
+        or mask.shape[0] != batch_size
+        or mask.shape[1] != seq_len
+    ):
+        return embeds, mask
+
+    pad_embeds = torch_mod.zeros(
+        (batch_size, pad_len, hidden_dim),
+        dtype=embeds.dtype,
+        device=embeds.device,
+    )
+    padded_embeds = torch_mod.cat([embeds, pad_embeds], dim=1)
+
+    if mask is None:
+        base_mask = torch_mod.ones(
+            (batch_size, seq_len),
+            dtype=torch_mod.int64,
+            device=embeds.device,
+        )
+    else:
+        base_mask = mask
+    pad_mask = torch_mod.zeros(
+        (batch_size, pad_len),
+        dtype=base_mask.dtype,
+        device=base_mask.device,
+    )
+    padded_mask = torch_mod.cat([base_mask, pad_mask], dim=1)
+    return padded_embeds, padded_mask
+
+
+def _stage_module_to_cuda_zero_d2h(mod: Any, target_dev: Any, torch_mod: Any) -> None:
+    """将常驻 CPU RAM 的只读模型异步上卡并记录 CPU 影子引用，卸载时免 D2H 拷贝。"""
+    if mod is None:
+        return
+    dev_type = getattr(target_dev, "type", str(target_dev))
+    if (
+        dev_type != "cuda"
+        or not hasattr(mod, "modules")
+        or getattr(mod, "_hf_hook", None) is not None
+    ):
+        if hasattr(mod, "to"):
+            mod.to(target_dev)
+        return
+
+    shadow_refs: list[tuple[Any, str, bool, Any]] = list(
+        getattr(mod, "_h3_zero_d2h_cpu_refs", ()) or ()
+    )
+    moved_cache: dict[int, Any] = {}
+    moved_any = False
+
+    for sub in mod.modules():
+        params = getattr(sub, "_parameters", None)
+        if isinstance(params, dict):
+            for p_name, param in list(params.items()):
+                if param is None or getattr(getattr(param, "device", None), "type", "") != "cpu":
+                    continue
+                shadow_refs.append((sub, p_name, True, param))
+                pid = id(param)
+                moved = moved_cache.get(pid)
+                if moved is None:
+                    raw = param.detach().to(device=target_dev, non_blocking=True)
+                    moved = (
+                        torch_mod.nn.Parameter(raw, requires_grad=False)
+                        if isinstance(param, torch_mod.nn.Parameter)
+                        and not isinstance(raw, torch_mod.nn.Parameter)
+                        else raw
+                    )
+                    moved_cache[pid] = moved
+                params[p_name] = moved
+                moved_any = True
+        buffers = getattr(sub, "_buffers", None)
+        if isinstance(buffers, dict):
+            for b_name, buf in list(buffers.items()):
+                if buf is None or getattr(getattr(buf, "device", None), "type", "") != "cpu":
+                    continue
+                shadow_refs.append((sub, b_name, False, buf))
+                bid = id(buf)
+                moved = moved_cache.get(bid)
+                if moved is None:
+                    moved = buf.detach().to(device=target_dev, non_blocking=True)
+                    moved_cache[bid] = moved
+                buffers[b_name] = moved
+                moved_any = True
+
+    if moved_any:
+        with contextlib.suppress(Exception):
+            torch_mod.cuda.synchronize()
+    if shadow_refs:
+        mod._h3_zero_d2h_cpu_refs = shadow_refs
+
+
+def _restore_module_to_cpu_zero_d2h(mod: Any, torch_mod: Any) -> None:
+    """优先通过只读 CPU 影子引用零写回迁出显存（~0.05s），再清理零星动态 CUDA 缓冲区。"""
+    if mod is None:
+        return
+    shadow_refs: list[tuple[Any, str, bool, Any]] | None = getattr(
+        mod, "_h3_zero_d2h_cpu_refs", None
+    )
+    if shadow_refs:
+        for sub, attr_name, is_param, cpu_ref in shadow_refs:
+            if is_param:
+                sub._parameters[attr_name] = cpu_ref
+            else:
+                sub._buffers[attr_name] = cpu_ref
+        shadow_refs.clear()
+        with contextlib.suppress(Exception):
+            delattr(mod, "_h3_zero_d2h_cpu_refs")
+
+    # 若前向推理期间动态生成了零星 CUDA 缓冲区（如 RoPE 缓存），仅将它们迁回 CPU
+    if hasattr(mod, "modules") and getattr(mod, "_hf_hook", None) is None:
+        for sub in mod.modules():
+            params = getattr(sub, "_parameters", None)
+            if isinstance(params, dict):
+                for p_name, param in list(params.items()):
+                    if (
+                        param is not None
+                        and getattr(getattr(param, "device", None), "type", "") == "cuda"
+                    ):
+                        raw = param.detach().to("cpu")
+                        params[p_name] = (
+                            torch_mod.nn.Parameter(raw, requires_grad=False)
+                            if isinstance(param, torch_mod.nn.Parameter)
+                            and not isinstance(raw, torch_mod.nn.Parameter)
+                            else raw
+                        )
+            buffers = getattr(sub, "_buffers", None)
+            if isinstance(buffers, dict):
+                for b_name, buf in list(buffers.items()):
+                    if (
+                        buf is not None
+                        and getattr(getattr(buf, "device", None), "type", "") == "cuda"
+                    ):
+                        buffers[b_name] = buf.detach().to("cpu")
+    elif hasattr(mod, "to"):
+        with contextlib.suppress(Exception):
+            mod.to("cpu")
+
+    if torch_mod.cuda.is_available():
+        with contextlib.suppress(Exception):
+            torch_mod.cuda.empty_cache()
+
 
 def run_h3_image(engine: Any, rc: RunnerContext) -> RunnerResult:
     """执行 MiniMax-H3-Image 33B 文生图与多图参考编辑。"""
@@ -120,6 +290,8 @@ def run_h3_image(engine: Any, rc: RunnerContext) -> RunnerResult:
             report=rc.report,
             steps=rc.steps,
             visual_fingerprint=visual_fp,
+            creativity=rc.creativity,
+            seed=rc.seed,
         )
     else:
         images = engine._run_pipe_with_oom_fallback(
@@ -129,6 +301,8 @@ def run_h3_image(engine: Any, rc: RunnerContext) -> RunnerResult:
             current_offload=rc.plan.offload_engine,
             report=rc.report,
             steps=rc.steps,
+            creativity=rc.creativity,
+            seed=rc.seed,
         )
     rc.report(JobStage.DECODE, rc.steps, rc.steps, "正在保存生成的 PNG 图像...")
     out_png = ctx.output_dir / "output.png"
@@ -230,9 +404,9 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
                         )
                         if has_cuda:
                             other_entry.handle.to("cpu")
-            if te_mod is not None and hasattr(te_mod, "to"):
+            if te_mod is not None:
                 with contextlib.suppress(Exception):
-                    te_mod.to("cpu")
+                    _restore_module_to_cpu_zero_d2h(te_mod, torch_mod)
             if torch_mod.cuda.is_available():
                 with contextlib.suppress(Exception):
                     torch_mod.cuda.empty_cache()
@@ -242,7 +416,7 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
                 vae_mod.to("cuda")
             te_staged_to_cpu = True
             logger.info(
-                "Qwen-Image 2.1 已启用 DiT+VAE 常驻显存 / 文本编码器按需上卡模式"
+                "Qwen-Image 2.1 已启用 DiT+VAE 常驻显存 / 文本编码器零写回按需上卡模式"
                 "（保留区域编译极速去噪并为 VAE 解码预留 ~14 GB 余量）"
             )
         elif hasattr(pipe, "enable_model_cpu_offload"):
@@ -311,18 +485,18 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
             stage_text_encoder_on_cuda=te_staged_to_cpu,
         )
         if te_staged_to_cpu and not preencoded:
-            # 极少数带不支持参数回退常规路径时，临时上卡 text_encoder 并在推理后迁回 CPU
+            # 极少数带不支持参数回退常规路径时，临时上卡 text_encoder 并在推理后零写回迁回 CPU
             te_mod_fb = getattr(pipe, "text_encoder", None)
-            if te_mod_fb is not None and hasattr(te_mod_fb, "to"):
-                te_mod_fb.to("cuda")
+            if te_mod_fb is not None:
+                _stage_module_to_cuda_zero_d2h(te_mod_fb, torch_mod.device("cuda"), torch_mod)
             vae_mod_fb = getattr(pipe, "vae", None)
             if vae_mod_fb is not None and hasattr(vae_mod_fb, "enable_tiling"):
                 with contextlib.suppress(Exception):
                     vae_mod_fb.enable_tiling()
     elif te_staged_to_cpu:
         te_mod_fb = getattr(pipe, "text_encoder", None)
-        if te_mod_fb is not None and hasattr(te_mod_fb, "to"):
-            te_mod_fb.to("cuda")
+        if te_mod_fb is not None:
+            _stage_module_to_cuda_zero_d2h(te_mod_fb, torch_mod.device("cuda"), torch_mod)
         vae_mod_fb = getattr(pipe, "vae", None)
         if vae_mod_fb is not None and hasattr(vae_mod_fb, "enable_tiling"):
             with contextlib.suppress(Exception):
@@ -336,16 +510,15 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
             current_offload=qwen_offload,
             report=rc.report,
             steps=rc.steps,
+            creativity=rc.creativity,
+            seed=rc.seed,
         )
     finally:
         if te_staged_to_cpu:
             te_mod_end = getattr(pipe, "text_encoder", None)
-            if te_mod_end is not None and hasattr(te_mod_end, "to"):
+            if te_mod_end is not None:
                 with contextlib.suppress(Exception):
-                    te_mod_end.to("cpu")
-            if torch_mod.cuda.is_available():
-                with contextlib.suppress(Exception):
-                    torch_mod.cuda.empty_cache()
+                    _restore_module_to_cpu_zero_d2h(te_mod_end, torch_mod)
     out_images = getattr(qwen_out, "images", qwen_out)
     rc.report(JobStage.DECODE, rc.steps, rc.steps, "正在保存 Qwen-Image 2.1 PNG 图像...")
     out_png = ctx.output_dir / "output.png"
@@ -415,7 +588,7 @@ def _apply_qwen_prompt_cache(
             if torch_mod.cuda.is_available()
             else getattr(pipe, "_execution_device", torch_mod.device("cpu"))
         )
-        if stage_text_encoder_on_cuda and te_mod is not None and hasattr(te_mod, "to"):
+        if stage_text_encoder_on_cuda and te_mod is not None:
             if torch_mod.cuda.is_available():
                 with contextlib.suppress(Exception):
                     free_gb = torch_mod.cuda.mem_get_info()[0] / (1024**3)
@@ -423,7 +596,7 @@ def _apply_qwen_prompt_cache(
                         tr_mod.to("cpu")
                         torch_mod.cuda.empty_cache()
                         tr_temporarily_offloaded = True
-            te_mod.to(exec_dev)
+            _stage_module_to_cuda_zero_d2h(te_mod, exec_dev, torch_mod)
         enc_extra: dict[str, Any] = {}
         if "image" in qwen_kwargs:
             enc_extra["image"] = qwen_kwargs["image"]
@@ -434,6 +607,17 @@ def _apply_qwen_prompt_cache(
             if isinstance(enc_pos, tuple) and len(enc_pos) >= 2
             else (enc_pos, None)
         )
+        if not enc_extra:
+            orig_len = int(pe.shape[1]) if hasattr(pe, "shape") and len(pe.shape) >= 2 else 0
+            pe, pe_mask = _pad_prompt_embeds_to_bucket(pe, pe_mask, torch_mod)
+            new_len = int(pe.shape[1]) if hasattr(pe, "shape") and len(pe.shape) >= 2 else 0
+            if new_len > orig_len > 0:
+                logger.info(
+                    "Qwen-Image 2.1 提示词已固定分桶对齐（tokens %d -> bucket %d，"
+                    "避免 torch.compile 变长重编译）",
+                    orig_len,
+                    new_len,
+                )
         store_q: dict[str, Any] = {"prompt_embeds": pe}
         if pe_mask is not None:
             store_q["prompt_embeds_mask"] = pe_mask
@@ -447,6 +631,8 @@ def _apply_qwen_prompt_cache(
                 if isinstance(enc_neg, tuple) and len(enc_neg) >= 2
                 else (enc_neg, None)
             )
+            if not enc_extra:
+                npe, npe_mask = _pad_prompt_embeds_to_bucket(npe, npe_mask, torch_mod)
             store_q["negative_prompt_embeds"] = npe
             if npe_mask is not None:
                 store_q["negative_prompt_embeds_mask"] = npe_mask
@@ -466,12 +652,9 @@ def _apply_qwen_prompt_cache(
     else:
         return True
     finally:
-        if stage_text_encoder_on_cuda and te_mod is not None and hasattr(te_mod, "to"):
+        if stage_text_encoder_on_cuda and te_mod is not None:
             with contextlib.suppress(Exception):
-                te_mod.to("cpu")
-            if torch_mod.cuda.is_available():
-                with contextlib.suppress(Exception):
-                    torch_mod.cuda.empty_cache()
+                _restore_module_to_cpu_zero_d2h(te_mod, torch_mod)
         if tr_temporarily_offloaded and tr_mod is not None and hasattr(tr_mod, "to"):
             with contextlib.suppress(Exception):
                 tr_mod.to("cuda")
@@ -591,6 +774,8 @@ def run_flux3_klein(engine: Any, rc: RunnerContext) -> RunnerResult:
         current_offload=flux_offload,
         report=rc.report,
         steps=rc.steps,
+        creativity=rc.creativity,
+        seed=rc.seed,
     )
     rc.report(JobStage.DECODE, rc.steps, rc.steps, "正在保存 FLUX.3 Image Klein PNG 图像...")
     out_png = ctx.output_dir / "output.png"

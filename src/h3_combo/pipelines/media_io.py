@@ -130,6 +130,9 @@ def build_artifact_metadata(
         meta["poster_text"] = str(payload["poster_text"])
     if payload.get("bounding_boxes"):
         meta["bounding_boxes"] = payload["bounding_boxes"]
+    creativity_val = float(payload.get("creativity", 0.0) or 0.0)
+    if creativity_val > 0.0:
+        meta["creativity"] = round(creativity_val, 3)
     return meta
 
 

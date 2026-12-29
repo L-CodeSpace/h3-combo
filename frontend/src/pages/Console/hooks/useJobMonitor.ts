@@ -77,6 +77,13 @@ function snapshotToStoredParams(
   ) {
     params.guidance_scale = raw.guidance_scale;
   }
+  if (
+    typeof raw.creativity === "number" &&
+    Number.isFinite(raw.creativity) &&
+    raw.creativity > 0
+  ) {
+    params.creativity = Math.min(1, Math.max(0, raw.creativity));
+  }
   if (typeof raw.generate_audio === "boolean") {
     params.generate_audio = raw.generate_audio;
   }

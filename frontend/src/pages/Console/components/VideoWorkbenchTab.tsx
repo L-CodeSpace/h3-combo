@@ -53,6 +53,8 @@ interface VideoWorkbenchTabProps extends WorkbenchTabCommonProps {
   setVDuration: (val: number) => void;
   vSteps: number | null;
   setVSteps: (val: number | null) => void;
+  vCreativity: number;
+  setVCreativity: (val: number) => void;
   vSeed: string;
   setVSeed: (val: string) => void;
   vAudio: boolean;
@@ -108,6 +110,8 @@ export function VideoWorkbenchTab({
   setVDuration,
   vSteps,
   setVSteps,
+  vCreativity,
+  setVCreativity,
   vSeed,
   setVSeed,
   vAudio,
@@ -609,6 +613,15 @@ export function VideoWorkbenchTab({
               step={1}
               onChange={setVSteps}
               onResetAuto={() => setVSteps(null)}
+            />
+            <ParameterSlider
+              label="随机创意度"
+              value={vCreativity}
+              min={0}
+              max={1}
+              step={0.05}
+              hint="0 严格复现；调高在构图前段注入微扰动以衍生更多未描述动态与细节（不失效缓存，Flash 也生效）"
+              onChange={setVCreativity}
             />
             <SeedField value={vSeed} onChange={setVSeed} />
             {!selectedVideoSpec.isDistilled && !isViggle && (

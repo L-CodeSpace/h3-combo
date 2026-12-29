@@ -431,6 +431,8 @@ def run_wan22_video(engine: Any, rc: RunnerContext) -> RunnerResult:
             current_offload=wan_offload,
             report=rc.report,
             steps=rc.steps,
+            creativity=rc.creativity,
+            seed=rc.seed,
         )
     finally:
         if late_cfg_cutoff is not None and hasattr(pipe, "_guidance_scale"):

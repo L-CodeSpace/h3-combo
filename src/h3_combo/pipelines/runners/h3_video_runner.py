@@ -199,6 +199,8 @@ def run_h3_video(
             report=rc.report,
             steps=steps,
             visual_fingerprint=visual_fp,
+            creativity=rc.creativity,
+            seed=rc.seed,
         )
     else:
         result = engine._run_pipe_with_oom_fallback(
@@ -208,6 +210,8 @@ def run_h3_video(
             current_offload=rc.plan.offload_engine,
             report=rc.report,
             steps=steps,
+            creativity=rc.creativity,
+            seed=rc.seed,
         )
 
     rc.report(JobStage.MUX, steps, steps, "正在将 24fps 视频与 32kHz 立体声音频混流为 MP4...")
