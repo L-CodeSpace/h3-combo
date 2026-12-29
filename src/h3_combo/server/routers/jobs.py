@@ -82,9 +82,17 @@ def submit_benchmark_job(
                 payload={
                     "benchmark_profile": body.profile,
                     "runs": body.runs,
+                    "prompt_mode": body.prompt_mode,
                     "steps": len(cases) * body.runs,
                 },
-                benchmark=partial(run_comparison, body.profile, body.runs, container.hardware),
+                benchmark=partial(
+                    run_comparison,
+                    body.profile,
+                    body.runs,
+                    container.hardware,
+                    prompt_mode=body.prompt_mode,
+                    prompts=body.prompts,
+                ),
             )
         except BenchmarkBusyError as exc:
             raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc

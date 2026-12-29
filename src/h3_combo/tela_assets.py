@@ -19,6 +19,8 @@ from typing import Any
 
 import httpx
 
+from h3_combo.pipelines.hf_progress import make_byte_progress_class
+
 VERSION = "0.6.1"
 ARCHIVES = {
     "cu128": "265fb60569fff1948731a032e005fd6744498f740cf517f0d237d2cab4b0be03",
@@ -178,7 +180,7 @@ def prepare_weights(
     models: Path,
     weights: list[tuple[str, Weight]],
     records: list[dict[str, Any]],
-    checkpoint: Callable[[], None],
+    progress: Callable[[str, float | None], None],
 ) -> None:
     hub = importlib.import_module("huggingface_hub")
     cache = Path(importlib.import_module("huggingface_hub.constants").HF_HUB_CACHE)
@@ -195,12 +197,38 @@ def prepare_weights(
             f"本组还需下载 {required / 2**30:.1f} GiB，缓存盘剩余 {free / 2**30:.1f} GiB，"
             "请预留至少 3 GiB 余量"
         )
-    for weight, dest, hit in pending:
+    for idx, (weight, dest, hit) in enumerate(pending, 1):
+        role = {
+            "diffusion_models": "主干",
+            "text_encoders": "文本编码器",
+            "loras": "适配器",
+            "vae": "解码器",
+        }[dest.parent.name]
+        label = f"权重 {idx}/{len(pending)} · {role}"
+        progress(
+            f"{label} · {'检查缓存' if hit else '准备下载'} {weight.size / 2**30:.2f} GiB", None
+        )
+
+        def downloaded(
+            _name: str, current: float, total: float, _elapsed: float, title: str = label
+        ) -> None:
+            progress(
+                f"{title} · 下载 {current / 2**30:.2f}/{total / 2**30:.2f} GiB",
+                min(1.0, max(0.0, current / total)),
+            )
+
         print(
             f"{'缓存' if hit else '下载'} {weight.name} ({weight.size / 2**30:.2f} GiB)", flush=True
         )
         start = time.monotonic()
-        path = Path(hub.hf_hub_download(weight.repo, weight.path, revision=weight.revision))
+        path = Path(
+            hub.hf_hub_download(
+                weight.repo,
+                weight.path,
+                revision=weight.revision,
+                tqdm_class=make_byte_progress_class(downloaded, 3.0),
+            )
+        )
         if path.stat().st_size != weight.size:
             raise ValueError(f"权重大小异常 {weight.name}")
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -215,4 +243,4 @@ def prepare_weights(
                 "fetch_s": round(time.monotonic() - start, 3),
             }
         )
-        checkpoint()
+        progress(f"{label} · 已校验大小", None)

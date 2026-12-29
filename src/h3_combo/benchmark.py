@@ -42,6 +42,43 @@ PROMPT = (
 )
 
 
+VARIED_PROMPTS = (
+    "A red fox jumps over a fallen birch log in fresh snow. Low side tracking shot, "
+    "snow sprays from its paws, quiet forest and soft crunching sounds.",
+    "Close-up of a potter's wet hands shaping a spinning clay bowl. The rim slowly rises. "
+    "Warm side light, fixed camera, soft wheel hum and water sounds.",
+    "A yellow taxi drives from left to right through rainy city streets at night. "
+    "Blue neon reflections ripple in puddles. Low fixed camera, rain and tire noise.",
+    "A chef in a white apron flips a pancake in a black skillet and catches it. "
+    "Medium shot, sunlit kitchen, gentle sizzling.",
+    "Macro shot of a blue butterfly slowly opening its wings on a white flower. "
+    "Soft green background, shallow depth of field, light wind and rustling leaves.",
+    "A red tram curves around a bend in a snowy town, seen from above. "
+    "The camera slowly pulls back. Wheels rumble and a bell rings once.",
+    "A golden retriever runs toward the camera through shallow surf. "
+    "Fast splashes, wet fur, warm sunset, breaking waves.",
+    "A skateboarder wearing a green helmet rides down a concrete ramp and turns. "
+    "Smooth lateral tracking shot, bright afternoon light, rattling wheels.",
+)
+_PROFILE_OFFSETS = {"tela-480p": 2, "tela-720p": 4, "tela-dwd": 6, "tela-turbo": 3, "tela-image": 5}
+
+
+def comparison_inputs(report: dict[str, Any], runs: int) -> list[dict[str, Any]]:
+    """每个测试组共享逐轮输入，避免把换种子和换提示词的效果混在一起。"""
+    custom = report.get("prompts")
+    if report.get("prompt_mode") == "cache":
+        prompt = custom[0] if custom else PROMPT
+        return [{"prompt": prompt, "seed": 1729 + i} for i in range(runs)]
+    offset = _PROFILE_OFFSETS.get(report["profile"], 0)
+    return [
+        {
+            "prompt": custom[i] if custom else VARIED_PROMPTS[(offset + i) % len(VARIED_PROMPTS)],
+            "seed": 1729,
+        }
+        for i in range(runs)
+    ]
+
+
 def _inspect(data: bytes, width: int, height: int, fps: int) -> dict[str, Any]:
     if not fps:
         with Image.open(io.BytesIO(data)) as image:
@@ -120,7 +157,8 @@ def _run(
         raise RuntimeError("需要真实 CUDA 环境，仿真引擎不生成性能成绩。")
     _check_idle(status)
     report["acceleration"] = config = get("/acceleration")["config"]
-    if not config["enable_prompt_cache"]:
+    cache_test = report["prompt_mode"] == "cache"
+    if cache_test and not config["enable_prompt_cache"]:
         raise RuntimeError("本次测试需要已开启提示词缓存。")
     turbo = report["profile"] == "pruned-turbo"
     if turbo:
@@ -154,13 +192,24 @@ def _run(
                 raise RuntimeError(activity["last_error"])
             if time.monotonic() - started > 3600:
                 raise TimeoutError("模型加载超过一小时，已停止等待，未取消后台加载。")
+            if checkpoint:
+                loader = activity.get("loader") or {}
+                detail = loader.get("component_name") or "模型"
+                if loader.get("total_gb"):
+                    detail += (
+                        f" · {(loader.get('downloaded_gb') or 0):.2f}/{loader['total_gb']:.2f} GiB"
+                    )
+                report["stage"] = f"正在加载 {detail}"
+                report["stage_progress"] = (
+                    loader.get("progress") if loader.get("total_gb") else None
+                )
+                checkpoint()
             print(f"\r{activity['headline'][:120]:120}", end="", flush=True)
             time.sleep(3)
     report["load_s"] = round(time.monotonic() - started, 3)
     print(f"\n加载等待 {report['load_s']} 秒，包含可能的首次权重下载。", flush=True)
     body: dict[str, Any] = {
         "model_variant": feature,
-        "prompt": PROMPT,
         "width": width,
         "height": height,
         "quality_preset": quality,
@@ -182,6 +231,8 @@ def _run(
                 }
             ],
         )
+    if cache_test:
+        body["prompt"] = report["inputs"][0]["prompt"]
     report["request"] = body
     endpoint = "/jobs/video/generate" if fps else "/jobs/image/generate"
     filename = "output.mp4" if fps else "output.png"
@@ -189,12 +240,15 @@ def _run(
         if check_idle:
             check_idle()
         _check_idle(get("/system/status"))
-        seed = 1729 + i
+        sample = report["inputs"][i]
+        seed = sample["seed"]
         start = time.monotonic()
-        job_id = post(endpoint, dict(body, seed=seed))["job_id"]
-        row: dict[str, Any] = {"round": i + 1, "seed": seed, "job_id": job_id}
+        job_id = post(endpoint, {**body, **sample})["job_id"]
+        row: dict[str, Any] = {"round": i + 1, **sample, "job_id": job_id}
         report["results"].append(row)
         if checkpoint:
+            report["stage_progress"] = None
+            report["stage"] = f"第 {i + 1}/{runs} 轮 · 准备推理"
             checkpoint()
         print(f"第 {i + 1} 轮 · seed {seed} · {job_id}", flush=True)
         while True:
@@ -202,9 +256,19 @@ def _run(
             if job["status"] not in ("queued", "running"):
                 break
             if checkpoint:
-                stage = f"{job['stage']} {job['step']}/{job['total_steps']}"
-                if row.get("stage") != stage:
-                    row["stage"] = stage
+                detail = {
+                    "queued": "排队",
+                    "encode": "编码和准备模型",
+                    "decode": "音视频解码",
+                    "mux": "封装成片",
+                    "denoise": f"去噪 {job['step']}/{job['total_steps']} 步",
+                }.get(job["stage"], job["stage"])
+                stage = f"第 {i + 1}/{runs} 轮 · {detail}"
+                if report["stage"] != stage:
+                    report["stage_progress"] = (
+                        job["progress"] if job["stage"] == "denoise" else None
+                    )
+                    report["stage"] = stage
                     checkpoint()
             if time.monotonic() - start > 3600:
                 raise TimeoutError(f"任务 {job_id} 等待超时，未取消或重复提交。")
@@ -214,7 +278,6 @@ def _run(
                 flush=True,
             )
             time.sleep(1)
-        row.pop("stage", None)
         row.update(status=job["status"], request_wall_s=round(time.monotonic() - start, 3))
         row["metrics"] = m = job.get("metrics", {})
         if m.get("attention"):
@@ -253,8 +316,10 @@ def _run(
         )
         print("阶段墙钟秒数", m["stage_wall_s"], flush=True)
         if checkpoint:
+            report["stage_progress"] = None
+            report["stage"] = f"第 {i + 1}/{runs} 轮 · 已校验 · {m['elapsed_s']}s"
             checkpoint()
-        if i and not turbo and not m["prompt_cache_hits"]:
+        if cache_test and i and not turbo and not m["prompt_cache_hits"]:
             raise RuntimeError("相同提示词换种子后未命中缓存，请检查模型与流水线。")
     report["passed"] = True
 
@@ -285,6 +350,8 @@ def benchmark(client: Any, profile: str, output: Path, runs: int = 2) -> Path:
 
             compare(client, report, directory, runs)
         else:
+            report["prompt_mode"] = "cache"
+            report["inputs"] = comparison_inputs(report, runs)
             _run(client, report, directory, runs)
     except BaseException as exc:
         report["error"] = f"{type(exc).__name__} {exc}"

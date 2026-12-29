@@ -16,7 +16,7 @@ from typing import Any
 from PIL import Image
 
 from h3_combo import tela_assets as assets
-from h3_combo.benchmark import PROMPT, _inspect
+from h3_combo.benchmark import _inspect
 from h3_combo.pipelines.media_io import align_h3_num_frames, mux_video_and_audio_mp4
 from h3_combo.tela_native import Inputs, Outputs, load_library, open_engine, render
 
@@ -154,7 +154,6 @@ def run_native(
     image = case.checkpoint == assets.IMAGE
     frames = 1 if image else align_h3_num_frames(5)
     body = {
-        "prompt": PROMPT,
         "width": case.width,
         "height": case.height,
         "frames": frames,
@@ -168,25 +167,34 @@ def run_native(
     lib = load_library(release / "lib/libtela.so")
     opts = [f"models={models}", f"tokenizer={release / 'assets/qwen2-tokenizer'}", *case.options()]
     start = time.monotonic()
-    assets.prepare_weights(models, case.weights(), report["weights"], checkpoint)
+
+    def progress(message: str, fraction: float | None = None) -> None:
+        report["stage"] = message
+        report["stage_progress"] = fraction
+        checkpoint()
+
+    assets.prepare_weights(models, case.weights(), report["weights"], progress)
     report["fetch_s"] = round(time.monotonic() - start, 3)
     check_idle()
-    checkpoint()
+    progress("正在初始化 Tela 引擎")
     start = time.monotonic()
     with open_engine(lib, opts) as engine:
         report["load_s"] = round(time.monotonic() - start, 3)
         print(f"Tela 就绪 {report['load_s']} 秒", flush=True)
         for idx in range(runs):
             check_idle()
-            seed = 1729 + idx
-            row: dict[str, Any] = {"round": idx + 1, "seed": seed}
+            sample = report["inputs"][idx]
+            seed = sample["seed"]
+            row: dict[str, Any] = {"round": idx + 1, **sample}
             report["results"].append(row)
-            checkpoint()
+            progress(
+                f"第 {idx + 1}/{runs} 轮 · 原生推理 · {case.steps} 步 · {case.width}×{case.height}"
+            )
             print(f"Tela {report['case']} · 第 {idx + 1} 轮 · seed {seed}", flush=True)
             filename = f"{idx + 1:02d}-output." + ("png" if image else "mp4")
             path = folder / filename
             inputs = Inputs(
-                prompt=PROMPT.encode(),
+                prompt=sample["prompt"].encode("utf-8"),
                 width=case.width,
                 height=case.height,
                 frames=frames,
@@ -197,11 +205,13 @@ def run_native(
             out = render(lib, engine, inputs)
             rendered = time.monotonic()
             row["metrics"] = metrics = _metrics(out, case.steps)
+            progress(f"第 {idx + 1}/{runs} 轮 · 正在封装成片")
             temp = models.parent / filename
             _write_media(out, inputs, temp)
             end = time.monotonic()
             metrics.update(elapsed_s=round(end - start, 4), render_s=round(rendered - start, 4))
             metrics["stage_wall_s"]["save" if image else "mux"] = round(end - rendered, 4)
+            progress(f"第 {idx + 1}/{runs} 轮 · 正在校验成片")
             media = temp.read_bytes()
             row["media"] = _inspect(media, case.width, case.height, 0 if image else 24)
             path.write_bytes(media)
@@ -209,6 +219,6 @@ def run_native(
             row.update(
                 output=filename, status="completed", sha256=hashlib.sha256(media).hexdigest()
             )
-            checkpoint()
+            progress(f"第 {idx + 1}/{runs} 轮 · 已校验 · {metrics['elapsed_s']}s")
             print(f"推理 {metrics['elapsed_s']} 秒 · 阶段 {metrics['stage_wall_s']}", flush=True)
     report["passed"] = True

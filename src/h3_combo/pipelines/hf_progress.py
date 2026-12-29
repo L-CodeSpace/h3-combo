@@ -779,6 +779,41 @@ def make_hf_tqdm_class(
     在回调期间因缺失方法或空锁静默停更。
     """
 
+    def publish(description: str, current: float, total: float, elapsed: float) -> None:
+        progress = min(max(current / total, 0.0), 1.0) if total > 0 else 0.0
+        dl_gb = current / (1024**3)
+        tot_gb = total / (1024**3)
+        speed_mb_s = (current / (1024**2)) / elapsed
+        remain_bytes = max(total - current, 0.0)
+        eta_s = (remain_bytes / (1024**2)) / speed_mb_s if speed_mb_s > 0.05 else None
+        fname = description or "weights.safetensors"
+        pct = progress * 100.0
+
+        activity.update_loader(
+            phase=ActivityPhase.DOWNLOADING,
+            component_id=component_id,
+            component_name=component_name,
+            filename=fname,
+            progress=progress,
+            downloaded_gb=dl_gb,
+            total_gb=tot_gb,
+            speed_mb_s=speed_mb_s,
+            eta_seconds=eta_s,
+            target_tier=target_tier,
+            message=(
+                f"正在下载 {component_name}（{fname} · {pct:.1f}% · "
+                f"{dl_gb:.2f}/{tot_gb:.2f} GB · {speed_mb_s:.1f} MB/s）"
+            ),
+        )
+
+    return make_byte_progress_class(publish, min_interval_s)
+
+
+def make_byte_progress_class(
+    publish: Callable[[str, float, float, float], None], min_interval_s: float
+) -> type[Any]:
+    """复用 Hub 进度适配器，回传文件名、已下载字节、总字节和墙钟秒数。"""
+
     class _ActivityTqdm:
         def __init__(
             self,
@@ -885,31 +920,7 @@ def make_hf_tqdm_class(
             self._last_emit = now
 
             elapsed = max(now - self._start_ts, 0.001)
-            progress = min(max(self.n / self.total, 0.0), 1.0) if self.total > 0 else 0.0
-            dl_gb = self.n / (1024**3)
-            tot_gb = self.total / (1024**3)
-            speed_mb_s = (self.n / (1024**2)) / elapsed
-            remain_bytes = max(self.total - self.n, 0.0)
-            eta_s = (remain_bytes / (1024**2)) / speed_mb_s if speed_mb_s > 0.05 else None
-            fname = self.desc or "weights.safetensors"
-            pct = progress * 100.0
-
-            activity.update_loader(
-                phase=ActivityPhase.DOWNLOADING,
-                component_id=component_id,
-                component_name=component_name,
-                filename=fname,
-                progress=progress,
-                downloaded_gb=dl_gb,
-                total_gb=tot_gb,
-                speed_mb_s=speed_mb_s,
-                eta_seconds=eta_s,
-                target_tier=target_tier,
-                message=(
-                    f"正在下载 {component_name}（{fname} · {pct:.1f}% · "
-                    f"{dl_gb:.2f}/{tot_gb:.2f} GB · {speed_mb_s:.1f} MB/s）"
-                ),
-            )
+            publish(self.desc, self.n, self.total, elapsed)
 
     return _ActivityTqdm
 

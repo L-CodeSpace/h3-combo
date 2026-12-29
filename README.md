@@ -83,8 +83,10 @@ curl -fsS "$BASE/jobs/benchmark" -H 'Content-Type: application/json' \
   -d '{"profile":"tela-quick","runs":2}'
 ```
 
-- 提交返回 HTTP 202 和现有任务快照。可沿用 `X-H3-User-Id` 关联作品库。请求体仅接受下表方案和每组 2–5 轮，默认值如上。非 CUDA、排队或推理中、模型加载或预下载中、已有驻留组件时返回 409。测试不会主动卸载工作台模型。
-- 整个方案占用队列中一个任务位。用 `GET /jobs/{job_id}` 查状态、`GET /jobs/{job_id}/events` 订阅进度，或在 `GET /system/logs` 中查任务 ID 前八位。运行阶段为 `benchmark`，`step/total_steps` 表示已校验和计划的轮数。任务按首个基线的 `feature_id` 归类，具体方案见 `params_summary.benchmark_profile`。
+- 提交返回 HTTP 202 和现有任务快照。可沿用 `X-H3-User-Id` 关联作品库。可选择下表方案和每组 2–5 轮。默认按轮次切换提示词，各组同轮使用相同输入。非 CUDA、排队或推理中、模型加载或预下载中、已有驻留组件时返回 409。测试不会主动卸载工作台模型。
+- 默认 `prompt_mode="varied"`，种子固定为 1729，每轮使用不同场景。可通过 `prompts` 指定与轮数相同的互异提示词，例如 `{"profile":"tela-480p","runs":2,"prompts":["黄出租车穿过雨夜的霓虹街道，路面有积水。","白围裙厨师抛起煎饼后用平底锅接住。"]}`。省略时使用内置样本。各组首轮含初始化开销，后续轮次复用模型，但需要重新编码新提示词。
+- 仅缓存对照使用 `prompt_mode="cache"`，固定提示词并从 1729 起逐轮递增种子。可提供一条提示词，省略时使用内置湖面场景。API 以外的 Tela 对比默认也会切换场景，原有 CUDA 单项缓存测试保持不变。
+- 整个方案占用队列中一个任务位。用 `GET /jobs/{job_id}` 查状态、`GET /jobs/{job_id}/events` 订阅进度，或在 `GET /system/logs` 中查任务 ID 前八位。运行阶段为 `benchmark`，`step/total_steps` 表示已校验和计划的轮数。顶部进度栏区分已校验轮数与当前阶段。下载按已传输字节显示，基线去噪按已完成步数显示。Tela 原生推理期间显示计划步数和任务用时，逐步计时在引擎返回后写入报告。任务按首个基线的 `feature_id` 归类，具体方案见 `params_summary.benchmark_profile`。
 - 通过 `POST /jobs/{job_id}/cancel` 取消，等待任务进入终态后再加载模型。用 `GET /jobs/{job_id}/artifacts` 枚举文件，按返回的 `download_url` 下载单个成片或 `benchmark.zip`。报告和文件随任务保留，遵循相同的清理策略。失败或取消时保留已校验的轮次。任务的 `metrics.summary` 和 `metrics.paired` 提供已完成的汇总与同条件对照。
 
 | 方案 | 按顺序执行的测试组 | 对比重点 |
@@ -103,7 +105,7 @@ curl -fsS "$BASE/jobs/benchmark" -H 'Content-Type: application/json' \
 
 仅 `tela-*` 方案按驱动选择 [Tela 0.6.1](https://github.com/sfumato-ai/tela/releases/tag/v0.6.1) 的 Linux 预编译包（R570 起使用 cu128，R580 起使用 cu134），校验 SHA256、GPU 内核和 C ABI。程序缓存于 `~/.cache/h3-combo/tela`。模型按[固定版本清单](src/h3_combo/tela_assets.py)下载到 Hugging Face 缓存，使用临时链接共享文件。仅 Tela 侧，quick 首次约 50 GiB，全套去重约 88 GiB，另需 Diffusers 基线、uv 环境和临时空间。建议 quick 预留 100 GiB，全套预留 220 GiB，实际取决于缓存命中。使用须遵守 [Tela 许可](https://github.com/sfumato-ai/tela/blob/v0.6.1/LICENSE) 和相应模型许可。
 
-**读报告。** API 导出的 ZIP 使用分组前缀文件名，例如 `A-01-output.mp4`，独立入口按分组建目录。ZIP 包含 `report.json`、`summary.csv` 和各组所有通过校验的成片。预检失败可能仅有 JSON。单组失败会记录错误，空闲条件仍满足时继续后续组，最终标记整体失败并导出已有结果。各组使用相同提示词和从 1729 递增的种子。建议按同轮比较运动连续性、细节、音画同步和耗时，自动校验只覆盖媒体规格及可解码性。
+**读报告。** API 导出的 ZIP 使用分组前缀文件名，例如 `A-01-output.mp4`，独立入口按分组建目录。ZIP 包含 `report.json`、`summary.csv` 和各组所有通过校验的成片。预检失败可能仅有 JSON。单组失败会记录错误，空闲条件仍满足时继续后续组，最终标记整体失败并导出已有结果。每轮的提示词、种子与成片文件名见 `groups[].results[]`。建议按同轮比较运动连续性、细节、音画同步和耗时，自动校验只覆盖媒体规格及可解码性。
 
 - `groups[].results[].metrics` 保留每轮推理至封装的耗时、阶段计时、逐步时间和缓存状态。Diffusers 的 `step_s` 是进度回调间隔，Tela 是原生步骤计时。Tela 的 `decode` 为音视频合计，`mux` 含 RGB/PCM 转换与 MP4 编码。Diffusers 能观测到的独立音视频解码调用耗时保存在 `call_wall_s`。
 - Tela 的 `fetch_s` 是权重准备时间，`load_s` 是打开引擎的时间。Diffusers 的 `fetch_s` 是已观测到的组件预下载调用总耗时，可能包含缓存检查，部分包含在加载或生成中。各计时不可直接累加。显存和内存按约 0.5 秒间隔采样整卡和整机，可能漏掉瞬时峰值。

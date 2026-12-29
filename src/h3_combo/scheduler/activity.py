@@ -70,9 +70,14 @@ class InferenceActivity(BaseModel):
     feature_id: FeatureId = Field(description="当前正在执行的功能 ID。")
     feature_name: str = Field(description="当前功能的中文展示名称。")
     prompt_preview: str = Field(description="截断后的任务提示词预览。")
-    stage: str = Field(description="当前推理阶段（encode/denoise/decode/mux）。")
+    stage: str = Field(description="当前推理阶段（encode/denoise/decode/mux/benchmark）。")
+    started_at: datetime | None = Field(default=None, description="任务实际开始执行时间（UTC）。")
+    detail: str = Field(default="", description="当前阶段的实时执行情况。")
+    stage_progress: float | None = Field(
+        default=None, ge=0, le=1, description="实际可测的阶段进度。"
+    )
     step: int = Field(description="当前已完成步数。")
-    total_steps: int = Field(description="总采样步数。")
+    total_steps: int = Field(description="总采样步数或对比测试计划轮数。")
     progress: float = Field(ge=0.0, le=1.0, description="推理进度百分比（0.0 ~ 1.0）。")
     execution_tier: StorageTier | None = Field(default=None, description="实际执行层级。")
     message: str = Field(description="当前推理阶段中文说明。")
@@ -355,6 +360,9 @@ class ServerActivityTracker:
         progress: float,
         execution_tier: StorageTier | None,
         message: str,
+        started_at: datetime | None = None,
+        detail: str = "",
+        stage_progress: float | None = None,
     ) -> ServerActivitySnapshot:
         """更新 GPU 推理通道的实时步数与阶段状态。"""
         with self._lock:
@@ -365,6 +373,9 @@ class ServerActivityTracker:
                 feature_name=feature_name,
                 prompt_preview=prompt_preview[:80],
                 stage=stage,
+                started_at=started_at,
+                detail=detail,
+                stage_progress=stage_progress,
                 step=step,
                 total_steps=max(total_steps, 1),
                 progress=min(max(progress, 0.0), 1.0),

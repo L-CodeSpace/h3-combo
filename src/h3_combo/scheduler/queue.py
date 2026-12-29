@@ -211,7 +211,9 @@ class BenchmarkResult:
     error: str | None
 
 
-BenchmarkRunner = Callable[[Path, threading.Event, Callable[[int, str], None]], BenchmarkResult]
+BenchmarkRunner = Callable[
+    [Path, threading.Event, Callable[[int, str, float | None], None]], BenchmarkResult
+]
 
 
 class BenchmarkBusyError(RuntimeError):
@@ -274,6 +276,7 @@ class _JobRecord:
     error: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     benchmark: BenchmarkRunner | None = None
+    stage_progress: float | None = None
 
     @property
     def display_name(self) -> str:
@@ -1034,6 +1037,9 @@ class VramPriorityJobQueue:
             progress=rec.progress,
             execution_tier=rec.execution_tier,
             message=headline,
+            started_at=rec.started_at,
+            detail=rec.message,
+            stage_progress=rec.stage_progress,
         )
 
     def _make_progress_reporter(self, rec: _JobRecord) -> ProgressReporter:
@@ -1159,9 +1165,11 @@ class VramPriorityJobQueue:
     def _run_benchmark(self, rec: _JobRecord, run: BenchmarkRunner) -> None:
         report = self._make_progress_reporter(rec)
 
-        def notify(completed: int, message: str) -> None:
+        def notify(completed: int, message: str, fraction: float | None) -> None:
             logger.info("Tela [%s] %s", rec.job_id[:8], message)
-            report(JobStage.BENCHMARK, completed, rec.total_steps, message)
+            with self._lock:
+                rec.stage_progress = fraction
+                report(JobStage.BENCHMARK, completed, rec.total_steps, message)
 
         result = run(rec.output_dir, rec.cancel_event, notify)
         with self._lock:

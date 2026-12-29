@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 import psutil
 
-from h3_combo.benchmark import COMPARISONS, _check_idle, _run
+from h3_combo.benchmark import COMPARISONS, _check_idle, _run, comparison_inputs
 from h3_combo.tela_assets import prepare_runtime
 from h3_combo.tela_benchmark import run_native
 
@@ -125,6 +125,7 @@ def _worker(case: str, folder: Path, runs: int, binary: Path, url: str) -> None:
         _save(folder / "worker.json", report)
 
     try:
+        report.update(json.loads((folder / "inputs.json").read_text(encoding="utf-8")))
         with (
             tempfile.TemporaryDirectory() as tmp,
             httpx.Client(base_url=url, timeout=10, trust_env=False) as client,
@@ -150,8 +151,9 @@ def _worker(case: str, folder: Path, runs: int, binary: Path, url: str) -> None:
 @dataclass
 class ManagedRun:
     cancel: threading.Event
-    notify: Callable[[int, str], None]
+    notify: Callable[[int, str, float | None], None]
     completed: int = 0
+    group_label: str = ""
 
     def check(self) -> None:
         if self.cancel.is_set():
@@ -175,18 +177,13 @@ class ManagedRun:
                     checkpoint = json.loads(path.read_text(encoding="utf-8"))
                     rows = checkpoint["results"]
                     valid = sum(bool(row.get("output")) for row in rows)
-                    message = f"{checkpoint['case']} · 已校验 {valid} 轮"
-                    if len(rows) > valid:
-                        message += f" · 正在执行第 {len(rows)} 轮"
-                        if stage := rows[-1].get("stage"):
-                            message += f" · {stage}"
-                    elif rows:
-                        message += f" · 本轮 {rows[-1]['metrics']['elapsed_s']}s"
-                    elif weights := checkpoint.get("weights"):
-                        message += f" · 已准备 {len(weights)} 份权重"
+                    stage = checkpoint.get("stage", "准备模型")
+                    message = f"{self.group_label} · {stage}"
                     if last != message:
                         last = message
-                        self.notify(self.completed + valid, message)
+                        self.notify(
+                            self.completed + valid, message, checkpoint.get("stage_progress")
+                        )
                 return proc.returncode
             finally:
                 if proc.poll() is None:
@@ -291,6 +288,7 @@ def _summarize(report: dict[str, Any], directory: Path) -> None:
             {
                 "case": case,
                 "name": LABELS[case],
+                "prompt_mode": report.get("prompt_mode"),
                 "passed": group["passed"],
                 "valid": len(times),
                 "fetch_s": group.get("fetch_s"),
@@ -328,14 +326,18 @@ def compare(
     managed: ManagedRun | None = None,
 ) -> None:
     cases = COMPARISONS[report["profile"]]
-    report.update(groups=[], planned=cases, runs=runs, seeds=list(range(1729, 1729 + runs)))
+    mode = report.setdefault("prompt_mode", "varied")
+    inputs = comparison_inputs(report, runs)
+    report.update(
+        groups=[], planned=cases, runs=runs, inputs=inputs, seeds=[item["seed"] for item in inputs]
+    )
     if client is not None:
         report["hardware"] = _check_service(client)
     elif managed is None:
         raise ValueError("对比测试需要工作台状态检查或队列独占执行")
     if managed:
         managed.check()
-        managed.notify(0, "正在准备并校验 Tela 运行环境")
+        managed.notify(0, "正在准备并校验 Tela 运行环境", None)
     if sys.platform != "linux":
         raise RuntimeError("Tela 需要 Linux x86_64 Colab GPU 运行时")
     root = Path.home() / ".cache/h3-combo/tela"
@@ -344,15 +346,17 @@ def compare(
     with (root / "benchmark.lock").open("a") as handle:
         lock.flock(handle, lock.LOCK_EX | lock.LOCK_NB)
         binary = prepare_runtime(root, report, check_cancel=managed.check if managed else None)
-        for case in cases:
+        for position, case in enumerate(cases, 1):
             if client is not None:
                 _check_service(client)
             if managed:
                 managed.check()
-                managed.notify(managed.completed, f"{case} · {LABELS[case]} · 准备模型")
+                managed.group_label = f"第 {position}/{len(cases)} 组 · {case} {LABELS[case]}"
+                managed.notify(managed.completed, f"{managed.group_label} · 准备模型", None)
             print(f"\n=== {case} · {LABELS[case]} ===", flush=True)
             folder = directory / case
             folder.mkdir()
+            _save(folder / "inputs.json", {"prompt_mode": mode, "inputs": inputs})
             group: dict[str, Any] = {
                 "case": case,
                 "name": LABELS[case],
@@ -372,6 +376,7 @@ def compare(
                 group.update(passed=False, error=f"{type(exc).__name__} {exc}")
                 print(f"{case} 失败 · {group['error']}", flush=True)
             finally:
+                (folder / "inputs.json").unlink(missing_ok=True)
                 group["total_s"] = round(time.monotonic() - start, 3)
                 _summarize(report, directory)
                 _save(directory / "report.json", report)
@@ -385,7 +390,7 @@ def compare(
                         )
                     else:
                         message += " · 测试组未完成，详见报告"
-                    managed.notify(managed.completed, message)
+                    managed.notify(managed.completed, message, None)
                     managed.check()
     failed = [g["case"] for g in report["groups"] if not g["passed"]]
     if failed:

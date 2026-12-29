@@ -9,7 +9,7 @@ import {
   Loader2,
   ScrollText,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -89,6 +89,33 @@ function formatEtaShort(seconds: number | null | undefined): string | null {
   return rem > 0 ? `剩余 ${m}m${rem}s` : `剩余 ${m}m`;
 }
 
+function ElapsedTime({ startedAt }: { startedAt: string }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const elapsed = Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1000));
+  if (!Number.isFinite(elapsed)) return null;
+  return (
+    <span className="text-xs tabular-nums text-muted-foreground">
+      已用 {Math.floor(elapsed / 60)}分{String(elapsed % 60).padStart(2, "0")}秒
+    </span>
+  );
+}
+
+function inferenceTitle(inference: NonNullable<ServerActivitySnapshot["inference"]>) {
+  if (inference.stage === "benchmark") return inference.feature_name;
+  const name = FEATURE_CREATOR_LABELS[inference.feature_id] ?? inference.feature_name;
+  const stage = {
+    encode: "准备模型与编码",
+    denoise: "去噪",
+    decode: "成片解码",
+    mux: "音视频混流",
+  }[inference.stage] ?? "推理中";
+  return name + " · " + stage;
+}
+
 export function ServerActivityBar({ activity }: ServerActivityBarProps) {
   const [timelineOpen, setTimelineOpen] = useState(false);
 
@@ -105,7 +132,8 @@ export function ServerActivityBar({ activity }: ServerActivityBarProps) {
     return null;
   }
 
-  const progress = activity?.primary_progress ?? null;
+  const stageProgress = activity?.inference?.stage_progress ?? null;
+  const progress = stageProgress ?? activity?.primary_progress ?? null;
   const pct = progress !== null ? Math.round(progress * 100) : null;
   const events = activity?.recent_events ?? [];
   const loader = activity?.loader ?? null;
@@ -115,16 +143,23 @@ export function ServerActivityBar({ activity }: ServerActivityBarProps) {
     loader && (loader.phase === "downloading" || loader.total_gb !== null)
   );
 
-  // 下载态标题只保留精简组件名 + 文件名，将 GB/速度/ETA 移到右侧永不截断的数值胶囊
-  const friendlyHeadline = activity?.inference
-    ? `正在创作「${FEATURE_CREATOR_LABELS[activity.inference.feature_id] ?? activity.inference.feature_name}」· 第 ${activity.inference.step}/${activity.inference.total_steps} 步${prefetch ? "（后台正同时提前下载模型）" : ""}`
-    : isLoaderDownloading && loader
-      ? `${loader.component_name ?? "正在下载模型"}${loader.filename ? ` · ${loader.filename}` : ""}`
-      : loader
-        ? loader.message
-        : prefetch
-          ? `${prefetch.component_name ?? "后台预下载"}`
-          : (activity?.headline ?? "正在处理中...");
+  const inference = activity?.inference;
+  const isBenchmark = inference?.stage === "benchmark";
+  let friendlyHeadline = activity?.headline ?? "正在处理中...";
+  if (inference) {
+    friendlyHeadline = inferenceTitle(inference);
+  } else if (isLoaderDownloading && loader) {
+    friendlyHeadline = loader.component_name ?? "正在下载模型";
+    if (loader.filename) friendlyHeadline += " · " + loader.filename;
+  } else if (loader) {
+    friendlyHeadline = loader.message;
+  } else if (prefetch) {
+    friendlyHeadline = prefetch.component_name ?? "后台预下载";
+  }
+  const progressLabel = isBenchmark ? "已校验" : "去噪";
+  const progressLabelForActivity = inference ? progressLabel : friendlyHeadline;
+  const showSteps = inference && (isBenchmark || inference.stage === "denoise");
+  const showProgress = pct !== null && (!inference || showSteps);
 
   // 独立不截断的下载数值指标（优先取主加载器，否则取后台预下载）
   const activeTransfer = isLoaderDownloading ? loader : !activity?.inference ? prefetch : null;
@@ -152,7 +187,7 @@ export function ServerActivityBar({ activity }: ServerActivityBarProps) {
       <CardContent className="space-y-2.5 p-3.5">
         <Collapsible open={timelineOpen} onOpenChange={setTimelineOpen}>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <div className="flex min-w-0 basis-full items-center gap-2.5 sm:flex-1">
               <Badge
                 variant="outline"
                 className={cn(
@@ -161,7 +196,7 @@ export function ServerActivityBar({ activity }: ServerActivityBarProps) {
                 )}
               >
                 <PhaseIcon phase={phase} />
-                <span>{ACTIVITY_PHASE_LABELS[phase]}</span>
+                <span>{isBenchmark ? "性能对比" : ACTIVITY_PHASE_LABELS[phase]}</span>
               </Badge>
               <span
                 id="server-activity-headline"
@@ -172,7 +207,13 @@ export function ServerActivityBar({ activity }: ServerActivityBarProps) {
               </span>
             </div>
 
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {inference?.started_at && <ElapsedTime startedAt={inference.started_at} />}
+              {showSteps && (
+                <span className="text-xs font-medium tabular-nums text-foreground">
+                  {progressLabel} {inference.step}/{inference.total_steps} {isBenchmark ? "轮" : "步"}
+                </span>
+              )}
               {hasTransferMetrics && (
                 <div className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/25 bg-sky-500/[0.07] px-2 py-0.5 font-mono text-[11px] tabular-nums text-sky-700 dark:text-sky-300">
                   {transferSizeText && <span>{transferSizeText}</span>}
@@ -190,9 +231,9 @@ export function ServerActivityBar({ activity }: ServerActivityBarProps) {
                   )}
                 </div>
               )}
-              {pct !== null && (
+              {showProgress && (
                 <span className="font-mono text-xs font-semibold tabular-nums text-primary">
-                  {pct}%
+                  {stageProgress !== null && "当前阶段 "}{pct}%
                 </span>
               )}
               <CollapsibleTrigger
@@ -216,8 +257,18 @@ export function ServerActivityBar({ activity }: ServerActivityBarProps) {
             </div>
           </div>
 
-          {pct !== null && (
-            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-muted">
+          {inference?.detail && (
+            <p className="mt-1.5 text-xs leading-relaxed break-words text-muted-foreground">
+              {inference.detail}
+            </p>
+          )}
+          {showProgress && (
+            <div
+              className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-muted"
+              role="progressbar"
+              aria-label={stageProgress !== null ? "当前阶段" : progressLabelForActivity}
+              aria-valuenow={pct}
+            >
               <div
                 className={cn(
                   "h-full transition-all duration-200",
@@ -229,6 +280,12 @@ export function ServerActivityBar({ activity }: ServerActivityBarProps) {
                 )}
                 style={{ width: `${pct}%` }}
               />
+            </div>
+          )}
+
+          {inference && !showProgress && (
+            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted" role="progressbar" aria-label={friendlyHeadline}>
+              <div className="h-full w-full bg-emerald-500/35 motion-safe:animate-pulse" />
             </div>
           )}
 

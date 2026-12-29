@@ -153,6 +153,9 @@ interface InferenceActivity {
   feature_name: string;
   prompt_preview: string;
   stage: string;
+  started_at?: string | null;
+  detail?: string;
+  stage_progress?: number | null;
   step: number;
   total_steps: number;
   progress: number;

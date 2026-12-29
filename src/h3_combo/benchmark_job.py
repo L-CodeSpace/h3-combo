@@ -51,16 +51,25 @@ def run_comparison(
     hardware: HardwareProfile,
     output: Path,
     cancel: threading.Event,
-    notify: Callable[[int, str], None],
+    notify: Callable[[int, str, float | None], None],
+    *,
+    prompt_mode: str,
+    prompts: tuple[str, ...] | None,
 ) -> BenchmarkResult:
     report = new_report(profile)
     report["hardware"] = hardware.model_dump(mode="json")
+    report["prompt_mode"] = prompt_mode
+    if prompts is not None:
+        report["prompts"] = prompts
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         work = Path(tmp)
         try:
             compare(None, report, work, runs, managed=ManagedRun(cancel, notify))
         except Exception as exc:
             report.update(passed=False, error=_public_error(f"{type(exc).__name__} {exc}"))
+        notify(
+            sum(s["valid"] for s in report.get("summary", [])), "正在核对成片摘要并打包报告", None
+        )
         artifacts = _collect_media(report, work, output)
         if cancel.is_set():
             report.update(passed=False, cancelled=True, error="对比测试已取消")
@@ -75,7 +84,7 @@ def run_comparison(
         artifacts.append(bundle)
     metrics: dict[str, Any] = {
         key: report[key]
-        for key in ("profile", "runs", "passed", "summary", "paired")
+        for key in ("profile", "runs", "prompt_mode", "passed", "summary", "paired")
         if key in report
     }
     error = None if report["passed"] else report.get("error", "对比测试未完成")

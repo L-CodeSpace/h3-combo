@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from h3_combo.acceleration import (
     AccelerationConfig,
@@ -54,11 +54,32 @@ class BenchmarkRequest(BaseModel):
 
     profile: str = Field(default="tela-quick", json_schema_extra={"enum": list(COMPARISONS)})
     runs: int = Field(default=2, ge=2, le=5, strict=True)
+    prompt_mode: Literal["varied", "cache"] = Field(
+        default="varied", description="varied 固定种子逐轮换提示词，cache 固定提示词逐轮换种子。"
+    )
+    prompts: (
+        tuple[
+            Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)],
+            ...,
+        ]
+        | None
+    ) = Field(
+        default=None,
+        min_length=1,
+        max_length=5,
+        description="按轮次填写。缓存模式只填一条，省略使用内置样本。",
+    )
 
     @model_validator(mode="after")
-    def validate_profile(self) -> BenchmarkRequest:
+    def validate_comparison(self) -> BenchmarkRequest:
         if self.profile not in COMPARISONS:
             raise ValueError("未知的 Tela 对比方案")
+        if self.prompts is not None:
+            expected = 1 if self.prompt_mode == "cache" else self.runs
+            if len(self.prompts) != expected or len(set(self.prompts)) != expected:
+                raise ValueError(f"当前模式需要 {expected} 条不同的提示词")
+            if any("\x00" in prompt for prompt in self.prompts):
+                raise ValueError("提示词不支持空字符")
         return self
 
 
