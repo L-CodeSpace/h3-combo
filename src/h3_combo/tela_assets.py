@@ -141,6 +141,9 @@ INT4 = Weight(
     "dit/minimax-h3-fl2va-int4.safetensors",
     11773627872,
 )
+TEXT_INT4 = Weight(
+    INT4.repo, INT4.revision, "text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors", 14725124160
+)
 TURBO = Weight(
     "lightx2v/Minimax-h3-Turbo",
     "ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e",

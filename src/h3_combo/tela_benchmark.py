@@ -30,9 +30,10 @@ class NativeCase:
     adapter: assets.Weight | None
     spark: bool = False
     spectral: bool = False
+    text_encoder: assets.Weight = assets.TEXT
 
     def weights(self) -> list[tuple[str, assets.Weight]]:
-        files = [("diffusion_models", self.checkpoint), ("text_encoders", assets.TEXT)]
+        files = [("diffusion_models", self.checkpoint), ("text_encoders", self.text_encoder)]
         if self.adapter:
             files.append(("loras", self.adapter))
         if self.checkpoint == assets.IMAGE:
@@ -48,8 +49,8 @@ class NativeCase:
         opts = [
             f"checkpoint={self.checkpoint.name}",
             "quant=dit=w4a8" if int4 else "quant=dit=int8",
-            "quant=text=int8",
-            f"text-encoder={assets.TEXT.name}",
+            "quant=text=w4a8" if self.text_encoder == assets.TEXT_INT4 else "quant=text=int8",
+            f"text-encoder={self.text_encoder.name}",
             "preview=off",
             "spark=on" if self.spark else "spark=off",
             "spectral=on" if self.spectral else "spectral=off",
@@ -82,6 +83,9 @@ CASES = {
     "D": NativeCase(832, 480, 4, assets.INT4, assets.TURBO),
     "E0": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW),
     "E": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW, spark=True),
+    "S": NativeCase(
+        1280, 768, 4, assets.INT8, assets.ANYFLOW, spark=True, text_encoder=assets.TEXT_INT4
+    ),
     "F": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW, spark=True, spectral=True),
     "G": NativeCase(832, 480, 2, assets.INT8, assets.DWD[2]),
     "H": NativeCase(832, 480, 4, assets.INT8, assets.DWD[4]),
@@ -161,11 +165,15 @@ def run_native(
         "guidance_scale": 1.0,
         "steps": case.steps,
     }
-    report.update(options=case.options(), request=body, weights=[])
-    os.environ.update(TELA_OFFLINE="1", TELA_CACHE=str(binary.parents[2] / "cache"))
+    # 普通对比关闭文本缓存，避免上一组的同轮输入跳过编码。专测缓存时从空目录起跑。
+    cache_test = report.get("prompt_mode") == "cache"
+    options = [*case.options(), "encode-cache=on" if cache_test else "encode-cache=off"]
+    report.update(options=options, request=body, weights=[])
+    cache = models.parent / "tela-cache" if cache_test else binary.parents[2] / "cache"
+    os.environ.update(TELA_OFFLINE="1", TELA_CACHE=str(cache))
     release = binary.parents[1]
     lib = load_library(release / "lib/libtela.so")
-    opts = [f"models={models}", f"tokenizer={release / 'assets/qwen2-tokenizer'}", *case.options()]
+    opts = [f"models={models}", f"tokenizer={release / 'assets/qwen2-tokenizer'}", *options]
     start = time.monotonic()
 
     def progress(message: str, fraction: float | None = None) -> None:

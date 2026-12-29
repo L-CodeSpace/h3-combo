@@ -14,6 +14,8 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+import psutil
+
 from h3_combo.acceleration import (
     AccelerationConfig,
     CacheStrategy,
@@ -987,6 +989,19 @@ class H3CudaEngine:
             return self.move_component(component_id, model, effective_load_tier)
 
         if component_id in (ComponentId.H3_FLASH_FL2VA_14B, ComponentId.H3_FLASH_REF2VA_14B):
+            # 换提示词会把 DiT 移回 CPU 后再上卡。预算已计入整份 CPU 权重，
+            # 对内存充足的流式加载使用 pread，避免再次访问文件映射时反复缺页。
+            # 保留一份同等大小的加载余量，不在低内存机器或自定义权重上强制常驻。
+            size_gib = spec.download_gb_by_quant[QuantMode.INT8_CONVROT]
+            if (
+                tier == StorageTier.OFFLOAD_STREAM
+                and source.repo_id == spec.repo_id
+                and source.effective_quant == QuantMode.INT8_CONVROT
+                and self.hardware.usable_ram_gb >= 3 * size_gib
+                and psutil.virtual_memory().available >= 2 * size_gib * 2**30
+            ):
+                common_kwargs["disable_mmap"] = True
+                logger.info("HyperFlow INT8 采用 pread 载入 CPU 权重，供多次换入显存复用。")
             model = diffusers_mod.AutoModel.from_pretrained(
                 source.repo_id,
                 subfolder=source.subfolder,

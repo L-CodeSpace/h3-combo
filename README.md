@@ -74,44 +74,48 @@ Cell 3 的 `PRELOAD_FEATURES`、`COMPONENT_REPO_OVERRIDES` 也可通过同名 Se
 
 ### Tela 性能对比（P0）
 
-**直接使用项目 API。** 在 Linux x86_64 CUDA 实例启动项目并打开所需访问入口即可，无需执行 Cell 5。预加载列表、同名 Secret 和预加载快捷选项保持关闭或留空。首次使用 `tela-quick`，每组两轮，共四条视频。请求使用服务的实际根地址，遇到域名跳转时请向跳转后的地址发送 POST。
+**直接使用项目 API。** 在 Linux x86_64 CUDA 实例启动项目并打开所需访问入口即可，无需执行 Cell 5。预加载列表、同名 Secret 和预加载快捷选项保持关闭或留空。快速比较 720p 选 `tela-ab`，每组生成一条，共两条视频。首次验证 480p 可选 `tela-quick`，每组两轮。请求使用服务的实际根地址，遇到域名跳转时请向跳转后的地址发送 POST。
 
 ```bash
 BASE=http://127.0.0.1:8000
 curl -fsS "$BASE/benchmarks/profiles"
 curl -fsS "$BASE/jobs/benchmark" -H 'Content-Type: application/json' \
-  -d '{"profile":"tela-quick","runs":2}'
+  -d '{"profile":"tela-ab"}'
 ```
 
-- 提交返回 HTTP 202 和现有任务快照。可沿用 `X-H3-User-Id` 关联作品库。可选择下表方案和每组 2–5 轮。默认按轮次切换提示词，各组同轮使用相同输入。非 CUDA、排队或推理中、模型加载或预下载中、已有驻留组件时返回 409。测试不会主动卸载工作台模型。
-- 默认 `prompt_mode="varied"`，种子固定为 1729，每轮使用不同场景。可通过 `prompts` 指定与轮数相同的互异提示词，例如 `{"profile":"tela-480p","runs":2,"prompts":["黄出租车穿过雨夜的霓虹街道，路面有积水。","白围裙厨师抛起煎饼后用平底锅接住。"]}`。省略时使用内置样本。各组首轮含初始化开销，后续轮次复用模型，但需要重新编码新提示词。
-- 仅缓存对照使用 `prompt_mode="cache"`，固定提示词并从 1729 起逐轮递增种子。可提供一条提示词，省略时使用内置湖面场景。API 以外的 Tela 对比默认也会切换场景，原有 CUDA 单项缓存测试保持不变。
+- 提交返回 HTTP 202 和现有任务快照。可沿用 `X-H3-User-Id` 关联作品库。`tela-ab` 默认每组 1 轮，可选 1–5 轮。其它方案和缓存测试默认每组 2 轮，可选 2–5 轮。默认按轮次切换提示词，各组同轮使用相同输入。非 CUDA、排队或推理中、模型加载或预下载中、已有驻留组件时返回 409。测试不会主动卸载工作台模型。
+- 默认 `prompt_mode="varied"`，种子固定为 1729，每轮使用不同场景。可通过 `prompts` 指定与轮数相同的互异提示词，例如 `{"profile":"tela-480p","runs":2,"prompts":["黄出租车穿过雨夜的霓虹街道，路面有积水。","白围裙厨师抛起煎饼后用平底锅接住。"]}`。省略时使用内置样本。首轮生成可能含延迟初始化开销，后续轮次复用模型。普通对比向 Tela 传入 `encode-cache=off`，避免同一提示词在后续组跳过编码。
+- 仅缓存对照使用 `prompt_mode="cache"`，固定提示词并从 1729 起逐轮递增种子。每个 Tela 组使用独立临时缓存目录，组内启用提示词缓存。可提供一条提示词，省略时使用内置湖面场景。API 以外的 Tela 对比默认也会切换场景，原有 CUDA 单项缓存测试保持不变。
 - 整个方案占用队列中一个任务位。用 `GET /jobs/{job_id}` 查状态、`GET /jobs/{job_id}/events` 订阅进度，或在 `GET /system/logs` 中查任务 ID 前八位。运行阶段为 `benchmark`，`step/total_steps` 表示已校验和计划的轮数。顶部进度栏区分已校验轮数与当前阶段。下载按已传输字节显示，基线去噪按已完成步数显示。Tela 原生推理期间显示计划步数和任务用时，逐步计时在引擎返回后写入报告。任务按首个基线的 `feature_id` 归类，具体方案见 `params_summary.benchmark_profile`。
 - 通过 `POST /jobs/{job_id}/cancel` 取消，等待任务进入终态后再加载模型。用 `GET /jobs/{job_id}/artifacts` 枚举文件，按返回的 `download_url` 下载单个成片或 `benchmark.zip`。报告和文件随任务保留，遵循相同的清理策略。失败或取消时保留已校验的轮次。任务的 `metrics.summary` 和 `metrics.paired` 提供已完成的汇总与同条件对照。
 
 | 方案 | 按顺序执行的测试组 | 对比重点 |
 | --- | --- | --- |
+| `tela-ab` | B · HyperFlow 14B，S · Tela INT8 + AnyFlow 2.0 + Spark + W4A8 文本编码器 | 1280×768。B 用 6 步，S 用 [AnyFlow 2.0 默认的 4 步](https://github.com/sfumato-ai/tela/blob/v0.6.1/README.md#12--anyflow-20)。先退出 B 再装载 S，默认同一场景各生成一条。比较完整方案，无法单独归因于编码器或步数 |
 | `tela-quick` | A · HyperFlow 14B，C · Tela INT8 + LightX2V Turbo | 832×480，4 步，先确认两条流程都能出片 |
 | `tela-480p` | A、C、D · Tela W4A8 + Turbo | 增加 INT4 主干，INT8 合并 LoRA，W4A8 使用独立 LoRA 分支 |
 | `tela-720p` | B · HyperFlow 14B，E0 · Tela Dense，E · Spark，F · Spark + Spectral | 1280×768，6 步。E0/E/F 共用同一份 INT8 主干、AnyFlow 2.0 适配器和采样配置 |
 | `tela-dwd` | A、G · pi-H3 1.5 DWD 2 步、H · DWD 4 步 | 832×480，比较少步生成和解码 |
 | `tela-image` | I0 · Diffusers H3-Image，I · Tela H3-Image + Ostris VAE | 1024×1024，6 步，PNG |
 | `tela-turbo` | C0 · Diffusers Pruned 20B，C · Tela Pruned INT8 | 832×480，同为 LightX2V Turbo v1.2、4 步、CFG 1。权重格式、量化和编解码组件不同 |
-| `tela-all` | A、B、C、D、E0、E、F、G、H、I0、I、C0 | 全部 12 组，默认 24 个产物，建议先确认磁盘和可用时长 |
+| `tela-all` | A、B、C、D、E0、E、F、G、H、I0、I、C0、S | 全部 13 组，默认 26 个产物，建议先确认磁盘和可用时长 |
 
 **运行与资源。** API 测试期间会阻止新的加载、预下载及其它对比测试。每组使用独立子进程，组内连续复用引擎，退出释放资源。基线通过进程内 FastAPI 调用真实 CUDA 队列，使用默认加速配置及独立任务目录，实际配置保存在报告中。Tela 直接调用原生库，不开新端口，不更改工作台推理引擎。
 
 若使用独立命令行或 Cell 5，可直接选择上表方案。独立入口只检查工作台状态，不创建工作台对比任务，结果导出到独立目录。运行期间请保持工作台空闲。
 
-仅 `tela-*` 方案按驱动选择 [Tela 0.6.1](https://github.com/sfumato-ai/tela/releases/tag/v0.6.1) 的 Linux 预编译包（R570 起使用 cu128，R580 起使用 cu134），校验 SHA256、GPU 内核和 C ABI。程序缓存于 `~/.cache/h3-combo/tela`。模型按[固定版本清单](src/h3_combo/tela_assets.py)下载到 Hugging Face 缓存，使用临时链接共享文件。仅 Tela 侧，quick 首次约 50 GiB，全套去重约 88 GiB，另需 Diffusers 基线、uv 环境和临时空间。建议 quick 预留 100 GiB，全套预留 220 GiB，实际取决于缓存命中。使用须遵守 [Tela 许可](https://github.com/sfumato-ai/tela/blob/v0.6.1/LICENSE) 和相应模型许可。
+仅 `tela-*` 方案按驱动选择 [Tela 0.6.1](https://github.com/sfumato-ai/tela/releases/tag/v0.6.1) 的 Linux 预编译包（R570 起使用 cu128，R580 起使用 cu134），校验 SHA256、GPU 内核和 C ABI。程序缓存于 `~/.cache/h3-combo/tela`。模型按[固定版本清单](src/h3_combo/tela_assets.py)下载到 Hugging Face 缓存，使用临时链接共享文件。仅 Tela 侧，`tela-ab` 首次约 39 GiB（其中 [W4A8 文本编码器](https://github.com/sfumato-ai/tela/blob/v0.6.1/README.md#optional-4-bit-qwen3-vl-32b-text-encoders) 约 13.71 GiB），quick 首次约 50 GiB，全套去重约 102 GiB，另需 Diffusers 基线、uv 环境和临时空间。建议 quick 预留 100 GiB，全套预留 240 GiB，实际取决于缓存命中。使用须遵守 [Tela 许可](https://github.com/sfumato-ai/tela/blob/v0.6.1/LICENSE) 和相应模型许可。
 
 **读报告。** API 导出的 ZIP 使用分组前缀文件名，例如 `A-01-output.mp4`，独立入口按分组建目录。ZIP 包含 `report.json`、`summary.csv` 和各组所有通过校验的成片。预检失败可能仅有 JSON。单组失败会记录错误，空闲条件仍满足时继续后续组，最终标记整体失败并导出已有结果。每轮的提示词、种子与成片文件名见 `groups[].results[]`。建议按同轮比较运动连续性、细节、音画同步和耗时，自动校验只覆盖媒体规格及可解码性。
 
 - `groups[].results[].metrics` 保留每轮推理至封装的耗时、阶段计时、逐步时间和缓存状态。Diffusers 的 `step_s` 是进度回调间隔，Tela 是原生步骤计时。Tela 的 `decode` 为音视频合计，`mux` 含 RGB/PCM 转换与 MP4 编码。Diffusers 能观测到的独立音视频解码调用耗时保存在 `call_wall_s`。
 - Tela 的 `fetch_s` 是权重准备时间，`load_s` 是打开引擎的时间。Diffusers 的 `fetch_s` 是已观测到的组件预下载调用总耗时，可能包含缓存检查，部分包含在加载或生成中。各计时不可直接累加。显存和内存按约 0.5 秒间隔采样整卡和整机，可能漏掉瞬时峰值。
-- `warm_median_s` 排除首轮，默认两轮时只取第二轮。仅 E0→E、E→F 对完整通过的组计算热轮耗时变化，反映请求的加速选项组合。其他组用于比较整体方案，不能归因于某个引擎或算子。Diffusers 0.44.0 与 Tela 的剪枝权重布局不同，未做相同二进制权重的跨引擎对照。
+- `summary.csv` 和任务汇总中的 `first_s` 为首轮生成时间。首轮编码与准备、去噪、解码、混流分别见 `first_encode_s`、`first_dit_s`、`first_decode_s`、`first_mux_s`。HyperFlow 的编码阶段包含主干换入，细分见 `dit_prepare_s.resident_transfer`。`release_s` 从最后一条成片校验通过算到父进程观察到子进程退出，包含资源释放、进程退出与轮询等待。`total_s` 为整组墙钟用时。
+- `warm_median_s` 排除首轮，单轮时留空，两轮时只取第二轮。仅 E0→E、E→F 对完整通过且各热轮缓存命中状态一致的组计算热轮耗时变化，反映请求的加速选项组合。其他组用于比较整体方案，不能归因于某个引擎或算子。Diffusers 0.44.0 与 Tela 的剪枝权重布局不同，未做相同二进制权重的跨引擎对照。
 
 ### 识别注意力回退和主干准备耗时
+
+HyperFlow Flash 14B 官方 INT8 ConvRot 权重在 `OFFLOAD_STREAM` 下可使用 Diffusers 0.44.0 的 `disable_mmap=True` 预读 CPU 权重，供换提示词后重新上卡。此路径增加常驻内存需求，仅在主机内存预算达到权重估算的三倍、加载前可用内存达到两倍时启用。其余情况沿用原加载方式。实际收益需结合装载时间和后续换入时间判断。
 
 在任务卡展开「注意力」查看本次推理配置。Wan 双专家分别显示高噪和低噪后端，长视频按段查看。Cell 5 在控制台输出诊断，`report.json` 的 `results[].metrics` 保留已完成的测量，失败任务也可查看。
 

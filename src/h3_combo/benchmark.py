@@ -27,14 +27,21 @@ PROFILES = {
 }
 COMPARISONS = {
     "tela-quick": ("A", "C"),
+    "tela-ab": ("B", "S"),
     "tela-480p": ("A", "C", "D"),
     "tela-720p": ("B", "E0", "E", "F"),
     "tela-dwd": ("A", "G", "H"),
     "tela-image": ("I0", "I"),
     "tela-turbo": ("C0", "C"),
-    "tela-all": ("A", "B", "C", "D", "E0", "E", "F", "G", "H", "I0", "I", "C0"),
+    "tela-all": ("A", "B", "C", "D", "E0", "E", "F", "G", "H", "I0", "I", "C0", "S"),
 }
 PROFILE_NAMES = (*PROFILES, *COMPARISONS)
+
+
+def default_runs(profile: str, prompt_mode: str = "varied") -> int:
+    return 1 if profile == "tela-ab" and prompt_mode == "varied" else 2
+
+
 PROMPT = (
     "At dawn a small blue sailboat drifts across a calm lake beneath snow-capped peaks. "
     "The camera slowly pans right, soft mist, reflections ripple in golden light, "
@@ -366,13 +373,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--profile", choices=PROFILE_NAMES, default="flash-480p")
-    parser.add_argument("--runs", type=int, choices=(2, 3, 4, 5), default=2)
+    parser.add_argument("--runs", type=int, choices=(1, 2, 3, 4, 5))
     parser.add_argument("--output", type=Path, default=Path("/content/h3_benchmarks"))
     args = parser.parse_args()
+    minimum = default_runs(args.profile)
+    if args.runs is not None and args.runs < minimum:
+        parser.error("仅 tela-ab 允许每组一轮")
     with httpx.Client(
         base_url=f"http://127.0.0.1:{args.port}", timeout=120, trust_env=False
     ) as client:
-        benchmark(client, args.profile, args.output, args.runs)
+        benchmark(client, args.profile, args.output, args.runs or minimum)
 
 
 if __name__ == "__main__":

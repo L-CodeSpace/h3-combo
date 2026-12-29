@@ -36,6 +36,7 @@ LABELS = {
     "D": "Tela W4A8 + Turbo 4 步",
     "E0": "Tela INT8 + AnyFlow2 6 步 · Dense",
     "E": "Tela INT8 + AnyFlow2 6 步 · Spark",
+    "S": "Tela INT8 + AnyFlow2 4 步 · Spark · W4A8 文本编码器",
     "F": "Tela INT8 + AnyFlow2 6 步 · Spark + Spectral",
     "G": "Tela pi-H3 DWD 2 步",
     "H": "Tela pi-H3 DWD 4 步",
@@ -122,6 +123,8 @@ def _worker(case: str, folder: Path, runs: int, binary: Path, url: str) -> None:
     report: dict[str, Any] = {"case": case, "passed": False, "results": []}
 
     def checkpoint() -> None:
+        if len(report["results"]) == runs and report["results"][-1].get("output"):
+            report.setdefault("_media_done", time.monotonic())
         _save(folder / "worker.json", report)
 
     try:
@@ -225,6 +228,8 @@ def _run_group(
     finally:
         if path.is_file():
             group.update(json.loads(path.read_text(encoding="utf-8")))
+            if (done := group.pop("_media_done", None)) is not None:
+                group["release_s"] = round(time.monotonic() - done, 4)
             path.unlink()
     if code or not group["passed"]:
         raise RuntimeError(group.get("error") or f"测试进程异常退出 {code}")
@@ -278,12 +283,16 @@ def _sample_memory(report: dict[str, Any]) -> Iterator[None]:
 def _summarize(report: dict[str, Any], directory: Path) -> None:
     summary = []
     warm: dict[str, float] = {}
+    cache_hits: dict[str, list[bool | None]] = {}
     for group in report["groups"]:
         case = group["case"]
         results = group["results"]
-        times = [r["metrics"]["elapsed_s"] for r in results if r.get("output")]
-        if group["passed"]:
+        metrics = [r["metrics"] for r in results if r.get("output")]
+        times = [m["elapsed_s"] for m in metrics]
+        if group["passed"] and len(times) > 1:
             warm[case] = round(statistics.median(times[1:]), 4)
+            cache_hits[case] = [m.get("cache_hit") for m in metrics[1:]]
+        first = metrics[0].get("stage_wall_s", {}) if metrics else {}
         summary.append(
             {
                 "case": case,
@@ -293,7 +302,13 @@ def _summarize(report: dict[str, Any], directory: Path) -> None:
                 "valid": len(times),
                 "fetch_s": group.get("fetch_s"),
                 "load_s": group.get("load_s"),
+                "release_s": group.get("release_s"),
+                "total_s": group.get("total_s"),
                 "first_s": times[0] if times else None,
+                "first_encode_s": first.get("encode"),
+                "first_dit_s": first.get("dit", first.get("denoise")),
+                "first_decode_s": first.get("decode"),
+                "first_mux_s": first.get("mux"),
                 "warm_median_s": warm.get(case),
                 "device_peak_gib": group.get("device_peak_gib"),
                 "host_peak_gib": group.get("host_peak_gib"),
@@ -309,7 +324,7 @@ def _summarize(report: dict[str, Any], directory: Path) -> None:
             "warm_time_saved_pct": round((1 - warm[case] / warm[base]) * 100, 2),
         }
         for base, case, option in (("E0", "E", "Spark"), ("E", "F", "Spectral"))
-        if warm.get(base) and warm.get(case)
+        if warm.get(base) and warm.get(case) and cache_hits[base] == cache_hits[case]
     ]
     with (directory / "summary.csv").open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(summary[0]))
@@ -385,9 +400,9 @@ def compare(
                     managed.completed += summary["valid"]
                     message = f"{case} · 已校验 {summary['valid']}/{runs} 轮"
                     if group["passed"]:
-                        message += (
-                            f" · 首轮 {summary['first_s']}s · 热跑中位 {summary['warm_median_s']}s"
-                        )
+                        message += f" · 首轮 {summary['first_s']}s"
+                        if summary["warm_median_s"] is not None:
+                            message += f" · 热跑中位 {summary['warm_median_s']}s"
                     else:
                         message += " · 测试组未完成，详见报告"
                     managed.notify(managed.completed, message, None)

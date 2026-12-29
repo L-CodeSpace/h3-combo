@@ -160,12 +160,19 @@ class ColabRuntime:
         if selected not in profiles:
             raise ValueError(f"未知测试方案 {selected}，可选 {profiles}")
         if auto_run:
-            run_benchmark(port, selected, 2)
+            run_benchmark(port, selected, 1 if selected == "tela-ab" else 2)
             return
         ui = importlib.import_module("IPython.display")
         widgets = importlib.import_module("ipywidgets")
         profile = widgets.Dropdown(options=profiles, value=selected, description="测试方案")
         runs = widgets.IntSlider(value=2, min=2, max=5, description="生成轮数")
+
+        def update_rounds(_: Any) -> None:
+            runs.min = 1 if profile.value == "tela-ab" else 2
+            runs.value = runs.min
+
+        profile.observe(update_rounds, names="value")
+        update_rounds(None)
         button = widgets.Button(description="开始 CUDA 实测", button_style="success")
         panel = widgets.Output()
 
@@ -181,7 +188,7 @@ class ColabRuntime:
         button.on_click(on_start)
         print("请保持服务空闲，首次测试会下载模型并消耗 GPU 额度。")
         print("Tela 对比需独占 GPU，请关闭预加载并跳过 Cell 4。推荐先选 tela-quick。")
-        print("每组分别执行所选轮数，tela-all 共 12 组，首次全量测试建议预留 220 GiB。")
+        print("每组分别执行所选轮数，tela-all 共 13 组，首次全量测试建议预留 240 GiB。")
         ui.display(profile, runs, button, panel)
 
 
@@ -222,6 +229,8 @@ def run_benchmark(port: int, profile: str, runs: int) -> None:
                     print("未通过", group.get("error", "未完成"))
                 if "load_s" in group:
                     print("加载等待（秒）", group["load_s"])
+                if "release_s" in group:
+                    print("卸载收尾（秒）", group["release_s"])
                 for row in group["results"]:
                     if "output" not in row:
                         continue

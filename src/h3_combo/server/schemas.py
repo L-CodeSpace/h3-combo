@@ -9,7 +9,7 @@ from h3_combo.acceleration import (
     AccelerationConfig,
     ResolvedAccelerationPlan,
 )
-from h3_combo.benchmark import COMPARISONS
+from h3_combo.benchmark import COMPARISONS, default_runs
 from h3_combo.catalog import (
     ComponentId,
     FeatureId,
@@ -53,9 +53,17 @@ class BenchmarkRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     profile: str = Field(default="tela-quick", json_schema_extra={"enum": list(COMPARISONS)})
-    runs: int = Field(default=2, ge=2, le=5, strict=True)
     prompt_mode: Literal["varied", "cache"] = Field(
         default="varied", description="varied 固定种子逐轮换提示词，cache 固定提示词逐轮换种子。"
+    )
+    runs: int = Field(
+        default_factory=lambda data: default_runs(
+            data.get("profile", ""), data.get("prompt_mode", "")
+        ),
+        ge=1,
+        le=5,
+        strict=True,
+        description="tela-ab 默认单轮，其余方案与缓存测试至少两轮。",
     )
     prompts: (
         tuple[
@@ -74,6 +82,8 @@ class BenchmarkRequest(BaseModel):
     def validate_comparison(self) -> BenchmarkRequest:
         if self.profile not in COMPARISONS:
             raise ValueError("未知的 Tela 对比方案")
+        if self.runs < default_runs(self.profile, self.prompt_mode):
+            raise ValueError("仅 tela-ab 非缓存测试允许每组一轮")
         if self.prompts is not None:
             expected = 1 if self.prompt_mode == "cache" else self.runs
             if len(self.prompts) != expected or len(set(self.prompts)) != expected:
