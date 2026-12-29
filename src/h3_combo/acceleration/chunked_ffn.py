@@ -337,6 +337,39 @@ def apply_hyperflow_flash_optimizations(
     return result
 
 
+def _vae_requires_mandatory_tiling(target_vae: Any) -> bool:
+    """判定 VAE 是否为依赖固定 256×256 分块归一化 RoPE 的 MiniMax-H3 ViT VAE。
+
+    上游 Diffusers `AutoencoderKLMiniMaxH3` / `AutoencoderKLMiniMaxH3Image` 在训练与发布时
+    强制启用 `256×256` 空间分块（`use_tiling=True`），其 ViT 解码器按窗口长宽将 3D/2D RoPE
+    归一化到 `[-1, 1]`；若在低像素下误调 `disable_tiling()`，会导致整图 token 间距失配，
+    相邻 `16×16` 像素块无法融合从而产生明显方格马赛克。
+    """
+    cls_name = type(target_vae).__name__.lower()
+    if "minimaxh3" in cls_name:
+        return True
+    cfg = getattr(target_vae, "config", None)
+    if cfg is not None:
+        cfg_cls = (
+            cfg.get("_class_name") if isinstance(cfg, dict) else getattr(cfg, "_class_name", None)
+        )
+        if isinstance(cfg_cls, str) and "minimaxh3" in cfg_cls.lower():
+            return True
+        latent_ch = (
+            cfg.get("latent_channels")
+            if isinstance(cfg, dict)
+            else getattr(cfg, "latent_channels", None)
+        )
+        has_vit_rope = (
+            ("decoder_rope_theta" in cfg or "decoder_num_register_tokens" in cfg)
+            if isinstance(cfg, dict)
+            else (hasattr(cfg, "decoder_rope_theta") or hasattr(cfg, "decoder_num_register_tokens"))
+        )
+        if latent_ch is not None and int(latent_ch) == 24 and has_vit_rope:
+            return True
+    return getattr(target_vae, "_h3_light_vae_mode", None) is not None
+
+
 def configure_smart_tiled_vae(
     pipe: Any,
     *,
@@ -349,14 +382,15 @@ def configure_smart_tiled_vae(
     tile_decode_batch_size: int | None = None,
     vae: Any | None = None,
 ) -> bool:
-    """按画幅与显存动态开关 Tiled VAE：1K/480p 显存充裕时直通解码提速，高分/长视频开启防 OOM。"""
+    """动态开关 Tiled VAE：常规 CNN VAE 在充裕显存下直通解码，H3 ViT VAE 强制保持分块。"""
     target_vae = vae if vae is not None else getattr(pipe, "vae", None)
     if target_vae is None:
         return False
 
+    mandatory_tiling = _vae_requires_mandatory_tiling(target_vae)
     pixels = max(width, 64) * max(height, 64)
-    should_tile = enable_tiled_vae
-    if enable_tiled_vae:
+    should_tile = True if mandatory_tiling else enable_tiled_vae
+    if enable_tiled_vae and not mandatory_tiling:
         if is_video:
             pixel_seconds = (pixels / 1_000_000.0) * max(duration_sec, 1.0)
             if pixel_seconds <= 3.5 and usable_vram_gb >= 18.0:
