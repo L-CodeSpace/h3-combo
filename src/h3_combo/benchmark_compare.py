@@ -25,6 +25,7 @@ import psutil
 
 from h3_combo.benchmark import COMPARISONS, _check_idle, _run, comparison_inputs
 from h3_combo.benchmark_recipes import VideoRecipe, recipe_ids, stacking_results
+from h3_combo.config import device_used_mib
 from h3_combo.tela_assets import prepare_runtime
 from h3_combo.tela_benchmark import run_native
 
@@ -251,18 +252,7 @@ def _sample_memory(report: dict[str, Any]) -> Iterator[None]:
         peak_gpu = peak_ram = count = 0
         try:
             while not stop.is_set():
-                gpu = subprocess.check_output(
-                    [
-                        "nvidia-smi",
-                        "-i",
-                        "0",
-                        "--query-gpu=memory.used",
-                        "--format=csv,noheader,nounits",
-                    ],
-                    text=True,
-                    timeout=5,
-                )
-                peak_gpu = max(peak_gpu, int(gpu.strip()))
+                peak_gpu = max(peak_gpu, device_used_mib())
                 ram = psutil.virtual_memory()
                 peak_ram = max(peak_ram, ram.total - ram.available)
                 count += 1

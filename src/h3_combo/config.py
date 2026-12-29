@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import subprocess
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -349,6 +350,16 @@ def probe_hardware(settings: AppSettings) -> HardwareProfile:
         hardware_tier=tier,
         recommended_features=recommended,
     )
+
+
+def device_used_mib() -> int:
+    """与 Tela 独立对比使用相同的整卡口径，包含其他进程和 CUDA 上下文。"""
+    result = subprocess.check_output(
+        ["nvidia-smi", "-i", "0", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+        text=True,
+        timeout=5,
+    )
+    return int(result.strip())
 
 
 def sample_live_memory(cuda_available: bool) -> LiveMemoryTelemetry:

@@ -1,20 +1,22 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+import psutil
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
 from h3_combo.catalog import FeatureId, StorageTier
-from h3_combo.config import sample_live_memory
+from h3_combo.config import device_used_mib, sample_live_memory
 from h3_combo.deployment import git
-from h3_combo.server.deps import ContainerDep
+from h3_combo.server.deps import ClientIdentityDep, ContainerDep
 from h3_combo.server.log_store import LogQueryResponse
 from h3_combo.server.schemas import (
     AccelerationConfig,
@@ -37,6 +39,57 @@ class Version(BaseModel):
     commit: str | None
     started_at: datetime
     busy: bool
+
+
+class ResourceSnapshot(BaseModel):
+    sampled_at: datetime
+    worker_pid: int
+    worker_rss_mib: float
+    children_rss_mib: dict[int, float]
+    host_available_mib: int
+    device_used_mib: int | None
+    warnings: list[str]
+
+
+@router.get(
+    "/system/resources",
+    operation_id="getServiceResources",
+    response_model=ResourceSnapshot,
+    summary="管理员按需采集整卡显存、系统可用内存和推理进程树 RSS",
+    tags=["系统状态"],
+)
+def service_resources(
+    container: ContainerDep, identity: ClientIdentityDep, response: Response
+) -> ResourceSnapshot:
+    """整卡计入其他程序和驱动。RSS 可能重复计算共享页。显存不可测时返回 null。"""
+    if not identity.is_admin:
+        raise HTTPException(403, "需要管理员密钥。")
+    response.headers["Cache-Control"] = "no-store"
+    gpu = None
+    warnings = []
+    if container.hardware.cuda_available:
+        try:
+            gpu = device_used_mib()
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            warnings.append(f"无法采集整卡显存 ({type(exc).__name__})")
+    worker = psutil.Process()
+    children = {}
+    for child in worker.children(recursive=True):
+        try:
+            children[child.pid] = round(child.memory_info().rss / 2**20, 1)
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            warnings.append(f"无法读取子进程 {child.pid} 的内存")
+    return ResourceSnapshot(
+        sampled_at=datetime.now(UTC),
+        worker_pid=worker.pid,
+        worker_rss_mib=round(worker.memory_info().rss / 2**20, 1),
+        children_rss_mib=children,
+        host_available_mib=int(psutil.virtual_memory().available // 2**20),
+        device_used_mib=gpu,
+        warnings=warnings,
+    )
 
 
 @router.get("/system/version", operation_id="getServiceVersion", response_model=Version)

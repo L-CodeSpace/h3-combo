@@ -56,6 +56,7 @@ uv run --locked --extra colab h3-combo
 | 接口 | 行为 |
 | --- | --- |
 | `GET /system/version` | 查看推理进程启动时间、提交号及队列、加载、预取是否忙碌。独立启动时提交号为空。 |
+| `GET /system/resources` | 管理员按需采集 GPU 0 整卡显存、系统可用内存、推理进程和子进程的 RSS（MiB）。普通状态中的 PyTorch 显存不包含独立 Tela 进程。整卡统计包含驱动和其他程序，无法读取时为 `null`。 |
 | `GET /system/update/check` | 查看当前提交和 Cell 2 指定仓库的远端 main 提交。 |
 | `POST /system/update` | 暂停接单，等待在途和排队任务完成后更新。可传 `{"expected_commit":"完整的 40 位提交号"}`，若 main 已变化则停止更新。同版本不重启。 |
 | `POST /system/restart` | 等现有工作完成，按原配置重启当前版本。 |
