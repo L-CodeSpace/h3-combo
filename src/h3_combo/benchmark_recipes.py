@@ -79,10 +79,11 @@ def _supported() -> tuple[VideoRecipe, ...]:
             continue
         if attention == "spark-full" and sampler != "piflow2":
             continue
-        if sampler == "piflow2" and (
-            model != "tela-int8" or spectral != "off" or refiner != "auto"
-        ):
-            continue
+        if sampler == "piflow2":
+            if model != "tela-int8" or refiner != "auto":
+                continue
+            if spectral == "on" and attention != "spark-full":
+                continue
         variants.append(
             VideoRecipe.model_validate(
                 dict(

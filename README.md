@@ -135,7 +135,7 @@ Linux x86_64 CUDA 创作台默认打开 **Tela 视频**。两个档位均使用 
 | 引擎与主干 | 文本编码 | 采样 | 注意力及驻留 | 解码 |
 | --- | --- | --- | --- | --- |
 | Tela INT8 或 W4A8（C++ / CUDA） | 32B INT8 或 W4A8 | AnyFlow 4 / 6 步、Turbo 4 步 | Dense / Spark，可叠加 Spectral。文本精炼器自动放置或放在主机 | 原版 INT8 / FP16 |
-| Tela INT8 | 32B INT8 或 W4A8 | π-Flow 2 步 | Dense / Spark / Spark 全程稀疏，自动驻留 | DWD 直出 |
+| Tela INT8 | 32B INT8 或 W4A8 | π-Flow 2 步 | Dense / Spark / Spark 全程稀疏（仅此项可叠加 Spectral），自动驻留 | DWD 直出 |
 | HyperFlow 14B（Diffusers） | ClipProj 4B / 8B | Flash 4 / 6 步 | 自动 | Light 12 层、Sol 24 层、原版 36 层 |
 
 π-Flow 两步可对照普通 Spark（`attention="spark"`，首步 Dense）和全程稀疏（`attention="spark-full"`，`spark-warmup=0`、`spark-topk=0.2`）。后者参考 [π-H3 1.5 DWD 工作流](https://github.com/Lakonik/ComfyUI-piFlow/blob/main/workflows/pi-H3-1_5-DWD.json)，使用 [Tela 参数](https://github.com/sfumato-ai/tela/blob/v0.6.1/docs/cli.md) 实现。改变第一步可能影响构图与动作。
