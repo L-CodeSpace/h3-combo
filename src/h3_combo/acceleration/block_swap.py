@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -764,6 +765,7 @@ def apply_partial_block_swap(
     staging_pool_mb: int = 1024,
     device: str | None = None,
     coalesce_swapped: bool = True,
+    mark: Callable[[str], None] | None = None,
 ) -> PartialBlockSwapPlan | None:
     """为 DiT 主干启用 SGLang 风格 Partial BlockSwap v2（前 M 块常驻 + 合并双槽零碎片换页）。
 
@@ -826,6 +828,8 @@ def apply_partial_block_swap(
                 if not subclass_sample:
                     subclass_sample = f"{type(param).__name__}/{type(param.data).__name__}"
 
+    if mark:
+        mark("swap_plan")
     if plan.swapped_blocks == 0:
         resident_cpu_refs_all: list[_SubclassTensorRef] = []
         for sub in model.modules():
@@ -855,9 +859,13 @@ def apply_partial_block_swap(
                             )
                         )
                     sub._buffers[b_name] = buf.detach().to(dev_obj, non_blocking=use_cuda)
+        if mark:
+            mark("resident_transfer")
         if use_cuda and target_device.startswith("cuda"):
             with contextlib.suppress(Exception):
                 torch_mod.cuda.synchronize()
+            if mark:
+                mark("cuda_sync")
         model._h3_resident_cpu_refs = resident_cpu_refs_all
         model._h3_swap_request = request
         model._h3_partial_block_swap_plan = plan
@@ -911,9 +919,13 @@ def apply_partial_block_swap(
                         )
                     )
                 sub._buffers[b_name] = buf.detach().to(dev_obj, non_blocking=use_cuda)
+    if mark:
+        mark("resident_transfer")
     if use_cuda and target_device.startswith("cuda"):
         with contextlib.suppress(Exception):
             torch_mod.cuda.synchronize()
+        if mark:
+            mark("cuda_sync")
     model._h3_resident_cpu_refs = resident_cpu_refs
 
     trigger_blk = resident_blocks[-1] if resident_blocks else None

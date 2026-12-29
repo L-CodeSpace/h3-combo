@@ -4,6 +4,7 @@ import contextlib
 import importlib
 import logging
 import math
+import time
 import traceback
 from collections.abc import Iterator
 from typing import Any
@@ -77,34 +78,6 @@ def is_cuda_oom_error(exc: BaseException) -> bool:
         return True
     msg = str(exc).lower()
     return "cuda out of memory" in msg or "out of memory" in msg
-
-
-def _apply_offload_compat(
-    pipe: Any,
-    transformer: Any,
-    offload_engine: Any,
-    hardware: HardwareProfile,
-    *,
-    reserve_vram_gb: float,
-    coalesce_swapped: bool,
-) -> Any:
-    try:
-        return apply_offload_engine(
-            pipe,
-            transformer,
-            offload_engine,
-            hardware,
-            reserve_vram_gb=reserve_vram_gb,
-            coalesce_swapped=coalesce_swapped,
-        )
-    except TypeError:
-        return apply_offload_engine(
-            pipe,
-            transformer,
-            offload_engine,
-            hardware,
-            reserve_vram_gb=reserve_vram_gb,
-        )
 
 
 def _snapshot_pipeline_state(state: Any) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -801,6 +774,19 @@ def run_h3_modular_two_phase(
                     cm.enable_auto_cpu_offload(device="cuda")
             engine._log_memory_checkpoint(f"H3 双阶段 {te_mode_label} 编码器已迁出显存")
 
+    # 仅计本次去噪前的主干准备，复用既有 CUDA 同步点，避免为计时打断异步搬运。
+    metrics = getattr(engine, "_job_metrics", {})
+    durations: dict[str, float] = {}
+    metrics["dit_prepare_s"] = durations
+    metrics["dit_handle_reused"] = primary_entry.handle is not None
+    last_mark = time.perf_counter()
+
+    def mark(name: str) -> None:
+        nonlocal last_mark
+        now = time.perf_counter()
+        durations[name] = round(now - last_mark, 4)
+        last_mark = now
+
     # 阶段 2：优先复用已驻留 DiT 主干，否则从本地缓存重加载后执行 vae_encoder + denoise + decode
     if primary_entry.handle is not None:
         transformer = primary_entry.handle
@@ -814,6 +800,7 @@ def run_h3_modular_two_phase(
             report_loader_activity=False,
         )
         primary_entry.handle = transformer
+    mark("load_or_reuse")
     is_video = "num_frames" in safe_kwargs
     req_height = int(safe_kwargs.get("height", 1024))
     req_width = int(safe_kwargs.get("width", 1024))
@@ -827,14 +814,14 @@ def run_h3_modular_two_phase(
         transformer,
         enable_block_chunk=want_block_chunk,
     )
-    active_attn = apply_attention_backend(transformer, plan.attention_backend)
-    if hasattr(engine, "_job_metrics"):
-        engine._job_metrics["attention"] = active_attn
-    # set_attention_backend 会同步更新 diffusers 全局默认，重新锁定 fp32 audio_vae 为原生 SDPA
+    mark("hyperflow_setup")
+    apply_attention_backend(transformer, plan.attention_backend, metrics=metrics)
+    # fp32 音频解码器单独使用原生 SDPA。
     audio_vae = getattr(pipe, "audio_vae", None)
     if audio_vae is not None and hasattr(audio_vae, "set_attention_backend"):
         with contextlib.suppress(Exception):
             audio_vae.set_attention_backend("native")
+    mark("attention")
     if plan.cache_strategy not in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
         remove_taylor_cache(transformer)
     if plan.compile_mode == CompileMode.OFF and primary_component_id in engine._compiled_ids:
@@ -863,13 +850,16 @@ def run_h3_modular_two_phase(
     )
     chunked_count = apply_chunked_feed_forward(transformer)
 
+    mark("cache_compile_ffn")
     stage2_update: dict[str, Any] = {transformer_key: transformer}
     if vae_entry is not None and vae_entry.handle is not None:
         stage2_update["vae"] = vae_entry.handle
     pipe.update_components(**stage2_update)
+    mark("bind_components")
     stage2_update.clear()
     del stage2_update
     mounted_loras = engine._apply_loras(pipe, effective_loras)
+    mark("lora")
     h3_reserve_gb = compute_dynamic_vram_reserve_gb(
         is_video=is_video,
         height=req_height,
@@ -881,18 +871,19 @@ def run_h3_modular_two_phase(
     # 少步（<=10 步，如 Flash 14B 6 步 / H3-Image 6 步）跳过 ~50s 连续块打包与锁页池分配，
     # 直接使用零打包双流异步预取，初始化从 ~55s 压至 ~4s。
     use_coalesced_swap = steps > 10
-    selected_offload = _apply_offload_compat(
+    selected_offload = apply_offload_engine(
         pipe,
         transformer,
         plan.offload_engine,
         engine.hardware,
         reserve_vram_gb=h3_reserve_gb,
         coalesce_swapped=use_coalesced_swap,
+        mark=mark,
     )
+    mark("offload_setup")
     # 若实际 Partial BlockSwap 计算结果是全块常驻（swapped_blocks == 0，零换页钩子），
     # 且用户开启了区域编译，则安全放行 compile_repeated_blocks()（HyperFlow INT8 在内部跳过）。
-    if hasattr(engine, "_job_metrics"):
-        engine._job_metrics["offload"] = selected_offload
+    metrics["offload"] = selected_offload
     swap_plan = getattr(transformer, "_h3_partial_block_swap_plan", None)
     req_compile = getattr(engine, "_requested_compile_mode", None)
     if (
@@ -912,6 +903,7 @@ def run_h3_modular_two_phase(
             engine._compiled_ids.add(primary_component_id)
             primary_entry.handle = transformer
 
+    mark("resident_compile")
     decode_idx = next(
         (i for i, (name, _) in enumerate(phase2_blocks) if "decode" in name.lower()),
         -1,
@@ -927,6 +919,8 @@ def run_h3_modular_two_phase(
     saved_mapping = {k: list(v) for k, v in getattr(state, "kwargs_mapping", {}).items()}
     generator: Any = safe_kwargs.get("generator")
     rng_state = generator.get_state() if hasattr(generator, "get_state") else None
+    mark("state_snapshot")
+    logger.info("H3 去噪前 DiT 准备分项（秒）%s", durations)
     report(JobStage.DENOISE, 0, steps, f"正在绘制画面（第 0/{steps} 步）...")
     engine._log_memory_checkpoint("H3 双阶段 2/2 去噪开始")
 
@@ -976,7 +970,7 @@ def run_h3_modular_two_phase(
         remove_partial_block_swap(transformer)
         engine._flush_cache()
         apply_hyperflow_flash_optimizations(transformer, enable_block_chunk=True)
-        retry_offload = _apply_offload_compat(
+        retry_offload = apply_offload_engine(
             pipe,
             transformer,
             plan.offload_engine,

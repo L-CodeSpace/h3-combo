@@ -237,9 +237,12 @@ def run_wan22_video(engine: Any, rc: RunnerContext) -> RunnerResult:
         msg = f"Wan 2.2 低噪专家组件 '{low_cid.value}' 未加载，无法执行双专家推理。"
         raise RuntimeError(msg)
     low_transformer = low_entry.handle
-    low_attn = apply_attention_backend(low_transformer, rc.plan.attention_backend)
-    if hasattr(ctx, "metrics"):
-        ctx.metrics["attention_low_noise"] = low_attn
+    apply_attention_backend(
+        low_transformer,
+        rc.plan.attention_backend,
+        metrics=getattr(ctx, "metrics", None),
+        low_noise=True,
+    )
 
     with engine._pipe_lock:
         pipe = engine._pipe_cache.get(cache_key)

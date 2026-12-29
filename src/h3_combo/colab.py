@@ -8,6 +8,8 @@ import json
 import tomllib
 from importlib.metadata import distribution, version
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 from h3_combo.benchmark import PROFILES
 
@@ -32,6 +34,42 @@ def _check_dependencies() -> None:
                 raise RuntimeError(f"{name} 需要 {req}，当前为 {installed}")
             if req.name == "h3-combo":
                 stack.extend((req.name, group) for group in req.extras)
+
+
+def _check_flash_schedules(torch: Any, diffusers: Any, modular: Any) -> None:
+    """在 CPU 上走生产使用的显式 sigma 分支，捕获版本冲突与二次偏移。"""
+    from h3_combo.pipelines.runners.h3_video_runner import configure_flash_schedulers
+
+    blocks = importlib.import_module("hyperflow_h3_flash.blocks")
+    schedule = importlib.import_module("hyperflow_h3_flash.schedule")
+    pipe = SimpleNamespace(
+        scheduler=diffusers.MiniMaxH3Scheduler(shift=schedule.VIDEO_SHIFT),
+        audio_scheduler=diffusers.MiniMaxH3Scheduler(shift=schedule.AUDIO_SHIFT),
+        _execution_device="cpu",
+        keyframe_noise_aug=0.0,
+    )
+    configure_flash_schedulers(pipe)
+    for steps in (4, 6, 8):
+        state = modular.PipelineState()
+        state.set("num_inference_steps", steps)
+        state.set("video_indices", torch.tensor([0, 1]))
+        state.set("audio_indices", torch.tensor([2, 3]))
+        state.set("text_indices", torch.tensor([4]))
+        state.set("num_condition_video_rows", 0)
+        state.set("num_condition_audio_rows", 0)
+        _, state = blocks.FlashSetTimestepsStep()(pipe, state)
+        if len(state.get("row_timestep_plan")) != steps:
+            raise RuntimeError(f"HyperFlow Flash {steps} 步采样计划长度错误")
+        for name, scheduler, shift in (
+            ("视频", pipe.scheduler, schedule.VIDEO_SHIFT),
+            ("音频", pipe.audio_scheduler, schedule.AUDIO_SHIFT),
+        ):
+            expected = schedule.shift_sigmas(schedule.sigma_grid(steps), shift)
+            if not torch.equal(scheduler.sigmas, expected) or not torch.equal(
+                scheduler.timesteps, 1.0 - expected[:-1]
+            ):
+                raise RuntimeError(f"HyperFlow Flash {steps} 步{name}时间表与原始采样网格不符")
+    print("HyperFlow Flash 4/6/8 步音视频调度检查通过。", flush=True)
 
 
 def check_runtime() -> None:
@@ -80,6 +118,7 @@ def check_runtime() -> None:
         scheduler.set_timesteps(steps + 1)
         if len(scheduler.timesteps) != steps:
             raise RuntimeError(f"H3 调度器无法配置 {steps} 次去噪")
+    _check_flash_schedules(torch, diffusers, modular)
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
         print(f"{props.name} · SM{props.major}{props.minor} · {props.total_memory / 2**30:.1f} GiB")

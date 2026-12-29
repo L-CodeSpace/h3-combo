@@ -170,6 +170,19 @@ def _run(client: Any, report: dict[str, Any], directory: Path, runs: int) -> Non
             time.sleep(1)
         row.update(status=job["status"], request_wall_s=round(time.monotonic() - start, 3))
         row["metrics"] = m = job.get("metrics", {})
+        if m.get("attention"):
+            print(
+                f"注意力后端 {m.get('attention_requested', 'auto')} → "
+                f"{m.get('attention_planned', '未知')} → {m['attention']}",
+                m.get("attention_processors", {}),
+                flush=True,
+            )
+            if m.get("attention_low_noise"):
+                print("低噪专家注意力", m["attention_low_noise"], flush=True)
+            for note in (*m.get("attention_notes", ()), *m.get("attention_low_noise_notes", ())):
+                print("后端诊断", note, flush=True)
+        if m.get("dit_prepare_s"):
+            print("DiT 去噪前准备分项（秒）", m["dit_prepare_s"], flush=True)
         if job["status"] != "completed":
             raise RuntimeError(job.get("error") or job["message"])
         if m.get("engine") != "cuda" or not m.get("elapsed_s"):

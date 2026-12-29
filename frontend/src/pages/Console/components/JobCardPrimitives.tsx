@@ -23,10 +23,92 @@ import type {
   ArtifactMeta,
   ArtifactReuseTarget,
   CachedArtifactSummary,
+  InferenceMetrics,
   JobProgressSnapshot,
   JobStatus,
   StoredJobParams,
 } from "../types";
+
+const PREPARE_LABELS: Record<string, string> = {
+  load_or_reuse: "主干加载或复用",
+  hyperflow_setup: "主干优化",
+  attention: "注意力设置",
+  cache_compile_ffn: "缓存与编译",
+  bind_components: "组件绑定",
+  lora: "LoRA 挂载",
+  swap_plan: "显存规划",
+  resident_transfer: "常驻权重迁移",
+  cuda_sync: "CUDA 同步等待",
+  offload_setup: "换页设置",
+  resident_compile: "常驻后编译检查",
+  state_snapshot: "状态快照",
+};
+
+function processorCounts(counts?: Record<string, number>) {
+  return Object.entries(counts ?? {})
+    .map(([name, count]) => name + " × " + count)
+    .join("、");
+}
+
+export function JobBackendDetails({ metrics }: { metrics?: InferenceMetrics }) {
+  if (!metrics) return null;
+  const segments = Object.keys(metrics)
+    .filter((key) => /^segment_\d+$/.test(key))
+    .map((key) => Number(key.slice(8)))
+    .sort((a, b) => a - b);
+  if (segments.length) {
+    return (
+      <details className="text-[11px] text-muted-foreground">
+        <summary className="cursor-pointer">分段推理详情</summary>
+        {segments.map((id) => (
+          <div className="mt-1 pl-2" key={id}>
+            第 {id} 段
+            <JobBackendDetails metrics={metrics[`segment_${id}`]} />
+          </div>
+        ))}
+      </details>
+    );
+  }
+  const timings = Object.entries(metrics.dit_prepare_s ?? {});
+  if (!metrics.attention && !timings.length) return null;
+  const low = metrics.attention_low_noise;
+  const notes = new Set([
+    ...(metrics.attention_notes ?? []),
+    ...(metrics.attention_low_noise_notes ?? []),
+  ]);
+  return (
+    <details className="min-w-0 text-[11px] leading-relaxed text-muted-foreground">
+      <summary className="cursor-pointer break-words hover:text-foreground">
+        {low ? "高噪" : "注意力"} {metrics.attention ?? "未设置"}
+        {low && " · 低噪 " + low}
+        {timings.length > 0 && (
+          <> · 主干准备 {timings.reduce((sum, [, s]) => sum + s, 0).toFixed(2)} 秒</>
+        )}
+      </summary>
+      <div className="mt-1 space-y-1 rounded-md bg-muted/50 px-2 py-1.5">
+        {metrics.attention_requested && (
+          <p>请求 {metrics.attention_requested} · 预选 {metrics.attention_planned}</p>
+        )}
+        {processorCounts(metrics.attention_processors) && (
+          <p>{low && "高噪"}处理器 {processorCounts(metrics.attention_processors)}</p>
+        )}
+        {processorCounts(metrics.attention_low_noise_processors) && (
+          <p>低噪处理器 {processorCounts(metrics.attention_low_noise_processors)}</p>
+        )}
+        {[...notes].map((note) => <p key={note}>{note}</p>)}
+        {metrics.dit_handle_reused != null && (
+          <p>{metrics.dit_handle_reused ? "已复用主干对象" : "已重新加载主干"}</p>
+        )}
+        {timings.map(([name, seconds]) => (
+          <div key={name} className="flex justify-between gap-2 tabular-nums">
+            <span>{PREPARE_LABELS[name] ?? name}</span>
+            <span>{seconds.toFixed(3)} 秒</span>
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+}
 
 const CHECKERBOARD_STYLE: React.CSSProperties = {
   backgroundColor: "var(--muted)",

@@ -144,7 +144,9 @@ class ResolvedAccelerationPlan(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    attention_backend: AttentionBackend = Field(description="实际生效的 Attention 后端。")
+    attention_backend: AttentionBackend = Field(
+        description="按硬件与当前环境选择的候选后端，实际配置见任务 metrics。"
+    )
     text_encoder_quant: QuantMode = Field(description="实际生效的文本编码器量化精度。")
     h3_text_encoder_mode: H3TextEncoderMode = Field(
         default=H3TextEncoderMode.FULL_32B,

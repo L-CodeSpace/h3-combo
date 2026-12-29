@@ -88,6 +88,7 @@ from h3_combo.pipelines.runners.h3_modular import (
     strip_offload_hooks,
     track_scheduler_step_progress,
 )
+from h3_combo.pipelines.runners.h3_video_runner import configure_flash_schedulers
 from h3_combo.pipelines.single_file_loader import load_torchao_single_file_model
 from h3_combo.scheduler.activity import ActivityPhase, ServerActivityTracker
 from h3_combo.scheduler.manager import ModelManager
@@ -291,6 +292,9 @@ class H3CudaEngine:
                     pipe.load_components(dtype=dtype)
             except TypeError:
                 pipe.load_components(dtype=dtype)
+
+            if use_hyperflow_flash_blocks:
+                configure_flash_schedulers(pipe)
 
             # audio_vae 为 fp32 音频解码器，始终固定使用原生 SDPA 防止全局 attention 切换破坏音轨
             audio_vae = getattr(pipe, "audio_vae", None)
@@ -1616,6 +1620,10 @@ class H3CudaEngine:
         # 双阶段内存隔离模式下不在 execute/RunnerContext 栈帧中持有 DiT 主干强引用，
         # 确保阶段 1 开始前能将 14-33 GB DiT 主干彻底释放出宿主机 RAM。
         transformer = None if isolate_h3_phases else primary_entry.handle
+        ctx.metrics.update(
+            attention_requested=accel_config.attention_backend.value,
+            attention_planned=plan.attention_backend.value,
+        )
         attn_active = plan.attention_backend.value
         guidance_scale = float(ctx.payload.get("guidance_scale", spec.default_guidance_scale))
         if transformer is not None and not isolate_h3_phases:
@@ -1630,7 +1638,9 @@ class H3CudaEngine:
                     and (self.hardware.total_vram_gb < 36.0 or px_sec > 18.0)
                 ),
             )
-            attn_active = apply_attention_backend(transformer, plan.attention_backend)
+            attn_active = apply_attention_backend(
+                transformer, plan.attention_backend, metrics=ctx.metrics
+            )
             if plan.cache_strategy not in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
                 remove_taylor_cache(transformer)
             if plan.compile_mode.value == "off" and spec.primary_component in self._compiled_ids:

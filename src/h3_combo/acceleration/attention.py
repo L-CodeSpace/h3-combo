@@ -5,6 +5,7 @@ import importlib.util
 import logging
 import os
 import sys
+import threading
 from typing import Any
 
 from h3_combo.acceleration.config import AttentionBackend
@@ -18,6 +19,11 @@ _REMOTE_TRUST_BACKENDS = frozenset(
         AttentionBackend.SAGE_BLACKWELL_HUB,
     }
 )
+
+
+# 单 GPU 进程内 Torch/CUDA ABI 固定。只有明确无匹配构建的后端才跨模型跳过。
+_missing_builds: set[AttentionBackend] = set()
+_backend_lock = threading.Lock()
 
 
 def _has_module(name: str) -> bool:
@@ -45,7 +51,7 @@ def probe_available_attention_backends(
             available.append(AttentionBackend.FLASH2_HUB)
 
     available.append(AttentionBackend.NATIVE_SDPA)
-    return tuple(available)
+    return tuple(item for item in available if item not in _missing_builds)
 
 
 def resolve_attention_backend(
@@ -124,39 +130,82 @@ def _fallback_attention_chain(backend: AttentionBackend) -> list[AttentionBacken
     return chain
 
 
-def apply_attention_backend(transformer: Any, backend: AttentionBackend) -> str:
-    """将选定的 Attention 后端注入到 Diffusers DiT 主干网络，并支持逐级安全回退与状态日志。"""
-    if transformer is None or not hasattr(transformer, "set_attention_backend"):
-        return AttentionBackend.NATIVE_SDPA.value
+def _processor_backends(transformer: Any) -> dict[str, int]:
+    """读取 Diffusers 写入的处理器配置，不把设置调用成功等同于所有层都命中。"""
+    counts: dict[str, int] = {}
+    if hasattr(transformer, "modules"):
+        for module in transformer.modules():
+            processor = getattr(module, "processor", None)
+            if processor is None or not hasattr(processor, "_attention_backend"):
+                continue
+            value = processor._attention_backend
+            name = str(getattr(value, "value", value) or "default")
+            counts[name] = counts.get(name, 0) + 1
+    return counts
 
+
+def apply_attention_backend(
+    transformer: Any,
+    backend: AttentionBackend,
+    *,
+    metrics: dict[str, Any] | None = None,
+    low_noise: bool = False,
+) -> str:
+    """按模型设置后端，区分内核构建不兼容、瞬时失败与实际处理器配置。"""
+    notes: list[str] = []
+    selected = "unknown"
     candidates = _fallback_attention_chain(backend)
-    for idx, cand in enumerate(candidates):
-        if cand in _REMOTE_TRUST_BACKENDS:
-            _enable_diffusers_remote_kernels()
-        try:
-            transformer.set_attention_backend(cand.value)
-        except Exception as exc:
-            if idx + 1 < len(candidates):
-                logger.warning(
-                    "启用注意力后端 '%s' 失败（%s），将尝试回退到 '%s'。",
-                    cand.value,
-                    exc,
-                    candidates[idx + 1].value,
-                )
-            else:
-                logger.warning(
-                    "启用注意力后端 '%s' 失败（%s），保持默认注意力实现。",
-                    cand.value,
-                    exc,
-                )
-        else:
-            if getattr(transformer, "_h3_logged_attn_backend", None) != cand.value:
-                with contextlib.suppress(Exception):
-                    transformer._h3_logged_attn_backend = cand.value
-                logger.info(
-                    "注意力计算后端已生效：%s（模型=%s）",
-                    cand.value,
-                    type(transformer).__name__,
-                )
-            return cand.value
-    return AttentionBackend.NATIVE_SDPA.value
+    if transformer is None or not hasattr(transformer, "set_attention_backend"):
+        notes.append("模型没有后端设置接口")
+    else:
+        for cand in candidates:
+            # 仅串行化设置，状态查询不等待 Hub 下载。
+            with _backend_lock:
+                if cand in _missing_builds:
+                    notes.append(f"{cand.value} 无匹配构建")
+                    continue
+                if cand in _REMOTE_TRUST_BACKENDS:
+                    _enable_diffusers_remote_kernels()
+                try:
+                    transformer.set_attention_backend(cand.value)
+                except Exception as exc:
+                    missing = (
+                        cand != AttentionBackend.NATIVE_SDPA
+                        and "cannot find a build variant for this system" in str(exc).lower()
+                    )
+                    if missing:
+                        _missing_builds.add(cand)
+                    reason = "无匹配构建" if missing else type(exc).__name__
+                    notes.append(f"{cand.value} {reason}")
+                    logger.warning(
+                        "注意力后端 %s 设置失败%s：%s",
+                        cand.value,
+                        "（无匹配构建，本进程跳过）" if missing else "",
+                        str(exc).splitlines()[0] if missing else exc,
+                    )
+                    continue
+                selected = cand.value
+                break
+
+    counts = _processor_backends(transformer)
+    if counts:
+        selected = next(iter(counts)) if len(counts) == 1 else "mixed"
+    elif selected != "unknown" and hasattr(transformer, "modules"):
+        notes.append("未找到可核对的注意力处理器")
+        selected = "unknown"
+    if metrics is not None:
+        prefix = "attention_low_noise" if low_noise else "attention"
+        metrics[prefix] = selected
+        metrics[f"{prefix}_processors"] = counts
+        if notes:
+            metrics[f"{prefix}_notes"] = notes
+    if (
+        transformer is not None
+        and getattr(transformer, "_h3_logged_attn_backend", None) != selected
+    ):
+        with contextlib.suppress(Exception):
+            transformer._h3_logged_attn_backend = selected
+        logger.info(
+            "注意力后端 %s（模型=%s，处理器=%s）", selected, type(transformer).__name__, counts
+        )
+    return selected

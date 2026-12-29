@@ -447,7 +447,7 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
                   variant="secondary"
                   className="font-mono text-[10px] font-normal"
                 >
-                  Attn: {status.resolved_flash_vram.attention_backend}
+                  注意力预选 {status.resolved_flash_vram.attention_backend}
                 </Badge>
                 <Badge
                   variant="secondary"
@@ -488,7 +488,7 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
               <div className="flex items-start gap-1.5 text-[11px] text-muted-foreground">
                 <Info className="mt-0.5 size-3 shrink-0" />
                 <span>
-                  已探测可用 Attention：
+                  候选后端（实际配置见任务卡）
                   <span className="font-mono">
                     {status.resolved_flash_vram.available_attention_backends.join(
                       ", "

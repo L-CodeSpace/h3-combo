@@ -35,6 +35,7 @@ import type {
 import { ErrorJobCard, UnfetchedJobCard } from "./JobCardFallbackViews";
 import {
   JobActiveProgress,
+  JobBackendDetails,
   JobElapsedBadge,
   JobMediaBox,
   JobReuseActions,
@@ -362,6 +363,7 @@ export function JobCard({
           )}
 
           <ParameterChips params={meta?.params} />
+          <JobBackendDetails metrics={snap.metrics} />
 
           {snap.error && (
             <div className="flex items-start gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1.5 text-[11px] text-destructive">
@@ -765,6 +767,7 @@ export function JobCard({
           )}
 
           <ParameterChips params={meta?.params} />
+          <JobBackendDetails metrics={snap.metrics} />
 
           {snap.error && (
             <div className="flex items-start gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">

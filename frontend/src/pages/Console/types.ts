@@ -475,7 +475,22 @@ export interface ArtifactMeta {
 
 type JobPriority = "HIGH" | "NORMAL" | "LOW";
 
+export interface InferenceMetrics {
+  attention_requested?: string;
+  attention_planned?: string;
+  attention?: string | null;
+  attention_low_noise?: string;
+  attention_notes?: string[];
+  attention_low_noise_notes?: string[];
+  attention_processors?: Record<string, number>;
+  attention_low_noise_processors?: Record<string, number>;
+  dit_handle_reused?: boolean;
+  dit_prepare_s?: Record<string, number>;
+  [segment: `segment_${number}`]: InferenceMetrics | undefined;
+}
+
 export interface JobProgressSnapshot {
+  metrics?: InferenceMetrics;
   job_id: string;
   owner_id?: string | null;
   feature_id: FeatureId;

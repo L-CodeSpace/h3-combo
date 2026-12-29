@@ -29,7 +29,7 @@
 | 单元 | 操作 |
 | --- | --- |
 | Cell 1 | 选择本地磁盘或 Google Drive，设置模型缓存、输出目录和可选的 Hugging Face 令牌。 |
-| Cell 2 | 首次浅克隆 `main` 到 `/content/h3-combo`，再次运行时快进到远端最新提交。打印提交号，按 `uv.lock` 同步环境并检查推理接口。 |
+| Cell 2 | 首次浅克隆 `main` 到 `/content/h3-combo`，再次运行时快进到远端最新提交。打印提交号，按 `uv.lock` 同步环境并检查推理接口及 Flash 音视频采样时间表。 |
 | Cell 3 | 应用端口、推理引擎、下载、预加载、清理和提示词配置，启动服务并等待就绪。日志位于 `/content/h3_combo_server.log`。 |
 | Cell 4 | 按需打开 Cloudflare、Gradio、Colab 内置代理或 ngrok。首次使用 Cloudflare 时会下载客户端。 |
 | Cell 5 | 在当前端口运行一键实测，预览并下载结果。仅测试时可跳过 Cell 4。 |
@@ -64,12 +64,21 @@ Cell 3 的 `PRELOAD_FEATURES`、`COMPONENT_REPO_OVERRIDES` 也可通过同名 Se
 
 ### Colab 一键实测
 
+- Cell 2 在 CPU 上调用 HyperFlow 的实际采样模块，核对 4、6、8 步的音视频时间表，无需下载模型。Flash 已经计算过偏移，视频和音频调度器均显式使用 `shift_provided_sigmas=False`。预检通过后仍需在 GPU 上验证完整生成。
 - 运行 Cell 1–3，服务就绪后直接运行 Cell 5，点击「开始 CUDA 实测」。可以跳过 Cell 4。选择 `AUTO_RUN` 后执行 Cell 5 会直接运行默认方案。保活模式和测试按钮分开使用。
 - 也可以在项目根目录的另一终端执行 `uv run --locked --extra colab python -m h3_combo.benchmark --port 8000 --profile flash-480p --runs 2 --output /content/h3_benchmarks`。Notebook 自动预览并下载 ZIP，命令行保留报告目录。若测试中途失败，检查报告中的 `error` 和已完成的轮次。
 - 首次可能下载数十 GB 权重，请预留磁盘和 GPU 额度。若权重受限，需先取得模型访问权限并设置 Colab 密钥 `HF_TOKEN`。Drive 缓存建议预留 200 GB。测试遇到正在运行的任务、需要卸载其它模型、预算不足或 Mock 引擎时停止。
 - 默认 `flash-480p` 连跑两次 832×480、5 秒、4 步，固定提示词且每轮种子递增。另可选 `flash-720p`、`wan-480p` 和 `h3-image`。测试会新增正常任务和成片，不会切换全局加速配置。
 - 结果包包含 `report.json` 和已校验的成片。报告区分模型加载等待与推理墙钟时间，记录分阶段耗时、PyTorch 峰值显存、缓存命中和媒体规格。首轮可能已有缓存或包含编译开销，后续相对首轮倍率不能视作跨版本提速率。流式解码会核对帧数，H3 还核对 32 kHz 双声道。5 秒 H3 单段实际为 124 帧（约 5.17 秒）。
 - 20B/33B FL2VA 的内置 Turbo 预设绑定 4 或 8 次去噪和 CFG 1.0。当前 H3 标准流水线不接收源视频和重绘强度。CUDA 模式隐藏高清精修按钮，直接通过 API 提交的精修任务会明确报错，避免丢弃原片重新生成。
+
+### 识别注意力回退和主干准备耗时
+
+在任务卡展开「注意力」查看本次推理配置。Wan 双专家分别显示高噪和低噪后端，长视频按段查看。Cell 5 在控制台输出诊断，`report.json` 的 `results[].metrics` 保留已完成的测量，失败任务也可查看。
+
+- `attention_requested` 是用户请求，`attention_planned` 是硬件预选，`attention` 和 `attention_processors` 记录设置后从模型读回的处理器配置及数量。多种配置同时存在时显示 `mixed`，无法确认时显示 `unknown`。这些数据只反映处理器配置，不能证明每个 GPU 算子都使用了指定内核。
+- Hub 明确报告无匹配构建时，服务在当前进程中跳过该后端并继续回退。重启后会重新探测。临时网络错误允许后续任务重试。配置失败的原因见 `attention_notes` 和服务日志。
+- H3 双阶段任务用 `dit_handle_reused` 标记是否复用了主干对象。比较各轮 `dit_prepare_s` 中的 `bind_components`、`resident_transfer`、`cuda_sync` 和 `offload_setup`，可区分组件绑定、常驻权重迁移、同步等待和换页设置开销。只记录实际经过的步骤，计时沿用现有同步点。这些墙钟秒数包含在任务总耗时中，不能再与 `stage_wall_s` 相加。
 
 ## 本地快速启动（Mock 仿真模式，使用 `uv`）
 

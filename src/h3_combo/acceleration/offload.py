@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import logging
+from collections.abc import Callable
 from typing import Any, assert_never
 
 from h3_combo.acceleration.block_swap import apply_partial_block_swap
@@ -52,6 +53,7 @@ def apply_offload_engine(
     *,
     reserve_vram_gb: float = 4.0,
     coalesce_swapped: bool = True,
+    mark: Callable[[str], None] | None = None,
 ) -> str:
     """将选定的显存换页引擎挂载到 Diffusers 推理流水线或 DiT 主干上。"""
     # Diffusers group_offload 的 use_stream=True 会把全部参数 pin_memory() 为不可换出锁页内存，
@@ -83,6 +85,7 @@ def apply_offload_engine(
                     hardware,
                     reserve_vram_gb=reserve_vram_gb,
                     coalesce_swapped=coalesce_swapped,
+                    mark=mark,
                 )
                 if swap_plan is not None:
                     return (

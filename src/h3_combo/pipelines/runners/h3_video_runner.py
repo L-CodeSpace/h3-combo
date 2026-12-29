@@ -25,6 +25,15 @@ from h3_combo.pipelines.runners.h3_modular import cache_single_phase_encoder
 from h3_combo.scheduler.queue import JobStage
 
 
+def configure_flash_schedulers(pipe: Any) -> None:
+    """HyperFlow 已分别偏移音视频 sigma，Diffusers 必须原样采用这两条时间表。"""
+    for name in ("scheduler", "audio_scheduler"):
+        scheduler = getattr(pipe, name, None)
+        if scheduler is None:
+            raise RuntimeError(f"HyperFlow Flash 缺少 {name}，请检查 H3 流水线组件。")
+        scheduler.register_to_config(shift_provided_sigmas=False)
+
+
 def run_h3_video(
     engine: Any,
     rc: RunnerContext,
