@@ -105,7 +105,7 @@ function ElapsedTime({ startedAt }: { startedAt: string }) {
 }
 
 function inferenceTitle(inference: NonNullable<ServerActivitySnapshot["inference"]>) {
-  if (inference.stage === "tela") return "Tela 文生视频";
+  if (inference.stage === "tela") return inference.feature_id === "image_t2i" ? "Tela 生图" : "Tela 文生视频";
   if (inference.stage === "benchmark") return inference.feature_name;
   const name = FEATURE_CREATOR_LABELS[inference.feature_id] ?? inference.feature_name;
   const stage = {

@@ -21,6 +21,7 @@ import {
   mergeStoredJobArtifacts,
   readStoredJobs,
   readTelaRecipe,
+  readImageRecipe,
   upsertStoredJob,
   writeStoredJobs,
 } from "../services/jobStorage";
@@ -55,6 +56,11 @@ function snapshotToStoredParams(
     model_variant: snap.feature_id,
   };
   const recipe = readTelaRecipe(raw.tela_recipe);
+  const imageRecipe = readImageRecipe(raw.tela_recipe);
+  if (imageRecipe) {
+    params.tab = "image_tela";
+    params.image_recipe = imageRecipe;
+  }
   if (recipe) {
     params.tab = "tela";
     params.tela_recipe = recipe;

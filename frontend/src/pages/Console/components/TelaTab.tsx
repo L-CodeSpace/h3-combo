@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { TabsContent } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { getRecipeCatalog, releaseTela, submitTelaVideo } from "../services/h3Api";
+import { releaseTela, submitTelaVideo } from "../services/h3Api";
 import type {
   JobProgressSnapshot, RecipeCatalog, StoredJobParams, SystemStatusResponse, VideoRecipe,
 } from "../types";
@@ -19,31 +19,23 @@ export interface TelaDraft {
   batch: boolean;
 }
 
-interface Props {
-  draft: TelaDraft;
-  onChange: (next: TelaDraft) => void;
+export interface TelaControls {
+  catalog?: RecipeCatalog;
+  error: string;
   system: SystemStatusResponse | null;
   refresh: () => void;
   onSubmit: (job: JobProgressSnapshot, prompt: string, params: StoredJobParams) => void;
 }
 
-export function TelaTab({ draft, onChange, system, refresh, onSubmit }: Props) {
-  const [catalog, setCatalog] = useState<RecipeCatalog>();
-  const [error, setError] = useState("");
+interface Props extends TelaControls {
+  draft: TelaDraft;
+  onChange: (next: TelaDraft) => void;
+}
+
+export function TelaTab({ draft, onChange, system, refresh, onSubmit, catalog, error }: Props) {
   const [busy, setBusy] = useState(false);
   const cuda = system?.hardware.effective_engine === "cuda";
   const queue = system?.queue;
-  useEffect(() => {
-    if (!cuda) return;
-    setError("");
-    let live = true;
-    getRecipeCatalog().then((data) => {
-      if (live) setCatalog({ ...data, choices: data.choices.filter((r) => r.model !== "hyperflow") });
-    }).catch((e: unknown) => {
-      if (live) setError(e instanceof Error ? e.message : "读取组合失败");
-    });
-    return () => { live = false; };
-  }, [cuda]);
 
   const recipe = draft.recipe ?? catalog?.default_tela;
   const presets = catalog?.fast_tela && catalog.quality_tela ? [

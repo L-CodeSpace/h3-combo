@@ -12,6 +12,8 @@ TelaAttention = Literal["dense", "spark", "spark-full"]
 
 # H3-Image 每个视觉 token 覆盖 32×32 像素，Spark 至少需要 17 个 64-token 块。
 IMAGE_SPARK_MIN_PIXELS = 17 * 64 * 32 * 32
+# 极速档按 Tela 原生 12,288 行阈值选择大图路径。自定义仍可在 2K 对照 Spark。
+IMAGE_FAST_LARGE_PIXELS = 12_288 * 32 * 32
 
 
 class ImageRecipe(BaseModel):
@@ -166,6 +168,7 @@ class RecipeCatalog(BaseModel):
     image_fast_large: ImageRecipe = IMAGE_FAST_LARGE
     image_quality: ImageRecipe = IMAGE_QUALITY
     image_spark_min_pixels: int = IMAGE_SPARK_MIN_PIXELS
+    image_fast_large_pixels: int = IMAGE_FAST_LARGE_PIXELS
     default_tela: VideoRecipe = DEFAULT_TELA
     fast_tela: VideoRecipe = FAST_TELA
     quality_tela: VideoRecipe = QUALITY_TELA

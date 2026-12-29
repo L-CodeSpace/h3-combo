@@ -1,5 +1,6 @@
 import type {
   CachedArtifactSummary,
+  ImageRecipe,
   QualityPreset,
   StoredJobEntry,
   StoredJobParams,
@@ -22,7 +23,16 @@ export function readTelaRecipe(value: unknown) {
   }
 }
 
-const VALID_TABS = new Set<WorkbenchTab>(["video", "image", "tela"]);
+export function readImageRecipe(value: unknown): ImageRecipe | undefined {
+  if (!value || typeof value !== "object") return;
+  const { model, encoder, attention, spectral } = Object.fromEntries(Object.entries(value));
+  if (model === "tela-image" && (encoder === "text-w4a8" || encoder === "text-int8") &&
+      (attention === "spark" || attention === "dense") && (spectral === "on" || spectral === "off")) {
+    return { model, encoder, attention, spectral };
+  }
+}
+
+const VALID_TABS = new Set<WorkbenchTab>(["video", "image", "tela", "image_tela"]);
 
 const VALID_PRESETS = new Set<QualityPreset>([
   "480p",
@@ -41,6 +51,7 @@ function parseParams(value: unknown): StoredJobParams | undefined {
   }
   const params: StoredJobParams = { tab: r.tab as WorkbenchTab };
   if (params.tab === "tela") params.tela_recipe = readTelaRecipe(r.tela_recipe);
+  if (params.tab === "image_tela") params.image_recipe = readImageRecipe(r.image_recipe);
   if (typeof r.model_variant === "string") params.model_variant = r.model_variant;
   if (typeof r.negative_prompt === "string") params.negative_prompt = r.negative_prompt;
   if (typeof r.width === "number" && Number.isFinite(r.width)) params.width = r.width;

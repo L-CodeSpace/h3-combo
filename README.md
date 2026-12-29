@@ -7,9 +7,9 @@
 ## 核心特性
 
 - **全模态 H3 全家桶（生成 + 编辑）**：
-  - **图像生成 & 编辑**：`MiniMaxAI/MiniMax-H3-Image`（文生图原生最高 4K + 1–16 张参考图 `<Picture N>` 编辑，支持自定义 32px 步长宽高）。
+  - **图像生成 & 编辑**：[Tela 生图](#tela-生图) 支持 1～10 张连续出图。更多图片保留 `MiniMaxAI/MiniMax-H3-Image`（文生图原生最高 4K + 1–16 张参考图 `<Picture N>` 编辑，支持自定义 32px 步长宽高）。
   - **视频 + 原生 32kHz 立体声音频生成 & 编辑**：
-    - **默认文生视频** 使用 [Tela 连续创作](#tela-连续创作)，支持选配各推理阶段。
+    - **默认文生视频** 使用 [Tela 连续视频创作](#tela-连续视频创作)，支持选配各推理阶段。
     - **极速抽卡档（14B，4–8 步，CFG=1.0）**：`VideoRebirthAI/hyperflow-h3-flash`（`fl2va_int8_convrot` 文生/图生/首尾帧；`ref2va_int8_convrot` 多参考视频编辑）。
     - **旗舰电影档（33B，20–30 步）**：`MiniMaxAI/MiniMax-H3`（`fl2va` / `ref2va`）。
 - **最高 60s 自动分段长视频 + 显式优先级续写队列**：
@@ -82,7 +82,39 @@ uv run --locked --extra colab h3-combo
 
 Cell 3 的 `PRELOAD_FEATURES`、`COMPONENT_REPO_OVERRIDES` 也可通过同名 Secret 指定。Cell 4 仅在选择 ngrok 时读取 `NGROK_AUTHTOKEN`。已有的润色配置优先于启动参数，如已在创作台保存过配置，请在设置中核对当前使用的地址和模型。
 
-### Tela 连续创作
+### Tela 生图
+
+在 Linux CUDA 工作台选择 **Tela 生图**，填写提示词、尺寸和起始种子，用滑块选择 1～10 张。每张图都是独立任务，种子逐张加 1，输出 PNG。参考图编辑、遮罩、LoRA、Qwen、FLUX 和原有 Diffusers H3-Image 保留在 **更多图片**。首次使用请先卸载模型池中的模型并等待预下载结束。
+
+主干为 H3-Image Pruned INT8，Euler 6 步，CFG 1，Ostris FP16 VAE。自定义组合可切换 32B W4A8 / INT8 文本编码器、Dense / Spark 注意力和原分辨率 / Spectral。Spark 至少需要 17 个 64-token 视觉块，1024×1024 只有 16 个，界面会禁用该选项。大图使用 `spark-min-rows=0` 放开默认行数门槛，实际稀疏路径仍由原生内核按步判定。两种技术的原理及参数参见 [Tela 0.6.1](https://github.com/sfumato-ai/tela/blob/v0.6.1/docs/cli.md)。
+
+**极速** 使用 W4A8 文本编码器和 Spectral。达到 `image_fast_large_pixels`（12,582,912 像素）再叠加 Spark。切换阈值参考 Tela 的 12,288 行默认值，按目标图像估算，未对所有长宽比逐一测速。**高质量** 使用同一编码器和 Dense，全程原分辨率去噪。Spectral 可能改变构图，适合先快速选图。
+
+L4 单图抽样，种子 1729，均未命中文本缓存。下面的秒数为 DiT / 生成，生成包含当次文本编码、解码和 PNG 保存，不含权重准备与装载。
+
+| 尺寸与场景 | Dense | Spectral | Spark | Spark + Spectral |
+| --- | ---: | ---: | ---: | ---: |
+| 1024² 小熊猫 | 2.61 / 5.28 | 1.73 / 9.46 | 不适用 | 不适用 |
+| 2048² 渔船 | 10.26 / 14.58 | 6.30 / 10.83 | 10.15 / 14.93 | 6.82 / 16.43 |
+| 4096² 木屋 | 56.76 / 67.95 | 31.75 / 42.35 | 47.46 / 58.70 | 26.26 / 36.94 |
+
+1K Spectral 和 2K 叠加样本的文本编码分别为 6.77 秒、6.66 秒，其他样本大多约 1.7 秒。小图极速按去噪优势选取，单次总耗时可能受首次编码影响。4K 叠加样本 Tela 峰值 21.23 GiB，L4 不建议并行装载其它模型。
+
+图片和视频共用单卡队列。同一用户的相同图片组合可跨尺寸复用引擎及会话内的文本缓存。切换组合、切换图视频、空闲到期或主动释放时回收引擎和临时缓存。切换用户时图片会话也会重建。主动释放使用 `POST /models/tela/unload`。
+
+`POST /jobs/image/tela` 返回按种子排列的任务数组。宽高为 256～4736 的 32 倍数，总像素不超过 3552×4736。省略 `recipe` 自动选择极速档。可从 `GET /benchmarks/options` 获取 `image_fast`、`image_fast_large`、`image_quality` 和 `image_spark_min_pixels`。示例请求如下。
+
+```json
+{
+  "prompt": "A red panda on a mossy branch after rain, natural wildlife photograph",
+  "width": 2048, "height": 2048, "seed": 1729, "count": 2,
+  "recipe": {"model":"tela-image","encoder":"text-w4a8","attention":"spark","spectral":"on"}
+}
+```
+
+用 `GET /jobs/{job_id}` 核对 `params_summary.tela_recipe`、`metrics.engine_reused`、`metrics.cache_hit` 和 `metrics.stage_wall_s`。下载使用该任务 `artifacts` 中的 `output.png`。缓存命中与复用引擎分开统计，首次下载与装载计入 `total_s`，排队时间不计入。
+
+### Tela 连续视频创作
 
 Linux x86_64 CUDA 创作台默认打开 **Tela 视频**。两个档位均使用 H3 Pruned INT8、Qwen3-VL 32B W4A8、Spark 和自动精炼器驻留。默认 720p（1280×768），可切换 480p（832×480）。每条约 5 秒，124 帧、24 fps、32 kHz 立体声。图生视频、长视频、HyperFlow 和 Wan 等功能仍在 **更多视频**，原有 `/jobs/video/generate` 的参数和默认模型保持兼容。
 

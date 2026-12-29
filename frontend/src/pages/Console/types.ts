@@ -485,7 +485,18 @@ type JobPriority = "HIGH" | "NORMAL" | "LOW";
 
 export type RecipeField = "model" | "encoder" | "sampler" | "attention" | "spectral" | "decoder" | "refiner";
 export type VideoRecipe = Record<RecipeField, string>;
+export interface ImageRecipe {
+  model: "tela-image";
+  encoder: "text-w4a8" | "text-int8";
+  attention: "dense" | "spark";
+  spectral: "off" | "on";
+}
 export interface RecipeCatalog {
+  image_fast: ImageRecipe;
+  image_fast_large: ImageRecipe;
+  image_quality: ImageRecipe;
+  image_spark_min_pixels: number;
+  image_fast_large_pixels: number;
   default_tela: VideoRecipe;
   fast_tela: VideoRecipe;
   quality_tela: VideoRecipe;
@@ -502,6 +513,7 @@ export interface ComparisonPayload {
 }
 
 export interface InferenceMetrics {
+  cache_hit?: boolean;
   engine_reused?: boolean;
   session_run?: number;
   load_s?: number;
@@ -578,7 +590,7 @@ export interface JobProgressSnapshot {
   error: string | null;
 }
 
-export type WorkbenchTab = "video" | "image" | "tela";
+export type WorkbenchTab = "video" | "image" | "tela" | "image_tela";
 
 export type ArtifactReuseTarget =
   | "image-edit"
@@ -592,6 +604,7 @@ export type ArtifactReuseTarget =
 export interface StoredJobParams {
   tab: WorkbenchTab;
   tela_recipe?: VideoRecipe;
+  image_recipe?: ImageRecipe;
   model_variant?: string;
   negative_prompt?: string;
   style_preset?: string;

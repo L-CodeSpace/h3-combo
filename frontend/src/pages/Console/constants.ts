@@ -421,7 +421,7 @@ export const JOB_STATUS_LABELS: Record<JobStatus, string> = {
 };
 
 export const JOB_STAGE_LABELS: Record<JobStage, string> = {
-  tela: "Tela 视频",
+  tela: "Tela 推理",
   queued: "等待开始",
   benchmark: "性能对比",
   encode: "理解画面与素材",

@@ -14,6 +14,7 @@ from h3_combo.benchmark_recipes import (
     DEFAULT_TELA,
     IMAGE_FAST,
     IMAGE_FAST_LARGE,
+    IMAGE_FAST_LARGE_PIXELS,
     IMAGE_SPARK_MIN_PIXELS,
     MAX_RECIPES,
     SUPPORTED,
@@ -75,7 +76,7 @@ class TelaImageRequest(BaseModel):
         if self.recipe is not None:
             return self.recipe
         return (
-            IMAGE_FAST_LARGE if self.width * self.height >= IMAGE_SPARK_MIN_PIXELS else IMAGE_FAST
+            IMAGE_FAST_LARGE if self.width * self.height >= IMAGE_FAST_LARGE_PIXELS else IMAGE_FAST
         )
 
     @model_validator(mode="after")

@@ -60,7 +60,7 @@ export function JobBackendDetails({ metrics }: { metrics?: InferenceMetrics }) {
         <summary className="cursor-pointer">
           Tela · {metrics.engine_reused ? "已复用引擎" : "新装载"} · 第 {metrics.session_run} 条 · 生成 {time(metrics.elapsed_s)}
         </summary>
-        <p>装载 {time(metrics.load_s)} · 文本 {time(stages?.encode)} · DiT {time(stages?.dit)} · 解码 {time(stages?.decode)} · 封装 {time(stages?.mux)}</p>
+        <p>装载 {time(metrics.load_s)} · 文本 {time(stages?.encode)}{metrics.cache_hit && "（命中缓存）"} · DiT {time(stages?.dit)} · 解码 {time(stages?.decode)} · {stages?.save != null ? "保存 " + time(stages.save) : "封装 " + time(stages?.mux)}</p>
         <p>执行合计 {time(metrics.total_s)} · 引擎峰值 {metrics.tela_peak_gib?.toFixed(2)} GiB</p>
       </details>
     );

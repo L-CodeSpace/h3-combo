@@ -6,6 +6,7 @@ import type {
   BudgetSnapshot,
   ComparisonPayload,
   RecipeCatalog,
+  ImageRecipe,
   ComponentId,
   ComponentTierResponse,
   DryRunResult,
@@ -154,6 +155,21 @@ async function apiRequest<T>(
 
 export async function getRecipeCatalog(): Promise<RecipeCatalog> {
   return (await apiRequest<RecipeCatalog>("/benchmarks/options")).data;
+}
+
+export async function submitTelaImages(payload: {
+  prompt: string;
+  width: number;
+  height: number;
+  seed: number;
+  count: number;
+  recipe: ImageRecipe;
+}): Promise<JobProgressSnapshot[]> {
+  return (await apiRequest<JobProgressSnapshot[]>("/jobs/image/tela", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })).data;
 }
 
 export async function submitTelaVideo(payload: {

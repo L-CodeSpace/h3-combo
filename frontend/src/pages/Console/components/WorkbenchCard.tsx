@@ -27,6 +27,7 @@ import {
 import {
   createAssetFromArtifact,
   enhancePrompt,
+  getRecipeCatalog,
   submitImageEdit,
   submitImageGenerate,
   submitVideoEdit,
@@ -52,6 +53,7 @@ import type {
   PromptEnhanceVisualItem,
   PromptLlmConfigPublic,
   QwenLayerMode,
+  RecipeCatalog,
   SmartLoadContext,
   StoredJobEntry,
   StoredJobParams,
@@ -69,6 +71,7 @@ import {
   type UploadedMentionSource,
 } from "./PromptMentionTextarea";
 import { TelaTab, type TelaDraft } from "./TelaTab";
+import { TelaImageTab, type TelaImageDraft } from "./TelaImageTab";
 import { VideoWorkbenchTab } from "./VideoWorkbenchTab";
 import { EnhancePromptAction, TabReadinessPill } from "./WorkbenchPrimitives";
 import {
@@ -142,6 +145,24 @@ export function WorkbenchCard({
     prompt: "", seed: "42", resolution: "720p", batch: false,
   });
   const mock = system?.hardware.effective_engine === "mock";
+  const cuda = system?.hardware.effective_engine === "cuda";
+  const [telaImage, setTelaImage] = useState<TelaImageDraft>({
+    prompt: "", seed: "42", width: 1024, height: 1024, mode: "fast", count: 1,
+  });
+  const [catalog, setCatalog] = useState<RecipeCatalog>();
+  const [catalogError, setCatalogError] = useState("");
+  useEffect(() => {
+    if (!cuda) return;
+    let live = true;
+    setCatalogError("");
+    getRecipeCatalog().then((data) => {
+      if (live) setCatalog({ ...data, choices: data.choices.filter((r) => r.model !== "hyperflow") });
+    }).catch((e: unknown) => {
+      if (live) setCatalogError(e instanceof Error ? e.message : "读取组合失败");
+    });
+    return () => { live = false; };
+  }, [cuda]);
+  const telaControls = { catalog, error: catalogError, system, refresh, onSubmit: onJobSubmitted };
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [enhancingMode, setEnhancingMode] = useState<PromptEnhanceMode | null>(
     null
@@ -773,7 +794,14 @@ export function WorkbenchCard({
             ? String(p.seed)
             : undefined;
 
-        if (p?.tab === "tela") {
+        if (p?.tab === "image_tela") {
+          setActiveTab("image_tela");
+          setTelaImage({
+            prompt: entry.prompt ?? "", seed: nextSeed ?? "42", count: 1,
+            width: p.width ?? 1024, height: p.height ?? 1024,
+            mode: "custom", custom: p.image_recipe,
+          });
+        } else if (p?.tab === "tela") {
           setActiveTab("tela");
           setTela({
             prompt: entry.prompt ?? "", seed: nextSeed ?? "42", recipe: p.tela_recipe,
@@ -1456,11 +1484,17 @@ export function WorkbenchCard({
           className="gap-4"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <TabsList className={`grid w-full max-w-xl gap-1 p-1 group-data-horizontal/tabs:h-auto ${mock ? "grid-cols-2" : "grid-cols-3"}`}>
+            <TabsList className={`grid w-full max-w-2xl gap-1 p-1 group-data-horizontal/tabs:h-auto grid-cols-2 ${mock ? "" : "sm:grid-cols-4"}`}>
               {!mock && (
                 <TabsTrigger value="tela" className="h-9 gap-1.5 text-sm font-medium">
                   <Film className="hidden size-4 sm:block" />
                   Tela 视频
+                </TabsTrigger>
+              )}
+              {!mock && (
+                <TabsTrigger value="image_tela" className="h-9 gap-1.5 text-sm font-medium">
+                  <ImageIcon className="hidden size-4 sm:block" />
+                  Tela 生图
                 </TabsTrigger>
               )}
               <TabsTrigger
@@ -1476,7 +1510,7 @@ export function WorkbenchCard({
                 className="h-9 gap-1.5 text-sm font-medium"
               >
                 <ImageIcon className="size-4" />
-                <span>图片</span>
+                <span>{mock ? "图片" : "更多图片"}</span>
                 <TabReadinessPill
                   item={readinessMap.get(effectiveImageFeatureId)}
                 />
@@ -1498,13 +1532,10 @@ export function WorkbenchCard({
           </div>
 
           {!mock && (
-            <TelaTab
-              draft={tela}
-              onChange={setTela}
-              system={system}
-              refresh={refresh}
-              onSubmit={onJobSubmitted}
-            />
+            <>
+              <TelaTab {...telaControls} draft={tela} onChange={setTela} />
+              <TelaImageTab {...telaControls} draft={telaImage} onChange={setTelaImage} />
+            </>
           )}
           <VideoWorkbenchTab
             videoModel={videoModel}
