@@ -27,18 +27,10 @@ def _has_module(name: str) -> bool:
 def probe_available_attention_backends(
     hardware: HardwareProfile,
     *,
-    has_sage: bool | None = None,
-    has_flash_attn: bool | None = None,
     has_kernels: bool | None = None,
 ) -> tuple[AttentionBackend, ...]:
-    """探测当前 GPU 与 Python 环境中支持的全部 Attention 加速后端。
-
-    优先列出基于 Hugging Face `kernels` 的零编译预编译 Hub 内核，
-    让 Google Colab 无需从源码编译 CUDA C++ 扩展即可秒级启动。
-    """
+    """探测当前 GPU 与 Python 环境中支持的全部预编译 Hub Attention 加速后端。"""
     kernels_ok = _has_module("kernels") if has_kernels is None else has_kernels
-    sage_ok = _has_module("sageattention") if has_sage is None else has_sage
-    flash_ok = _has_module("flash_attn") if has_flash_attn is None else has_flash_attn
 
     available: list[AttentionBackend] = []
     if kernels_ok:
@@ -51,11 +43,6 @@ def probe_available_attention_backends(
             available.append(AttentionBackend.FLASH3_HUB)
         if hardware.sm_major >= 8:
             available.append(AttentionBackend.FLASH2_HUB)
-
-    if hardware.sm_major >= 8 and sage_ok:
-        available.append(AttentionBackend.SAGE)
-    if hardware.sm_major >= 8 and flash_ok:
-        available.append(AttentionBackend.FLASH2)
 
     available.append(AttentionBackend.NATIVE_SDPA)
     return tuple(available)
@@ -75,8 +62,6 @@ def resolve_attention_backend(
                 AttentionBackend.SAGE_HUB,
                 AttentionBackend.FLASH3_HUB,
                 AttentionBackend.FLASH2_HUB,
-                AttentionBackend.SAGE,
-                AttentionBackend.FLASH2,
                 AttentionBackend.NATIVE_SDPA,
             )
         elif hardware.sm_major >= 9:
@@ -85,16 +70,12 @@ def resolve_attention_backend(
                 AttentionBackend.FLASH4_HUB,
                 AttentionBackend.FLASH3_HUB,
                 AttentionBackend.FLASH2_HUB,
-                AttentionBackend.SAGE,
-                AttentionBackend.FLASH2,
                 AttentionBackend.NATIVE_SDPA,
             )
         else:
             preference = (
                 AttentionBackend.SAGE_HUB,
                 AttentionBackend.FLASH2_HUB,
-                AttentionBackend.SAGE,
-                AttentionBackend.FLASH2,
                 AttentionBackend.NATIVE_SDPA,
             )
         for cand in preference:

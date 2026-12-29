@@ -373,10 +373,10 @@ def _vae_requires_mandatory_tiling(target_vae: Any) -> bool:
 def configure_smart_tiled_vae(
     pipe: Any,
     *,
-    enable_tiled_vae: bool,
     is_video: bool,
     width: int,
     height: int,
+    enable_tiled_vae: bool = True,
     duration_sec: float = 5.0,
     usable_vram_gb: float = 20.0,
     tile_decode_batch_size: int | None = None,

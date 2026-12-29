@@ -29,10 +29,6 @@ _LIGHTVAE_LITE_12L_BLOCK_COUNT = 12
 SOL_H3_VAE_REPO_ID = "Efficient-Large-Model/Sol-H3-VAE"
 SOL_H3_VAE_WEIGHT_FILE = "sol_h3_vae.safetensors"
 
-LIGHT_VAE_FALLBACK_REPO_ID = "corechan/MiniMax-H3-LightVAE"
-LIGHT_VAE_FALLBACK_WEIGHT_FILE = "lynnreal_light_vae_decoder_fp16.safetensors"
-_LIGHT_VAE_BLOCK_COUNT = 26
-
 _SOL_NATIVE_BLOCK = 5
 _SOL_FRAMES_PER_BLOCK = 17
 _SOL_DEFAULT_MAX_CHUNK_TOKENS = 80_000
@@ -504,38 +500,14 @@ def _attach_pruned_native_h3_decoder(
     return True
 
 
-def _attach_26l_light_vae_fallback(
-    vae: Any,
-    *,
-    cache_dir: Path,
-    hf_token: str | None,
-    decoder_cache: dict[str, Any] | None = None,
-    supports_fp8: bool = False,
-) -> bool:
-    """备选方案：下载 corechan/MiniMax-H3-LightVAE（3.3 GB，26/36 层替换解码器，可还原）。"""
-    return _attach_pruned_native_h3_decoder(
-        vae,
-        repo_id=LIGHT_VAE_FALLBACK_REPO_ID,
-        weight_file=LIGHT_VAE_FALLBACK_WEIGHT_FILE,
-        num_blocks=_LIGHT_VAE_BLOCK_COUNT,
-        mode_tag="light_vae_26l",
-        display_name="MiniMax-H3-LightVAE 26层轻量视频解码器",
-        estimated_total_gb=3.5,
-        cache_dir=cache_dir,
-        hf_token=hf_token,
-        decoder_cache=decoder_cache if decoder_cache is not None else {},
-        supports_fp8=supports_fp8,
-    )
-
-
 def _fallback_order_for_mode(preferred_mode: str) -> tuple[str, ...]:
     """根据目标档位生成逐级安全降级尝试顺序。"""
     normalized = preferred_mode.strip().lower()
     if normalized in ("fast_8l", "8l"):
-        return ("fast_8l", "light_12l", "sol_h3_vae", "light_vae_26l")
+        return ("fast_8l", "light_12l", "sol_h3_vae")
     if normalized in ("sol_24l", "sol_h3_vae", "24l"):
-        return ("sol_h3_vae", "light_12l", "light_vae_26l")
-    return ("light_12l", "fast_8l", "sol_h3_vae", "light_vae_26l")
+        return ("sol_h3_vae", "light_12l")
+    return ("light_12l", "fast_8l", "sol_h3_vae")
 
 
 def attach_light_video_vae_decoder(
@@ -645,25 +617,6 @@ def attach_light_video_vae_decoder(
                 )
                 return "sol_h3_vae"
 
-        elif cand == "light_vae_26l":
-            try:
-                if _attach_26l_light_vae_fallback(
-                    target_vae,
-                    cache_dir=cache_dir,
-                    hf_token=hf_token,
-                    decoder_cache=cache,
-                    supports_fp8=supports_fp8,
-                ):
-                    logger.info(
-                        "已启用 MiniMax-H3-LightVAE 26 层轻量视频解码器（较原版 36 层提速 ~1.4×）。"
-                    )
-                    return "light_vae_26l"
-            except Exception as exc:
-                logger.warning(
-                    "加载 MiniMax-H3-LightVAE 回退失败（%s），将保持标准 36 层视频 VAE。",
-                    exc,
-                )
-
     return None
 
 
@@ -682,7 +635,7 @@ def detach_light_video_vae_decoder(pipe: Any, *, vae: Any | None = None) -> bool
             delattr(target_vae, "_h3_orig_decode")
         with contextlib.suppress(Exception):
             delattr(target_vae, "_h3_sol_decoder")
-    elif mode in ("fast_8l", "light_12l", "light_vae_26l"):
+    elif mode in ("fast_8l", "light_12l"):
         if hasattr(target_vae, "_h3_orig_decoder"):
             target_vae.decoder = target_vae._h3_orig_decoder
             with contextlib.suppress(Exception):

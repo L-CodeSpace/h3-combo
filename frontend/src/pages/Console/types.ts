@@ -261,30 +261,18 @@ export type AttentionBackend =
   | "flash_4_hub"
   | "_flash_3_hub"
   | "flash_hub"
-  | "sage"
-  | "flash"
   | "native";
 
 export type OffloadEngine =
   | "auto"
   | "none_resident"
   | "partial_block_swap"
-  | "mmgp"
   | "diffusers_group_stream"
   | "diffusers_auto_cpu";
 
-export type CacheStrategy =
-  | "none"
-  | "taylor_seer"
-  | "first_block_cache"
-  | "mag_cache";
+export type CacheStrategy = "none" | "taylor_seer" | "mag_cache";
 
-export type CompileMode =
-  | "off"
-  | "regional_default"
-  | "default"
-  | "max-autotune-no-cudagraphs"
-  | "reduce-overhead";
+export type CompileMode = "off" | "regional_default";
 
 export type H3TextEncoderMode =
   | "auto"
@@ -293,9 +281,8 @@ export type H3TextEncoderMode =
   | "32b_full";
 
 export type H3VideoVaeMode =
-  | "auto"
-  | "fast_8l"
   | "light_12l"
+  | "fast_8l"
   | "sol_24l"
   | "stock_36l";
 
@@ -437,16 +424,13 @@ export interface ComponentTierResponse {
 export interface AccelerationConfig {
   attention_backend: AttentionBackend;
   text_encoder_quant: QuantMode;
-  h3_text_encoder_mode?: H3TextEncoderMode;
+  h3_text_encoder_mode: H3TextEncoderMode;
   dit_quant: QuantMode;
   offload_engine: OffloadEngine;
   cache_strategy: CacheStrategy;
   cache_threshold: number;
   compile_mode: CompileMode;
-  enable_tf32: boolean;
-  enable_tiled_vae: boolean;
-  use_light_vae: boolean;
-  h3_video_vae_mode?: H3VideoVaeMode;
+  h3_video_vae_mode: H3VideoVaeMode;
   enable_prompt_cache: boolean;
   enable_late_cfg_skip: boolean;
 }
@@ -454,16 +438,13 @@ export interface AccelerationConfig {
 interface ResolvedAccelerationPlan {
   attention_backend: AttentionBackend;
   text_encoder_quant: QuantMode;
-  h3_text_encoder_mode?: H3TextEncoderMode;
+  h3_text_encoder_mode: H3TextEncoderMode;
   dit_quant: QuantMode;
   offload_engine: OffloadEngine;
   cache_strategy: CacheStrategy;
   cache_threshold: number;
   compile_mode: CompileMode;
-  enable_tf32: boolean;
-  enable_tiled_vae: boolean;
-  use_light_vae: boolean;
-  h3_video_vae_mode?: H3VideoVaeMode;
+  h3_video_vae_mode: H3VideoVaeMode;
   enable_prompt_cache: boolean;
   enable_late_cfg_skip: boolean;
   available_attention_backends: AttentionBackend[];

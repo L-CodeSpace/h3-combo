@@ -95,9 +95,8 @@ export const H3_VIDEO_VAE_MODE_OPTIONS: ReadonlyArray<{
   value: H3VideoVaeMode;
   label: string;
 }> = [
-  { value: "auto", label: "自动（开启快速 VAE 时默认 12 层均衡）" },
+  { value: "light_12l", label: "LightVAE 12 层均衡（默认 · Apache-2.0 · 3.3× 提速）" },
   { value: "fast_8l", label: "FastH3 8 层极速（1.02 GB · 4.5× 省层 · SM89 FP8）" },
-  { value: "light_12l", label: "LightVAE 12 层均衡（Apache-2.0 · 3× 省层 · SM89 FP8）" },
   { value: "sol_24l", label: "Sol-H3 24 层高清（45.4 dB 无损 · SM89 FP8 + 零 D2H）" },
   { value: "stock_36l", label: "原版 36 层标准 VAE（不替换）" },
 ];
@@ -106,10 +105,9 @@ export const CACHE_OPTIONS: ReadonlyArray<{
   value: CacheStrategy;
   label: string;
 }> = [
+  { value: "taylor_seer", label: "taylor_seer (默认 · 泰勒残差预测 + BlockSwap 联动)" },
+  { value: "mag_cache", label: "mag_cache (幅值误差预算自适应跳步)" },
   { value: "none", label: "关闭" },
-  { value: "taylor_seer", label: "taylor_seer (泰勒残差预测)" },
-  { value: "first_block_cache", label: "first_block_cache" },
-  { value: "mag_cache", label: "mag_cache" },
 ];
 
 export const COMPILE_OPTIONS: ReadonlyArray<{
@@ -118,12 +116,6 @@ export const COMPILE_OPTIONS: ReadonlyArray<{
 }> = [
   { value: "regional_default", label: "regional_default (区域编译 · 推荐)" },
   { value: "off", label: "关闭" },
-  { value: "default", label: "default (全图快速融合)" },
-  {
-    value: "max-autotune-no-cudagraphs",
-    label: "max-autotune-no-cudagraphs",
-  },
-  { value: "reduce-overhead", label: "reduce-overhead" },
 ];
 
 export const DIMENSION_STEP = 32;

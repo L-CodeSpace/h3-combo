@@ -64,25 +64,14 @@ def resolve_h3_text_encoder_mode(
 
 def resolve_h3_video_vae_mode(
     requested: H3VideoVaeMode,
-    *,
-    use_light_vae: bool,
-) -> tuple[H3VideoVaeMode, bool, str | None]:
-    """解析最终生效的 H3 视频 VAE 档位与快速开关状态（保持 use_light_vae 向后兼容）。"""
+) -> tuple[H3VideoVaeMode, str | None]:
+    """解析最终生效的 H3 视频 VAE 解码器档位。"""
     match requested:
-        case H3VideoVaeMode.AUTO:
-            if use_light_vae:
-                return (
-                    H3VideoVaeMode.LIGHT_12L,
-                    True,
-                    "已启用快速视频 VAE（默认 LightVAE-Lite 12 层 + SM89 FP8，Apache-2.0）。",
-                )
-            return H3VideoVaeMode.STOCK_36L, False, None
         case H3VideoVaeMode.STOCK_36L:
-            return H3VideoVaeMode.STOCK_36L, False, None
+            return H3VideoVaeMode.STOCK_36L, None
         case H3VideoVaeMode.FAST_8L:
             return (
                 H3VideoVaeMode.FAST_8L,
-                True,
                 (
                     "已启用 FastH3 8 层极速视频解码器"
                     "（1.02 GB + SM89 FP8，较原版 36 层省 4.5× 层数）。"
@@ -91,13 +80,11 @@ def resolve_h3_video_vae_mode(
         case H3VideoVaeMode.LIGHT_12L:
             return (
                 H3VideoVaeMode.LIGHT_12L,
-                True,
                 "已启用 LightVAE-Lite 12 层均衡视频解码器（Apache-2.0 + SM89 FP8）。",
             )
         case H3VideoVaeMode.SOL_24L:
             return (
                 H3VideoVaeMode.SOL_24L,
-                True,
                 "已启用 Sol-H3-VAE 24 层非因果高清视频解码器（45.4 dB 无损 + SM89 FP8）。",
             )
         case _:
@@ -108,14 +95,25 @@ def resolve_cache_strategy(
     requested: CacheStrategy,
     *,
     is_distilled_flash: bool,
+    num_steps: int | None = None,
 ) -> tuple[CacheStrategy, str | None]:
-    """安全护栏：对 4-8 步少步蒸馏的 Flash 模型强制禁用跳步缓存，避免画质与动作崩坏。"""
-    if is_distilled_flash and requested != CacheStrategy.NONE:
+    """安全护栏：对少步（<=12 步）或蒸馏模型强制禁用跳步缓存，避免画质与动作崩坏。"""
+    if requested == CacheStrategy.NONE:
+        return CacheStrategy.NONE, None
+    if is_distilled_flash:
         return (
             CacheStrategy.NONE,
             (
                 f"已自动禁用 '{requested.value}' 跳步缓存，"
-                "以保证 4-8 步 HyperFlow H3 Flash 的画质与音画同步。"
+                "以保证少步蒸馏模型（Flash / Turbo）的画质与音画同步。"
+            ),
+        )
+    if num_steps is not None and num_steps <= 12:
+        return (
+            CacheStrategy.NONE,
+            (
+                f"当前推理仅 {num_steps} 步（<=12 步），"
+                f"已自动禁用 '{requested.value}' 跳步缓存以防画质损失。"
             ),
         )
     return requested, None
@@ -126,17 +124,11 @@ def resolve_compile_mode(
     *,
     offload_engine: OffloadEngine,
 ) -> tuple[CompileMode, str | None]:
-    """安全护栏：动态显存卸载时禁止混用 CUDA Graphs 或自动区域编译，防止重编译与钩子冲突。"""
+    """安全护栏：动态显存卸载时禁止开启区域编译，防止换页钩子触发重编译开销。"""
     if requested == CompileMode.REGIONAL_DEFAULT and offload_engine != OffloadEngine.NONE_RESIDENT:
         return (
             CompileMode.OFF,
             "当前已启用动态显存换页，已自动关闭区域编译（regional_default）以避免换页钩子重编译开销。",
-        )
-    if requested == CompileMode.REDUCE_OVERHEAD and offload_engine != OffloadEngine.NONE_RESIDENT:
-        return (
-            CompileMode.SAFE_NO_CUDAGRAPHS,
-            "当前已启用动态显存卸载，已将 torch.compile 从 'reduce-overhead'（CUDA Graphs）"
-            "自动降级为 'max-autotune-no-cudagraphs'。",
         )
     return requested, None
 
@@ -148,6 +140,7 @@ def resolve_acceleration_plan(
     is_distilled_flash: bool,
     execution_tier: StorageTier,
     available_attention: tuple[AttentionBackend, ...] | None = None,
+    num_steps: int | None = None,
 ) -> ResolvedAccelerationPlan:
     """结合硬件能力与安全护栏生成最终可执行的加速方案。"""
     notes: list[str] = []
@@ -181,7 +174,9 @@ def resolve_acceleration_plan(
         notes.append(off_note)
 
     eff_cache, cache_note = resolve_cache_strategy(
-        config.cache_strategy, is_distilled_flash=is_distilled_flash
+        config.cache_strategy,
+        is_distilled_flash=is_distilled_flash,
+        num_steps=num_steps,
     )
     if cache_note:
         notes.append(cache_note)
@@ -192,10 +187,7 @@ def resolve_acceleration_plan(
     if compile_note:
         notes.append(compile_note)
 
-    eff_vae_mode, eff_use_light_vae, vae_note = resolve_h3_video_vae_mode(
-        config.h3_video_vae_mode,
-        use_light_vae=config.use_light_vae,
-    )
+    eff_vae_mode, vae_note = resolve_h3_video_vae_mode(config.h3_video_vae_mode)
     if vae_note:
         notes.append(vae_note)
 
@@ -208,9 +200,6 @@ def resolve_acceleration_plan(
         cache_strategy=eff_cache,
         cache_threshold=config.cache_threshold,
         compile_mode=eff_compile,
-        enable_tf32=config.enable_tf32,
-        enable_tiled_vae=config.enable_tiled_vae,
-        use_light_vae=eff_use_light_vae,
         h3_video_vae_mode=eff_vae_mode,
         enable_prompt_cache=config.enable_prompt_cache,
         enable_late_cfg_skip=config.enable_late_cfg_skip,
@@ -219,8 +208,8 @@ def resolve_acceleration_plan(
     )
 
 
-def configure_cuda_global_flags(enable_tf32: bool) -> None:
-    """配置全局 CUDA TF32 矩阵加速与 cuDNN 自动调优开关。"""
+def configure_cuda_global_flags(enable_tf32: bool = True) -> None:
+    """配置全局 CUDA TF32 矩阵加速与 cuDNN 自动调优开关（始终默认开启）。"""
     try:
         torch_mod = importlib.import_module("torch")
         if not torch_mod.cuda.is_available():
@@ -284,14 +273,6 @@ def apply_cache_and_compile(
                     applied.append(f"taylor_seer(threshold={cache_threshold})")
             except Exception as exc:
                 logger.warning("TaylorSeer 跳步缓存挂载失败（%s），将以无缓存模式运行。", exc)
-        case CacheStrategy.FIRST_BLOCK_CACHE:
-            try:
-                hooks_mod = importlib.import_module("diffusers.hooks")
-                cfg = hooks_mod.FirstBlockCacheConfig(threshold=cache_threshold)
-                hooks_mod.apply_first_block_cache(transformer, cfg)
-                applied.append(f"first_block_cache(threshold={cache_threshold})")
-            except Exception as exc:
-                logger.warning("FirstBlockCache 不可用（%s），将以无缓存模式运行。", exc)
         case CacheStrategy.MAG_CACHE:
             native_ok = False
             try:
@@ -359,13 +340,6 @@ def apply_cache_and_compile(
                         )
             except Exception as exc:
                 logger.warning("区域编译失败（%s），将回退为即时模式执行。", exc)
-        case CompileMode.DEFAULT | CompileMode.SAFE_NO_CUDAGRAPHS | CompileMode.REDUCE_OVERHEAD:
-            try:
-                torch_mod = importlib.import_module("torch")
-                transformer = torch_mod.compile(transformer, mode=compile_mode.value)
-                applied.append(f"torch.compile(mode={compile_mode.value})")
-            except Exception as exc:
-                logger.warning("torch.compile 编译失败（%s），将回退为即时模式执行。", exc)
         case _:
             assert_never(compile_mode)
 

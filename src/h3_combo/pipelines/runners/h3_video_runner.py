@@ -108,7 +108,6 @@ def run_h3_video(
     vae_handle = vae_entry.handle if vae_entry is not None else None
     configure_smart_tiled_vae(
         pipe,
-        enable_tiled_vae=rc.plan.enable_tiled_vae,
         is_video=True,
         width=width,
         height=height,
@@ -118,9 +117,8 @@ def run_h3_video(
     )
     engine._try_enable_light_vae(
         pipe,
-        rc.plan.use_light_vae,
+        rc.plan.h3_video_vae_mode.value,
         vae=vae_handle,
-        vae_mode=rc.plan.h3_video_vae_mode.value,
     )
     if not rc.isolate_h3_phases:
         audio_vae = getattr(pipe, "audio_vae", None)

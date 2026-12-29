@@ -179,7 +179,6 @@ def run_h3_image(engine: Any, rc: RunnerContext) -> RunnerResult:
     height = align_dimension(int(ctx.payload.get("height", 1024)))
     configure_smart_tiled_vae(
         pipe,
-        enable_tiled_vae=rc.plan.enable_tiled_vae,
         is_video=False,
         width=width,
         height=height,
@@ -298,7 +297,6 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
     height = align_dimension(int(ctx.payload.get("height", 1024)))
     configure_smart_tiled_vae(
         pipe,
-        enable_tiled_vae=rc.plan.enable_tiled_vae,
         is_video=False,
         width=width,
         height=height,
@@ -654,7 +652,6 @@ def run_flux3_klein(engine: Any, rc: RunnerContext) -> RunnerResult:
     height = align_dimension(int(ctx.payload.get("height", 1024)))
     configure_smart_tiled_vae(
         pipe,
-        enable_tiled_vae=rc.plan.enable_tiled_vae,
         is_video=False,
         width=width,
         height=height,

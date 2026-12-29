@@ -51,20 +51,6 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
       consoleData.readinessSnapshot?.prefetch.active
   );
 
-  const handleToggleLightVae = async (enabled: boolean) => {
-    const cur = consoleData.accelStatus?.config;
-    if (!cur) return;
-    await consoleData.handleUpdateAccel({
-      ...cur,
-      use_light_vae: enabled,
-      h3_video_vae_mode: enabled
-        ? cur.h3_video_vae_mode === "stock_36l"
-          ? "auto"
-          : (cur.h3_video_vae_mode ?? "auto")
-        : "stock_36l",
-    });
-  };
-
   const handleUpscaleVideo = async (
     jobId: string,
     artifact: CachedArtifactSummary,
@@ -161,11 +147,9 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
           busyFeatureId={consoleData.busyFeatureId}
           prefetchBusyId={consoleData.prefetchBusyId}
           promptLlmConfig={consoleData.promptLlmConfig}
-          accelConfig={consoleData.accelStatus?.config ?? null}
           workbenchRef={workbenchRef}
           onSmartLoad={consoleData.requestSmartLoad}
           onPrefetchFeature={consoleData.handlePrefetchFeature}
-          onToggleLightVae={handleToggleLightVae}
           onOpenModelsModal={() => openModelsModal("ready")}
           onOpenPromptLlmSettings={() => openModelsModal("llm")}
           onJobSubmitted={(snap, prompt, params) => {

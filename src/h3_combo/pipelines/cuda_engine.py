@@ -520,16 +520,15 @@ class H3CudaEngine:
     def _try_enable_light_vae(
         self,
         pipe: Any,
-        use_light_vae: bool,
+        vae_mode: str = "light_12l",
         *,
         vae: Any | None = None,
-        vae_mode: str = "light_12l",
     ) -> bool:
-        """按档位挂载或还原真实快速视频解码器（FastH3-8L / LightVAE-12L / Sol-24L）。"""
+        """按档位挂载或还原真实快速视频解码器（LightVAE-12L / FastH3-8L / Sol-24L）。"""
         target_vae = vae if vae is not None else getattr(pipe, "vae", None)
         if target_vae is None:
             return False
-        if not use_light_vae or vae_mode == "stock_36l":
+        if vae_mode == "stock_36l":
             detach_light_video_vae_decoder(pipe, vae=target_vae)
             return False
 
@@ -1543,14 +1542,16 @@ class H3CudaEngine:
         if not spec.cuda_supported:
             msg = spec.unsupported_reason or f"功能 '{spec.display_name}' 暂未支持真实 CUDA 推理。"
             raise RuntimeError(msg)
+        steps = int(ctx.payload.get("steps", spec.default_steps))
         plan = resolve_acceleration_plan(
             accel_config,
             self.hardware,
             is_distilled_flash=spec.is_distilled_flash,
             execution_tier=ctx.execution_tier,
+            num_steps=steps,
         )
         self._requested_compile_mode = accel_config.compile_mode
-        configure_cuda_global_flags(plan.enable_tf32)
+        configure_cuda_global_flags()
 
         primary_entry = self._manager.get_component_entry(spec.primary_component)
         isolate_h3_phases = self._should_isolate_h3_phases(
@@ -1565,7 +1566,6 @@ class H3CudaEngine:
         # 确保阶段 1 开始前能将 14-33 GB DiT 主干彻底释放出宿主机 RAM。
         transformer = None if isolate_h3_phases else primary_entry.handle
         attn_active = plan.attention_backend.value
-        steps = int(ctx.payload.get("steps", spec.default_steps))
         guidance_scale = float(ctx.payload.get("guidance_scale", spec.default_guidance_scale))
         if transformer is not None and not isolate_h3_phases:
             req_h = int(ctx.payload.get("height", 1024))

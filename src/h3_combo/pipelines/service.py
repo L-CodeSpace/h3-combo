@@ -133,11 +133,13 @@ class H3PipelineService:
     ) -> ResolvedAccelerationPlan:
         with self._lock:
             cfg = self._accel_config
+        spec = FEATURES[feature_id]
         return resolve_acceleration_plan(
             cfg,
             self.hardware,
-            is_distilled_flash=FEATURES[feature_id].is_distilled_flash,
+            is_distilled_flash=spec.is_distilled_flash,
             execution_tier=execution_tier,
+            num_steps=spec.default_steps,
         )
 
     def execute_job(self, ctx: JobContext, report: ProgressReporter) -> list[Path]:

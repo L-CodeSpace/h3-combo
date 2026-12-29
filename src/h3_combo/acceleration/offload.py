@@ -32,12 +32,6 @@ def resolve_offload_engine(
             )
         return OffloadEngine.NONE_RESIDENT, None
 
-    if requested == OffloadEngine.MMGP:
-        return (
-            OffloadEngine.PARTIAL_BLOCK_SWAP,
-            "mmgp 已由自研 Partial BlockSwap 全面替代，已自动切换为 partial_block_swap。",
-        )
-
     if requested == OffloadEngine.NONE_RESIDENT and execution_tier == StorageTier.OFFLOAD_STREAM:
         return (
             OffloadEngine.PARTIAL_BLOCK_SWAP,
@@ -81,7 +75,7 @@ def apply_offload_engine(
             ):
                 transformer.to("cuda")
             return engine.value
-        case OffloadEngine.PARTIAL_BLOCK_SWAP | OffloadEngine.MMGP:
+        case OffloadEngine.PARTIAL_BLOCK_SWAP:
             target = transformer if transformer is not None else pipe
             try:
                 swap_plan = apply_partial_block_swap(

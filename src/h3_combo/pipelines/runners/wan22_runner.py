@@ -260,22 +260,25 @@ def run_wan22_video(engine: Any, rc: RunnerContext) -> RunnerResult:
         is_wan_i2v=is_wan_i2v,
     )
 
-    if rc.plan.enable_tiled_vae and hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+    if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
         with contextlib.suppress(Exception):
             pipe.vae.enable_tiling()
-    engine._try_enable_light_vae(pipe, rc.plan.use_light_vae)
 
-    if rc.plan.cache_strategy == CacheStrategy.TAYLOR_SEER and not use_wan_lightning:
+    if (
+        rc.plan.cache_strategy in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE)
+        and not use_wan_lightning
+        and rc.steps > 12
+    ):
         wan_branches = 2 if guidance_scale > 1.0 else 1
         apply_cache_and_compile(
             rc.transformer,
-            cache_strategy=CacheStrategy.TAYLOR_SEER,
+            cache_strategy=rc.plan.cache_strategy,
             cache_threshold=rc.plan.cache_threshold,
             compile_mode=rc.plan.compile_mode.OFF,
         )
         apply_cache_and_compile(
             low_transformer,
-            cache_strategy=CacheStrategy.TAYLOR_SEER,
+            cache_strategy=rc.plan.cache_strategy,
             cache_threshold=rc.plan.cache_threshold,
             compile_mode=rc.plan.compile_mode.OFF,
         )

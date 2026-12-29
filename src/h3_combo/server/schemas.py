@@ -551,8 +551,8 @@ class VideoGenerateRequest(BaseModel):
         description="是否同步生成 32kHz 立体声音轨并混流进 MP4。",
     )
     wan_lightning: bool = Field(
-        default=False,
-        description="仅 Wan 2.2 生效：启用 LightX2V 4 步极速蒸馏 LoRA（免 CFG，10× 提速）。",
+        default=True,
+        description="仅 Wan 2.2 生效：默认启用 LightX2V 4 步极速蒸馏 LoRA（免 CFG，10× 提速）。",
     )
     seed: int = Field(default=42, ge=0, description="随机种子。")
     quality_preset: QualityPreset = Field(

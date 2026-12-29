@@ -7,7 +7,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
-from h3_combo.acceleration import AccelerationConfig, resolve_acceleration_plan
+from h3_combo.acceleration import AccelerationConfig, H3VideoVaeMode, resolve_acceleration_plan
 from h3_combo.catalog import (
     COMPONENTS,
     FEATURES,
@@ -123,13 +123,14 @@ class H3MockEngine:
         accel_config: AccelerationConfig,
     ) -> list[Path]:
         spec = FEATURES[ctx.feature_id]
+        steps = int(ctx.payload.get("steps", spec.default_steps))
         plan = resolve_acceleration_plan(
             accel_config,
             self.hardware,
             is_distilled_flash=spec.is_distilled_flash,
             execution_tier=ctx.execution_tier,
+            num_steps=steps,
         )
-        steps = int(ctx.payload.get("steps", spec.default_steps))
         delay = float(ctx.payload.get("mock_step_delay_s", self.settings.mock_step_delay_s))
 
         # 阶段 1：使用 Pinned 共享 Qwen3-VL 编码提示词与参考素材
@@ -164,7 +165,10 @@ class H3MockEngine:
             return []
 
         # 阶段 3：VAE 解码并输出至 job_id 隔离目录
-        vae_label = "LightVAE 极速解码" if plan.use_light_vae else "标准 VAE 解码"
+        uses_fast_vae = plan.h3_video_vae_mode != H3VideoVaeMode.STOCK_36L
+        vae_label = (
+            f"快速视频 VAE ({plan.h3_video_vae_mode.value})" if uses_fast_vae else "标准 36L VAE"
+        )
         report(JobStage.DECODE, max(steps, 1), max(steps, 1), f"正在通过 {vae_label} 输出...")
         prompt = str(ctx.payload.get("prompt", ""))
         lora_count = len(ctx.payload.get("loras", ()))
@@ -313,8 +317,8 @@ class H3MockEngine:
             tags.append(f"Upscale({ctx.payload.get('denoise_strength', 0.35)})")
         if lora_count:
             tags.append(f"LoRAx{lora_count}")
-        if plan.use_light_vae and not is_wan22:
-            tags.append("LightVAE")
+        if uses_fast_vae and not is_wan22:
+            tags.append(f"FastVAE({plan.h3_video_vae_mode.value})")
         extra_tag = f" | {' '.join(tags)}" if tags else ""
         preview_frames = [
             self._render_frame(
@@ -334,7 +338,7 @@ class H3MockEngine:
             f"feature={ctx.feature_id.value}",
             f"frames={num_frames}",
             f"fps={fps}",
-            f"light_vae={int(plan.use_light_vae)}",
+            f"h3_vae={plan.h3_video_vae_mode.value}",
         ]
         if ctx.payload.get("lip_sync_mode"):
             meta_parts.append("lip_sync=1")

@@ -8,11 +8,7 @@ import { TabsContent } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { VIDEO_MODEL_CATALOG } from "../constants";
-import type {
-  AccelerationConfig,
-  LoraAdapterSpec,
-  VideoModelId,
-} from "../types";
+import type { LoraAdapterSpec, VideoModelId } from "../types";
 import { FileDropZone } from "./FileDropZone";
 import { LoraPluginPicker } from "./LoraPluginPicker";
 import { ModelSelectorPanel } from "./ModelSelectorPanel";
@@ -85,10 +81,6 @@ interface VideoWorkbenchTabProps extends WorkbenchTabCommonProps {
   isViggle: boolean;
   isViggleAnimate: boolean;
   selectedVideoSpec: (typeof VIDEO_MODEL_CATALOG)[number];
-  accelConfig: AccelerationConfig | null;
-  isTogglingLightVae: boolean;
-  onToggleLightVae?: (enabled: boolean) => Promise<void>;
-  onLightVaeSwitch: (checked: boolean) => Promise<void>;
   videoUploadedMentions: UploadedMentionSource[];
   fl2vaUploadedMentions: UploadedMentionSource[];
   cachedAllMentions: CachedMentionSource[];
@@ -152,10 +144,6 @@ export function VideoWorkbenchTab({
   busyFeatureId,
   anyPrefetchActive,
   prefetchBusyId,
-  accelConfig,
-  isTogglingLightVae,
-  onToggleLightVae,
-  onLightVaeSwitch,
   onSmartLoad,
   onPrefetchFeature,
   onOpenModelsModal,
@@ -566,24 +554,6 @@ export function VideoWorkbenchTab({
                 <span>同步立体声配音与音效</span>
               </span>
               <Switch size="sm" checked={vAudio} onCheckedChange={setVAudio} />
-            </label>
-          )}
-
-          {onToggleLightVae && (
-            <label
-              title="开启后启用 VAE 切片省显存（若模型支持轻量解码则同步开启）"
-              className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-3 py-2 text-xs"
-            >
-              <span className="inline-flex items-center gap-2">
-                <Zap className="size-3.5 text-amber-500" />
-                <span>VAE 切片省显存</span>
-              </span>
-              <Switch
-                size="sm"
-                disabled={isTogglingLightVae}
-                checked={Boolean(accelConfig?.use_light_vae)}
-                onCheckedChange={(checked) => void onLightVaeSwitch(checked)}
-              />
             </label>
           )}
 

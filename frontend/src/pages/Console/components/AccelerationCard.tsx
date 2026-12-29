@@ -1,4 +1,11 @@
-import { Info, Loader2, ShieldAlert, Zap } from "lucide-react";
+import {
+  ChevronDown,
+  Info,
+  Loader2,
+  ShieldAlert,
+  SlidersHorizontal,
+  Zap,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -18,6 +25,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { cn } from "@/lib/utils";
 import {
   ATTENTION_OPTIONS,
   CACHE_OPTIONS,
@@ -53,13 +61,10 @@ const DEFAULT_CONFIG: AccelerationConfig = {
   h3_text_encoder_mode: "auto",
   dit_quant: "int8_weight_only",
   offload_engine: "auto",
-  cache_strategy: "none",
+  cache_strategy: "taylor_seer",
   cache_threshold: 0.08,
   compile_mode: "regional_default",
-  enable_tf32: true,
-  enable_tiled_vae: true,
-  use_light_vae: false,
-  h3_video_vae_mode: "auto",
+  h3_video_vae_mode: "light_12l",
   enable_prompt_cache: true,
   enable_late_cfg_skip: true,
 };
@@ -69,6 +74,7 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
     status?.config ?? DEFAULT_CONFIG
   );
   const [isSaving, setIsSaving] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   useEffect(() => {
     if (status?.config) {
@@ -104,100 +110,14 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
 
       <CardContent>
         <form onSubmit={handleSubmit} className="space-y-3.5">
+          {/* 核心速度/画质取舍项（开箱已默认全开安全提速） */}
           <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">
-                Attention 后端
-              </Label>
-              <Select
-                value={draft.attention_backend}
-                onValueChange={(val) => {
-                  if (!val) return;
-                  setDraft((prev) => ({
-                    ...prev,
-                    attention_backend: val as AttentionBackend,
-                  }));
-                }}
-              >
-                <SelectTrigger size="sm" className="w-full bg-background">
-                  <SelectValue>
-                    {() =>
-                      findLabel(ATTENTION_OPTIONS, draft.attention_backend)
-                    }
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent alignItemWithTrigger={false}>
-                  {ATTENTION_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">换页引擎</Label>
-              <Select
-                value={draft.offload_engine}
-                onValueChange={(val) => {
-                  if (!val) return;
-                  setDraft((prev) => ({
-                    ...prev,
-                    offload_engine: val as OffloadEngine,
-                  }));
-                }}
-              >
-                <SelectTrigger size="sm" className="w-full bg-background">
-                  <SelectValue>
-                    {() => findLabel(OFFLOAD_OPTIONS, draft.offload_engine)}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent alignItemWithTrigger={false}>
-                  {OFFLOAD_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">
-                33B DiT 量化
-              </Label>
-              <Select
-                value={draft.dit_quant}
-                onValueChange={(val) => {
-                  if (!val) return;
-                  setDraft((prev) => ({
-                    ...prev,
-                    dit_quant: val as QuantMode,
-                  }));
-                }}
-              >
-                <SelectTrigger size="sm" className="w-full bg-background">
-                  <SelectValue>
-                    {() => findLabel(DIT_QUANT_OPTIONS, draft.dit_quant)}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent alignItemWithTrigger={false}>
-                  {DIT_QUANT_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
             <div className="space-y-1.5 sm:col-span-2">
               <Label className="text-xs text-muted-foreground">
                 H3 家族文本编码器（ClipProj 轻量化）
               </Label>
               <Select
-                value={draft.h3_text_encoder_mode ?? "auto"}
+                value={draft.h3_text_encoder_mode}
                 onValueChange={(val) => {
                   if (!val) return;
                   setDraft((prev) => ({
@@ -211,7 +131,7 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
                     {() =>
                       findLabel(
                         H3_TEXT_ENCODER_MODE_OPTIONS,
-                        draft.h3_text_encoder_mode ?? "auto"
+                        draft.h3_text_encoder_mode
                       )
                     }
                   </SelectValue>
@@ -231,19 +151,12 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
                 H3 视频 VAE 解码器（多档位提速）
               </Label>
               <Select
-                value={draft.h3_video_vae_mode ?? "auto"}
+                value={draft.h3_video_vae_mode}
                 onValueChange={(val) => {
                   if (!val) return;
-                  const nextMode = val as H3VideoVaeMode;
                   setDraft((prev) => ({
                     ...prev,
-                    h3_video_vae_mode: nextMode,
-                    use_light_vae:
-                      nextMode === "stock_36l"
-                        ? false
-                        : nextMode === "auto"
-                          ? prev.use_light_vae
-                          : true,
+                    h3_video_vae_mode: val as H3VideoVaeMode,
                   }));
                 }}
               >
@@ -252,7 +165,7 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
                     {() =>
                       findLabel(
                         H3_VIDEO_VAE_MODE_OPTIONS,
-                        draft.h3_video_vae_mode ?? "auto"
+                        draft.h3_video_vae_mode
                       )
                     }
                   </SelectValue>
@@ -267,43 +180,9 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
               </Select>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="space-y-1.5 sm:col-span-2">
               <Label className="text-xs text-muted-foreground">
-                共享文本编码器量化
-              </Label>
-              <Select
-                value={draft.text_encoder_quant}
-                onValueChange={(val) => {
-                  if (!val) return;
-                  setDraft((prev) => ({
-                    ...prev,
-                    text_encoder_quant: val as QuantMode,
-                  }));
-                }}
-              >
-                <SelectTrigger size="sm" className="w-full bg-background">
-                  <SelectValue>
-                    {() =>
-                      findLabel(
-                        TEXT_ENCODER_QUANT_OPTIONS,
-                        draft.text_encoder_quant
-                      )
-                    }
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent alignItemWithTrigger={false}>
-                  {TEXT_ENCODER_QUANT_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">
-                跳步缓存（多步非蒸馏）
+                多步去噪跳步缓存（对 &le;12 步及蒸馏模型自动护栏禁用）
               </Label>
               <Select
                 value={draft.cache_strategy}
@@ -322,35 +201,6 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>
                   {CACHE_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">
-                torch.compile
-              </Label>
-              <Select
-                value={draft.compile_mode}
-                onValueChange={(val) => {
-                  if (!val) return;
-                  setDraft((prev) => ({
-                    ...prev,
-                    compile_mode: val as CompileMode,
-                  }));
-                }}
-              >
-                <SelectTrigger size="sm" className="w-full bg-background">
-                  <SelectValue>
-                    {() => findLabel(COMPILE_OPTIONS, draft.compile_mode)}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent alignItemWithTrigger={false}>
-                  {COMPILE_OPTIONS.map((opt) => (
                     <SelectItem key={opt.value} value={opt.value}>
                       {opt.label}
                     </SelectItem>
@@ -380,53 +230,12 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
             <label className="flex cursor-pointer items-center gap-2 text-xs">
               <Switch
                 size="sm"
-                checked={draft.enable_tiled_vae}
-                onCheckedChange={(checked) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    enable_tiled_vae: checked,
-                  }))
-                }
-              />
-              <span>Tiled VAE 防 OOM</span>
-            </label>
-
-            <label className="flex cursor-pointer items-center gap-2 text-xs">
-              <Switch
-                size="sm"
-                checked={draft.enable_tf32}
-                onCheckedChange={(checked) =>
-                  setDraft((prev) => ({ ...prev, enable_tf32: checked }))
-                }
-              />
-              <span>TF32 矩阵加速</span>
-            </label>
-
-            <label className="flex cursor-pointer items-center gap-2 text-xs">
-              <Switch
-                size="sm"
-                checked={draft.use_light_vae}
-                onCheckedChange={(checked) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    use_light_vae: checked,
-                    h3_video_vae_mode: checked
-                      ? prev.h3_video_vae_mode === "stock_36l"
-                        ? "auto"
-                        : (prev.h3_video_vae_mode ?? "auto")
-                      : "stock_36l",
-                  }))
-                }
-              />
-              <span>极速 H3 视频 VAE 解码（8L / 12L / 24L + SM89 FP8）</span>
-            </label>
-
-            <label className="flex cursor-pointer items-center gap-2 text-xs">
-              <Switch
-                size="sm"
                 checked={draft.enable_prompt_cache}
                 onCheckedChange={(checked) =>
-                  setDraft((prev) => ({ ...prev, enable_prompt_cache: checked }))
+                  setDraft((prev) => ({
+                    ...prev,
+                    enable_prompt_cache: checked,
+                  }))
                 }
               />
               <span>提示词 Embedding 缓存</span>
@@ -447,6 +256,185 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
             </label>
           </div>
 
+          {/* 折叠区：高级硬件调优（默认全部由后端按显卡自动选最优） */}
+          <div className="rounded-lg border border-border/70 bg-[var(--surface-subtle)]/50">
+            <button
+              type="button"
+              aria-expanded={advancedOpen}
+              onClick={() => setAdvancedOpen((prev) => !prev)}
+              className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <SlidersHorizontal className="size-3.5" />
+                <span>高级硬件调优（Attention / 换页 / 量化 / 编译）</span>
+              </span>
+              <ChevronDown
+                className={cn(
+                  "size-3.5 transition-transform duration-150",
+                  advancedOpen && "rotate-180"
+                )}
+              />
+            </button>
+
+            {advancedOpen && (
+              <div className="grid gap-3 border-t border-border/60 p-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">
+                    Attention 后端
+                  </Label>
+                  <Select
+                    value={draft.attention_backend}
+                    onValueChange={(val) => {
+                      if (!val) return;
+                      setDraft((prev) => ({
+                        ...prev,
+                        attention_backend: val as AttentionBackend,
+                      }));
+                    }}
+                  >
+                    <SelectTrigger size="sm" className="w-full bg-background">
+                      <SelectValue>
+                        {() =>
+                          findLabel(ATTENTION_OPTIONS, draft.attention_backend)
+                        }
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      {ATTENTION_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">
+                    换页引擎
+                  </Label>
+                  <Select
+                    value={draft.offload_engine}
+                    onValueChange={(val) => {
+                      if (!val) return;
+                      setDraft((prev) => ({
+                        ...prev,
+                        offload_engine: val as OffloadEngine,
+                      }));
+                    }}
+                  >
+                    <SelectTrigger size="sm" className="w-full bg-background">
+                      <SelectValue>
+                        {() =>
+                          findLabel(OFFLOAD_OPTIONS, draft.offload_engine)
+                        }
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      {OFFLOAD_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">
+                    33B DiT 量化
+                  </Label>
+                  <Select
+                    value={draft.dit_quant}
+                    onValueChange={(val) => {
+                      if (!val) return;
+                      setDraft((prev) => ({
+                        ...prev,
+                        dit_quant: val as QuantMode,
+                      }));
+                    }}
+                  >
+                    <SelectTrigger size="sm" className="w-full bg-background">
+                      <SelectValue>
+                        {() => findLabel(DIT_QUANT_OPTIONS, draft.dit_quant)}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      {DIT_QUANT_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">
+                    32B 共享编码器量化
+                  </Label>
+                  <Select
+                    value={draft.text_encoder_quant}
+                    onValueChange={(val) => {
+                      if (!val) return;
+                      setDraft((prev) => ({
+                        ...prev,
+                        text_encoder_quant: val as QuantMode,
+                      }));
+                    }}
+                  >
+                    <SelectTrigger size="sm" className="w-full bg-background">
+                      <SelectValue>
+                        {() =>
+                          findLabel(
+                            TEXT_ENCODER_QUANT_OPTIONS,
+                            draft.text_encoder_quant
+                          )
+                        }
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      {TEXT_ENCODER_QUANT_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label className="text-xs text-muted-foreground">
+                    区域编译（全显存主干自动提速，换页时自动关闭）
+                  </Label>
+                  <Select
+                    value={draft.compile_mode}
+                    onValueChange={(val) => {
+                      if (!val) return;
+                      setDraft((prev) => ({
+                        ...prev,
+                        compile_mode: val as CompileMode,
+                      }));
+                    }}
+                  >
+                    <SelectTrigger size="sm" className="w-full bg-background">
+                      <SelectValue>
+                        {() => findLabel(COMPILE_OPTIONS, draft.compile_mode)}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      {COMPILE_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Button type="submit" size="sm" disabled={isSaving}>
               {isSaving && <Loader2 className="size-3.5 animate-spin" />}
@@ -459,24 +447,20 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
                   variant="secondary"
                   className="font-mono text-[10px] font-normal"
                 >
-                  Flash: {status.resolved_flash_vram.attention_backend}
+                  Attn: {status.resolved_flash_vram.attention_backend}
                 </Badge>
-                {status.resolved_flash_vram.h3_text_encoder_mode && (
-                  <Badge
-                    variant="secondary"
-                    className="font-mono text-[10px] font-normal"
-                  >
-                    H3 TE: {status.resolved_flash_vram.h3_text_encoder_mode}
-                  </Badge>
-                )}
-                {status.resolved_flash_vram.h3_video_vae_mode && (
-                  <Badge
-                    variant="secondary"
-                    className="font-mono text-[10px] font-normal"
-                  >
-                    H3 VAE: {status.resolved_flash_vram.h3_video_vae_mode}
-                  </Badge>
-                )}
+                <Badge
+                  variant="secondary"
+                  className="font-mono text-[10px] font-normal"
+                >
+                  H3 TE: {status.resolved_flash_vram.h3_text_encoder_mode}
+                </Badge>
+                <Badge
+                  variant="secondary"
+                  className="font-mono text-[10px] font-normal"
+                >
+                  H3 VAE: {status.resolved_flash_vram.h3_video_vae_mode}
+                </Badge>
                 <Badge
                   variant="secondary"
                   className="font-mono text-[10px] font-normal"
@@ -498,19 +482,21 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
             </Alert>
           )}
 
-          {status && status.resolved_flash_vram.available_attention_backends.length > 0 && (
-            <div className="flex items-start gap-1.5 text-[11px] text-muted-foreground">
-              <Info className="mt-0.5 size-3 shrink-0" />
-              <span>
-                已探测可用 Attention：
-                <span className="font-mono">
-                  {status.resolved_flash_vram.available_attention_backends.join(
-                    ", "
-                  )}
+          {status &&
+            status.resolved_flash_vram.available_attention_backends.length >
+              0 && (
+              <div className="flex items-start gap-1.5 text-[11px] text-muted-foreground">
+                <Info className="mt-0.5 size-3 shrink-0" />
+                <span>
+                  已探测可用 Attention：
+                  <span className="font-mono">
+                    {status.resolved_flash_vram.available_attention_backends.join(
+                      ", "
+                    )}
+                  </span>
                 </span>
-              </span>
-            </div>
-          )}
+              </div>
+            )}
         </form>
       </CardContent>
     </Card>

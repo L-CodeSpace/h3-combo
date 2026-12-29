@@ -39,7 +39,6 @@ import {
   fetchArtifactAsFile,
 } from "../services/thumbnailCache";
 import type {
-  AccelerationConfig,
   ArtifactReuseTarget,
   BBoxRegionSpec,
   CachedArtifactSummary,
@@ -95,14 +94,12 @@ interface WorkbenchCardProps {
   busyFeatureId: FeatureId | null;
   prefetchBusyId?: FeatureId | null;
   promptLlmConfig?: PromptLlmConfigPublic | null;
-  accelConfig?: AccelerationConfig | null;
   workbenchRef?: RefObject<WorkbenchHandle | null>;
   onSmartLoad: (
     featureId: FeatureId,
     onReadySubmit?: () => Promise<void>
   ) => Promise<boolean>;
   onPrefetchFeature?: (featureId: FeatureId) => Promise<void>;
-  onToggleLightVae?: (enabled: boolean) => Promise<void>;
   onOpenModelsModal?: () => void;
   onOpenPromptLlmSettings?: () => void;
   onJobSubmitted: (
@@ -120,11 +117,9 @@ export function WorkbenchCard({
   busyFeatureId,
   prefetchBusyId = null,
   promptLlmConfig = null,
-  accelConfig = null,
   workbenchRef,
   onSmartLoad,
   onPrefetchFeature,
-  onToggleLightVae,
   onOpenModelsModal,
   onOpenPromptLlmSettings,
   onJobSubmitted,
@@ -172,7 +167,6 @@ export function WorkbenchCard({
     "single"
   );
   const [vLoras, setVLoras] = useState<LoraAdapterSpec[]>([]);
-  const [isTogglingLightVae, setIsTogglingLightVae] = useState(false);
 
   // =========================================================================
   // 图片统一工作区状态（H3-Image / Qwen-Image 2.1 / FLUX.3 Klein）
@@ -313,16 +307,6 @@ export function WorkbenchCard({
   const handleMaskChange = useCallback((maskFile: File | null) => {
     setIMaskFile(maskFile);
   }, []);
-
-  const handleLightVaeSwitch = async (checked: boolean) => {
-    if (!onToggleLightVae) return;
-    setIsTogglingLightVae(true);
-    try {
-      await onToggleLightVae(checked);
-    } finally {
-      setIsTogglingLightVae(false);
-    }
-  };
 
   const featureMap = new Map(features.map((f) => [f.feature_id, f]));
   const readinessMap = new Map(readinessItems.map((r) => [r.feature_id, r]));
@@ -1527,10 +1511,6 @@ export function WorkbenchCard({
             busyFeatureId={busyFeatureId}
             anyPrefetchActive={anyPrefetchActive}
             prefetchBusyId={prefetchBusyId}
-            accelConfig={accelConfig}
-            isTogglingLightVae={isTogglingLightVae}
-            onToggleLightVae={onToggleLightVae}
-            onLightVaeSwitch={handleLightVaeSwitch}
             onSmartLoad={onSmartLoad}
             onPrefetchFeature={onPrefetchFeature}
             onOpenModelsModal={onOpenModelsModal}
