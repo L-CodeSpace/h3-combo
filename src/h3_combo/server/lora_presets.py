@@ -23,8 +23,8 @@ BUILTIN_LORA_PRESETS: tuple[LoraPresetInfo, ...] = (
         id="h3-turbo-8step",
         name="Turbo 8 步均衡加速",
         category="turbo",
-        repo_or_path="Comfy-Org/MiniMax-H3",
-        weight_name="loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+        repo_or_path="lightx2v/Minimax-h3-Turbo",
+        weight_name="minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors",
         default_scale=1.0,
         description="8 步均衡加速插件，在提速的同时保留更细腻的动态与光影层次。",
         modality="video",
@@ -70,6 +70,19 @@ BUILTIN_LORA_PRESETS: tuple[LoraPresetInfo, ...] = (
         modality="image",
     ),
 )
+
+
+TURBO_STEPS = {
+    (item.repo_or_path, item.weight_name): int(item.id.split("-")[-1].removesuffix("step"))
+    for item in BUILTIN_LORA_PRESETS
+    if item.category == "turbo"
+}
+TURBO_STEPS[
+    (
+        "Comfy-Org/MiniMax-H3",
+        "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+    )
+] = 8
 
 
 def _infer_local_lora_modality(path: Path) -> Literal["video", "image", "both"]:

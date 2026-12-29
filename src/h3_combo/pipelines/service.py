@@ -10,10 +10,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from h3_combo.acceleration import (
     AccelerationConfig,
+    H3TextEncoderMode,
     ResolvedAccelerationPlan,
     resolve_acceleration_plan,
 )
-from h3_combo.catalog import FEATURES, FeatureId, StorageTier
+from h3_combo.acceleration.quantization import resolve_load_quant
+from h3_combo.catalog import COMPONENTS, FEATURES, FeatureId, StorageTier
 from h3_combo.config import AppSettings, EngineMode, HardwareProfile
 from h3_combo.pipelines.cuda_engine import H3CudaEngine
 from h3_combo.pipelines.mock_engine import H3MockEngine
@@ -115,6 +117,23 @@ class H3PipelineService:
 
     def attach_manager(self, manager: ModelManager) -> None:
         self.cuda_engine.attach_manager(manager)
+        self._manager = manager
+        self._configure_loading(self._accel_config)
+
+    def _configure_loading(self, config: AccelerationConfig) -> None:
+        if not hasattr(self, "_manager"):
+            return
+        mode = self.cuda_engine.get_effective_h3_text_encoder_mode(config.h3_text_encoder_mode)
+        with self._manager.lock:
+            calc = self._manager.calculator
+            calc.load_quants = {
+                cid: resolve_load_quant(cid, config, self.hardware) for cid in COMPONENTS
+            }
+            calc.h3_encoder_size_gb = {
+                H3TextEncoderMode.CLIPPROJ_8B: 9.4,
+                H3TextEncoderMode.CLIPPROJ_4B: 5.0,
+            }.get(mode)
+            calc.account_cpu_shadows = self.hardware.effective_engine == EngineMode.CUDA
 
     def get_acceleration_config(self) -> AccelerationConfig:
         with self._lock:
@@ -122,6 +141,7 @@ class H3PipelineService:
 
     def set_acceleration_config(self, config: AccelerationConfig) -> AccelerationConfig:
         with self._lock:
+            self._configure_loading(config)
             self._accel_config = config
             self.cuda_engine.set_h3_text_encoder_mode(config.h3_text_encoder_mode)
             return self._accel_config

@@ -25,6 +25,7 @@ from h3_combo.server.deps import (
     resolve_image_feature_and_validate,
     resolve_loras_or_404,
 )
+from h3_combo.server.lora_presets import TURBO_STEPS
 from h3_combo.server.schemas import (
     ImageEditRequest,
     ImageGenerateRequest,
@@ -180,8 +181,24 @@ def submit_video_generate_job(
         FeatureId.VIDEO_WAN22_I2V_A14B,
     )
     use_wan_lightning = bool(body.wan_lightning) and is_wan22
-    default_steps = 4 if use_wan_lightning else spec.default_steps
-    default_cfg = 1.0 if use_wan_lightning else spec.default_guidance_scale
+    turbo = [
+        TURBO_STEPS[(item.repo_or_path.strip(), item.weight_name)]
+        for item in body.loras
+        if (item.repo_or_path.strip(), item.weight_name) in TURBO_STEPS
+    ]
+    steps = body.steps or spec.default_steps
+    guidance = body.guidance_scale or spec.default_guidance_scale
+    if turbo:
+        if len(turbo) != 1 or body.model_variant not in (
+            FeatureId.VIDEO_PRUNED_FL2VA,
+            FeatureId.VIDEO_PRO_FL2VA,
+        ):
+            raise HTTPException(422, "仅 20B/33B FL2VA 可选择一个 H3 Turbo 加速插件。")
+        if body.steps not in (None, turbo[0]) or body.guidance_scale not in (None, 1.0):
+            raise HTTPException(422, f"当前 Turbo 预设要求 {turbo[0]} 步、CFG 1.0。")
+        steps, guidance = turbo[0], 1.0
+    elif use_wan_lightning:
+        steps, guidance = body.steps or 4, 1.0
     budget_dur = segments[0] if segments else body.duration_sec
     effective_audio = body.generate_audio and spec.supports_audio
     try:
@@ -196,12 +213,9 @@ def submit_video_generate_job(
                 "width": body.width,
                 "height": body.height,
                 "duration_sec": body.duration_sec,
-                "steps": body.steps if body.steps is not None else default_steps,
-                "guidance_scale": (
-                    1.0
-                    if use_wan_lightning
-                    else (body.guidance_scale if body.guidance_scale is not None else default_cfg)
-                ),
+                "steps": steps,
+                "guidance_scale": guidance,
+                "h3_turbo": bool(turbo),
                 "creativity": round(float(body.creativity), 3),
                 "generate_audio": effective_audio,
                 "wan_lightning": use_wan_lightning,
@@ -305,6 +319,8 @@ def submit_video_edit_job(
 
     spec = FEATURES[body.model_variant]
     img_paths = resolve_assets_or_404(container, body.reference_image_asset_ids)
+    if any((item.repo_or_path.strip(), item.weight_name) in TURBO_STEPS for item in body.loras):
+        raise HTTPException(422, "FL2VA Turbo 预设不适用于参考编辑任务。")
     vid_paths = resolve_assets_or_404(container, body.reference_video_asset_ids)
     aud_paths = resolve_assets_or_404(container, body.reference_audio_asset_ids)
     resolved_loras = resolve_loras_or_404(container, body.loras)

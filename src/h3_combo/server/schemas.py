@@ -204,13 +204,13 @@ class AccelerationStatusResponse(BaseModel):
 
     config: AccelerationConfig = Field(description="用户当前的加速配置开关。")
     resolved_flash_vram: ResolvedAccelerationPlan = Field(
-        description="Flash 14B 在 VRAM 常驻模式下的实际生效加速方案。"
+        description="Flash 14B 在 VRAM 常驻模式下的预计方案，实际值见任务 metrics。"
     )
     resolved_pro_vram: ResolvedAccelerationPlan = Field(
-        description="Pro 33B 在 VRAM 常驻模式下的实际生效加速方案。"
+        description="Pro 33B 在 VRAM 常驻模式下的预计方案，实际值见任务 metrics。"
     )
     resolved_pro_offload: ResolvedAccelerationPlan = Field(
-        description="Pro 33B 在异步换页模式下的实际生效加速方案。"
+        description="Pro 33B 在异步换页模式下的预计方案，实际值见任务 metrics。"
     )
 
 

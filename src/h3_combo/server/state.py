@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -59,18 +60,19 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         accel_config_getter=pipeline_service.get_acceleration_config,
     )
 
-    raw_loader = (
-        pipeline_service.cuda_engine.load_component
-        if hardware.effective_engine == EngineMode.CUDA
-        else pipeline_service.mock_engine.load_component
-    )
-
     def _tracked_loader(
         component_id: ComponentId,
         tier: StorageTier,
         quant_mode: QuantMode,
+        *,
+        stop_event: threading.Event | None = None,
     ) -> Any:
-        handle = raw_loader(component_id, tier, quant_mode)
+        if hardware.effective_engine == EngineMode.CUDA:
+            handle = pipeline_service.cuda_engine.load_component(
+                component_id, tier, quant_mode, stop_event=stop_event
+            )
+        else:
+            handle = pipeline_service.mock_engine.load_component(component_id, tier, quant_mode)
         prefetcher.mark_component_cached(component_id)
         return handle
 

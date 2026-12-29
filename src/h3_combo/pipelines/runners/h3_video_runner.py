@@ -21,6 +21,7 @@ from h3_combo.pipelines.media_io import (
 )
 from h3_combo.pipelines.prompt_cache import fingerprint_media_paths
 from h3_combo.pipelines.runners.context import RunnerContext, RunnerResult
+from h3_combo.pipelines.runners.h3_modular import cache_single_phase_encoder
 from h3_combo.scheduler.queue import JobStage
 
 
@@ -59,6 +60,12 @@ def run_h3_video(
         use_hyperflow_flash_blocks=is_flash_video,
     )
 
+    if ctx.payload.get("upscale_source_video_path"):
+        supported = getattr(pipe, "input_names", None) or ()
+        if not {"video", "strength"}.issubset(supported):
+            raise RuntimeError(
+                "当前 H3 流水线不支持源视频和重绘强度，无法精修，已停止以免重新生成。"
+            )
     te_entry = engine._manager.get_component_entry(ComponentId.H3_TEXT_ENCODER)
     vae_entry = engine._manager.get_component_entry(ComponentId.H3_VIDEO_VAE)
     transformer_key = "transformer_ref" if is_ref2va else "transformer"
@@ -120,6 +127,9 @@ def run_h3_video(
         rc.plan.h3_video_vae_mode.value,
         vae=vae_handle,
     )
+    if hasattr(ctx, "metrics"):
+        ctx.metrics["steps"] = steps
+        ctx.metrics["vae"] = getattr(vae_handle, "_h3_light_vae_mode", "stock_36l")
     if not rc.isolate_h3_phases:
         audio_vae = getattr(pipe, "audio_vae", None)
         if audio_vae is not None and hasattr(audio_vae, "set_attention_backend"):
@@ -132,7 +142,7 @@ def run_h3_video(
             duration_sec=duration_sec,
             block_chunked=bool(getattr(transformer, "_h3_block_chunk_applied", False)),
         )
-        apply_offload_engine(
+        actual_offload = apply_offload_engine(
             pipe,
             transformer,
             rc.plan.offload_engine,
@@ -140,12 +150,16 @@ def run_h3_video(
             reserve_vram_gb=vid_reserve_gb,
         )
 
+        if hasattr(ctx, "metrics"):
+            ctx.metrics["offload"] = actual_offload
+
     call_kwargs: dict[str, Any] = {
         "prompt": rc.prompt,
         "width": width,
         "height": height,
         "num_frames": num_frames,
-        "num_inference_steps": steps,
+        # MiniMaxH3Scheduler 的终点不执行模型，Turbo 的 4/8 次评估需要 5/9 个网格点。
+        "num_inference_steps": steps + int(bool(ctx.payload.get("h3_turbo"))),
         "guidance_scale": rc.guidance_scale,
         "generator": rc.torch_mod.Generator("cuda").manual_seed(rc.seed),
         "callback_on_step_end": engine._build_step_callback(ctx, rc.report, steps, rc.plan_summary),
@@ -186,7 +200,11 @@ def run_h3_video(
             media_fp_items.append((f"ref_aud_{idx}", Path(aud_p)))
         if references:
             call_kwargs["references"] = references
-    visual_fp = fingerprint_media_paths(media_fp_items) if media_fp_items else None
+    visual_fp = (
+        fingerprint_media_paths(media_fp_items)
+        if media_fp_items and getattr(rc.plan, "enable_prompt_cache", True) and not rc.loras_payload
+        else None
+    )
 
     if rc.isolate_h3_phases:
         result, transformer, mounted_loras = engine._run_h3_modular_two_phase(
@@ -206,16 +224,17 @@ def run_h3_video(
             seed=rc.seed,
         )
     else:
-        result = engine._run_pipe_with_oom_fallback(
-            pipe=pipe,
-            transformer=transformer,
-            call_kwargs=call_kwargs,
-            current_offload=rc.plan.offload_engine,
-            report=rc.report,
-            steps=steps,
-            creativity=rc.creativity,
-            seed=rc.seed,
-        )
+        with cache_single_phase_encoder(engine, pipe, rc, call_kwargs, visual_fp):
+            result = engine._run_pipe_with_oom_fallback(
+                pipe=pipe,
+                transformer=transformer,
+                call_kwargs=call_kwargs,
+                current_offload=rc.plan.offload_engine,
+                report=rc.report,
+                steps=steps,
+                creativity=rc.creativity,
+                seed=rc.seed,
+            )
 
     rc.report(JobStage.MUX, steps, steps, "正在将 24fps 视频与 32kHz 立体声音频混流为 MP4...")
     frames = result["videos"][0] if isinstance(result["videos"][0], list) else result["videos"]

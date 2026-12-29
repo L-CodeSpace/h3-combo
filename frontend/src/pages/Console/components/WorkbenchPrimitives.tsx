@@ -11,15 +11,14 @@ import {
   Sparkles,
   Zap,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
-import { cn } from "@/lib/utils";
-import { BATCH_COUNT_OPTIONS } from "../constants";
+import { Slider } from "@/components/ui/slider";
 import type {
   FeatureId,
   FeatureReadinessItem,
@@ -232,27 +231,28 @@ export function BatchCountPicker({
   value: number;
   onChange: (count: number) => void;
 }) {
+  const labelId = useId();
+
   return (
-    <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-2.5 py-1.5 text-xs">
-      <span className="text-muted-foreground">一次出片</span>
-      <div className="inline-flex items-center gap-1">
-        {BATCH_COUNT_OPTIONS.map((count) => (
-          <button
-            key={count}
-            type="button"
-            onClick={() => onChange(count)}
-            className={cn(
-              "h-6 min-w-7 rounded px-1.5 text-[11px] transition-colors",
-              value === count
-                ? "bg-primary font-semibold text-primary-foreground shadow-2xs"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground"
-            )}
-          >
-            {count}
-            {unit}
-          </button>
-        ))}
-      </div>
+    <div className="flex items-center gap-3 rounded-lg border border-border/80 bg-background px-2.5 py-1.5 text-xs">
+      <span id={labelId} className="shrink-0 text-muted-foreground">
+        一次出片
+      </span>
+      <Slider
+        aria-labelledby={labelId}
+        className="min-w-0 flex-1 py-1.5"
+        min={1}
+        max={10}
+        step={1}
+        value={[value]}
+        onValueChange={(next) => {
+          const count = typeof next === "number" ? next : next[0];
+          if (count !== undefined) onChange(count);
+        }}
+      />
+      <span className="min-w-10 shrink-0 rounded bg-primary/10 px-1.5 py-1 text-center font-semibold tabular-nums text-primary">
+        {value}{unit}
+      </span>
     </div>
   );
 }

@@ -22,6 +22,7 @@ from h3_combo.acceleration import (
     remove_partial_block_swap,
     remove_taylor_cache,
     reset_taylor_cache,
+    unwrap_compiled_modules,
 )
 from h3_combo.catalog import ComponentId, StorageTier
 from h3_combo.config import HardwareProfile
@@ -416,6 +417,129 @@ def detach_and_purge_component(
     flush_cuda_cache()
 
 
+def _encoding_key(
+    component: ComponentId,
+    plan: Any,
+    kwargs: dict[str, Any],
+    visual_fp: str | None,
+    loras: Any,
+) -> str | None:
+    visual = any(k in kwargs for k in ("references", "image", "last_image", "mask_image", "video"))
+    if not getattr(plan, "enable_prompt_cache", True) or (visual and not visual_fp) or loras:
+        return None
+    extra = {
+        "encoder": getattr(plan, "h3_text_encoder_mode", H3TextEncoderMode.FULL_32B),
+        "quant": getattr(plan, "text_encoder_quant", None),
+        "cfg": kwargs.get("guidance_scale", 1.0),
+        "visual": visual_fp,
+    }
+    if visual:
+        # Ref2VA 的归一化会按时长截帧，首尾帧会按画布尺寸预处理。
+        extra.update({k: kwargs.get(k) for k in ("width", "height", "num_frames")})
+    return PromptEmbeddingCache.make_key(
+        f"h3_te:{component.value}",
+        prompt=str(kwargs.get("prompt", "")),
+        negative_prompt=str(kwargs.get("negative_prompt", "")),
+        extra=extra,
+    )
+
+
+def _save_encoding(cache: PromptEmbeddingCache, key: str, state: Any) -> None:
+    # 只保存文本块输出。图像、关键帧、参考音视频及本次请求参数仍由前置块生成。
+    values = getattr(state, "intermediates", None)
+    if values is None:
+        values = state.values
+    if values.get("prompt_embeds") is None:
+        return
+    tensors = {k: values[k] for k in ("prompt_embeds", "text_token_tags") if k in values}
+    tensors["device"] = str(getattr(tensors["prompt_embeds"], "device", "cpu"))
+    cache.put(key, tensors)
+
+
+def _restore_encoding(state: Any, cached: dict[str, Any]) -> None:
+    device = cached.pop("device")
+    if device != "cpu":
+        cached["prompt_embeds"] = cached["prompt_embeds"].to(device)
+    # Diffusers 的 text_token_tags 由编码器在 CPU 上创建。
+    for name, value in cached.items():
+        if hasattr(state, "intermediates"):
+            state.intermediates[name] = value
+        else:
+            state.set(name, value)
+
+
+class _CachedEncoder:
+    """仅在本次单阶段调用中代理文本块，保留流水线自身的组装、卸载及 OOM 重试。"""
+
+    def __init__(self, block: Any, cache: PromptEmbeddingCache, key: str) -> None:
+        self.block = block
+        self.cache = cache
+        self.key = key
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.block, name)
+
+    def __call__(self, pipe: Any, state: Any, **kwargs: Any) -> tuple[Any, Any]:
+        cached = self.cache.get(self.key)
+        if cached is not None:
+            _restore_encoding(state, cached)
+            return pipe, state
+        pipe, state = self.block(pipe, state, **kwargs)
+        _save_encoding(self.cache, self.key, state)
+        return pipe, state
+
+
+class _StageBlock:
+    """单阶段推理在进入去噪和解码前切换计时阶段。"""
+
+    def __init__(self, block: Any, rc: Any, stage: JobStage) -> None:
+        self.block = block
+        self.rc = rc
+        self.stage = stage
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.block, name)
+
+    def __call__(self, pipe: Any, state: Any, **kwargs: Any) -> tuple[Any, Any]:
+        if self.stage == JobStage.DENOISE:
+            self.rc.report(self.stage, 0, self.rc.steps, "正在去噪...")
+        else:
+            self.rc.report(self.stage, self.rc.steps, self.rc.steps, "正在解码...")
+        result: tuple[Any, Any] = self.block(pipe, state, **kwargs)
+        return result
+
+
+@contextlib.contextmanager
+def cache_single_phase_encoder(
+    engine: Any,
+    pipe: Any,
+    rc: Any,
+    kwargs: dict[str, Any],
+    visual_fp: str | None,
+) -> Iterator[None]:
+    blocks = getattr(getattr(pipe, "_blocks", None), "sub_blocks", {})
+    original = {}
+    try:
+        if "text_encoder" in blocks and hasattr(engine, "_prompt_cache"):
+            key = _encoding_key(
+                rc.spec.primary_component, rc.plan, kwargs, visual_fp, rc.loras_payload
+            )
+            if key:
+                original["text_encoder"] = blocks["text_encoder"]
+                blocks["text_encoder"] = _CachedEncoder(
+                    blocks["text_encoder"], engine._prompt_cache, key
+                )
+        for stage in (JobStage.DENOISE, JobStage.DECODE):
+            name = next((n for n in blocks if n.split(".")[0] == stage.value), None)
+            if name:
+                original[name] = blocks[name]
+                blocks[name] = _StageBlock(blocks[name], rc, stage)
+        yield
+    finally:
+        for name, block in original.items():
+            blocks[name] = block
+
+
 def run_h3_modular_two_phase(
     engine: Any,
     *,
@@ -488,7 +612,13 @@ def run_h3_modular_two_phase(
         elif name is not None and name not in state.values and default is not None:
             state.set(name, default, kwargs_type)
 
-    phase1_blocks = sub_items[: te_idx + 1]
+    def _prepare() -> None:
+        nonlocal pipe, state
+        with torch_mod.no_grad():
+            for _, prepare in sub_items[:te_idx]:
+                pipe, state = prepare(pipe, state)
+
+    encoder_block = sub_items[te_idx][1]
     phase2_blocks = sub_items[te_idx + 1 :]
 
     te_mode = getattr(plan, "h3_text_encoder_mode", H3TextEncoderMode.FULL_32B)
@@ -502,35 +632,16 @@ def run_h3_modular_two_phase(
         else ("4B ClipProj" if te_mode == H3TextEncoderMode.CLIPPROJ_4B else "32B 原版")
     )
 
-    # 跨请求图 + 文多模态 Embedding 缓存（借鉴 ComfyUI 节点缓存）：
-    # 纯文生图/文生视频以及已提供文件内容 SHA-256 指纹的多图修图/图生视频/首尾帧/Ref2VA，
-    # 换 Seed 或调分辨率/步数命中时直接 0 秒跳过文本编码器！
     has_visual_te_inputs = any(
         k in safe_kwargs for k in ("references", "image", "last_image", "mask_image", "video")
     )
-    can_use_phase1_cache = getattr(plan, "enable_prompt_cache", True) and (
-        (not has_visual_te_inputs) or bool(visual_fingerprint)
+    phase1_cache_key = _encoding_key(
+        primary_component_id, plan, safe_kwargs, visual_fingerprint, effective_loras
     )
-    phase1_cache_key: str | None = None
-    cached_phase1: dict[str, Any] | None = None
-    if can_use_phase1_cache:
-        cache_extra: dict[str, Any] = {
-            "do_cfg": float(safe_kwargs.get("guidance_scale", 1.0)) > 1.0,
-            "te_mode": te_mode.value,
-        }
-        if visual_fingerprint:
-            cache_extra["visual_fp"] = visual_fingerprint
-        phase1_cache_key = PromptEmbeddingCache.make_key(
-            f"h3_phase1:{primary_component_id.value}:{transformer_key}",
-            prompt=str(safe_kwargs.get("prompt", "")),
-            negative_prompt=str(safe_kwargs.get("negative_prompt", "")),
-            extra=cache_extra,
-        )
-        cached_phase1 = engine._prompt_cache.get(phase1_cache_key)
-
-    if cached_phase1 is not None and hasattr(state, "intermediates"):
-        for k, v in cached_phase1.items():
-            state.intermediates[k] = v
+    cached_phase1 = engine._prompt_cache.get(phase1_cache_key) if phase1_cache_key else None
+    if cached_phase1 is not None:
+        _prepare()
+        _restore_encoding(state, cached_phase1)
         report(
             JobStage.ENCODE,
             0,
@@ -664,27 +775,12 @@ def run_h3_modular_two_phase(
                 f"正在使用 {te_mode_label} 编码提示词与参考素材（双阶段 1/2）...",
             )
             engine._log_memory_checkpoint(f"H3 双阶段 1/2 文本编码前（{te_mode_label}）")
-            before_keys = (
-                set(state.intermediates.keys())
-                if isinstance(getattr(state, "intermediates", None), dict)
-                else set()
-            )
+            _prepare()
             with torch_mod.no_grad():
-                for _blk_name, blk in phase1_blocks:
-                    pipe, state = blk(pipe, state)
+                pipe, state = encoder_block(pipe, state)
             engine._log_memory_checkpoint(f"H3 双阶段 1/2 文本编码完成（{te_mode_label}）")
-
-            if phase1_cache_key is not None and isinstance(
-                getattr(state, "intermediates", None), dict
-            ):
-                added = {
-                    k: v
-                    for k, v in state.intermediates.items()
-                    if k not in before_keys and v is not None
-                }
-                if added:
-                    with contextlib.suppress(Exception):
-                        engine._prompt_cache.put(phase1_cache_key, added)
+            if phase1_cache_key is not None:
+                _save_encoding(engine._prompt_cache, phase1_cache_key, state)
         finally:
             # 阶段隔离屏障：
             # - ClipProj 编码器：仅迁回宿主机 CPU RAM 常驻待命（~0.5s，零显存占用、下次秒用）；
@@ -710,6 +806,7 @@ def run_h3_modular_two_phase(
         transformer = primary_entry.handle
     else:
         report(JobStage.DENOISE, 0, steps, "正在载入 DiT 主干进入去噪推理（低内存双阶段 2/2）...")
+        engine._compiled_ids.discard(primary_component_id)
         transformer = engine.load_component(
             primary_component_id,
             primary_entry.tier,
@@ -730,7 +827,9 @@ def run_h3_modular_two_phase(
         transformer,
         enable_block_chunk=want_block_chunk,
     )
-    apply_attention_backend(transformer, plan.attention_backend)
+    active_attn = apply_attention_backend(transformer, plan.attention_backend)
+    if hasattr(engine, "_job_metrics"):
+        engine._job_metrics["attention"] = active_attn
     # set_attention_backend 会同步更新 diffusers 全局默认，重新锁定 fp32 audio_vae 为原生 SDPA
     audio_vae = getattr(pipe, "audio_vae", None)
     if audio_vae is not None and hasattr(audio_vae, "set_attention_backend"):
@@ -738,17 +837,20 @@ def run_h3_modular_two_phase(
             audio_vae.set_attention_backend("native")
     if plan.cache_strategy not in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
         remove_taylor_cache(transformer)
+    if plan.compile_mode == CompileMode.OFF and primary_component_id in engine._compiled_ids:
+        unwrap_compiled_modules(transformer)
+        engine._compiled_ids.discard(primary_component_id)
     if primary_component_id not in engine._compiled_ids:
-        transformer, _ = apply_cache_and_compile(
+        transformer, applied = apply_cache_and_compile(
             transformer,
             cache_strategy=plan.cache_strategy,
             cache_threshold=plan.cache_threshold,
             compile_mode=plan.compile_mode,
         )
-        if plan.compile_mode.value != "off":
+        if any(tag.startswith("regional_compile(") for tag in applied or ()):
             engine._compiled_ids.add(primary_component_id)
             primary_entry.handle = transformer
-    elif plan.cache_strategy in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
+    else:
         transformer, _ = apply_cache_and_compile(
             transformer,
             cache_strategy=plan.cache_strategy,
@@ -757,7 +859,7 @@ def run_h3_modular_two_phase(
         )
     reset_taylor_cache(
         transformer,
-        num_branches=2 if float(safe_kwargs.get("guidance_scale", 1.0)) > 1.0 else 1,
+        num_branches=1,
     )
     chunked_count = apply_chunked_feed_forward(transformer)
 
@@ -779,7 +881,7 @@ def run_h3_modular_two_phase(
     # 少步（<=10 步，如 Flash 14B 6 步 / H3-Image 6 步）跳过 ~50s 连续块打包与锁页池分配，
     # 直接使用零打包双流异步预取，初始化从 ~55s 压至 ~4s。
     use_coalesced_swap = steps > 10
-    _apply_offload_compat(
+    selected_offload = _apply_offload_compat(
         pipe,
         transformer,
         plan.offload_engine,
@@ -789,6 +891,8 @@ def run_h3_modular_two_phase(
     )
     # 若实际 Partial BlockSwap 计算结果是全块常驻（swapped_blocks == 0，零换页钩子），
     # 且用户开启了区域编译，则安全放行 compile_repeated_blocks()（HyperFlow INT8 在内部跳过）。
+    if hasattr(engine, "_job_metrics"):
+        engine._job_metrics["offload"] = selected_offload
     swap_plan = getattr(transformer, "_h3_partial_block_swap_plan", None)
     req_compile = getattr(engine, "_requested_compile_mode", None)
     if (
@@ -800,11 +904,11 @@ def run_h3_modular_two_phase(
     ):
         transformer, compiled_tags = apply_cache_and_compile(
             transformer,
-            cache_strategy=CacheStrategy.NONE,
+            cache_strategy=plan.cache_strategy,
             cache_threshold=plan.cache_threshold,
             compile_mode=CompileMode.REGIONAL_DEFAULT,
         )
-        if compiled_tags:
+        if any(tag.startswith("regional_compile(") for tag in compiled_tags):
             engine._compiled_ids.add(primary_component_id)
             primary_entry.handle = transformer
 
@@ -820,6 +924,9 @@ def run_h3_modular_two_phase(
         decode_blocks = []
 
     saved_vals, saved_inters = _snapshot_pipeline_state(state)
+    saved_mapping = {k: list(v) for k, v in getattr(state, "kwargs_mapping", {}).items()}
+    generator: Any = safe_kwargs.get("generator")
+    rng_state = generator.get_state() if hasattr(generator, "get_state") else None
     report(JobStage.DENOISE, 0, steps, f"正在绘制画面（第 0/{steps} 步）...")
     engine._log_memory_checkpoint("H3 双阶段 2/2 去噪开始")
 
@@ -869,7 +976,7 @@ def run_h3_modular_two_phase(
         remove_partial_block_swap(transformer)
         engine._flush_cache()
         apply_hyperflow_flash_optimizations(transformer, enable_block_chunk=True)
-        _apply_offload_compat(
+        retry_offload = _apply_offload_compat(
             pipe,
             transformer,
             plan.offload_engine,
@@ -877,9 +984,11 @@ def run_h3_modular_two_phase(
             reserve_vram_gb=retry_reserve,
             coalesce_swapped=False,
         )
+        if hasattr(engine, "_job_metrics"):
+            engine._job_metrics.update(offload=retry_offload, oom_retry=True)
         reset_taylor_cache(
             transformer,
-            num_branches=2 if float(safe_kwargs.get("guidance_scale", 1.0)) > 1.0 else 1,
+            num_branches=1,
         )
         report(
             JobStage.DENOISE,
@@ -891,8 +1000,18 @@ def run_h3_modular_two_phase(
             f"H3 双阶段 2/2 OOM 自愈重试开始（预留 {retry_reserve:.1f} GB）"
         )
         retry_state = _restore_pipeline_state(pipeline_state_cls, saved_vals, saved_inters)
-        state = _run_blocks_once(denoise_blocks, retry_state)
+        if saved_mapping:
+            retry_state.kwargs_mapping.update(saved_mapping)
+        if rng_state is not None:
+            generator.set_state(rng_state)
+        state = retry_state
+        state = _run_blocks_once(denoise_blocks, state)
 
+    if mounted_loras:
+        # 双阶段解码前会解绑 transformer，必须先在组件仍可达时卸载适配器。
+        remove_partial_block_swap(transformer)
+        engine._unload_loras()
+        mounted_loras = []
     if decode_blocks:
         # 去噪完毕立即将 DiT 零写回迁出显存（~0.3s 归还 ~14 GB VRAM），
         # 让 Sol-H3-VAE / 标准 3D VAE 与立体声 audio_vae 独享整卡显存，杜绝解码 OOM！

@@ -92,8 +92,16 @@ def _configure_wan_lightning(
                 activity=engine._activity,
             )
             if high_lora_path is not None and low_lora_path is not None:
-                n_hi = attach_wan_lightning_lora(rc.transformer, high_lora_path)
-                n_lo = attach_wan_lightning_lora(low_transformer, low_lora_path)
+                n_hi = n_lo = 0
+                try:
+                    n_hi = attach_wan_lightning_lora(rc.transformer, high_lora_path)
+                    n_lo = attach_wan_lightning_lora(low_transformer, low_lora_path)
+                finally:
+                    if not n_hi or not n_lo:
+                        clear_wan_lightning_lora(rc.transformer)
+                        clear_wan_lightning_lora(low_transformer)
+                if not n_hi or not n_lo:
+                    raise RuntimeError("Lightning 权重未匹配两个 Wan 专家，已停止少步推理。")
                 rc.transformer._wan_lightning_tag = lightning_tag
                 low_transformer._wan_lightning_tag = lightning_tag
                 logger.info(
@@ -101,6 +109,8 @@ def _configure_wan_lightning(
                     n_hi,
                     n_lo,
                 )
+            else:
+                raise RuntimeError("未取得完整的 Wan Lightning 双专家权重。")
         guidance_scale = 1.0
         sched = getattr(pipe, "scheduler", None)
         if sched is not None and hasattr(sched, "config"):
@@ -227,7 +237,9 @@ def run_wan22_video(engine: Any, rc: RunnerContext) -> RunnerResult:
         msg = f"Wan 2.2 低噪专家组件 '{low_cid.value}' 未加载，无法执行双专家推理。"
         raise RuntimeError(msg)
     low_transformer = low_entry.handle
-    apply_attention_backend(low_transformer, rc.plan.attention_backend)
+    low_attn = apply_attention_backend(low_transformer, rc.plan.attention_backend)
+    if hasattr(ctx, "metrics"):
+        ctx.metrics["attention_low_noise"] = low_attn
 
     with engine._pipe_lock:
         pipe = engine._pipe_cache.get(cache_key)
@@ -299,6 +311,8 @@ def run_wan22_video(engine: Any, rc: RunnerContext) -> RunnerResult:
     else:
         pipe.to("cuda")
 
+    if hasattr(ctx, "metrics"):
+        ctx.metrics["offload"] = wan_offload.value
     width = align_dimension(int(ctx.payload.get("width", 832)), multiple=16)
     height = align_dimension(int(ctx.payload.get("height", 480)), multiple=16)
     duration_sec = float(ctx.payload.get("duration_sec", 5.0))

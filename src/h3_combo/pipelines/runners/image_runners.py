@@ -18,6 +18,7 @@ from h3_combo.pipelines.media_io import align_dimension, load_rgb_image, save_pn
 from h3_combo.pipelines.prompt_cache import PromptEmbeddingCache, fingerprint_media_paths
 from h3_combo.pipelines.prompt_compilers import compile_flux3_layout_prompt, compile_qwen21_prompt
 from h3_combo.pipelines.runners.context import RunnerContext, RunnerResult
+from h3_combo.pipelines.runners.h3_modular import cache_single_phase_encoder
 from h3_combo.scheduler.queue import JobStage
 
 logger = logging.getLogger(__name__)
@@ -215,7 +216,11 @@ def run_h3_image(engine: Any, rc: RunnerContext) -> RunnerResult:
         mask_p = Path(mask_img_path)
         call_kwargs["mask_image"] = load_rgb_image(mask_p)
         media_fp_items.append(("mask_img", mask_p))
-    visual_fp = fingerprint_media_paths(media_fp_items) if media_fp_items else None
+    visual_fp = (
+        fingerprint_media_paths(media_fp_items)
+        if media_fp_items and getattr(rc.plan, "enable_prompt_cache", True) and not rc.loras_payload
+        else None
+    )
 
     if rc.isolate_h3_phases:
         images, transformer, mounted_loras = engine._run_h3_modular_two_phase(
@@ -235,16 +240,17 @@ def run_h3_image(engine: Any, rc: RunnerContext) -> RunnerResult:
             seed=rc.seed,
         )
     else:
-        images = engine._run_pipe_with_oom_fallback(
-            pipe=pipe,
-            transformer=transformer,
-            call_kwargs=call_kwargs,
-            current_offload=rc.plan.offload_engine,
-            report=rc.report,
-            steps=rc.steps,
-            creativity=rc.creativity,
-            seed=rc.seed,
-        )
+        with cache_single_phase_encoder(engine, pipe, rc, call_kwargs, visual_fp):
+            images = engine._run_pipe_with_oom_fallback(
+                pipe=pipe,
+                transformer=transformer,
+                call_kwargs=call_kwargs,
+                current_offload=rc.plan.offload_engine,
+                report=rc.report,
+                steps=rc.steps,
+                creativity=rc.creativity,
+                seed=rc.seed,
+            )
     rc.report(JobStage.DECODE, rc.steps, rc.steps, "正在保存生成的 PNG 图像...")
     out_png = ctx.output_dir / "output.png"
     save_png_with_metadata(images[0], out_png, rc.png_meta)

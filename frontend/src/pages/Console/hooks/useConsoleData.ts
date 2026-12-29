@@ -33,6 +33,7 @@ import type {
   PromptLlmConfigUpdatePayload,
   QualityPreset,
   ServerActivitySnapshot,
+  SmartLoadContext,
   SmartLoadPlan,
   StorageTier,
   SystemStatusResponse,
@@ -274,10 +275,14 @@ export function useConsoleData() {
   );
 
   const runSmartExecute = useCallback(
-    async (featureId: FeatureId, onReadySubmit?: () => Promise<void>) => {
+    async (
+      featureId: FeatureId,
+      onReadySubmit?: () => Promise<void>,
+      context?: SmartLoadContext
+    ) => {
       setIsSmartExecuting(true);
       try {
-        const { status, data } = await executeSmartModelLoad(featureId);
+        const { status, data } = await executeSmartModelLoad(featureId, context);
         setSmartPlan(null);
         setDryRunResult(null);
 
@@ -323,10 +328,14 @@ export function useConsoleData() {
   );
 
   const requestSmartLoad = useCallback(
-    async (featureId: FeatureId, onReadySubmit?: () => Promise<void>) => {
+    async (
+      featureId: FeatureId,
+      onReadySubmit?: () => Promise<void>,
+      context?: SmartLoadContext
+    ) => {
       setBusyFeatureId(featureId);
       try {
-        const plan = await planSmartModelLoad(featureId);
+        const plan = await planSmartModelLoad(featureId, context);
         if (plan.already_ready) {
           if (onReadySubmit) {
             await onReadySubmit();
@@ -338,7 +347,7 @@ export function useConsoleData() {
 
         // 两个小功能可直接共存且无需弹窗确认时，静默直接载入
         if (plan.can_coexist && !plan.requires_confirmation && plan.executable) {
-          return await runSmartExecute(featureId, onReadySubmit);
+          return await runSmartExecute(featureId, onReadySubmit, context);
         }
 
         // 需要降级到内存、卸载到硬盘或改用异步换页时，弹出确认模态框
@@ -369,7 +378,10 @@ export function useConsoleData() {
   const confirmSmartLoad = useCallback(async () => {
     if (!smartPlan) return;
     const pendingRun = pendingSubmitRef.current?.run;
-    await runSmartExecute(smartPlan.target_feature, pendingRun);
+    await runSmartExecute(smartPlan.target_feature, pendingRun, {
+      quality_preset: smartPlan.after_budget.quality_preset,
+      video_duration_sec: smartPlan.after_budget.video_duration_sec,
+    });
   }, [smartPlan, runSmartExecute]);
 
   const cancelSmartLoad = useCallback(() => {

@@ -200,9 +200,15 @@ def apply_taylor_residual_cache(
     """为任意包含 `blocks`/`transformer_blocks` 的 DiT 主干挂载 TaylorSeer 残差预测跳步缓存。"""
     if transformer is None:
         return False
-    if getattr(transformer, "_h3_taylor_cache_ctrl", None) is not None:
-        reset_taylor_cache(transformer)
+    existing = getattr(transformer, "_h3_taylor_cache_ctrl", None)
+    if type(existing) is _TaylorSeerController:
+        existing.threshold = float(threshold)
+        existing.max_skip_steps = max(1, int(max_skip_steps))
+        existing.warmup_steps = max(1, int(warmup_steps))
+        existing.reset()
         return True
+    if existing is not None:
+        remove_taylor_cache(transformer)
 
     found = find_transformer_blocks(transformer)
     if found is None:
@@ -347,8 +353,11 @@ def apply_mag_residual_cache(
     if transformer is None:
         return False
     existing = getattr(transformer, "_h3_taylor_cache_ctrl", None)
-    if isinstance(existing, _MagCacheController):
-        reset_taylor_cache(transformer)
+    if type(existing) is _MagCacheController:
+        existing.threshold = float(threshold)
+        existing.max_skip_steps = max(1, int(max_skip_steps))
+        existing.warmup_steps = max(1, int(warmup_steps))
+        existing.reset()
         return True
     if existing is not None:
         remove_taylor_cache(transformer)

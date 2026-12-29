@@ -21,6 +21,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from h3_combo.catalog import FEATURES, ComponentId, FeatureId, QualityPreset, StorageTier
+from h3_combo.config import EngineMode
 from h3_combo.pipelines.media_io import concat_video_segments_mp4, extract_video_frame
 from h3_combo.scheduler.activity import (
     ActivityEventLevel,
@@ -125,6 +126,9 @@ class JobProgressSnapshot(BaseModel):
         default_factory=dict,
         description="任务关键参数摘要（宽、高、时长、步数、CFG、Seed 等），便于跨刷新回显与复用。",
     )
+    metrics: dict[str, Any] = Field(
+        default_factory=dict, description="推理实测指标，长视频按段记录。"
+    )
     status: JobStatus = Field(description="任务状态（queued/running/completed/failed/cancelled）。")
     stage: JobStage = Field(description="当前执行阶段（encode/denoise/decode/mux/done）。")
     step: int = Field(description="当前已完成去噪步数。")
@@ -197,6 +201,10 @@ JobExecutorFn = Callable[
 ]
 
 
+class JobCancelledError(RuntimeError):
+    """推理回调收到明确取消信号。"""
+
+
 @dataclass
 class JobContext:
     """传递给具体推理流水线执行器的上下文对象。"""
@@ -207,6 +215,7 @@ class JobContext:
     output_dir: Path
     execution_tier: StorageTier
     cancel_event: threading.Event
+    metrics: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -221,6 +230,7 @@ class _JobRecord:
     owner_id: str | None = None
     prompt_preview: str = ""
     params_summary: dict[str, Any] = field(default_factory=dict)
+    metrics: dict[str, Any] = field(default_factory=dict)
     job_priority: JobPriority = JobPriority.NORMAL
     enqueue_seq: int = 0
     is_long_video: bool = False
@@ -312,6 +322,7 @@ class VramPriorityJobQueue:
             owner_id=snap.owner_id,
             prompt_preview=snap.prompt_preview,
             params_summary=dict(snap.params_summary),
+            metrics=dict(snap.metrics),
             job_priority=snap.job_priority,
             is_long_video=snap.is_long_video,
             segment_durations=snap.segment_durations,
@@ -333,6 +344,12 @@ class VramPriorityJobQueue:
             artifact_paths=artifact_paths,
             error=snap.error,
         )
+        if rec.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+            rec.status = JobStatus.FAILED
+            rec.stage = JobStage.FAILED
+            rec.eta_seconds = None
+            rec.finished_at = datetime.now(UTC)
+            rec.error = rec.message = "服务重启中断任务，历史快照不含完整输入，请重新提交。"
         self._jobs[rec.job_id] = rec
         return rec
 
@@ -589,7 +606,7 @@ class VramPriorityJobQueue:
         cleanup_long_video_scratch(output_dir)
 
     def _merge_completed_segments_if_any(self, rec: _JobRecord) -> Path | None:
-        seg_paths = [p for p in rec.completed_segment_paths if p.is_file()]
+        seg_paths = list(rec.completed_segment_paths)
         if not seg_paths:
             return None
         merged_mp4 = rec.output_dir / "output.mp4"
@@ -598,6 +615,8 @@ class VramPriorityJobQueue:
             merged_mp4,
             fps=FEATURES[rec.feature_id].native_fps,
             metadata_tag=f"job={rec.job_id};long_video=1",
+            durations=rec.segment_durations[: len(seg_paths)],
+            allow_mock=self._manager.hardware.effective_engine == EngineMode.MOCK,
         )
         return merged_mp4
 
@@ -657,6 +676,8 @@ class VramPriorityJobQueue:
                     merged_path,
                     fps=FEATURES[target_rec.feature_id].native_fps,
                     metadata_tag=f"job={target_rec.job_id};partial=1",
+                    durations=target_rec.segment_durations[: len(seg_paths_to_merge)],
+                    allow_mock=self._manager.hardware.effective_engine == EngineMode.MOCK,
                 )
             except Exception as exc:
                 logger.warning("提前中止拼接长视频失败（job=%s）：%s", job_id, exc)
@@ -671,7 +692,7 @@ class VramPriorityJobQueue:
             target_rec.eta_seconds = 0.0
             target_rec.message = (
                 f"已提前中止：前 {target_rec.completed_segments}/{target_rec.total_segments} "
-                "段已自动拼接为完整视频"
+                + ("段已自动拼接为完整视频" if merged_path else "段已保留，拼接失败")
             )
             target_rec.finished_at = datetime.now(UTC)
             self._persist_job_meta_locked(target_rec)
@@ -873,6 +894,7 @@ class VramPriorityJobQueue:
             feature_id=rec.feature_id,
             prompt_preview=rec.prompt_preview,
             params_summary=dict(rec.params_summary),
+            metrics=dict(rec.metrics),
             status=rec.status,
             stage=rec.stage,
             step=rec.step,
@@ -1011,6 +1033,21 @@ class VramPriorityJobQueue:
         msg = f"第 {seg_num} 段未产出有效 MP4 视频。"
         raise RuntimeError(msg)
 
+    def _execute_or_cancel(self, ctx: JobContext, rec: _JobRecord) -> list[Path]:
+        try:
+            return self._executor(ctx, self._make_progress_reporter(rec))
+        except JobCancelledError:
+            if not ctx.cancel_event.is_set():
+                raise
+            return []
+        finally:
+            if ctx.metrics:
+                with self._lock:
+                    if rec.is_long_video:
+                        rec.metrics[f"segment_{rec.current_segment}"] = dict(ctx.metrics)
+                    else:
+                        rec.metrics = dict(ctx.metrics)
+
     def _build_segment_payload(self, rec: _JobRecord, seg_idx: int) -> dict[str, Any]:
         """构造长视频第 seg_idx（0-based）段推理参数：递增 Seed、接力尾帧、末段收敛目标尾帧。"""
         seg_payload = dict(rec.payload)
@@ -1070,6 +1107,7 @@ class VramPriorityJobQueue:
                         ),
                     )
 
+            merging = False
             try:
                 exec_tier = self._manager.promote_feature_for_execution(
                     rec.feature_id,
@@ -1089,7 +1127,7 @@ class VramPriorityJobQueue:
                         execution_tier=exec_tier,
                         cancel_event=rec.cancel_event,
                     )
-                    output_paths = self._executor(ctx, self._make_progress_reporter(rec))
+                    output_paths = self._execute_or_cancel(ctx, rec)
 
                     with self._lock:
                         if rec.cancel_event.is_set():
@@ -1145,7 +1183,7 @@ class VramPriorityJobQueue:
                         execution_tier=exec_tier,
                         cancel_event=rec.cancel_event,
                     )
-                    seg_outputs = self._executor(ctx, self._make_progress_reporter(rec))
+                    seg_outputs = self._execute_or_cancel(ctx, rec)
 
                     if not rec.cancel_event.is_set():
                         seg_mp4_src = next(
@@ -1177,6 +1215,8 @@ class VramPriorityJobQueue:
                                 next_frame_path,
                                 position="last",
                                 fallback_image_path=seg_thumb_src,
+                                allow_mock=self._manager.hardware.effective_engine
+                                == EngineMode.MOCK,
                             )
 
                         with self._lock:
@@ -1233,6 +1273,7 @@ class VramPriorityJobQueue:
                             done_cnt = len(rec.completed_segment_paths)
                             rec.message = f"正在将 {done_cnt} 段视频无缝拼接为完整成片..."
                             self._publish_locked(self._build_snapshot_locked(rec))
+                        merging = True
                         merged_mp4 = self._merge_completed_segments_if_any(rec)
                     self._cleanup_long_video_scratch(rec.output_dir)
 
@@ -1290,8 +1331,11 @@ class VramPriorityJobQueue:
                 # 即使某段异常，若已有已完成片段也自动拼接保留，不浪费已算出的视频
                 partial_merged: Path | None = None
                 if rec.is_long_video and rec.completed_segment_paths:
-                    with contextlib.suppress(Exception):
-                        partial_merged = self._merge_completed_segments_if_any(rec)
+                    if not merging:
+                        try:
+                            partial_merged = self._merge_completed_segments_if_any(rec)
+                        except Exception:
+                            logger.exception("任务 %s 的已完成分段拼接失败", rec.job_id[:8])
                     self._cleanup_long_video_scratch(rec.output_dir)
                 with self._lock:
                     if partial_merged is not None and partial_merged.is_file():
@@ -1303,12 +1347,14 @@ class VramPriorityJobQueue:
                         f"第 {rec.current_segment}/{rec.total_segments} 段执行失败"
                         + (
                             f"（已保留并拼接前 {rec.completed_segments} 段）"
-                            if rec.completed_segments > 0
+                            if partial_merged is not None
                             else ""
                         )
                         if rec.is_long_video
                         else "执行失败"
                     )
+                    if merging:
+                        rec.message = "长视频拼接失败，分段成片已保留。"
                     rec.eta_seconds = None
                     rec.finished_at = datetime.now(UTC)
                     self._persist_job_meta_locked(rec)

@@ -52,6 +52,7 @@ import type {
   PromptEnhanceVisualItem,
   PromptLlmConfigPublic,
   QwenLayerMode,
+  SmartLoadContext,
   StoredJobEntry,
   StoredJobParams,
   VideoEditModelId,
@@ -70,6 +71,7 @@ import { VideoWorkbenchTab } from "./VideoWorkbenchTab";
 import { EnhancePromptAction, TabReadinessPill } from "./WorkbenchPrimitives";
 import {
   getFallbackVideoDurationSpec,
+  turboSteps,
   isRef2vaModel,
   isVideoGenModel,
   isViggleModel,
@@ -97,7 +99,8 @@ interface WorkbenchCardProps {
   workbenchRef?: RefObject<WorkbenchHandle | null>;
   onSmartLoad: (
     featureId: FeatureId,
-    onReadySubmit?: () => Promise<void>
+    onReadySubmit?: () => Promise<void>,
+    context?: SmartLoadContext
   ) => Promise<boolean>;
   onPrefetchFeature?: (featureId: FeatureId) => Promise<void>;
   onOpenModelsModal?: () => void;
@@ -1012,12 +1015,27 @@ export function WorkbenchCard({
     featureId: FeatureId,
     submitAction: () => Promise<void>
   ) => {
-    const feat = featureMap.get(featureId);
-    if (feat && feat.state === "LOADED_VRAM") {
-      await submitAction();
+    if (featureId.startsWith("video_")) {
+      const spec = getFallbackVideoDurationSpec(videoModel);
+      const item = readinessMap.get(featureId);
+      const min = item?.native_min_duration_sec ?? spec.minSec;
+      const max = item?.native_max_duration_sec ?? spec.nativeMaxSec;
+      const duration = Math.max(min, Math.min(vDuration, 60));
+      const remainder = duration % max;
+      // 尾段不足最短时长时，从上一段借时长。按最长实际分段预估。
+      const longest = duration > max && duration < 2 * max && remainder < min
+        ? duration - min
+        : Math.min(duration, max);
+      await onSmartLoad(featureId, submitAction, {
+        quality_preset: inferVideoQualityPreset(vWidth, vHeight),
+        video_duration_sec: longest,
+      });
       return;
     }
-    await onSmartLoad(featureId, submitAction);
+    await onSmartLoad(featureId, submitAction, {
+      quality_preset: inferImageQualityPreset(iWidth, iHeight),
+      video_duration_sec: 5,
+    });
   };
 
   // =========================================================================
@@ -1027,6 +1045,10 @@ export function WorkbenchCard({
     evt.preventDefault();
     const prompt = vPrompt.trim();
 
+    if (turboSteps(vLoras) && !["video_pruned_fl2va", "video_pro_fl2va"].includes(videoModel)) {
+      toast.error("请移除 FL2VA Turbo 插件，或切换到 20B / 33B FL2VA 模型");
+      return;
+    }
     if (isVideoGenModel(videoModel)) {
       if (!prompt) {
         toast.warning("请先描述想要生成的视频画面");
@@ -1071,7 +1093,7 @@ export function WorkbenchCard({
           );
           const effectiveAudio = isWan22Model(videoModel) ? false : vAudio;
           const useWanLightning = isWan22Model(videoModel) && vWanLightning;
-          const effectiveSteps = vSteps ?? (useWanLightning ? 4 : null);
+          const effectiveSteps = turboSteps(vLoras) ?? vSteps ?? (useWanLightning ? 4 : null);
           const baseSeed = Number(vSeed) || 42;
           const neg = vNegPrompt.trim();
           let lastJobId = "";

@@ -4,7 +4,8 @@ import importlib
 import logging
 from typing import Any, assert_never
 
-from h3_combo.catalog import QuantMode
+from h3_combo.acceleration.config import AccelerationConfig
+from h3_combo.catalog import COMPONENTS, ComponentId, ComponentKind, QuantMode
 from h3_combo.config import HardwareProfile
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,25 @@ def resolve_quant_mode(
             "不支持原生 FP8 Tensor Core，已自动将 fp8_weight_only 调整为 int8_weight_only。",
         )
     return requested, None
+
+
+def resolve_load_quant(
+    component_id: ComponentId, config: AccelerationConfig, hardware: HardwareProfile
+) -> QuantMode:
+    """全局精度作用于可切换的 H3 权重。固定格式的 Flash、Wan 等仍沿用自身来源。"""
+    spec = COMPONENTS[component_id]
+    if component_id == ComponentId.H3_TEXT_ENCODER:
+        requested = config.text_encoder_quant
+    elif (
+        component_id.name.startswith("H3_")
+        and spec.kind in (ComponentKind.DIT_IMAGE, ComponentKind.DIT_VIDEO)
+        and spec.default_quant != QuantMode.INT8_CONVROT
+    ):
+        requested = config.dit_quant
+    else:
+        return spec.default_quant
+    quant, _ = resolve_quant_mode(requested, hardware)
+    return quant if quant in spec.size_gb_by_quant else spec.default_quant
 
 
 def build_quantization_config(quant_mode: QuantMode, hardware: HardwareProfile) -> Any | None:

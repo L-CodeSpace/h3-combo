@@ -1,0 +1,232 @@
+"""由 Notebook 内核直接加载。项目依赖和推理服务统一通过 uv 子进程运行。"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import time
+import urllib.request
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+UV_RUN = ["uv", "run", "--locked", "--extra", "colab"]
+BENCHMARK_DIR = Path("/content/h3_benchmarks")
+TUNNEL_LOG = Path("/content/h3_combo_tunnel.log")
+
+
+def _stop(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is not None and proc.poll() is None:
+        # 每次启动都新建会话，仅结束本 Notebook 拥有的 uv 和子进程。
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+        proc.wait(timeout=30)
+
+
+class ColabRuntime:
+    server_log = Path("/content/h3_combo_server.log")
+
+    def __init__(self) -> None:
+        self.server: subprocess.Popen[bytes] | None = None
+        self.tunnel: subprocess.Popen[bytes] | None = None
+        self.port = 0
+
+    def prepare(self) -> None:
+        subprocess.run(["uv", "sync", "--locked", "--extra", "colab"], cwd=ROOT, check=True)
+        subprocess.run([*UV_RUN, "python", "-m", "h3_combo.colab"], cwd=ROOT, check=True)
+
+    def stop(self) -> None:
+        if self.server and self.server.poll() is None:
+            url = f"http://127.0.0.1:{self.port}/system/status"
+            with urllib.request.urlopen(url, timeout=5) as response:
+                status = json.load(response)
+            queue = status["queue"]
+            activity = status["activity"]
+            if (
+                queue["running_feature"]
+                or queue["total_queued"]
+                or activity.get("loader")
+                or activity.get("prefetch")
+            ):
+                raise RuntimeError("服务正在处理任务，请等待空闲后再更新或重启。")
+        _stop(self.tunnel)
+        _stop(self.server)
+
+    def start(self, env: dict[str, str]) -> subprocess.Popen[bytes]:
+        self.stop()
+        self.port = int(env["H3_PORT"])
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", self.port)) == 0:
+                raise RuntimeError(f"端口 {self.port} 已被占用，请检查已有服务。")
+        with self.server_log.open("w", encoding="utf-8") as log:
+            self.server = subprocess.Popen(
+                [*UV_RUN, "h3-combo"],
+                cwd=ROOT,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        return self.server
+
+    def wait_ready(self) -> None:
+        assert self.server is not None
+        url = f"http://127.0.0.1:{self.port}/system/status"
+        for _ in range(90):
+            time.sleep(1)
+            if self.server.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(url, timeout=2) as response:
+                    data = json.load(response)
+            except OSError:
+                continue
+            print("H3-Combo 服务已就绪！")
+            print(json.dumps(data["hardware"], indent=2, ensure_ascii=False))
+            return
+        _stop(self.server)
+        print(self.server_log.read_text(encoding="utf-8", errors="replace")[-2000:])
+        raise RuntimeError(f"服务启动失败或超时，请检查 {self.server_log}")
+
+    def open_tunnel(self, port: int, provider: str, token: str = "") -> str:
+        ui = importlib.import_module("IPython.display")
+        _stop(self.tunnel)
+        if provider == "colab_proxy":
+            output = importlib.import_module("google.colab.output")
+            url = output.eval_js(f"google.colab.kernel.proxyPort({port})")
+        else:
+            with TUNNEL_LOG.open("w", encoding="utf-8") as log:
+                self.tunnel = subprocess.Popen(
+                    [*UV_RUN, "python", "-m", "h3_combo.colab_tunnel", provider, str(port)],
+                    cwd=ROOT,
+                    env={**os.environ, "NGROK_AUTHTOKEN": token} if provider == "ngrok" else None,
+                    stdin=subprocess.PIPE,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            url = None
+            for _ in range(90):
+                time.sleep(1)
+                if self.tunnel.poll() is not None:
+                    break
+                for line in TUNNEL_LOG.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("H3_TUNNEL_URL="):
+                        url = line.removeprefix("H3_TUNNEL_URL=")
+                        break
+                if url:
+                    break
+            if not url:
+                _stop(self.tunnel)
+                raise RuntimeError(f"未能获取 {provider} 入口，请查看 {TUNNEL_LOG}")
+
+        base = str(url).rstrip("/")
+        print(f"H3-Combo · {provider} · {base}")
+        entries = {
+            "创作台": "/",
+            "Swagger UI": "/docs",
+            "ReDoc": "/redoc",
+            "OpenAPI": "/openapi.json",
+        }
+        links = [
+            f'<a target="_blank" href="{base}{path}">{name}</a>' for name, path in entries.items()
+        ]
+        ui.display(ui.HTML(" &nbsp; · &nbsp; ".join(links)))
+        return base
+
+    def show_benchmark(
+        self, port: int, *, auto_run: bool = False, keep_alive: bool = False
+    ) -> None:
+        if keep_alive and not auto_run:
+            while True:
+                print(f"保活心跳 {time.strftime('%H:%M:%S')}")
+                time.sleep(60)
+
+        profiles = json.loads(
+            subprocess.check_output(
+                [*UV_RUN, "python", "-m", "h3_combo.colab", "--profiles"],
+                cwd=ROOT,
+            )
+        )
+        if auto_run:
+            run_benchmark(port, profiles[0], 2)
+            return
+        ui = importlib.import_module("IPython.display")
+        widgets = importlib.import_module("ipywidgets")
+        profile = widgets.Dropdown(options=profiles, description="测试方案")
+        runs = widgets.IntSlider(value=2, min=2, max=5, description="生成轮数")
+        button = widgets.Button(description="开始 CUDA 实测", button_style="success")
+        panel = widgets.Output()
+
+        def on_start(_: Any) -> None:
+            button.disabled = True
+            try:
+                with panel:
+                    panel.clear_output()
+                    run_benchmark(port, profile.value, runs.value)
+            finally:
+                button.disabled = False
+
+        button.on_click(on_start)
+        print("请保持服务空闲。首次测试可能下载权重，每轮生成一条视频或一张图，会消耗 GPU 额度。")
+        ui.display(profile, runs, button, panel)
+
+
+def run_benchmark(port: int, profile: str, runs: int) -> None:
+    ui = importlib.import_module("IPython.display")
+
+    output = BENCHMARK_DIR / datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
+    # 独立进程与服务使用同一解释器，避免 notebook 内核中已导入的模块影响成绩。
+    proc = subprocess.run(
+        [
+            *UV_RUN,
+            "python",
+            "-m",
+            "h3_combo.benchmark",
+            "--port",
+            str(port),
+            "--profile",
+            profile,
+            "--runs",
+            str(runs),
+            "--output",
+            str(output),
+        ],
+        cwd=ROOT,
+        check=False,
+    )
+    report = next(output.glob("*/report.json"), None)
+    if not report:
+        raise RuntimeError(f"未生成测试报告，子进程退出码 {proc.returncode}，请检查日志。")
+    result = json.loads(report.read_text(encoding="utf-8"))
+    package = shutil.make_archive(str(output), "zip", report.parent)
+    print("报告与成片", package)
+    if "load_s" in result:
+        print(f"模型加载等待 {result['load_s']} 秒")
+    for row in result["results"]:
+        if "output" in row:
+            path = report.parent / row["output"]
+            metrics = row["metrics"]
+            print(
+                f"第 {row['round']} 轮 · 推理 {metrics['elapsed_s']} 秒 · "
+                f"显存峰值 {metrics['peak_allocated_gib']} GiB · "
+                f"缓存命中 {metrics['prompt_cache_hits']} · 相对首轮 {row['relative_to_first']} 倍"
+            )
+            print("各阶段耗时（秒）", metrics["stage_wall_s"])
+            print("成片规格", row["media"])
+            if path.suffix == ".mp4":
+                ui.display(ui.Video(str(path), embed=True, width=560))
+            else:
+                ui.display(ui.Image(filename=str(path), width=480))
+    importlib.import_module("google.colab.files").download(package)
+    if proc.returncode or not result["passed"]:
+        raise RuntimeError(result.get("error", "测试未通过"))
+    print("测试通过。首轮可能包含模型初始化与编译，倍率仅用于比较本次运行。")

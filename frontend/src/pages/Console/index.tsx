@@ -92,14 +92,10 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
       }
     };
 
-    const feat = consoleData.budgetSnapshot?.features.find(
-      (f) => f.feature_id === targetVariant
-    );
-    if (feat && feat.state === "LOADED_VRAM") {
-      await doUpscale();
-      return;
-    }
-    await consoleData.requestSmartLoad(targetVariant, doUpscale);
+    await consoleData.requestSmartLoad(targetVariant, doUpscale, {
+      quality_preset: "1080p",
+      video_duration_sec: 5,
+    });
   };
 
   return (
@@ -195,7 +191,11 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
               target
             );
           }}
-          onUpscaleVideo={handleUpscaleVideo}
+          onUpscaleVideo={
+            consoleData.systemStatus?.hardware.effective_engine === "mock"
+              ? handleUpscaleVideo
+              : undefined
+          }
         />
         </div>
       </main>

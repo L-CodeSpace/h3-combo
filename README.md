@@ -12,29 +12,56 @@
     - **极速抽卡档（14B，4–8 步，CFG=1.0）**：`VideoRebirthAI/hyperflow-h3-flash`（`fl2va_int8_convrot` 文生/图生/首尾帧；`ref2va_int8_convrot` 多参考视频编辑）。
     - **旗舰电影档（33B，20–30 步）**：`MiniMaxAI/MiniMax-H3`（`fl2va` / `ref2va`）。
 - **最高 60s 自动分段长视频 + 显式优先级续写队列**：
-  - FL2VA 视频生成支持最高 **60s**，超过 10s 自动按 10s 切段（避免 `<2s` 碎段），峰值显存始终锁定在单段 ≤10s。
+  - FL2VA 视频生成支持最高 **60s**，H3 按 5–15 秒分段，Wan 2.2 按 2–5 秒分段。多段合成时逐帧拼接、移除重复首帧，按目标时长调整帧时间和音轨节奏。单段保留模型原生帧数。
   - 在「显存模型优先 > 内存热待命」基础上支持 `HIGH > NORMAL > LOW` 显式优先级；长视频后续续写段自动提为 `HIGH` 连续跑完，首段/每段出片后立即可在线预览与单段下载，支持随时**提前中止并自动拼接已出片片段**。
 - **全局外接多模态提示词润色（内置 MiniMax 官方 Prompt Skills）**：
   - 已移除笨重的本地 PE 权重，改为后端持久化的全局共享 OpenAI 兼容多模态 LLM（支持 Gemini / GPT-4o / 中转站等，API Key 仅脱敏展示）。
   - 内置 MiniMax 官方 H3 / H3-Image 场景化 Markdown Skills（覆盖 `T2VA/I2VA/FL2VA/L2VA/Ref2VA/ControlNet/Viggle/Image T2I/Image Edit`），自动注入画幅、时长、音效、模型能力与参考图缩略图，单次会话返回正向 + 负向提示词；支持在 `{cache_dir}/prompt_skills/` 热覆盖或追加 `custom_global.md`。
 - **共享底座 + 三级状态池 + 硬上限资源预算**：
-  - 全家桶共享同一个 32B `Qwen3-VL` 文本编码器（FP8/INT8 量化，`Pinned` 常驻 RAM）；视频/图像 VAE 分池复用，排空式安全卸载（`DRAINING`），按 `job_id` 强隔离产物。
-- **前沿 CUDA 加速计算栈（零源码编译、Colab 秒装）**：
-  - 通过 Hugging Face `kernels` 加载预编译 Hub 注意力核（`sage_blackwell_hub` → `sage_hub` → `flash_4_hub` / `_flash_3_hub` / `flash_hub` → SDPA），配合 `TorchAO` INT8/FP8、`mmgp` / Diffusers 异步换页与 `FirstBlockCache` / `MagCache`。
+  - H3 图像和视频共享文本编码器，按硬件选择 8B ClipProj 或完整 32B，也可手动选择 4B ClipProj。智能加载按本次画质和最长分段估算资源。量化偏好用于后续新加载的权重，已驻留权重保留原精度。
+- **CUDA 推理加速**：
+  - 通过 Hugging Face `kernels` 加载预编译 Hub 注意力核（`sage_blackwell_hub` → `sage_hub` → `flash_4_hub` / `_flash_3_hub` / `flash_hub` → SDPA），配合 `TorchAO` INT8/FP8、Partial BlockSwap 或 Diffusers 换页，以及 TaylorSeer 或 MagCache。蒸馏模型与不超过 12 步的任务禁用残差跳步。
 
 ## Google Colab CUDA 一键部署
 
-点击顶部 **Open in Colab** 徽章或打开 [colab/H3_Combo_Colab.ipynb](colab/H3_Combo_Colab.ipynb)，依次运行 Cell 1–4 即可（Cell 2 会直接从 GitHub `latest` Release 拉取预打包的 `.whl` 产物，内置单文件 HTML 创作台与全部 MiniMax 官方 Prompt Skills，**无需拉取源码或 Node.js**），通过 Cloudflare Tunnel 公网 HTTPS 打开 `/` 与 `/docs`。
+打开 [Colab Notebook](colab/H3_Combo_Colab.ipynb)，连接 GPU 运行时。项目直接使用 GitHub `main` 分支源码，代码和依赖从同一提交读取。
 
-> **首次实测建议**：
-> 1. 在 Cell 1 填入已同意 MiniMax-H3 协议的 `HF_TOKEN`；默认使用 Colab 本地高速盘（若挂载 Google Drive 缓存请确保剩余空间 ≥ 200 GB）。
-> 2. 优先从官方核心主仓模型开始测试：**极速视频 14B（Flash FL2VA）**、**电影旗舰 33B（Pro FL2VA）** 与 **H3-Image 33B**。
+| 单元 | 操作 |
+| --- | --- |
+| Cell 1 | 选择本地磁盘或 Google Drive，设置模型缓存、输出目录和可选的 Hugging Face 令牌。 |
+| Cell 2 | 首次浅克隆 `main` 到 `/content/h3-combo`，再次运行时快进到远端最新提交。打印提交号，按 `uv.lock` 同步环境并检查推理接口。 |
+| Cell 3 | 应用端口、推理引擎、下载、预加载、清理和提示词配置，启动服务并等待就绪。日志位于 `/content/h3_combo_server.log`。 |
+| Cell 4 | 按需打开 Cloudflare、Gradio、Colab 内置代理或 ngrok。首次使用 Cloudflare 时会下载客户端。 |
+| Cell 5 | 在当前端口运行一键实测，预览并下载结果。仅测试时可跳过 Cell 4。 |
+
+**获取更新**时，在服务空闲后重新运行 Cell 2 和 3。Cell 2 检查仓库来源、分支和本地修改，支持快进更新。运行中或排队的任务、加载或预取会阻止自动重启。更新后按需重跑 Cell 4 或 5。源码目录与 Cell 1 的缓存、产物目录分开，更新代码不需要重新配置模型缓存。Colab 临时磁盘会随运行时回收。
+
+项目使用 [.python-version](.python-version) 选择 Python，由 [pyproject.toml](pyproject.toml) 维护 `colab` 依赖组和 HyperFlow 固定提交，由 [uv.lock](uv.lock) 固定解析结果。Notebook 内核负责交互、预览、下载和 Colab 内置代理。服务、外部代理、环境检查与测试命令均使用项目的 `.venv`。需要访问 GitHub 和 Python 包索引，首次同步可能下载 PyTorch 与 CUDA 依赖。锁文件缺失或与项目声明不一致时停止启动。
+
+在项目根目录中，等价的环境准备和服务启动命令如下。Notebook 会另外应用所选配置并在后台运行服务。
+
+```bash
+uv sync --locked --extra colab
+uv run --locked --extra colab python -m h3_combo.colab
+uv run --locked --extra colab h3-combo
+```
+
+**维护者更新流程**为修改源码、验证后推送到 `main`。调整依赖时执行 `uv lock` 并连同 `pyproject.toml` 提交 `uv.lock`，可用 `uv lock --check` 验证一致性。前端有变更时执行下方前端构建，并提交生成的 `src/h3_combo/web/index.html`。普通代码和依赖更新无需改动 Notebook 或另行发布安装包。
+
+### Colab 一键实测
+
+- 运行 Cell 1–3，服务就绪后直接运行 Cell 5，点击「开始 CUDA 实测」。可以跳过 Cell 4。选择 `AUTO_RUN` 后执行 Cell 5 会直接运行默认方案。保活模式和测试按钮分开使用。
+- 也可以在项目根目录的另一终端执行 `uv run --locked --extra colab python -m h3_combo.benchmark --port 8000 --profile flash-480p --runs 2 --output /content/h3_benchmarks`。Notebook 自动预览并下载 ZIP，命令行保留报告目录。若测试中途失败，检查报告中的 `error` 和已完成的轮次。
+- 首次可能下载数十 GB 权重，请预留磁盘和 GPU 额度。若权重受限，需先取得模型访问权限并设置 Colab 密钥 `HF_TOKEN`。Drive 缓存建议预留 200 GB。测试遇到正在运行的任务、需要卸载其它模型、预算不足或 Mock 引擎时停止。
+- 默认 `flash-480p` 连跑两次 832×480、5 秒、4 步，固定提示词且每轮种子递增。另可选 `flash-720p`、`wan-480p` 和 `h3-image`。测试会新增正常任务和成片，不会切换全局加速配置。
+- 结果包包含 `report.json` 和已校验的成片。报告区分模型加载等待与推理墙钟时间，记录分阶段耗时、PyTorch 峰值显存、缓存命中和媒体规格。首轮可能已有缓存或包含编译开销，后续相对首轮倍率不能视作跨版本提速率。流式解码会核对帧数，H3 还核对 32 kHz 双声道。5 秒 H3 单段实际为 124 帧（约 5.17 秒）。
+- 20B/33B FL2VA 的内置 Turbo 预设绑定 4 或 8 次去噪和 CFG 1.0。当前 H3 标准流水线不接收源视频和重绘强度。CUDA 模式隐藏高清精修按钮，直接通过 API 提交的精修任务会明确报错，避免丢弃原片重新生成。
 
 ## 本地快速启动（Mock 仿真模式，使用 `uv`）
 
 ```bash
-uv sync --extra dev
-H3_ENGINE_MODE=mock uv run h3-combo
+uv sync --locked --extra dev
+H3_ENGINE_MODE=mock uv run --locked --extra dev h3-combo
 ```
 
 启动后访问：

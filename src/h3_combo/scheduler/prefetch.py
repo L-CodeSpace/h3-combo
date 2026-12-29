@@ -17,6 +17,7 @@ from h3_combo.acceleration import (
     H3TextEncoderMode,
     resolve_h3_text_encoder_mode,
 )
+from h3_combo.acceleration.quantization import resolve_load_quant
 from h3_combo.catalog import (
     COMPONENTS,
     FEATURES,
@@ -113,9 +114,11 @@ class BackgroundPrefetchManager:
         return resolved
 
     def _probe_cache_key(self, component_id: ComponentId) -> tuple[ComponentId, str]:
+        source = self.resolve_source(component_id)
+        mode = ""
         if component_id == ComponentId.H3_TEXT_ENCODER:
-            return (component_id, self.get_effective_h3_text_encoder_mode().value)
-        return (component_id, "default")
+            mode = self.get_effective_h3_text_encoder_mode().value
+        return (component_id, f"{mode}:{source.repo_id}:{source.weight_file}")
 
     def stop(self, timeout_s: float = 3.0) -> None:
         self._stop_event.set()
@@ -184,7 +187,11 @@ class BackgroundPrefetchManager:
         )
         return resolve_component_source(
             spec,
-            quant=spec.default_quant,
+            quant=(
+                resolve_load_quant(component_id, self._accel_config_getter(), self._hardware)
+                if self._accel_config_getter
+                else spec.default_quant
+            ),
             supports_fp8=self._hardware.supports_fp8,
             total_vram_gb=self._hardware.total_vram_gb,
             supports_bnb_4bit=supports_bnb,

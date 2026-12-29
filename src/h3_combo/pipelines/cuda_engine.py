@@ -91,7 +91,7 @@ from h3_combo.pipelines.runners.h3_modular import (
 from h3_combo.pipelines.single_file_loader import load_torchao_single_file_model
 from h3_combo.scheduler.activity import ActivityPhase, ServerActivityTracker
 from h3_combo.scheduler.manager import ModelManager
-from h3_combo.scheduler.queue import JobContext, JobStage, ProgressReporter
+from h3_combo.scheduler.queue import JobCancelledError, JobContext, JobStage, ProgressReporter
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +175,8 @@ class H3CudaEngine:
         self._activity = activity
         self._compiled_ids: set[ComponentId] = set()
         self._pipe_cache: dict[str, Any] = {}
+        self._lora_pipe: Any = None
+        self._job_metrics: dict[str, Any] = {}
         self._pipe_lock = threading.RLock()
         self._h3_text_encoder_mode: H3TextEncoderMode = H3TextEncoderMode.AUTO
         self._prompt_cache = PromptEmbeddingCache(max_entries=32, max_bytes=512 * 1024 * 1024)
@@ -476,8 +478,12 @@ class H3CudaEngine:
 
     def _apply_loras(self, pipe: Any, loras: Any) -> list[str]:
         """按任务请求动态挂载 LoRA 权重（支持 HF 仓库或本地 .safetensors），返回已挂适配器名。"""
-        if not loras or not hasattr(pipe, "load_lora_weights"):
+        if not loras:
             return []
+        if not hasattr(pipe, "load_lora_weights") or not hasattr(pipe, "unload_lora_weights"):
+            raise RuntimeError("该流水线不支持动态 LoRA，无法按所选预设执行。")
+        # 先登记，再逐个加载。即使部分成功或 Runner 尚未返回，finally 也能清理。
+        self._lora_pipe = pipe
         adapter_names: list[str] = []
         adapter_weights: list[float] = []
         for idx, item in enumerate(loras):
@@ -496,26 +502,21 @@ class H3CudaEngine:
             }
             if weight_name:
                 load_kwargs["weight_name"] = str(weight_name)
-            try:
-                pipe.load_lora_weights(repo_or_path, **load_kwargs)
-                adapter_names.append(adapter_name)
-                adapter_weights.append(scale)
-            except Exception as exc:
-                logger.warning(
-                    "LoRA '%s' 加载失败（%s），将跳过该插件继续推理。", repo_or_path, exc
-                )
-        if adapter_names and hasattr(pipe, "set_adapters"):
-            with contextlib.suppress(Exception):
-                pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
+            if getattr(pipe, "transformer_ref", None) is not None:
+                load_kwargs["load_into_transformer_ref"] = True
+            pipe.load_lora_weights(repo_or_path, **load_kwargs)
+            adapter_names.append(adapter_name)
+            adapter_weights.append(scale)
+        if adapter_names:
+            pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
+            self._job_metrics["loras"] = len(adapter_names)
         return adapter_names
 
-    def _unload_loras(self, pipe: Any, adapter_names: list[str]) -> None:
-        """推理结束后卸载动态 LoRA，保证后续任务的底座权重干净无污染。"""
-        if not adapter_names or pipe is None:
+    def _unload_loras(self) -> None:
+        if self._lora_pipe is None:
             return
-        if hasattr(pipe, "unload_lora_weights"):
-            with contextlib.suppress(Exception):
-                pipe.unload_lora_weights()
+        self._lora_pipe.unload_lora_weights()
+        self._lora_pipe = None
 
     def _try_enable_light_vae(
         self,
@@ -1262,6 +1263,8 @@ class H3CudaEngine:
     def unload_component(self, component_id: ComponentId, handle: Any) -> None:
         """销毁模型对象引用、清理关联流水线缓存并立即归还 CUDA 显存缓存。"""
         self._compiled_ids.discard(component_id)
+        if component_id == ComponentId.H3_TEXT_ENCODER:
+            self._prompt_cache.clear()
         cache_keys_to_evict: set[str] = set()
         if component_id in (
             ComponentId.QWEN_IMAGE_21_TEXT_ENCODER,
@@ -1342,11 +1345,12 @@ class H3CudaEngine:
             callback_kwargs: dict[str, Any],
         ) -> dict[str, Any]:
             if ctx.cancel_event.is_set():
-                msg = "任务已被用户取消。"
-                raise RuntimeError(msg)
+                raise JobCancelledError("任务已被用户取消。")
             if step_idx <= last_reported_idx[0]:
                 return callback_kwargs
             last_reported_idx[0] = step_idx
+            if hasattr(ctx, "metrics"):
+                ctx.metrics["denoise_steps"] = step_idx + 1
             now = time.monotonic()
             step_sec = max(0.0, now - last_step_at[0])
             elapsed_sec = max(0.0, now - started_at[0])
@@ -1427,7 +1431,8 @@ class H3CudaEngine:
                 steps,
                 "检测到显存峰值溢出，已自动切换异步换页（Group Offload）安全重试...",
             )
-            apply_offload_engine(
+            self._job_metrics["oom_retry"] = True
+            self._job_metrics["offload"] = apply_offload_engine(
                 pipe,
                 transformer,
                 OffloadEngine.DIFFUSERS_GROUP_STREAM,
@@ -1445,9 +1450,10 @@ class H3CudaEngine:
     def _h3_text_encoder_uses_bnb_4bit(self) -> bool:
         """判断当前硬件与配置下共享 32B 文本编码器是否分流至 bitsandbytes 4-bit 仓库。"""
         spec = COMPONENTS[ComponentId.H3_TEXT_ENCODER]
+        entry = self._manager.get_component_entry(spec.id) if self._manager else None
         source = resolve_component_source(
             spec,
-            quant=spec.default_quant,
+            quant=entry.quant_mode if entry else spec.default_quant,
             supports_fp8=self.hardware.supports_fp8,
             total_vram_gb=self.hardware.total_vram_gb,
             supports_bnb_4bit=_has_bitsandbytes(),
@@ -1531,6 +1537,51 @@ class H3CudaEngine:
         report: ProgressReporter,
         accel_config: AccelerationConfig,
     ) -> list[Path]:
+        """记录单 GPU 串行任务的阶段墙钟时间与峰值，避免逐步同步 CUDA。"""
+        torch = importlib.import_module("torch")
+        cuda = torch.cuda
+        metrics = ctx.metrics
+        self._job_metrics = metrics
+        initial = self._prompt_cache.stats()
+        started = last = time.perf_counter()
+        stage = "prepare"
+        seconds: dict[str, float] = {}
+
+        def change_stage(name: str) -> None:
+            nonlocal stage, last
+            if name != stage:
+                now = time.perf_counter()
+                seconds[stage] = seconds.get(stage, 0.0) + now - last
+                last = now
+                stage = name
+
+        def timed_report(current: JobStage, step: int, total: int, message: str) -> None:
+            change_stage(current.value)
+            report(current, step, total, message)
+
+        cuda.reset_peak_memory_stats()
+        try:
+            return self._execute_cuda(ctx, timed_report, accel_config)
+        finally:
+            change_stage("finished")
+            final = self._prompt_cache.stats()
+            metrics.update(
+                engine="cuda",
+                elapsed_s=round(last - started, 4),
+                stage_wall_s={name: round(value, 4) for name, value in seconds.items()},
+                peak_allocated_gib=round(cuda.max_memory_allocated() / 1024**3, 3),
+                peak_reserved_gib=round(cuda.max_memory_reserved() / 1024**3, 3),
+                prompt_cache_hits=final["hits"] - initial["hits"],
+                prompt_cache_misses=final["misses"] - initial["misses"],
+            )
+            self._job_metrics = {}
+
+    def _execute_cuda(
+        self,
+        ctx: JobContext,
+        report: ProgressReporter,
+        accel_config: AccelerationConfig,
+    ) -> list[Path]:
         """通过缓存的 ModularPipeline 与预编译 CUDA 加速核执行 H3 图像或视频任务。"""
         if self._manager is None:
             msg = "H3CudaEngine 尚未绑定 ModelManager。"
@@ -1582,6 +1633,9 @@ class H3CudaEngine:
             attn_active = apply_attention_backend(transformer, plan.attention_backend)
             if plan.cache_strategy not in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
                 remove_taylor_cache(transformer)
+            if plan.compile_mode.value == "off" and spec.primary_component in self._compiled_ids:
+                unwrap_compiled_modules(transformer)
+                self._compiled_ids.discard(spec.primary_component)
             if spec.primary_component not in self._compiled_ids:
                 eff_compile_mode = plan.compile_mode
                 if (
@@ -1593,23 +1647,24 @@ class H3CudaEngine:
                         "Qwen-Image 2.1 Turbo（8步）跳过区域编译以消除每次换新提示词的"
                         " ~12s 重编译开销（保留 SageAttention + FP8 Tensor Core）。"
                     )
-                transformer, _ = apply_cache_and_compile(
+                transformer, applied = apply_cache_and_compile(
                     transformer,
                     cache_strategy=plan.cache_strategy,
                     cache_threshold=plan.cache_threshold,
                     compile_mode=eff_compile_mode,
                 )
-                if eff_compile_mode.value != "off":
+                if any(tag.startswith("regional_compile(") for tag in applied):
                     self._compiled_ids.add(spec.primary_component)
                     primary_entry.handle = transformer
-            elif plan.cache_strategy in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
+            else:
                 transformer, _ = apply_cache_and_compile(
                     transformer,
                     cache_strategy=plan.cache_strategy,
                     cache_threshold=plan.cache_threshold,
                     compile_mode=plan.compile_mode.OFF,
                 )
-            reset_taylor_cache(transformer, num_branches=2 if guidance_scale > 1.0 else 1)
+            has_cfg = guidance_scale > 1.0 and ComponentId.H3_TEXT_ENCODER not in spec.dependencies
+            reset_taylor_cache(transformer, num_branches=2 if has_cfg else 1)
             apply_chunked_feed_forward(transformer)
 
         seed = int(ctx.payload.get("seed", 42))
@@ -1618,9 +1673,22 @@ class H3CudaEngine:
         negative_prompt = str(ctx.payload.get("negative_prompt", "")).strip()
         loras_payload = ctx.payload.get("loras", ())
         dtype = torch_mod.bfloat16 if self.hardware.supports_bf16 else torch_mod.float16
+        ctx.metrics.update(
+            steps=steps,
+            dit_quant=primary_entry.quant_mode.value,
+            execution_tier=ctx.execution_tier.value,
+            offload_requested=plan.offload_engine.value,
+            cache_strategy=plan.cache_strategy.value,
+            attention=None if isolate_h3_phases else attn_active,
+            phase_isolation=isolate_h3_phases,
+        )
+        if ComponentId.H3_TEXT_ENCODER in spec.dependencies:
+            ctx.metrics["encoder"] = plan.h3_text_encoder_mode.value
+            te_entry = self._manager.get_component_entry(ComponentId.H3_TEXT_ENCODER)
+            if te_entry is not None:
+                ctx.metrics["encoder_load_quant"] = te_entry.quant_mode.value
         plan_summary = f"attn={attn_active}, offload={plan.offload_engine.value}"
-        active_pipe: Any = None
-        mounted_loras: list[str] = []
+        self._unload_loras()
 
         try:
             png_meta = build_artifact_metadata(
@@ -1662,13 +1730,12 @@ class H3CudaEngine:
             else:
                 res = run_h3_video(self, rc, snap_flash_steps=_snap_hyperflow_flash_steps)
 
-            active_pipe = res.active_pipe
-            mounted_loras = res.mounted_loras or []
             if res.transformer is not None:
                 transformer = res.transformer
+            ctx.metrics["compiled"] = spec.primary_component in self._compiled_ids
             return res.artifacts
         finally:
-            self._unload_loras(active_pipe, mounted_loras)
+            self._unload_loras()
             if (
                 transformer is not None
                 and ctx.execution_tier in (StorageTier.RAM, StorageTier.OFFLOAD_STREAM)

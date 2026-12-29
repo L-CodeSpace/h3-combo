@@ -332,8 +332,9 @@ class H3MockEngine:
         ]
         out_mp4 = ctx.output_dir / "output.mp4"
         generate_audio = bool(ctx.payload.get("generate_audio", True)) and spec.supports_audio
-        audio_marker: Any | None = "synthetic_stereo" if generate_audio else None
+        audio_marker: Any | None = None
         meta_parts = [
+            f"generate_audio={generate_audio}",
             f"job={ctx.job_id}",
             f"feature={ctx.feature_id.value}",
             f"frames={num_frames}",
@@ -353,6 +354,7 @@ class H3MockEngine:
             out_mp4,
             fps=fps,
             metadata_tag=";".join(meta_parts),
+            allow_mock=True,
         )
         out_thumb = ctx.output_dir / "thumb.webp"
         save_thumbnail_webp(preview_frames[0], out_thumb)

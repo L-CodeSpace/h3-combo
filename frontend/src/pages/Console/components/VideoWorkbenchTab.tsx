@@ -28,6 +28,7 @@ import {
 } from "./WorkbenchPrimitives";
 import {
   getFallbackVideoDurationSpec,
+  turboSteps,
   isVideoGenModel,
   isWan22Model,
   planLongVideoSegments,
@@ -157,6 +158,7 @@ export function VideoWorkbenchTab({
   fl2vaMentionHandlers,
   addFileToReferenceAndGetTag,
 }: VideoWorkbenchTabProps) {
+  const turbo = turboSteps(vLoras);
   const fallbackSpec = getFallbackVideoDurationSpec(videoModel);
   const rItem = readinessMap.get(videoModel);
   const minSec = Math.round(
@@ -559,6 +561,7 @@ export function VideoWorkbenchTab({
 
           <LoraPluginPicker
             modality="video"
+            allowTurbo={["video_pruned_fl2va", "video_pro_fl2va"].includes(videoModel)}
             value={vLoras}
             onChange={setVLoras}
           />
@@ -573,6 +576,9 @@ export function VideoWorkbenchTab({
             open={advancedOpen}
             onOpenChange={setAdvancedOpen}
           >
+            {turbo ? (
+              <p className="text-sm text-muted-foreground">Turbo 固定 {turbo} 步 · CFG 1.0</p>
+            ) : (
             <ParameterSlider
               label="画面精细度（步数）"
               value={vSteps}
@@ -584,6 +590,7 @@ export function VideoWorkbenchTab({
               onChange={setVSteps}
               onResetAuto={() => setVSteps(null)}
             />
+            )}
             <ParameterSlider
               label="随机创意度"
               value={vCreativity}

@@ -40,12 +40,14 @@ const CATEGORY_TAG: Record<LoraPresetInfo["category"], string> = {
 
 interface LoraPluginPickerProps {
   modality: "video" | "image";
+  allowTurbo?: boolean;
   value: LoraAdapterSpec[];
   onChange: (next: LoraAdapterSpec[]) => void;
 }
 
 export function LoraPluginPicker({
   modality,
+  allowTurbo = false,
   value,
   onChange,
 }: LoraPluginPickerProps) {
@@ -66,7 +68,8 @@ export function LoraPluginPicker({
   }, []);
 
   const visiblePresets = presets.filter(
-    (p) => p.modality === modality || p.modality === "both"
+    (p) => (p.modality === modality || p.modality === "both") &&
+      (allowTurbo || p.category !== "turbo")
   );
 
   const isPresetActive = (preset: LoraPresetInfo) =>
@@ -87,6 +90,12 @@ export function LoraPluginPicker({
             )
         )
       );
+      return;
+    }
+    if (preset.category === "turbo" && presets.some(
+      (item) => item.category === "turbo" && isPresetActive(item)
+    )) {
+      toast.warning("请先移除已选的 Turbo 加速插件");
       return;
     }
     if (value.length >= 3) {

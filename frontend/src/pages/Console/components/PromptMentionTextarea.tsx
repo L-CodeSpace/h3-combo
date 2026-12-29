@@ -13,6 +13,7 @@ import {
 import { AnimatePresence, motion } from "motion/react";
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -195,11 +196,11 @@ function detectMentionTrigger(
 function matchedMarkClass(prefix: TagPrefix): string {
   switch (prefix) {
     case "Picture":
-      return "rounded-[4px] bg-primary/18 text-primary ring-1 ring-inset ring-primary/35";
+      return "rounded-[4px] bg-primary/18 ring-1 ring-inset ring-primary/35";
     case "Video":
-      return "rounded-[4px] bg-violet-500/18 text-violet-700 ring-1 ring-inset ring-violet-500/35 dark:text-violet-300";
+      return "rounded-[4px] bg-violet-500/18 ring-1 ring-inset ring-violet-500/35";
     case "Audio":
-      return "rounded-[4px] bg-amber-500/18 text-amber-700 ring-1 ring-inset ring-amber-500/35 dark:text-amber-300";
+      return "rounded-[4px] bg-amber-500/18 ring-1 ring-inset ring-amber-500/35";
   }
 }
 
@@ -392,13 +393,32 @@ export function PromptMentionTextarea({
     }
   }, [activeIndex, trigger]);
 
-  const syncBackdropScroll = () => {
-    const ta = textareaRef.current;
-    const bd = backdropRef.current;
-    if (!ta || !bd) return;
-    bd.scrollTop = ta.scrollTop;
-    bd.scrollLeft = ta.scrollLeft;
-  };
+  const hasHighlights = referencedTags.length > 0;
+
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    const backdrop = backdropRef.current;
+    if (!textarea || !backdrop) return;
+
+    const syncScroll = () => {
+      backdrop.scrollTop = textarea.scrollTop;
+      backdrop.scrollLeft = textarea.scrollLeft;
+    };
+    const syncLayout = () => {
+      // clientWidth 排除了滚动条，使标签背景和原生文本在同一位置换行。
+      backdrop.style.width = textarea.clientWidth + "px";
+      syncScroll();
+    };
+
+    syncLayout();
+    const observer = new ResizeObserver(syncLayout);
+    observer.observe(textarea);
+    textarea.addEventListener("scroll", syncScroll);
+    return () => {
+      observer.disconnect();
+      textarea.removeEventListener("scroll", syncScroll);
+    };
+  }, [hasHighlights]);
 
   const replaceTriggerRange = (
     replacement: string,
@@ -416,7 +436,6 @@ export function PromptMentionTextarea({
       if (ta) {
         ta.focus();
         ta.setSelectionRange(nextCaret, nextCaret);
-        syncBackdropScroll();
       }
     });
   };
@@ -515,7 +534,6 @@ export function PromptMentionTextarea({
     const caret = evt.target.selectionStart ?? nextVal.length;
     onChange(nextVal);
     setTrigger(detectMentionTrigger(nextVal, caret));
-    window.requestAnimationFrame(syncBackdropScroll);
   };
 
   const handleKeyDown = (evt: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -553,7 +571,6 @@ export function PromptMentionTextarea({
   const firstCachedIdx = options.findIndex((o) => o.group === "cached");
   const hasUploaded = options.some((o) => o.group === "uploaded");
   const minHeightPx = Math.max(76, rows * 22 + 16);
-  const useOverlayHighlight = enableTagHighlight && value.length > 0;
 
   return (
     <div ref={containerRef} className="relative space-y-1.5">
@@ -576,28 +593,22 @@ export function PromptMentionTextarea({
         </div>
       </div>
 
-      {/* 原生 Textarea + 同字体像素对齐的语法高亮镜像层 */}
+      {/* 文字、选区和光标都由原生输入框绘制，底层只标记引用标签。 */}
       <div
         className={cn(
           "relative w-full overflow-hidden rounded-lg border border-input bg-background transition-colors",
           "focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50"
         )}
       >
-        {enableTagHighlight && (
+        {hasHighlights && (
           <div
             ref={backdropRef}
             aria-hidden="true"
             style={{ minHeight: `${minHeightPx}px` }}
-            className="pointer-events-none absolute inset-0 overflow-hidden px-2.5 py-2 font-sans text-base leading-relaxed break-words whitespace-pre-wrap md:text-sm"
+            className="pointer-events-none absolute inset-y-0 left-0 overflow-hidden px-2.5 py-2 font-sans text-base leading-relaxed break-words whitespace-pre-wrap text-transparent md:text-sm"
           >
             {parsedSegments.map((seg, idx) => {
-              if (seg.type === "text") {
-                return (
-                  <span key={idx} className="text-foreground">
-                    {seg.raw}
-                  </span>
-                );
-              }
+              if (seg.type === "text") return seg.raw;
               const isMatched = Boolean(
                 seg.tagKey && uploadedByTag.has(seg.tagKey)
               );
@@ -606,10 +617,10 @@ export function PromptMentionTextarea({
                 <mark
                   key={idx}
                   className={cn(
-                    "font-normal",
+                    "font-normal text-transparent",
                     isMatched
                       ? matchedMarkClass(prefix)
-                      : "rounded-[4px] bg-destructive/15 text-destructive underline decoration-wavy"
+                      : "rounded-[4px] bg-destructive/15 underline decoration-destructive decoration-wavy"
                   )}
                 >
                   {seg.raw}
@@ -627,22 +638,16 @@ export function PromptMentionTextarea({
           onChange={handleTextChange}
           onKeyDown={handleKeyDown}
           onClick={handleCursorMove}
-          onScroll={syncBackdropScroll}
           placeholder={placeholder}
           rows={rows}
           required={required}
           style={{ minHeight: `${minHeightPx}px` }}
-          className={cn(
-            "relative block w-full resize-y bg-transparent px-2.5 py-2 font-sans text-base leading-relaxed break-words whitespace-pre-wrap outline-none placeholder:text-muted-foreground md:text-sm",
-            useOverlayHighlight
-              ? "text-transparent caret-foreground selection:bg-primary/25 selection:text-transparent"
-              : "text-foreground"
-          )}
+          className="relative block w-full resize-y bg-transparent px-2.5 py-2 font-sans text-base leading-relaxed break-words whitespace-pre-wrap text-foreground outline-none placeholder:text-muted-foreground selection:bg-primary/25 md:text-sm"
         />
       </div>
 
       {/* 已命中引用缩略图条：直观展示每个 <Picture n>/<Video n>/<Audio n> 对应的素材 */}
-      {enableTagHighlight && referencedTags.length > 0 && (
+      {hasHighlights && (
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
           {referencedTags.map((ref) => {
             const isMatched = ref.matched !== null;

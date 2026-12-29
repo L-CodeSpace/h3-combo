@@ -97,6 +97,9 @@ class ResourceBudgetCalculator:
     ) -> None:
         self.max_vram_gb = round(max_vram_gb, 2)
         self.max_ram_gb = round(max_ram_gb, 2)
+        self.load_quants: dict[ComponentId, QuantMode] = {}
+        self.h3_encoder_size_gb: float | None = None
+        self.account_cpu_shadows = False
         self.quality_preset = quality_preset
         self.video_duration_sec = video_duration_sec
 
@@ -108,6 +111,8 @@ class ResourceBudgetCalculator:
     ) -> tuple[float, float, float]:
         spec = COMPONENTS[component_id]
         size_gb = get_component_size_gb(spec, quant_mode)
+        if component_id == ComponentId.H3_TEXT_ENCODER and self.h3_encoder_size_gb is not None:
+            size_gb = self.h3_encoder_size_gb
         match tier:
             case StorageTier.VRAM:
                 # Wan 2.2 双专家在可用显存 < 45 GB（如 L4 / A100 40G）上推理必走 model_cpu_offload，
@@ -123,6 +128,9 @@ class ResourceBudgetCalculator:
                 return size_gb, 0.0, size_gb
             case StorageTier.OFFLOAD_STREAM:
                 vram_win = round(min(spec.offload_vram_window_gb or size_gb * 0.4, size_gb), 2)
+                # Partial BlockSwap 的常驻块仍保留 CPU 影子用于免写回卸载。
+                if self.account_cpu_shadows:
+                    return size_gb, vram_win, size_gb
                 ram_spill = round(max(size_gb - vram_win, 0.0), 2)
                 return size_gb, vram_win, ram_spill
             case StorageTier.DISK:
@@ -163,7 +171,7 @@ class ResourceBudgetCalculator:
         for comp_id in sorted(ref_map.keys(), key=lambda c: c.value):
             spec = COMPONENTS[comp_id]
             tier = t_over.get(comp_id, spec.default_tier)
-            quant = q_over.get(comp_id, spec.default_quant)
+            quant = q_over.get(comp_id, self.load_quants.get(comp_id, spec.default_quant))
             size_gb, vram_gb, ram_gb = self._component_split_gb(comp_id, tier, quant)
             refs = tuple(ref_map[comp_id])
             ref_count = len(refs)

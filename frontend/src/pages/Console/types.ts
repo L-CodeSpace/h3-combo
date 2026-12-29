@@ -820,6 +820,11 @@ interface LoadedFeatureUsage {
   planned_action: SmartActionKind | null;
 }
 
+export interface SmartLoadContext {
+  quality_preset: QualityPreset;
+  video_duration_sec: number;
+}
+
 export interface SmartLoadPlan {
   target_feature: FeatureId;
   target_feature_name: string;

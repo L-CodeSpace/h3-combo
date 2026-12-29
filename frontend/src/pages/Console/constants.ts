@@ -173,8 +173,6 @@ export const IMAGE_ASPECT_SHORTCUTS: ReadonlyArray<{
   { label: "21:9", value: "1536x640" },
 ];
 
-export const BATCH_COUNT_OPTIONS: ReadonlyArray<number> = [1, 2, 3, 4];
-
 export const FEATURE_CREATOR_LABELS: Record<string, string> = {
   image_t2i: "H3 高清生图",
   image_edit: "H3 多图修图",

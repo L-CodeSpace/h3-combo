@@ -176,11 +176,11 @@ def download_system_log_file(container: ContainerDep) -> FileResponse:
     "/acceleration",
     response_model=AccelerationStatusResponse,
     operation_id="getAccelerationConfig",
-    summary="查询当前 CUDA 加速配置与实际生效方案",
+    summary="查询当前 CUDA 加速配置与硬件预估方案",
     tags=["CUDA 加速配置"],
 )
 def get_acceleration_config(container: ContainerDep) -> AccelerationStatusResponse:
-    """查看当前加速开关及经硬件探测与安全护栏处理后的实际生效方案。"""
+    """查看当前加速开关及经硬件探测与安全护栏处理后的预估方案。"""
     svc = container.pipeline_service
     return AccelerationStatusResponse(
         config=svc.get_acceleration_config(),

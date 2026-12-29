@@ -6,9 +6,8 @@ dist/
 wheels/
 *.egg-info
 
-# Virtual environments & lockfiles
+# Project environments (uv.lock is tracked for Colab)
 .venv
-uv.lock
 
 # Tests & static-check caches (kept local per repo policy)
 tests/

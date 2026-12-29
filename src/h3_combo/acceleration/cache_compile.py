@@ -24,6 +24,7 @@ from h3_combo.acceleration.quantization import resolve_quant_mode
 from h3_combo.acceleration.taylor_cache import (
     apply_mag_residual_cache,
     apply_taylor_residual_cache,
+    remove_taylor_cache,
 )
 from h3_combo.catalog import StorageTier
 from h3_combo.config import HardwareProfile
@@ -264,9 +265,17 @@ def apply_cache_and_compile(
     if transformer is None:
         return transformer, applied
 
+    native_threshold = getattr(transformer, "_h3_native_mag_threshold", None)
+    if native_threshold is not None and (
+        cache_strategy != CacheStrategy.MAG_CACHE or cache_threshold != native_threshold
+    ):
+        transformer.disable_cache()
+        del transformer._h3_native_mag_threshold
+        native_threshold = None
+
     match cache_strategy:
         case CacheStrategy.NONE:
-            pass
+            remove_taylor_cache(transformer)
         case CacheStrategy.TAYLOR_SEER:
             try:
                 if apply_taylor_residual_cache(transformer, threshold=cache_threshold):
@@ -274,22 +283,22 @@ def apply_cache_and_compile(
             except Exception as exc:
                 logger.warning("TaylorSeer 跳步缓存挂载失败（%s），将以无缓存模式运行。", exc)
         case CacheStrategy.MAG_CACHE:
-            native_ok = False
-            try:
-                diffusers_mod = importlib.import_module("diffusers")
-                cfg = diffusers_mod.MagCacheConfig(
-                    threshold=cache_threshold,
-                    max_skip_steps=3,
-                    retention_ratio=0.2,
-                )
-                transformer.enable_cache(cfg)
+            native_ok = native_threshold is not None
+            if not native_ok and hasattr(transformer, "disable_cache"):
+                remove_taylor_cache(transformer)
+                try:
+                    diffusers_mod = importlib.import_module("diffusers")
+                    cfg = diffusers_mod.MagCacheConfig(
+                        threshold=cache_threshold, max_skip_steps=3, retention_ratio=0.2
+                    )
+                    transformer.enable_cache(cfg)
+                except Exception as exc:
+                    logger.debug("原生 MagCache 不可用，尝试通用实现（%s）", exc)
+                else:
+                    transformer._h3_native_mag_threshold = cache_threshold
+                    native_ok = True
+            if native_ok:
                 applied.append(f"mag_cache_native(threshold={cache_threshold})")
-                native_ok = True
-            except Exception as exc:
-                logger.debug(
-                    "Diffusers 原生 MagCacheConfig 不适用当前模型（%s），改用通用 MagCache。",
-                    exc,
-                )
             if not native_ok:
                 try:
                     if apply_mag_residual_cache(transformer, threshold=cache_threshold):
@@ -329,9 +338,10 @@ def apply_cache_and_compile(
                     found = find_transformer_blocks(transformer)
                     if found is not None:
                         _, block_list = found
+                        if not block_list or not all(hasattr(b, "compile") for b in block_list):
+                            return transformer, applied
                         for blk in block_list:
-                            if hasattr(blk, "compile"):
-                                blk.compile(mode="default", fullgraph=False)
+                            blk.compile(mode="default", fullgraph=False)
                         applied.append(f"regional_compile(blocks={len(block_list)})")
                         logger.info(
                             "已为 %s 的 %d 个重复 Block 启用区域编译（mode=default）",

@@ -4,6 +4,7 @@ import type {
   FeatureId,
   FeatureReadinessItem,
   FeatureRuntimeInfo,
+  LoraAdapterSpec,
   PromptEnhanceMode,
   VideoGenModelId,
   VideoModelId,
@@ -131,4 +132,15 @@ export function planLongVideoSegments(
     segs.push(rem);
   }
   return segs;
+}
+
+
+export function turboSteps(loras: LoraAdapterSpec[]): number | null {
+  for (const item of loras) {
+    const match = item.weight_name?.match(/minimax_h3_fl2v_turbo_(4|8)step_/);
+    if (match && ["lightx2v/Minimax-h3-Turbo", "Comfy-Org/MiniMax-H3"].includes(item.repo_or_path)) {
+      return Number(match[1]);
+    }
+  }
+  return null;
 }

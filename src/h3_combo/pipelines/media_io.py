@@ -210,6 +210,7 @@ def mux_video_and_audio_mp4(
     *,
     fps: int = 24,
     metadata_tag: str = "h3-combo",
+    allow_mock: bool = False,
 ) -> Path:
     """将 RGB 视频帧序列与可选 32kHz 立体声音轨混流封装为 H.264 + AAC MP4 文件。"""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -232,10 +233,10 @@ def mux_video_and_audio_mp4(
 
         with av_mod.open(str(output_path), mode="w") as container:
             v_stream = container.add_stream("libx264", rate=fps)
-            v_stream.width = width
-            v_stream.height = height
-            v_stream.pix_fmt = "yuv420p"
-            v_stream.options = {"crf": "18", "preset": "fast"}
+            v_stream.codec_context.width = width
+            v_stream.codec_context.height = height
+            v_stream.codec_context.pix_fmt = "yuv420p"
+            v_stream.codec_context.options = {"crf": "18", "preset": "fast"}
             with contextlib.suppress(Exception):
                 v_stream.time_base = v_time_base
 
@@ -251,7 +252,7 @@ def mux_video_and_audio_mp4(
             for idx, pil_img in enumerate(frames):
                 if pil_img.size != (width, height):
                     pil_img = pil_img.resize((width, height))
-                arr = np_mod.asarray(pil_img.convert("RGB"))
+                arr = np_mod.asarray(pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB"))
                 v_frame = av_mod.VideoFrame.from_ndarray(arr, format="rgb24")
                 v_frame.pts = idx
                 v_frame.time_base = v_time_base
@@ -304,13 +305,11 @@ def mux_video_and_audio_mp4(
                 "-i",
                 "pipe:0",
             ]
-            audio_np = None
-            with contextlib.suppress(Exception):
-                audio_np = _normalize_stereo_audio_f32(audio_waveform)
+            audio_np = _normalize_stereo_audio_f32(audio_waveform)
             if audio_np is not None:
                 wav_path = tmp_dir / "audio.wav"
                 _write_stereo_float_wav(wav_path, audio_np, sampling_rate)
-                cmd.extend(["-i", str(wav_path), "-c:a", "aac", "-b:a", "192k", "-shortest"])
+                cmd.extend(["-i", str(wav_path), "-c:a", "aac", "-b:a", "192k"])
             cmd.extend(
                 [
                     "-c:v",
@@ -339,14 +338,16 @@ def mux_video_and_audio_mp4(
                 proc.stdin.close()
                 proc.wait()
             except Exception:
-                with contextlib.suppress(Exception):
-                    proc.kill()
-                    proc.wait()
-            if proc.returncode == 0 and output_path.is_file():
+                proc.kill()
+                proc.wait()
+                if not allow_mock:
+                    raise
+            if proc.returncode == 0 and output_path.is_file() and output_path.stat().st_size:
                 return output_path
 
-    # 回退通道 3：本地无多媒体编码器环境下的最小合法 MP4 占位文件
-    return _write_minimal_mp4_placeholder(output_path, metadata_tag)
+    if allow_mock:
+        return _write_minimal_mp4_placeholder(output_path, metadata_tag)
+    raise RuntimeError("视频编码失败，请检查 PyAV、FFmpeg 与磁盘空间。")
 
 
 def save_thumbnail_webp(
@@ -373,6 +374,7 @@ def extract_video_frame(
     *,
     position: Literal["first", "last"] = "last",
     fallback_image_path: Path | None = None,
+    allow_mock: bool = False,
 ) -> Path:
     """从 MP4 视频中抽取首帧或尾帧保存为 PNG，用于零上传图生视频或长镜头续写。"""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -381,13 +383,16 @@ def extract_video_frame(
     try:
         av_mod = importlib.import_module("av")
         with av_mod.open(str(video_path)) as container:
-            selected: Image.Image | None = None
+            selected = None
+            stream = container.streams.video[0]
+            if position == "last" and stream.duration:
+                container.seek(max(0, stream.duration - 1), stream=stream, backward=True)
             for frame in container.decode(video=0):
-                selected = frame.to_image().convert("RGB")
+                selected = frame
                 if position == "first":
                     break
             if selected is not None:
-                selected.save(output_path, format="PNG")
+                selected.to_image().save(output_path, format="PNG")
                 return output_path
     except ImportError:
         pass
@@ -400,10 +405,16 @@ def extract_video_frame(
         cmd = [ffmpeg_bin, "-y"]
         if position == "last":
             cmd.extend(["-sseof", "-0.25"])
-        cmd.extend(["-i", str(video_path), "-frames:v", "1", str(output_path)])
+        cmd.extend(["-i", str(video_path)])
+        if position == "last":
+            cmd.extend(["-vf", "reverse"])
+        cmd.extend(["-frames:v", "1", str(output_path)])
         proc = subprocess.run(cmd, check=False, capture_output=True)
         if proc.returncode == 0 and output_path.is_file() and output_path.stat().st_size > 0:
             return output_path
+
+    if not allow_mock:
+        raise RuntimeError(f"无法提取源视频 {video_path.name} 的指定帧。")
 
     # 回退通道 3：使用同目录缩略图（如 thumb.webp）转换为 PNG
     if fallback_image_path is not None and fallback_image_path.is_file():
@@ -421,130 +432,160 @@ def extract_video_frame(
     return output_path
 
 
+def _segment_audio(
+    av: Any, path: Path, *, start: int, samples: int, tempo: float, rate: int
+) -> Any:
+    """独立读取音轨，按视频相同速率调整节奏，裁掉 AAC 尾部填充。"""
+    np = importlib.import_module("numpy")
+    chunks = []
+    with av.open(str(path)) as src:
+        for frame in src.decode(audio=0):
+            chunks.append(frame.to_ndarray())
+    if not chunks:
+        raise ValueError(f"{path.name} 音轨为空")
+    pcm = np.ascontiguousarray(np.concatenate(chunks, axis=1)[:, start:])
+    if abs(tempo - 1.0) > 1e-5:
+        graph = av.filter.Graph()
+        source = graph.add_abuffer(
+            sample_rate=rate, format="fltp", layout="stereo", time_base=Fraction(1, rate)
+        )
+        speed = graph.add("atempo", str(tempo))
+        sink = graph.add("abuffersink")
+        source.link_to(speed)
+        planar = graph.add("aformat", "sample_fmts=fltp:channel_layouts=stereo")
+        speed.link_to(planar)
+        planar.link_to(sink)
+        graph.configure()
+        audio = av.AudioFrame.from_ndarray(pcm, format="fltp", layout="stereo")
+        audio.sample_rate = rate
+        audio.pts = 0
+        audio.time_base = Fraction(1, rate)
+        graph.push(audio)
+        graph.push(None)
+        chunks = []
+        while True:
+            try:
+                chunks.append(graph.pull().to_ndarray())
+            except (av.error.EOFError, av.error.BlockingIOError):
+                break
+        if not chunks:
+            raise ValueError(f"{path.name} 音轨变速失败")
+        pcm = np.concatenate(chunks, axis=1)
+    if pcm.shape[1] < samples:
+        pcm = np.pad(pcm, ((0, 0), (0, samples - pcm.shape[1])))
+    return pcm[:, :samples]
+
+
+def _stream_segments(
+    paths: Sequence[Path],
+    output_path: Path,
+    fps: int,
+    durations: Sequence[float],
+) -> None:
+    """逐帧处理 H.264，音频最多缓存一段。按累计目标时间分配帧和音频采样点。"""
+    av = importlib.import_module("av")
+    np = importlib.import_module("numpy")
+    with av.open(str(paths[0])) as first:
+        video = first.streams.video[0].codec_context
+        width, height = video.width, video.height
+        rate = first.streams.audio[0].codec_context.sample_rate if first.streams.audio else 0
+
+    with av.open(str(output_path), "w") as out:
+        vs = out.add_stream("libx264", rate=fps)
+        vs.codec_context.width = width
+        vs.codec_context.height = height
+        vs.codec_context.pix_fmt = "yuv420p"
+        vs.codec_context.options = {"crf": "18", "preset": "veryfast"}
+        audio = out.add_stream("aac", rate=rate, layout="stereo") if rate else None
+        written = 0
+        for i, path in enumerate(paths):
+            skip = int(i > 0)
+            with av.open(str(path)) as src:
+                stream = src.streams.video[0]
+                if (stream.codec_context.width, stream.codec_context.height) != (width, height):
+                    raise ValueError(f"{path.name} 与首段分辨率不一致")
+                track = src.streams.audio[0].codec_context if src.streams.audio else None
+                if (track.sample_rate if track else 0) != rate or (track and track.channels != 2):
+                    raise ValueError(f"{path.name} 与首段音轨不一致")
+                source_count = stream.frames - skip
+                if source_count < 1:
+                    raise ValueError(f"{path.name} 缺少有效帧数")
+                count = (
+                    round(sum(durations[: i + 1]) * fps) - written if durations else source_count
+                )
+                if count < 1:
+                    raise ValueError("分段时长不足一帧")
+                emitted = 0
+                decoded = 0
+                for idx, frame in enumerate(src.decode(video=0)):
+                    if idx < skip:
+                        continue
+                    decoded += 1
+                    # 均匀映射到目标时长，保留首尾。直接复用 YUV，避免全片转换为 PIL。
+                    while emitted < count and (
+                        round(emitted * (source_count - 1) / max(count - 1, 1)) == idx - skip
+                    ):
+                        frame.pts = written + emitted
+                        frame.time_base = Fraction(1, fps)
+                        frame.pict_type = 0
+                        for packet in vs.encode(frame):
+                            out.mux(packet)
+                        emitted += 1
+                if decoded != source_count or emitted != count:
+                    raise ValueError(f"{path.name} 视频解码不完整")
+            if audio is not None:
+                offset = round(written * rate / fps)
+                samples = round((written + count) * rate / fps) - offset
+                pcm = _segment_audio(
+                    av,
+                    path,
+                    start=round(skip * rate / fps),
+                    samples=samples,
+                    tempo=source_count / count,
+                    rate=rate,
+                )
+                for pos in range(0, samples, 1024):
+                    chunk = np.ascontiguousarray(pcm[:, pos : pos + 1024])
+                    af = av.AudioFrame.from_ndarray(chunk, format="fltp", layout="stereo")
+                    af.sample_rate = rate
+                    af.pts = offset + pos
+                    af.time_base = Fraction(1, rate)
+                    for packet in audio.encode(af):
+                        out.mux(packet)
+            written += count
+        for encoder in (vs, audio):
+            if encoder is not None:
+                for packet in encoder.encode():
+                    out.mux(packet)
+
+    with av.open(str(output_path)) as check:
+        if check.streams.video[0].frames != written or bool(check.streams.audio) != bool(rate):
+            raise RuntimeError("拼接后视频帧数或音轨校验失败。")
+
+
 def concat_video_segments_mp4(
     segment_paths: Sequence[Path],
     output_path: Path,
     *,
     fps: int = 24,
     metadata_tag: str = "h3-combo-long",
+    durations: Sequence[float] = (),
+    allow_mock: bool = False,
 ) -> Path:
-    """将多个有序 MP4 分段无缝拼接为单个完整 MP4（自动去重边界首帧 + 音轨拼接）。"""
-    valid_paths = [p for p in segment_paths if p.is_file()]
-    if not valid_paths:
-        msg = "无法拼接空视频分段列表。"
-        raise ValueError(msg)
-
+    """按序流式拼接分段，仅仿真引擎允许占位输出。"""
+    if not segment_paths or any(not p.is_file() for p in segment_paths):
+        raise ValueError("视频分段为空或文件缺失。")
+    if durations and len(durations) != len(segment_paths):
+        raise ValueError("分段时长与文件数量不一致。")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if len(valid_paths) == 1:
-        shutil.copy2(valid_paths[0], output_path)
+    if len(segment_paths) == 1:
+        shutil.copy2(segment_paths[0], output_path)
         return output_path
-
-    # 优先通道 1：PyAV 内存帧级无损拼接（第 2 段起自动丢弃与前段尾帧重叠的首帧，防 1 帧定格）
     try:
-        av_mod = importlib.import_module("av")
-        np_mod = importlib.import_module("numpy")
-
-        all_frames: list[Image.Image] = []
-        audio_chunks: list[Any] = []
-        sampling_rate = 32000
-
-        for seg_idx, seg_path in enumerate(valid_paths):
-            with av_mod.open(str(seg_path)) as container:
-                seg_frames = [f.to_image().convert("RGB") for f in container.decode(video=0)]
-                if seg_idx > 0 and len(seg_frames) > 1:
-                    seg_frames = seg_frames[1:]
-                all_frames.extend(seg_frames)
-
-                if container.streams.audio:
-                    a_stream = container.streams.audio[0]
-                    if getattr(a_stream, "rate", None):
-                        sampling_rate = int(a_stream.rate)
-                    seg_audio: list[Any] = []
-                    for a_frame in container.decode(audio=0):
-                        arr = a_frame.to_ndarray()
-                        if arr.dtype != np_mod.float32:
-                            if np_mod.issubdtype(arr.dtype, np_mod.integer):
-                                info = np_mod.iinfo(arr.dtype)
-                                arr = arr.astype(np_mod.float32) / float(
-                                    max(abs(info.min), info.max)
-                                )
-                            else:
-                                arr = arr.astype(np_mod.float32)
-                        if arr.ndim == 1:
-                            arr = np_mod.stack([arr, arr], axis=0)
-                        elif arr.shape[0] != 2 and arr.shape[-1] == 2:
-                            arr = arr.T
-                        seg_audio.append(arr)
-                    if seg_audio:
-                        audio_chunks.append(np_mod.concatenate(seg_audio, axis=1))
-
-        if all_frames:
-            merged_audio: Any | None = None
-            if len(audio_chunks) == len(valid_paths):
-                # 在分段边界施加 20ms 线性交叉淡化，避免爆音
-                fade_samples = min(int(sampling_rate * 0.02), 640)
-                combined = audio_chunks[0]
-                for nxt in audio_chunks[1:]:
-                    if (
-                        fade_samples > 4
-                        and combined.shape[1] > fade_samples
-                        and nxt.shape[1] > fade_samples
-                    ):
-                        ramp_out = np_mod.linspace(1.0, 0.0, fade_samples, dtype=np_mod.float32)
-                        ramp_in = np_mod.linspace(0.0, 1.0, fade_samples, dtype=np_mod.float32)
-                        overlap = (
-                            combined[:, -fade_samples:] * ramp_out + nxt[:, :fade_samples] * ramp_in
-                        )
-                        combined = np_mod.concatenate(
-                            [combined[:, :-fade_samples], overlap, nxt[:, fade_samples:]],
-                            axis=1,
-                        )
-                    else:
-                        combined = np_mod.concatenate([combined, nxt], axis=1)
-                merged_audio = combined
-
-            return mux_video_and_audio_mp4(
-                all_frames,
-                merged_audio,
-                sampling_rate,
-                output_path,
-                fps=fps,
-                metadata_tag=f"{metadata_tag};segments={len(valid_paths)}",
-            )
-    except ImportError:
-        pass
+        _stream_segments(segment_paths, output_path, fps, () if allow_mock else durations)
     except Exception as exc:
-        logger.warning("PyAV 长视频拼接失败（%s），将尝试 FFmpeg 回退。", exc)
-
-    # 回退通道 2：FFmpeg concat demuxer 无损拼接
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if ffmpeg_bin is not None:
-        with tempfile.TemporaryDirectory() as tmp:
-            list_file = Path(tmp) / "segments.txt"
-            lines = [
-                f"file '{str(p.resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
-                for p in valid_paths
-            ]
-            list_file.write_text("\n".join(lines), encoding="utf-8")
-            cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(list_file),
-                "-c",
-                "copy",
-                str(output_path),
-            ]
-            proc = subprocess.run(cmd, check=False, capture_output=True)
-            if proc.returncode == 0 and output_path.is_file() and output_path.stat().st_size > 0:
-                return output_path
-
-    # 回退通道 3：Mock 占位环境生成包含分段元信息的合法 MP4
-    return _write_minimal_mp4_placeholder(
-        output_path,
-        f"{metadata_tag};segments={len(valid_paths)}",
-    )
+        if not allow_mock:
+            raise
+        logger.info("仿真分段使用占位视频（%s）", exc)
+        return _write_minimal_mp4_placeholder(output_path, metadata_tag)
+    return output_path

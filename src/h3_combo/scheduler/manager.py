@@ -22,7 +22,6 @@ from h3_combo.catalog import (
     QualityPreset,
     QuantMode,
     StorageTier,
-    estimate_peak_activation_vram,
 )
 from h3_combo.config import AppSettings, HardwareProfile
 from h3_combo.scheduler.activity import (
@@ -427,7 +426,7 @@ class ModelManager:
                 desired_quant = (
                     quant_mode
                     if (comp_id == feat_spec.primary_component and quant_mode is not None)
-                    else comp_spec.default_quant
+                    else self.calculator.load_quants.get(comp_id, comp_spec.default_quant)
                 )
                 if comp_id not in self._components:
                     self._reserved_tiers[comp_id] = desired_tier
@@ -464,11 +463,11 @@ class ModelManager:
         cancel_event: threading.Event | None,
     ) -> Any:
         try:
-            params = inspect.signature(self._loader).parameters
-            if "stop_event" in params:
-                return self._loader(comp_id, tier, quant, stop_event=cancel_event)  # type: ignore[call-arg]
+            accepts_stop = "stop_event" in inspect.signature(self._loader).parameters
         except (TypeError, ValueError):
-            pass
+            accepts_stop = False
+        if accepts_stop:
+            return self._loader(comp_id, tier, quant, stop_event=cancel_event)  # type: ignore[call-arg]
         return self._loader(comp_id, tier, quant)
 
     def complete_reserved_load(
@@ -502,14 +501,10 @@ class ModelManager:
                 if (comp_id == feat_spec.primary_component and target_tier is not None)
                 else comp_spec.default_tier
             )
-            desired_quant = (
-                quant_mode
-                if (comp_id == feat_spec.primary_component and quant_mode is not None)
-                else comp_spec.default_quant
-            )
-
             with self.lock:
                 existing = self._components.get(comp_id)
+                # 排队期间全局配置可能被修改，使用预算预留时锁定的精度。
+                desired_quant = self._reserved_quants.get(comp_id, comp_spec.default_quant)
 
             if existing is None:
                 if self._activity is not None:
@@ -754,7 +749,14 @@ class ModelManager:
             self.touch_feature_used(feature_id)
 
             if entry.tier in (StorageTier.VRAM, StorageTier.OFFLOAD_STREAM):
-                return entry.tier
+                ready = self.dry_run_load(
+                    feature_id,
+                    target_tier=entry.tier,
+                    quality_preset=quality_preset,
+                    video_duration_sec=video_duration_sec,
+                )
+                if ready.allowed:
+                    return entry.tier
 
             q_preset = quality_preset or self.calculator.quality_preset
             dur_sec = (
@@ -762,61 +764,61 @@ class ModelManager:
                 if video_duration_sec is not None
                 else self.calculator.video_duration_sec
             )
-            needed_act = estimate_peak_activation_vram(feature_id, q_preset, dur_sec)
-
-            desired_tier = StorageTier.VRAM
-            trial_tiers = self._current_tiers_locked()
-            trial_tiers[primary_id] = StorageTier.VRAM
-
-            projected = self.calculator.calculate(
-                self._active_feature_set_locked(),
-                tier_overrides=trial_tiers,
-                quant_overrides=self._current_quants_locked(),
-                extra_pinned_components=self._extra_pinned_locked(),
-                quality_preset=q_preset,
-                video_duration_sec=dur_sec,
-            )
-
-            if projected.vram_overflow_gb > 0:
-                demote_candidates = [
+            # 在副本上按 LRU 试算，找到可执行的最小迁移集合后才搬权重。
+            tiers = self._current_tiers_locked()
+            active = self._active_feature_set_locked()
+            candidates = sorted(
+                (
                     other
                     for cid, other in self._components.items()
                     if cid != primary_id
                     and other.tier in (StorageTier.VRAM, StorageTier.OFFLOAD_STREAM)
                     and COMPONENTS[cid].kind in (ComponentKind.DIT_IMAGE, ComponentKind.DIT_VIDEO)
-                ]
-                demote_candidates.sort(key=lambda e: e.last_used_at)
-                for other in demote_candidates:
-                    other.handle = self._mover(other.component_id, other.handle, StorageTier.RAM)
-                    other.tier = StorageTier.RAM
-                    trial_tiers[other.component_id] = StorageTier.RAM
-                    if self._activity is not None:
-                        self._activity.record_event(
-                            level=ActivityEventLevel.INFO,
-                            phase=ActivityPhase.MOVING,
-                            component_id=other.component_id,
-                            message=(
-                                "显存腾挪：已将空闲底模 "
-                                f"{COMPONENTS[other.component_id].display_name} "
-                                "降级到内存热待命（RAM）"
-                            ),
-                        )
-                _default_release_cuda_cache()
-
-                projected_after = self.calculator.calculate(
-                    self._active_feature_set_locked(),
-                    tier_overrides=trial_tiers,
-                    quant_overrides=self._current_quants_locked(),
-                    extra_pinned_components=self._extra_pinned_locked(),
-                    quality_preset=q_preset,
-                    video_duration_sec=dur_sec,
+                    and all(
+                        self._feature_states[fid] != FeatureLifecycleState.LOADING
+                        for fid in active
+                        if cid in FEATURES[fid].dependencies
+                    )
+                ),
+                key=lambda other: other.last_used_at,
+            )
+            moves: list[ComponentRuntimeEntry] = []
+            for move_count in range(len(candidates) + 1):
+                if move_count:
+                    other = candidates[move_count - 1]
+                    tiers[other.component_id] = StorageTier.RAM
+                    moves.append(other)
+                for desired_tier in (StorageTier.VRAM, StorageTier.OFFLOAD_STREAM):
+                    tiers[primary_id] = desired_tier
+                    projected = self.calculator.calculate(
+                        active,
+                        tier_overrides=tiers,
+                        quant_overrides=self._current_quants_locked(),
+                        extra_pinned_components=self._extra_pinned_locked(),
+                        quality_preset=q_preset,
+                        video_duration_sec=dur_sec,
+                    )
+                    if projected.fits:
+                        break
+                if projected.fits:
+                    break
+            else:
+                raise BudgetExceededError(
+                    "当前画质与单段时长超出资源预算，请降低画质或缩短时长。",
+                    vram_required_gb=projected.total_vram_gb,
+                    vram_limit_gb=projected.vram_limit_gb,
+                    ram_required_gb=projected.static_ram_gb,
+                    ram_limit_gb=projected.ram_limit_gb,
+                    suggestions=projected.suggestions,
                 )
-                if projected_after.vram_overflow_gb > 0 or (
-                    COMPONENTS[primary_id].size_gb_by_quant.get(entry.quant_mode, 0.0) + needed_act
-                    > self.calculator.max_vram_gb
-                ):
-                    desired_tier = StorageTier.OFFLOAD_STREAM
-
+            for other in moves:
+                other.handle = self._mover(other.component_id, other.handle, StorageTier.RAM)
+                other.tier = StorageTier.RAM
+                self._refresh_feature_tiers_locked()
+            if moves:
+                _default_release_cuda_cache()
+            if entry.tier == desired_tier:
+                return entry.tier
             entry.handle = self._mover(primary_id, entry.handle, desired_tier)
             entry.tier = desired_tier
             entry.last_used_at = now
@@ -828,8 +830,7 @@ class ModelManager:
                     feature_id=feature_id,
                     component_id=primary_id,
                     message=(
-                        f"已从内存热待命提升主干 {COMPONENTS[primary_id].display_name} "
-                        f"到 {desired_tier.value}"
+                        f"已调整主干 {COMPONENTS[primary_id].display_name} 到 {desired_tier.value}"
                     ),
                 )
             return desired_tier

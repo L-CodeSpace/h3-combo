@@ -971,6 +971,19 @@ def resolve_component_source(
             overridden=False,
         )
 
+    if spec.id == ComponentId.H3_TEXT_ENCODER and effective_quant == QuantMode.BF16:
+        return ResolvedComponentSource(
+            repo_id="Qwen/Qwen3-VL-32B-Instruct",
+            subfolder=None,
+            weight_file=None,
+            config_repo_id=None,
+            config_subfolder=None,
+            is_prequantized=False,
+            effective_quant=effective_quant,
+            download_gb=spec.download_gb_by_quant[effective_quant],
+            overridden=False,
+        )
+
     # 3. 若用户显式选择 BF16 原版且配置了 config_repo_id（如原版目录），回落标准目录加载
     if effective_quant == QuantMode.BF16 and spec.weight_file is not None and spec.config_repo_id:
         return ResolvedComponentSource(

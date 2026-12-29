@@ -175,8 +175,22 @@ def plan_smart_load(
             items.sort(key=lambda x: -(x.idle_seconds or 0.0))
             return tuple(items)
 
+        def _eval(
+            feats: set[FeatureId],
+            tier_map: dict[ComponentId, StorageTier],
+        ) -> BudgetCalculation:
+            return manager.calculator.calculate(
+                feats,
+                tier_overrides=tier_map,
+                quant_overrides=quants,
+                extra_pinned_components=pinned,
+                quality_preset=quality_preset,
+                video_duration_sec=video_duration_sec,
+            )
+
         # 情况 0：目标功能已经在显存（或异步换页窗口）中就绪
-        if target_info.state == FeatureLifecycleState.LOADED_VRAM:
+        ready_budget = _eval(active_features, tiers)
+        if target_info.state == FeatureLifecycleState.LOADED_VRAM and ready_budget.fits:
             return SmartLoadPlan(
                 target_feature=target_feature,
                 target_feature_name=target_spec.display_name,
@@ -190,21 +204,8 @@ def plan_smart_load(
                 loaded_features=_build_loaded_usages({}),
                 actions=(),
                 before_budget=before_budget,
-                after_budget=before_budget,
+                after_budget=ready_budget,
                 warnings=(),
-            )
-
-        def _eval(
-            feats: set[FeatureId],
-            tier_map: dict[ComponentId, StorageTier],
-        ) -> BudgetCalculation:
-            return manager.calculator.calculate(
-                feats,
-                tier_overrides=tier_map,
-                quant_overrides=quants,
-                extra_pinned_components=pinned,
-                quality_preset=quality_preset,
-                video_duration_sec=video_duration_sec,
             )
 
         # 初始状态：将目标功能放入集合，首选 VRAM 层级

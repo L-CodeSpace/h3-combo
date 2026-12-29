@@ -28,6 +28,7 @@ import type {
   QualityPreset,
   ServerActivitySnapshot,
   SmartLoadExecuteResponse,
+  SmartLoadContext,
   SmartLoadPlan,
   StorageTier,
   SystemStatusResponse,
@@ -237,23 +238,25 @@ export async function dryRunModelLoad(
 }
 
 export async function planSmartModelLoad(
-  featureId: FeatureId
+  featureId: FeatureId,
+  context?: SmartLoadContext
 ): Promise<SmartLoadPlan> {
   const { data } = await apiRequest<SmartLoadPlan>("/models/smart-load/plan", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ feature_id: featureId }),
+    body: JSON.stringify({ feature_id: featureId, ...context }),
   });
   return data;
 }
 
 export async function executeSmartModelLoad(
-  featureId: FeatureId
+  featureId: FeatureId,
+  context?: SmartLoadContext
 ): Promise<{ status: number; data: SmartLoadExecuteResponse }> {
   return apiRequest<SmartLoadExecuteResponse>("/models/smart-load/execute", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ feature_id: featureId }),
+    body: JSON.stringify({ feature_id: featureId, ...context }),
   });
 }
 

@@ -773,8 +773,12 @@ def apply_partial_block_swap(
     """
     if model is None:
         return None
-    if getattr(model, "_h3_partial_block_swap_ctrl", None) is not None:
-        return getattr(model, "_h3_partial_block_swap_plan", None)
+    previous: PartialBlockSwapPlan | None = getattr(model, "_h3_partial_block_swap_plan", None)
+    request = (hardware.usable_vram_gb, reserve_vram_gb, device, coalesce_swapped)
+    if previous is not None:
+        if getattr(model, "_h3_swap_request", None) == request:
+            return previous
+        remove_partial_block_swap(model)
 
     torch_mod = importlib.import_module("torch")
     use_cuda = hardware.cuda_available and torch_mod.cuda.is_available()
@@ -855,6 +859,7 @@ def apply_partial_block_swap(
             with contextlib.suppress(Exception):
                 torch_mod.cuda.synchronize()
         model._h3_resident_cpu_refs = resident_cpu_refs_all
+        model._h3_swap_request = request
         model._h3_partial_block_swap_plan = plan
         model._h3_group_offload_applied = True
         logger.info(
@@ -929,6 +934,7 @@ def apply_partial_block_swap(
         )
         sub_ctrl.install_hooks(trigger_blk)
         model._h3_partial_block_swap_ctrl = sub_ctrl
+        model._h3_swap_request = request
         model._h3_partial_block_swap_plan = plan
         model._h3_group_offload_applied = True
         mode_tag = f"TorchAO 子类（{subclass_sample}）" if has_custom_subclass else "零打包单遍流式"
@@ -963,6 +969,7 @@ def apply_partial_block_swap(
     ctrl.install_hooks(trigger_blk)
 
     model._h3_partial_block_swap_ctrl = ctrl
+    model._h3_swap_request = request
     model._h3_partial_block_swap_plan = plan
     model._h3_group_offload_applied = True
     logger.info(
@@ -987,7 +994,9 @@ def remove_partial_block_swap(model: Any) -> bool:
         return False
     ctrl = getattr(model, "_h3_partial_block_swap_ctrl", None)
     resident_refs: list[_SubclassTensorRef] | None = getattr(model, "_h3_resident_cpu_refs", None)
-    if ctrl is None and not resident_refs:
+    if hasattr(model, "_h3_swap_request"):
+        del model._h3_swap_request
+    if ctrl is None and not resident_refs and not hasattr(model, "_h3_partial_block_swap_plan"):
         return False
     if ctrl is not None:
         with contextlib.suppress(Exception):
