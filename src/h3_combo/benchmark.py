@@ -1,4 +1,4 @@
-"""Colab 本机端到端基准。只调用现有接口，不修改配置、不卸载其它模型。"""
+"""Colab 本机端到端基准及独立 Tela 对照。不修改服务配置或卸载已有模型。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import importlib
 import io
 import json
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -24,6 +25,16 @@ PROFILES = {
     "wan-480p": ("video_wan22_t2v_a14b", 832, 480, "480p", 4),
     "h3-image": ("image_t2i", 1024, 1024, "1k", 6),
 }
+COMPARISONS = {
+    "tela-quick": ("A", "C"),
+    "tela-480p": ("A", "C", "D"),
+    "tela-720p": ("B", "E0", "E", "F"),
+    "tela-dwd": ("A", "G", "H"),
+    "tela-image": ("I0", "I"),
+    "tela-turbo": ("C0", "C"),
+    "tela-all": ("A", "B", "C", "D", "E0", "E", "F", "G", "H", "I0", "I", "C0"),
+}
+PROFILE_NAMES = (*PROFILES, *COMPARISONS)
 PROMPT = (
     "At dawn a small blue sailboat drifts across a calm lake beneath snow-capped peaks. "
     "The camera slowly pans right, soft mist, reflections ripple in golden light, "
@@ -85,7 +96,15 @@ def _check_idle(status: dict[str, Any]) -> None:
         raise RuntimeError("当前有排队、推理或加载任务，请空闲后再测试。")
 
 
-def _run(client: Any, report: dict[str, Any], directory: Path, runs: int) -> None:
+def _run(
+    client: Any,
+    report: dict[str, Any],
+    directory: Path,
+    runs: int,
+    *,
+    check_idle: Callable[[], None] | None = None,
+    checkpoint: Callable[[], None] | None = None,
+) -> None:
     def get(path: str) -> Any:
         return client.get(path).raise_for_status().json()
 
@@ -103,7 +122,11 @@ def _run(client: Any, report: dict[str, Any], directory: Path, runs: int) -> Non
     report["acceleration"] = config = get("/acceleration")["config"]
     if not config["enable_prompt_cache"]:
         raise RuntimeError("本次测试需要已开启提示词缓存。")
-    feature, width, height, quality, steps = PROFILES[report["profile"]]
+    turbo = report["profile"] == "pruned-turbo"
+    if turbo:
+        feature, width, height, quality, steps = ("video_pruned_fl2va", 832, 480, "480p", 4)
+    else:
+        feature, width, height, quality, steps = PROFILES[report["profile"]]
     fps = 24
     if feature == "image_t2i":
         fps = 0
@@ -145,10 +168,26 @@ def _run(client: Any, report: dict[str, Any], directory: Path, runs: int) -> Non
     }
     if fps:
         body.update(duration_sec=5, generate_audio=fps == 24, wan_lightning=fps == 16)
+    if turbo:
+        from h3_combo.server.lora_presets import BUILTIN_LORA_PRESETS
+
+        preset = next(p for p in BUILTIN_LORA_PRESETS if p.id == "h3-turbo-4step")
+        body.update(
+            guidance_scale=1.0,
+            loras=[
+                {
+                    "repo_or_path": preset.repo_or_path,
+                    "weight_name": preset.weight_name,
+                    "scale": preset.default_scale,
+                }
+            ],
+        )
     report["request"] = body
     endpoint = "/jobs/video/generate" if fps else "/jobs/image/generate"
     filename = "output.mp4" if fps else "output.png"
     for i in range(runs):
+        if check_idle:
+            check_idle()
         _check_idle(get("/system/status"))
         seed = 1729 + i
         start = time.monotonic()
@@ -192,8 +231,9 @@ def _run(client: Any, report: dict[str, Any], directory: Path, runs: int) -> Non
         if len(data) != meta["size_bytes"] or hashlib.sha256(data).hexdigest() != meta["sha256"]:
             raise ValueError("成片大小或文件摘要校验失败。")
         row["media"] = _inspect(data, width, height, fps)
-        row["output"] = f"{i + 1:02d}-{filename}"
-        (directory / row["output"]).write_bytes(data)
+        output_name = f"{i + 1:02d}-{filename}"
+        (directory / output_name).write_bytes(data)
+        row["output"] = output_name
         row["sha256"] = meta["sha256"]
         row["relative_to_first"] = round(
             report["results"][0]["metrics"]["elapsed_s"] / m["elapsed_s"], 3
@@ -204,7 +244,9 @@ def _run(client: Any, report: dict[str, Any], directory: Path, runs: int) -> Non
             flush=True,
         )
         print("阶段墙钟秒数", m["stage_wall_s"], flush=True)
-        if i and not m["prompt_cache_hits"]:
+        if checkpoint:
+            checkpoint()
+        if i and not turbo and not m["prompt_cache_hits"]:
             raise RuntimeError("相同提示词换种子后未命中缓存，请检查模型与流水线。")
     report["passed"] = True
 
@@ -226,7 +268,12 @@ def benchmark(client: Any, profile: str, output: Path, runs: int = 2) -> Path:
         "results": [],
     }
     try:
-        _run(client, report, directory, runs)
+        if profile in COMPARISONS:
+            from h3_combo.benchmark_compare import compare
+
+            compare(client, report, directory, runs)
+        else:
+            _run(client, report, directory, runs)
     except BaseException as exc:
         report["error"] = f"{type(exc).__name__} {exc}"
         raise
@@ -239,7 +286,7 @@ def benchmark(client: Any, profile: str, output: Path, runs: int = 2) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--profile", choices=PROFILES, default="flash-480p")
+    parser.add_argument("--profile", choices=PROFILE_NAMES, default="flash-480p")
     parser.add_argument("--runs", type=int, choices=(2, 3, 4, 5), default=2)
     parser.add_argument("--output", type=Path, default=Path("/content/h3_benchmarks"))
     args = parser.parse_args()

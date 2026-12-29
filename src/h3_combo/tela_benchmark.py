@@ -1,0 +1,213 @@
+"""仅用于 Colab P0 对比的临时单卡 Tela 进程。"""
+
+from __future__ import annotations
+
+import ctypes as ct
+import hashlib
+import importlib
+import math
+import os
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from h3_combo import tela_assets as assets
+from h3_combo.benchmark import PROMPT, _inspect
+from h3_combo.pipelines.media_io import align_h3_num_frames, mux_video_and_audio_mp4
+from h3_combo.tela_native import Inputs, Outputs, load_library, open_engine, render
+
+
+@dataclass(frozen=True)
+class NativeCase:
+    width: int
+    height: int
+    steps: int
+    checkpoint: assets.Weight
+    adapter: assets.Weight | None
+    spark: bool = False
+    spectral: bool = False
+
+    def weights(self) -> list[tuple[str, assets.Weight]]:
+        files = [("diffusion_models", self.checkpoint), ("text_encoders", assets.TEXT)]
+        if self.adapter:
+            files.append(("loras", self.adapter))
+        if self.checkpoint == assets.IMAGE:
+            files.append(("vae", assets.OSTRIS))
+        else:
+            files.append(("vae", assets.AUDIO))
+            if self.adapter not in assets.DWD.values():
+                files.append(("vae", assets.VIDEO))
+        return files
+
+    def options(self) -> list[str]:
+        int4 = self.checkpoint == assets.INT4
+        opts = [
+            f"checkpoint={self.checkpoint.name}",
+            "quant=dit=w4a8" if int4 else "quant=dit=int8",
+            "quant=text=int8",
+            f"text-encoder={assets.TEXT.name}",
+            "preview=off",
+            "spark=on" if self.spark else "spark=off",
+            "spectral=on" if self.spectral else "spectral=off",
+            f"steps={self.steps}",
+            "one-shot=off",
+        ]
+        if self.checkpoint == assets.IMAGE:
+            return [
+                *opts,
+                "audio=none",
+                "lora=none",
+                "sampler=euler",
+                f"image-vae={assets.OSTRIS.name}",
+            ]
+        opts.extend(["shift=12/3", "audio=generate"])
+        if self.adapter in assets.DWD.values():
+            return [
+                *opts,
+                "lora=none",
+                "sampler=piflow",
+                f"dwd-adapter={assets.DWD[self.steps].name}",
+            ]
+        assert self.adapter is not None
+        mode = "branch" if int4 else "fold"
+        return [*opts, "sampler=euler", f"lora={self.adapter.name}:1.0:{mode}"]
+
+
+CASES = {
+    "C": NativeCase(832, 480, 4, assets.INT8, assets.TURBO),
+    "D": NativeCase(832, 480, 4, assets.INT4, assets.TURBO),
+    "E0": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW),
+    "E": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW, spark=True),
+    "F": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW, spark=True, spectral=True),
+    "G": NativeCase(832, 480, 2, assets.INT8, assets.DWD[2]),
+    "H": NativeCase(832, 480, 4, assets.INT8, assets.DWD[4]),
+    "I": NativeCase(1024, 1024, 6, assets.IMAGE, None),
+}
+
+
+def _metrics(out: Outputs, steps: int) -> dict[str, Any]:
+    if out.steps != steps or not out.step_ms:
+        raise ValueError(f"Tela 未返回完整逐步计时，预期 {steps} 步，返回 {out.steps} 步")
+    times = list(out.step_ms[:steps])
+    stages = {
+        "encode": out.encode_ms,
+        "pack": out.pack_ms,
+        "restore": out.restore_ms,
+        "dit": out.sample_ms,
+        "decode": out.decode_ms,
+    }
+    if (
+        not out.sample_ms
+        or not sum(times)
+        or any(not math.isfinite(v) or v < 0 for v in [*stages.values(), *times])
+    ):
+        raise ValueError("Tela 去噪计时无效")
+    return {
+        "engine": "tela",
+        "stage_wall_s": {k: round(v / 1000, 6) for k, v in stages.items()},
+        "step_s": [round(t / 1000, 6) for t in times],
+        "cache_hit": bool(out.cache_hit),
+        "tela_peak_gib": round(out.peak_bytes / 2**30, 3),
+    }
+
+
+def _write_media(out: Outputs, inputs: Inputs, path: Path) -> None:
+    if not out.rgb or (out.width, out.height, out.frames) != (
+        inputs.width,
+        inputs.height,
+        inputs.frames,
+    ):
+        raise ValueError("Tela RGB 输出为空或规格与请求不符")
+    size = (out.width, out.height)
+    stride = out.width * out.height * 3
+    frames = [
+        Image.frombytes("RGB", size, ct.string_at(out.rgb + i * stride, stride))
+        for i in range(out.frames)
+    ]
+    if out.frames == 1:
+        frames[0].save(path, "PNG")
+        return
+    if not out.audio or out.rate != 32000 or abs(out.samples / out.rate - out.frames / 24) > 0.2:
+        raise ValueError(f"Tela 音频采样异常 {out.samples} / {out.rate} Hz")
+    # ABI 的 PCM 为交错双声道，复用 Diffusers 成片的编码器、码率和封装方式。
+    np = importlib.import_module("numpy")
+    pcm = np.frombuffer(ct.string_at(out.audio, out.samples * 8), dtype=np.float32).reshape(-1, 2)
+    if not np.isfinite(pcm).all():
+        raise ValueError("Tela 音频存在无效采样")
+    mux_video_and_audio_mp4(frames, pcm, out.rate, path)
+
+
+def run_native(
+    binary: Path,
+    models: Path,
+    report: dict[str, Any],
+    folder: Path,
+    runs: int,
+    check_idle: Callable[[], None],
+    checkpoint: Callable[[], None],
+) -> None:
+    case = CASES[report["case"]]
+    image = case.checkpoint == assets.IMAGE
+    frames = 1 if image else align_h3_num_frames(5)
+    body = {
+        "prompt": PROMPT,
+        "width": case.width,
+        "height": case.height,
+        "frames": frames,
+        "generate_audio": not image,
+        "guidance_scale": 1.0,
+        "steps": case.steps,
+    }
+    report.update(options=case.options(), request=body, weights=[])
+    os.environ.update(TELA_OFFLINE="1", TELA_CACHE=str(binary.parents[2] / "cache"))
+    release = binary.parents[1]
+    lib = load_library(release / "lib/libtela.so")
+    opts = [f"models={models}", f"tokenizer={release / 'assets/qwen2-tokenizer'}", *case.options()]
+    start = time.monotonic()
+    assets.prepare_weights(models, case.weights(), report["weights"])
+    report["fetch_s"] = round(time.monotonic() - start, 3)
+    check_idle()
+    checkpoint()
+    start = time.monotonic()
+    with open_engine(lib, opts) as engine:
+        report["load_s"] = round(time.monotonic() - start, 3)
+        print(f"Tela 就绪 {report['load_s']} 秒", flush=True)
+        for idx in range(runs):
+            check_idle()
+            seed = 1729 + idx
+            row: dict[str, Any] = {"round": idx + 1, "seed": seed}
+            report["results"].append(row)
+            print(f"Tela {report['case']} · 第 {idx + 1} 轮 · seed {seed}", flush=True)
+            filename = f"{idx + 1:02d}-output." + ("png" if image else "mp4")
+            path = folder / filename
+            inputs = Inputs(
+                prompt=PROMPT.encode(),
+                width=case.width,
+                height=case.height,
+                frames=frames,
+                cfg=1.0,
+                seed=seed,
+            )
+            start = time.monotonic()
+            out = render(lib, engine, inputs)
+            rendered = time.monotonic()
+            row["metrics"] = metrics = _metrics(out, case.steps)
+            temp = models.parent / filename
+            _write_media(out, inputs, temp)
+            end = time.monotonic()
+            metrics.update(elapsed_s=round(end - start, 4), render_s=round(rendered - start, 4))
+            metrics["stage_wall_s"]["save" if image else "mux"] = round(end - rendered, 4)
+            media = temp.read_bytes()
+            row["media"] = _inspect(media, case.width, case.height, 0 if image else 24)
+            path.write_bytes(media)
+            temp.unlink()
+            row.update(
+                output=filename, status="completed", sha256=hashlib.sha256(media).hexdigest()
+            )
+            checkpoint()
+            print(f"推理 {metrics['elapsed_s']} 秒 · 阶段 {metrics['stage_wall_s']}", flush=True)
+    report["passed"] = True

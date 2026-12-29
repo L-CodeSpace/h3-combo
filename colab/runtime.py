@@ -143,7 +143,7 @@ class ColabRuntime:
         return base
 
     def show_benchmark(
-        self, port: int, *, auto_run: bool = False, keep_alive: bool = False
+        self, port: int, *, auto_run: bool = False, keep_alive: bool = False, profile_name: str = ""
     ) -> None:
         if keep_alive and not auto_run:
             while True:
@@ -156,12 +156,15 @@ class ColabRuntime:
                 cwd=ROOT,
             )
         )
+        selected = profile_name.strip() or profiles[0]
+        if selected not in profiles:
+            raise ValueError(f"未知测试方案 {selected}，可选 {profiles}")
         if auto_run:
-            run_benchmark(port, profiles[0], 2)
+            run_benchmark(port, selected, 2)
             return
         ui = importlib.import_module("IPython.display")
         widgets = importlib.import_module("ipywidgets")
-        profile = widgets.Dropdown(options=profiles, description="测试方案")
+        profile = widgets.Dropdown(options=profiles, value=selected, description="测试方案")
         runs = widgets.IntSlider(value=2, min=2, max=5, description="生成轮数")
         button = widgets.Button(description="开始 CUDA 实测", button_style="success")
         panel = widgets.Output()
@@ -176,7 +179,9 @@ class ColabRuntime:
                 button.disabled = False
 
         button.on_click(on_start)
-        print("请保持服务空闲。首次测试可能下载权重，每轮生成一条视频或一张图，会消耗 GPU 额度。")
+        print("请保持服务空闲，首次测试会下载模型并消耗 GPU 额度。")
+        print("Tela 对比需独占 GPU，请关闭预加载并跳过 Cell 4。推荐先选 tela-quick。")
+        print("每组分别执行所选轮数，tela-all 共 12 组，首次全量测试建议预留 220 GiB。")
         ui.display(profile, runs, button, panel)
 
 
@@ -209,6 +214,45 @@ def run_benchmark(port: int, profile: str, runs: int) -> None:
     result = json.loads(report.read_text(encoding="utf-8"))
     package = shutil.make_archive(str(output), "zip", report.parent)
     print("报告与成片", package)
+    try:
+        if "groups" in result:
+            for group in result["groups"]:
+                print(f"\n{group['case']} · {group['name']}")
+                if not group["passed"]:
+                    print("未通过", group.get("error", "未完成"))
+                if "load_s" in group:
+                    print("加载等待（秒）", group["load_s"])
+                for row in group["results"]:
+                    if "output" not in row:
+                        continue
+                    print(
+                        f"第 {row['round']} 轮 · {row['metrics']['elapsed_s']} 秒",
+                        row["metrics"]["stage_wall_s"],
+                    )
+                    if row["round"] == 1:
+                        _preview(ui, report.parent / group["case"] / row["output"])
+            for pair in result.get("paired", []):
+                print(
+                    f"{pair['base']} → {pair['case']} · {pair['option']} · "
+                    f"热轮耗时减少 {pair['warm_time_saved_pct']}%"
+                )
+        else:
+            _show_standard(ui, report, result)
+    finally:
+        importlib.import_module("google.colab.files").download(package)
+    if proc.returncode or not result["passed"]:
+        raise RuntimeError(result.get("error", "测试未通过"))
+    print("测试通过。首轮可能包含模型初始化与编译，跨模型差异不能视作引擎提速。")
+
+
+def _preview(ui: Any, path: Path) -> None:
+    if path.suffix == ".mp4":
+        ui.display(ui.Video(str(path), embed=True, width=560))
+    else:
+        ui.display(ui.Image(filename=str(path), width=480))
+
+
+def _show_standard(ui: Any, report: Path, result: dict[str, Any]) -> None:
     if "load_s" in result:
         print(f"模型加载等待 {result['load_s']} 秒")
     for row in result["results"]:
@@ -222,11 +266,4 @@ def run_benchmark(port: int, profile: str, runs: int) -> None:
             )
             print("各阶段耗时（秒）", metrics["stage_wall_s"])
             print("成片规格", row["media"])
-            if path.suffix == ".mp4":
-                ui.display(ui.Video(str(path), embed=True, width=560))
-            else:
-                ui.display(ui.Image(filename=str(path), width=480))
-    importlib.import_module("google.colab.files").download(package)
-    if proc.returncode or not result["passed"]:
-        raise RuntimeError(result.get("error", "测试未通过"))
-    print("测试通过。首轮可能包含模型初始化与编译，倍率仅用于比较本次运行。")
+            _preview(ui, path)

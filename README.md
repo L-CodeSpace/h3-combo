@@ -32,7 +32,7 @@
 | Cell 2 | 首次浅克隆 `main` 到 `/content/h3-combo`，再次运行时快进到远端最新提交。打印提交号，按 `uv.lock` 同步环境并检查推理接口及 Flash 音视频采样时间表。 |
 | Cell 3 | 应用端口、推理引擎、下载、预加载、清理和提示词配置，启动服务并等待就绪。日志位于 `/content/h3_combo_server.log`。 |
 | Cell 4 | 按需打开 Cloudflare、Gradio、Colab 内置代理或 ngrok。首次使用 Cloudflare 时会下载客户端。 |
-| Cell 5 | 在当前端口运行一键实测，预览并下载结果。仅测试时可跳过 Cell 4。 |
+| Cell 5 | 运行原有 CUDA 单项测试或选择 Tela 独立对比，自动预览并下载 ZIP。仅测试时可跳过 Cell 4。 |
 
 **获取更新**时，在服务空闲后重新运行 Cell 2 和 3。Cell 2 检查仓库来源、分支和本地修改，支持快进更新。运行中或排队的任务、加载或预取会阻止自动重启。更新后按需重跑 Cell 4 或 5。源码目录与 Cell 1 的缓存、产物目录分开，更新代码不需要重新配置模型缓存。Colab 临时磁盘会随运行时回收。
 
@@ -65,12 +65,36 @@ Cell 3 的 `PRELOAD_FEATURES`、`COMPONENT_REPO_OVERRIDES` 也可通过同名 Se
 ### Colab 一键实测
 
 - Cell 2 在 CPU 上调用 HyperFlow 的实际采样模块，核对 4、6、8 步的音视频时间表，无需下载模型。Flash 已经计算过偏移，视频和音频调度器均显式使用 `shift_provided_sigmas=False`。预检通过后仍需在 GPU 上验证完整生成。
-- 运行 Cell 1–3，服务就绪后直接运行 Cell 5，点击「开始 CUDA 实测」。可以跳过 Cell 4。选择 `AUTO_RUN` 后执行 Cell 5 会直接运行默认方案。保活模式和测试按钮分开使用。
+- 运行 Cell 1–3，服务就绪后直接运行 Cell 5，点击「开始 CUDA 实测」。可以跳过 Cell 4。勾选 `AUTO_RUN` 后执行 Cell 5 会直接运行 `PROFILE` 指定的方案，每组两轮。留空沿用 `flash-480p`。保活模式和测试按钮分开使用。
 - 也可以在项目根目录的另一终端执行 `uv run --locked --extra colab python -m h3_combo.benchmark --port 8000 --profile flash-480p --runs 2 --output /content/h3_benchmarks`。Notebook 自动预览并下载 ZIP，命令行保留报告目录。若测试中途失败，检查报告中的 `error` 和已完成的轮次。
 - 首次可能下载数十 GB 权重，请预留磁盘和 GPU 额度。若权重受限，需先取得模型访问权限并设置 Colab 密钥 `HF_TOKEN`。Drive 缓存建议预留 200 GB。测试遇到正在运行的任务、需要卸载其它模型、预算不足或 Mock 引擎时停止。
 - 默认 `flash-480p` 连跑两次 832×480、5 秒、4 步，固定提示词且每轮种子递增。另可选 `flash-720p`、`wan-480p` 和 `h3-image`。测试会新增正常任务和成片，不会切换全局加速配置。
 - 结果包包含 `report.json` 和已校验的成片。报告区分模型加载等待与推理墙钟时间，记录分阶段耗时、PyTorch 峰值显存、缓存命中和媒体规格。首轮可能已有缓存或包含编译开销，后续相对首轮倍率不能视作跨版本提速率。流式解码会核对帧数，H3 还核对 32 kHz 双声道。5 秒 H3 单段实际为 124 帧（约 5.17 秒）。
 - 20B/33B FL2VA 的内置 Turbo 预设绑定 4 或 8 次去噪和 CFG 1.0。当前 H3 标准流水线不接收源视频和重绘强度。CUDA 模式隐藏高清精修按钮，直接通过 API 提交的精修任务会明确报错，避免丢弃原片重新生成。
+
+### Tela 独立对比（P0）
+
+**首次建议选择 `tela-quick`，每组两轮，共四条视频。** 使用独立的 Linux x86_64 Colab L4 运行时，执行 Cell 1–3，保持 CUDA 模式，预加载列表和同名 Secret 都留空，关闭两个预加载快捷选项。跳过 Cell 4，运行 Cell 5，在下拉框选方案和每组轮数（2–5），点击「开始 CUDA 实测」。也可以在 Cell 5 填 `PROFILE = "tela-quick"` 并勾选 `AUTO_RUN`。命令行沿用上面的命令，替换 `--profile` 即可。
+
+| 方案 | 按顺序执行的测试组 | 对比重点 |
+| --- | --- | --- |
+| `tela-quick` | A · HyperFlow 14B，C · Tela INT8 + LightX2V Turbo | 832×480，4 步，先确认两条流程都能出片 |
+| `tela-480p` | A、C、D · Tela W4A8 + Turbo | 增加 INT4 主干，INT8 合并 LoRA，W4A8 使用独立 LoRA 分支 |
+| `tela-720p` | B · HyperFlow 14B，E0 · Tela Dense，E · Spark，F · Spark + Spectral | 1280×768，6 步。E0/E/F 共用同一份 INT8 主干、AnyFlow 2.0 适配器和采样配置 |
+| `tela-dwd` | A、G · pi-H3 1.5 DWD 2 步、H · DWD 4 步 | 832×480，比较少步生成和解码 |
+| `tela-image` | I0 · Diffusers H3-Image，I · Tela H3-Image + Ostris VAE | 1024×1024，6 步，PNG |
+| `tela-turbo` | C0 · Diffusers Pruned 20B，C · Tela Pruned INT8 | 832×480，同为 LightX2V Turbo v1.2、4 步、CFG 1。权重格式、量化和编解码组件不同 |
+| `tela-all` | A、B、C、D、E0、E、F、G、H、I0、I、C0 | 全部 12 组，默认 24 个产物，建议先确认磁盘和可用时长 |
+
+**运行与资源。** 测试只读取 Cell 3 的状态和模型预算，发现已有任务、加载或驻留模型时会停止，不自动卸载。请保持独占 GPU，测试期间不要向工作台提交任务。每组使用独立子进程，组内连续复用引擎，退出释放资源。基线通过进程内 FastAPI 调用真实 CUDA 队列，用独立目录保存测试任务。Tela 直接调用原生库，不开新端口。测试不会切换工作台引擎，也不会把测试组任务放入工作台历史。
+
+仅 `tela-*` 方案按驱动选择 [Tela 0.6.1](https://github.com/sfumato-ai/tela/releases/tag/v0.6.1) 的 Linux 预编译包（R570 起使用 cu128，R580 起使用 cu134），校验 SHA256、GPU 内核和 C ABI。程序缓存于 `~/.cache/h3-combo/tela`。模型按[固定版本清单](src/h3_combo/tela_assets.py)下载到 Hugging Face 缓存，使用临时链接共享文件。仅 Tela 侧，quick 首次约 50 GiB，全套去重约 88 GiB，另需 Diffusers 基线、uv 环境和临时空间。建议 quick 预留 100 GiB，全套预留 220 GiB，实际取决于缓存命中。使用须遵守 [Tela 许可](https://github.com/sfumato-ai/tela/blob/v0.6.1/LICENSE) 和相应模型许可。
+
+**读报告。** Notebook 预览各组首轮，ZIP 包含 `report.json`、`summary.csv` 和各组所有通过校验的成片。预检失败可能仅有 JSON。单组失败会记录错误，空闲条件仍满足时继续后续组，最终标记整体失败并导出已有结果。各组使用相同提示词和从 1729 递增的种子。建议按同轮比较运动连续性、细节、音画同步和耗时，自动校验只覆盖媒体规格及可解码性。
+
+- `groups[].results[].metrics` 保留每轮推理至封装的耗时、阶段计时、逐步时间和缓存状态。Diffusers 的 `step_s` 是进度回调间隔，Tela 是原生步骤计时。Tela 的 `decode` 为音视频合计，`mux` 含 RGB/PCM 转换与 MP4 编码。Diffusers 能观测到的独立音视频解码调用耗时保存在 `call_wall_s`。
+- Tela 的 `fetch_s` 是权重准备时间，`load_s` 是打开引擎的时间。Diffusers 的 `fetch_s` 是已观测到的组件预下载调用总耗时，可能包含缓存检查，部分包含在加载或生成中。各计时不可直接累加。显存和内存按约 0.5 秒间隔采样整卡和整机，可能漏掉瞬时峰值。
+- `warm_median_s` 排除首轮，默认两轮时只取第二轮。仅 E0→E、E→F 对完整通过的组计算热轮耗时变化，反映请求的加速选项组合。其他组用于比较整体方案，不能归因于某个引擎或算子。Diffusers 0.44.0 与 Tela 的剪枝权重布局不同，未做相同二进制权重的跨引擎对照。
 
 ### 识别注意力回退和主干准备耗时
 

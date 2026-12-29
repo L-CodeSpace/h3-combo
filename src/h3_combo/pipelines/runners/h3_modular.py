@@ -749,8 +749,11 @@ def run_h3_modular_two_phase(
             )
             engine._log_memory_checkpoint(f"H3 双阶段 1/2 文本编码前（{te_mode_label}）")
             _prepare()
+            encode_start = time.perf_counter()
             with torch_mod.no_grad():
                 pipe, state = encoder_block(pipe, state)
+            if hasattr(engine, "_job_metrics"):
+                engine._job_metrics["encoder_call_s"] = round(time.perf_counter() - encode_start, 5)
             engine._log_memory_checkpoint(f"H3 双阶段 1/2 文本编码完成（{te_mode_label}）")
             if phase1_cache_key is not None:
                 _save_encoding(engine._prompt_cache, phase1_cache_key, state)

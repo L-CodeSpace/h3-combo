@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from h3_combo.benchmark import PROFILES
+from h3_combo.benchmark import PROFILE_NAMES
 
 
 def _check_dependencies() -> None:
@@ -131,6 +131,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profiles", action="store_true", help="输出可用测试方案")
     if parser.parse_args().profiles:
-        print(json.dumps(list(PROFILES)))
+        print(json.dumps(list(PROFILE_NAMES)))
     else:
         check_runtime()

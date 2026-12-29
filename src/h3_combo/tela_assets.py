@@ -1,0 +1,207 @@
+"""P0 专用的 Tela Linux 发行包及固定版本模型。只在显式选择对比测试时使用。"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+VERSION = "0.6.1"
+ARCHIVES = {
+    "cu128": "265fb60569fff1948731a032e005fd6744498f740cf517f0d237d2cab4b0be03",
+    "cu134": "f98abb5fc3c8865473b71198e2b5e3337b21c600a2b50ee260498bc363d81b42",
+}
+
+
+def cuda_build(driver: str) -> str:
+    major = int(driver.split(".")[0])
+    if major < 570:
+        raise RuntimeError("Tela 需要 NVIDIA R570 或更新驱动")
+    return "cu134" if major >= 580 else "cu128"
+
+
+def install(root: Path, build: str) -> Path:
+    target = root / f"v{VERSION}-{build}"
+    binary = target / "bin/tela"
+    if not binary.is_file():
+        root.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(root).free < 3 * 2**30:
+            raise OSError("安装 Tela 至少需要 3 GiB 本地临时空间")
+        name = f"tela-linux-x86_64-{build}.tar.gz"
+        url = f"https://github.com/sfumato-ai/tela/releases/download/v{VERSION}/{name}"
+        print(f"下载并校验 Tela {VERSION} {build}…", flush=True)
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            archive = Path(tmp) / name
+            digest = hashlib.sha256()
+            with (
+                httpx.stream("GET", url, follow_redirects=True, timeout=120) as response,
+                archive.open("wb") as out,
+            ):
+                response.raise_for_status()
+                for chunk in response.iter_bytes(1024 * 1024):
+                    digest.update(chunk)
+                    out.write(chunk)
+            if digest.hexdigest() != ARCHIVES[build]:
+                raise ValueError("Tela 发行包 SHA256 不匹配，拒绝解压")
+            release = Path(tmp) / "release"
+            with tarfile.open(archive) as tar:
+                tar.extractall(release, filter="data")
+            (release / "bin/tela").chmod(0o755)
+            release.rename(target)
+    actual = subprocess.check_output([binary, "--version"], text=True, timeout=30)
+    if f"tela {VERSION} " not in actual:
+        raise RuntimeError(f"Tela 二进制版本不符，检查 {binary}")
+    return binary
+
+
+def prepare_runtime(root: Path, report: dict[str, Any]) -> Path:
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        raise RuntimeError("Tela 对比仅支持 Linux x86_64 CUDA 环境")
+    if not shutil.which("nvidia-smi"):
+        raise RuntimeError("缺少 nvidia-smi，请使用带 GPU 的 Colab 运行时")
+    driver = subprocess.check_output(
+        ["nvidia-smi", "-i", "0", "--query-gpu=driver_version", "--format=csv,noheader"],
+        text=True,
+        timeout=15,
+    ).strip()
+    build = cuda_build(driver)
+    info: dict[str, Any] = {
+        "version": VERSION,
+        "driver": driver,
+        "build": build,
+        "archive_sha256": ARCHIVES[build],
+    }
+    report["tela"] = info
+    start = time.monotonic()
+    binary = install(root, build)
+    info["install_s"] = round(time.monotonic() - start, 3)
+
+    probe = subprocess.run(
+        [binary, "doctor", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "TELA_OFFLINE": "1"},
+    )
+    if not probe.stdout.strip():
+        raise RuntimeError(f"Tela doctor 无输出，退出码 {probe.returncode} {probe.stderr[-500:]}")
+    doctor = json.loads(probe.stdout)
+    gpu = doctor["gpu"]
+    info["gpu"] = gpu
+    # 空缓存时 doctor 也可能报告缺失权重，具体权重按测试组准备。
+    if not gpu["ok"] or not gpu["kernel_image_ok"] or gpu["cc"] not in (86, 89, 120, 121):
+        raise RuntimeError(f"Tela 预编译内核与当前 GPU 不兼容 {gpu}")
+    return binary
+
+
+@dataclass(frozen=True)
+class Weight:
+    repo: str
+    revision: str
+    path: str
+    size: int
+
+    @property
+    def name(self) -> str:
+        return Path(self.path).name
+
+
+H3 = "Comfy-Org/MiniMax-H3"
+REV = "7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e"
+TEXT = Weight(H3, REV, "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", 27141342152)
+VIDEO = Weight(H3, REV, "vae/minimax_h3_video_vae_int8_convrot.safetensors", 2811065184)
+AUDIO = Weight(H3, REV, "vae/minimax_h3_audio_vae_fp32.safetensors", 605254808)
+INT8 = Weight(
+    H3, REV, "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors", 20970379616
+)
+INT4 = Weight(
+    "sfumato-ai/MiniMax-H3-INT4",
+    "8d84e5ea06fcb341efb78478c2f5a947452f34d9",
+    "dit/minimax-h3-fl2va-int4.safetensors",
+    11773627872,
+)
+TURBO = Weight(
+    "lightx2v/Minimax-h3-Turbo",
+    "ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e",
+    "minimax_h3_fl2v_turbo_4step_v1.2_768p_comfyui_bf16.safetensors",
+    1956193000,
+)
+ANYFLOW = Weight(
+    "sfumato-ai/AnyFlow2-H3-safetensors",
+    "307aed09492004934638de633180ac1b718b82fb",
+    "anyflow2_h3_t2va_33b_4step_bf16.safetensors",
+    2781163424,
+)
+DWD = {
+    steps: Weight(
+        "Lakonik/pi-H3",
+        "dc5e89e06d898f014f705e6b1108fa5b25f3b396",
+        f"pi_h3_1_5_{steps}step_dwd_adapter_int8_convrot.safetensors",
+        2192176240,
+    )
+    for steps in (2, 4)
+}
+IMAGE = Weight(
+    "Comfy-Org/MiniMax-H3-Image",
+    "bacff39403ac8e4a4cb6e34d5a130455b3da3bf2",
+    "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+    20979314802,
+)
+OSTRIS = Weight(
+    "ostris/ostris_h3_image_vae",
+    "98d01c458011fb20f48c27a81ec260729daf4a3f",
+    "ostris_h3_image_vae_fp16.safetensors",
+    1168505512,
+)
+
+
+def prepare_weights(
+    models: Path, weights: list[tuple[str, Weight]], records: list[dict[str, Any]]
+) -> None:
+    hub = importlib.import_module("huggingface_hub")
+    cache = Path(importlib.import_module("huggingface_hub.constants").HF_HUB_CACHE)
+    cache.mkdir(parents=True, exist_ok=True)
+    pending = []
+    for folder, weight in weights:
+        dest = models / folder / weight.name
+        cached = hub.try_to_load_from_cache(weight.repo, weight.path, revision=weight.revision)
+        pending.append((weight, dest, isinstance(cached, str)))
+    required = sum(w.size for w, _, hit in pending if not hit)
+    free = shutil.disk_usage(cache).free
+    if required + 3 * 2**30 > free:
+        raise OSError(
+            f"本组还需下载 {required / 2**30:.1f} GiB，缓存盘剩余 {free / 2**30:.1f} GiB，"
+            "请预留至少 3 GiB 余量"
+        )
+    for weight, dest, hit in pending:
+        print(
+            f"{'缓存' if hit else '下载'} {weight.name} ({weight.size / 2**30:.2f} GiB)", flush=True
+        )
+        start = time.monotonic()
+        path = Path(hub.hf_hub_download(weight.repo, weight.path, revision=weight.revision))
+        if path.stat().st_size != weight.size:
+            raise ValueError(f"权重大小异常 {weight.name}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.symlink_to(path.absolute())
+        records.append(
+            {
+                "repo": weight.repo,
+                "revision": weight.revision,
+                "path": weight.path,
+                "bytes": weight.size,
+                "cache_hit": hit,
+                "fetch_s": round(time.monotonic() - start, 3),
+            }
+        )

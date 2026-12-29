@@ -1353,10 +1353,11 @@ class H3CudaEngine:
             if step_idx <= last_reported_idx[0]:
                 return callback_kwargs
             last_reported_idx[0] = step_idx
-            if hasattr(ctx, "metrics"):
-                ctx.metrics["denoise_steps"] = step_idx + 1
             now = time.monotonic()
             step_sec = max(0.0, now - last_step_at[0])
+            if hasattr(ctx, "metrics"):
+                ctx.metrics["denoise_steps"] = step_idx + 1
+                ctx.metrics.setdefault("step_s", []).append(round(step_sec, 5))
             elapsed_sec = max(0.0, now - started_at[0])
             last_step_at[0] = now
             clamped = min(step_idx + 1, max(total_steps, 1))

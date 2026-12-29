@@ -1,0 +1,299 @@
+"""Colab P0：按组串行运行可独立释放的 CUDA 基线和 Tela，对比同种子的完整成片。"""
+
+from __future__ import annotations
+
+import csv
+import importlib
+import json
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from functools import wraps
+from pathlib import Path
+from typing import Any
+
+import httpx
+import psutil
+
+from h3_combo.benchmark import COMPARISONS, _check_idle, _run
+from h3_combo.tela_assets import prepare_runtime
+from h3_combo.tela_benchmark import run_native
+
+BASELINES = {"A": "flash-480p", "B": "flash-720p", "C0": "pruned-turbo", "I0": "h3-image"}
+LABELS = {
+    "A": "HyperFlow 14B 480p · 4 步",
+    "B": "HyperFlow 14B 720p · 6 步",
+    "C0": "Diffusers Pruned 20B + Turbo 4 步",
+    "C": "Tela INT8 + Turbo 4 步",
+    "D": "Tela W4A8 + Turbo 4 步",
+    "E0": "Tela INT8 + AnyFlow2 6 步 · Dense",
+    "E": "Tela INT8 + AnyFlow2 6 步 · Spark",
+    "F": "Tela INT8 + AnyFlow2 6 步 · Spark + Spectral",
+    "G": "Tela pi-H3 DWD 2 步",
+    "H": "Tela pi-H3 DWD 4 步",
+    "I0": "Diffusers H3-Image 1K",
+    "I": "Tela H3-Image 1K",
+}
+
+
+def _save(path: Path, report: dict[str, Any]) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _check_service(client: httpx.Client) -> dict[str, Any]:
+    status = client.get("/system/status").raise_for_status().json()
+    if status["hardware"]["effective_engine"] != "cuda":
+        raise RuntimeError("对比测试需要真实 CUDA 环境")
+    _check_idle(status)
+    features = client.get("/models/budget").raise_for_status().json()["features"]
+    if any(f["state"] != "UNLOADED" for f in features):
+        raise RuntimeError("P0 需要空闲且未加载模型的独立环境，未卸载工作台模型。")
+    return dict(status["hardware"])
+
+
+@contextmanager
+def _measure_calls(owner: Any, method: str, durations: list[float]) -> Iterator[None]:
+    # 仅在独立基线进程观测外部调用的墙钟，不在业务服务挂钩，也不插入 CUDA 同步。
+    original = getattr(owner, method)
+
+    @wraps(original)
+    def timed(*args: Any, **kwargs: Any) -> Any:
+        start = time.monotonic()
+        result = original(*args, **kwargs)
+        durations.append(round(time.monotonic() - start, 5))
+        return result
+
+    setattr(owner, method, timed)
+    try:
+        yield
+    finally:
+        setattr(owner, method, original)
+
+
+def _baseline(
+    report: dict[str, Any],
+    folder: Path,
+    runs: int,
+    root: Path,
+    check_idle: Callable[[], None],
+    checkpoint: Callable[[], None],
+) -> None:
+    # 进程内运行真实应用与任务队列，不复用或清空工作台的模型和产物。
+    from fastapi.testclient import TestClient
+
+    from h3_combo.config import AppSettings, EngineMode
+    from h3_combo.server import create_app
+
+    report["profile"] = BASELINES[report["case"]]
+    settings = AppSettings(
+        engine_mode=EngineMode.CUDA,
+        output_dir=root / "output",
+        upload_dir=root / "upload",
+        log_file=root / "worker.log",
+        preload_features="",
+        prompt_llm_config_path=root / "prompt.json",
+    )
+    engine = importlib.import_module("h3_combo.pipelines.cuda_engine")
+    decoders = importlib.import_module("diffusers.modular_pipelines.minimax_h3.decoders")
+    calls: dict[str, list[float]] = {"fetch": [], "video_decode": [], "audio_decode": []}
+    report["call_wall_s"] = calls
+    with (
+        _measure_calls(engine, "download_hf_component_with_progress", calls["fetch"]),
+        _measure_calls(decoders.MiniMaxH3VideoDecodeStep, "__call__", calls["video_decode"]),
+        _measure_calls(decoders.MiniMaxH3AudioDecodeStep, "__call__", calls["audio_decode"]),
+        TestClient(create_app(settings)) as client,
+    ):
+        _run(client, report, folder, runs, check_idle=check_idle, checkpoint=checkpoint)
+    if calls["fetch"]:
+        report["fetch_s"] = round(sum(calls["fetch"]), 4)
+
+
+def _worker(case: str, folder: Path, runs: int, binary: Path, url: str) -> None:
+    report: dict[str, Any] = {"case": case, "passed": False, "results": []}
+
+    def checkpoint() -> None:
+        _save(folder / "worker.json", report)
+
+    try:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            httpx.Client(base_url=url, timeout=10, trust_env=False) as client,
+        ):
+
+            def check_idle() -> None:
+                _check_service(client)
+
+            check_idle()
+            root = Path(tmp)
+            if case in BASELINES:
+                _baseline(report, folder, runs, root, check_idle, checkpoint)
+            else:
+                run_native(binary, root / "models", report, folder, runs, check_idle, checkpoint)
+    except Exception as exc:
+        report.update(passed=False, error=f"{type(exc).__name__} {exc}")
+        raise
+    finally:
+        checkpoint()
+
+
+def _run_group(group: dict[str, Any], folder: Path, runs: int, binary: Path, url: str) -> None:
+    # 即使原生库崩溃或被 OOM Killer 终止，父进程仍能导出此前每一轮的成片和指标。
+    cmd = [
+        sys.executable,
+        "-u",
+        "-m",
+        "h3_combo.benchmark_compare",
+        group["case"],
+        str(folder),
+        str(runs),
+        str(binary),
+        url,
+    ]
+    path = folder / "worker.json"
+    try:
+        proc = subprocess.run(cmd, timeout=3600 * (runs + 2), check=False)
+    finally:
+        if path.is_file():
+            group.update(json.loads(path.read_text(encoding="utf-8")))
+            path.unlink()
+    if proc.returncode or not group["passed"]:
+        raise RuntimeError(group.get("error") or f"测试进程异常退出 {proc.returncode}")
+    if len(group["results"]) != runs or any(not row.get("output") for row in group["results"]):
+        raise RuntimeError("未收齐所有轮次的成片")
+
+
+@contextmanager
+def _sample_memory(report: dict[str, Any]) -> Iterator[None]:
+    stop = threading.Event()
+
+    def sample() -> None:
+        peak_gpu = peak_ram = count = 0
+        try:
+            while not stop.is_set():
+                gpu = subprocess.check_output(
+                    [
+                        "nvidia-smi",
+                        "-i",
+                        "0",
+                        "--query-gpu=memory.used",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    text=True,
+                    timeout=5,
+                )
+                peak_gpu = max(peak_gpu, int(gpu.strip()))
+                ram = psutil.virtual_memory()
+                peak_ram = max(peak_ram, ram.total - ram.available)
+                count += 1
+                stop.wait(0.5)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            report["memory_warning"] = str(exc)
+        finally:
+            if count:
+                report.update(
+                    device_peak_gib=round(peak_gpu / 1024, 3),
+                    host_peak_gib=round(peak_ram / 2**30, 3),
+                    samples=count,
+                )
+
+    thread = threading.Thread(target=sample, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
+def _summarize(report: dict[str, Any], directory: Path) -> None:
+    summary = []
+    warm: dict[str, float] = {}
+    for group in report["groups"]:
+        case = group["case"]
+        results = group["results"]
+        times = [r["metrics"]["elapsed_s"] for r in results if r.get("output")]
+        if group["passed"]:
+            warm[case] = round(statistics.median(times[1:]), 4)
+        summary.append(
+            {
+                "case": case,
+                "name": LABELS[case],
+                "passed": group["passed"],
+                "valid": len(times),
+                "fetch_s": group.get("fetch_s"),
+                "load_s": group.get("load_s"),
+                "first_s": times[0] if times else None,
+                "warm_median_s": warm.get(case),
+                "device_peak_gib": group.get("device_peak_gib"),
+                "host_peak_gib": group.get("host_peak_gib"),
+            }
+        )
+    report["summary"] = summary
+    # 仅同一套权重和相同采样设置的开关对照允许给出相对耗时。
+    report["paired"] = [
+        {
+            "base": base,
+            "case": case,
+            "option": option,
+            "warm_time_saved_pct": round((1 - warm[case] / warm[base]) * 100, 2),
+        }
+        for base, case, option in (("E0", "E", "Spark"), ("E", "F", "Spectral"))
+        if warm.get(base) and warm.get(case)
+    ]
+    with (directory / "summary.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(summary[0]))
+        writer.writeheader()
+        writer.writerows(summary)
+
+
+def compare(client: httpx.Client, report: dict[str, Any], directory: Path, runs: int) -> None:
+    cases = COMPARISONS[report["profile"]]
+    report.update(groups=[], planned=cases, runs=runs, seeds=list(range(1729, 1729 + runs)))
+    report["hardware"] = _check_service(client)
+    if sys.platform != "linux":
+        raise RuntimeError("Tela 需要 Linux x86_64 Colab GPU 运行时")
+    root = Path.home() / ".cache/h3-combo/tela"
+    root.mkdir(parents=True, exist_ok=True)
+    lock = importlib.import_module("fcntl")
+    with (root / "benchmark.lock").open("a") as handle:
+        lock.flock(handle, lock.LOCK_EX | lock.LOCK_NB)
+        binary = prepare_runtime(root, report)
+        for case in cases:
+            _check_service(client)
+            print(f"\n=== {case} · {LABELS[case]} ===", flush=True)
+            folder = directory / case
+            folder.mkdir()
+            group: dict[str, Any] = {
+                "case": case,
+                "name": LABELS[case],
+                "passed": False,
+                "results": [],
+            }
+            report["groups"].append(group)
+            start = time.monotonic()
+            try:
+                with _sample_memory(group):
+                    _run_group(group, folder, runs, binary, str(client.base_url))
+                _check_service(client)
+            except Exception as exc:
+                group.update(passed=False, error=f"{type(exc).__name__} {exc}")
+                print(f"{case} 失败 · {group['error']}", flush=True)
+            finally:
+                group["total_s"] = round(time.monotonic() - start, 3)
+                _summarize(report, directory)
+                _save(directory / "report.json", report)
+    failed = [g["case"] for g in report["groups"] if not g["passed"]]
+    if failed:
+        raise RuntimeError(f"未通过的测试组 {', '.join(failed)}，已保留可用成片和分组错误。")
+    report["passed"] = True
+
+
+if __name__ == "__main__":
+    _worker(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
