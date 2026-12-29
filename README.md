@@ -2,7 +2,7 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/L-CodeSpace/h3-combo/blob/main/colab/H3_Combo_Colab.ipynb)
 
-面向 **Google Colab CUDA 环境** 的 **MiniMax H3 视频 + 图像全能加速推理套件**（FastAPI + OpenAPI + 单文件 Vite/React 创作台，零鉴权）。
+面向 **Google Colab CUDA 环境** 的 **MiniMax H3 视频 + 图像全能加速推理套件**（FastAPI + OpenAPI + 单文件 Vite/React 创作台，普通创作免登录，服务管理需管理员密钥）。
 
 ## 核心特性
 
@@ -77,13 +77,20 @@ uv run --locked --extra colab h3-combo
 | `BASE_URL` | `PROMPT_LLM_BASE_URL` | Cell 3，润色服务地址 |
 | `API_KEY` | `PROMPT_LLM_API_KEY` | Cell 3，润色服务密钥 |
 | `MODEL` | `PROMPT_LLM_MODEL` | Cell 3，润色模型 |
-| `ADMIN_SECRET` | `ADMIN_SECRET` | Cell 3，管理员视角 |
+| `ADMIN_SECRET` | `ADMIN_SECRET` | Cell 3，全员产物视角和服务管理 API |
 
 Cell 3 的 `PRELOAD_FEATURES`、`COMPONENT_REPO_OVERRIDES` 也可通过同名 Secret 指定。Cell 4 仅在选择 ngrok 时读取 `NGROK_AUTHTOKEN`。已有的润色配置优先于启动参数，如已在创作台保存过配置，请在设置中核对当前使用的地址和模型。
 
 ### Tela 连续创作
 
-Linux x86_64 CUDA 创作台默认打开 **Tela 视频**。使用 H3 Pruned INT8、Qwen3-VL 32B W4A8、AnyFlow 2.0 四步、Spark + Spectral、INT8 VAE、自动精炼器驻留。默认 720p（1280×768），可切换 480p（832×480）。每条约 5 秒，124 帧、24 fps、32 kHz 立体声。图生视频、长视频、HyperFlow 和 Wan 等功能仍在 **更多视频**，原有 `/jobs/video/generate` 的参数和默认模型保持兼容。
+Linux x86_64 CUDA 创作台默认打开 **Tela 视频**。两个档位均使用 H3 Pruned INT8、Qwen3-VL 32B W4A8、Spark 和自动精炼器驻留。默认 720p（1280×768），可切换 480p（832×480）。每条约 5 秒，124 帧、24 fps、32 kHz 立体声。图生视频、长视频、HyperFlow 和 Wan 等功能仍在 **更多视频**，原有 `/jobs/video/generate` 的参数和默认模型保持兼容。
+
+| 档位 | 技术组合 | 使用建议 |
+| --- | --- | --- |
+| **极速（默认）** | π-H3 1.5 两步，DWD 直出，关闭 Spectral | 优先缩短生成时间。输出可能包含额外的人声或配乐。 |
+| **高质量** | AnyFlow 2.0 四步，Spectral，INT8 VAE | 对动作、构图和声音要求高时优先对照此档。仍需检查音轨。 |
+
+在 L4 上使用三条不同英文提示词、固定种子 1729、相同 720p 规格抽样。两个档位的后两条均复用引擎且没有命中文本缓存。极速档平均生成 57.43 秒，高质量档 81.55 秒，Tela 报告的峰值分别为 19.38 和 21.32 GiB。平均解码分别耗时 0.31 和 20.05 秒。首条装载、下载和排队未计入均值。两步样本均出现提示词未要求的人声或配乐，不能据此保证其它场景的速度或声音。
 
 1. 保持模型池空闲，使用 Tela 时将 Cell 3 的 `PRELOAD_FEATURES` 留空，并确认未通过同名 Secret 启用预加载。首次提交时自动准备权重和引擎。模型池已有模型时请先卸载，正在加载、预下载或对比时请等待完成。
 2. 输入提示词后点击 **生成视频**。下一条可直接排队，也可在第一条完成后再提交。勾选 **每行生成一条视频** 可按非空行依次提交最多 10 条，使用相同组合、分辨率和种子。每条有独立任务 ID、进度、日志、取消操作和 MP4。提交中途报错会停止继续提交，请先核对作品库。
@@ -100,7 +107,7 @@ Linux x86_64 CUDA 创作台默认打开 **Tela 视频**。使用 H3 Pruned INT8�
 {"prompt":"晨光照进厨房，面包师将面团抛起再接住，面粉在光线中飘散。","seed":43}
 ```
 
-可选字段 `resolution` 为 `720p` 或 `480p`。可选的 `recipe` 取自 `GET /benchmarks/options` 的 `choices` 中模型为 `tela-int8` 或 `tela-w4a8` 的一项，省略时采用 `default_tela`。用 `GET /jobs/{job_id}` 核对 `params_summary.tela_recipe` 和 `metrics`。第二条相同配置的任务应显示 `engine_reused=true`、`session_run=2`（从空闲未装载开始）、`load_s=0`、`cache_hit=false`。检查两条成片是否分别符合各自提示词。原生推理返回后才有 `step_s` 和 `stage_wall_s`。字段 `elapsed_s` 含推理与封装，`total_s` 包括本次装载、校验和成片落盘，不含排队。引擎报告的 `tela_peak_gib` 与组合测试采样的整卡峰值口径不同。
+可选字段 `resolution` 为 `720p` 或 `480p`。可选的 `recipe` 取自 `GET /benchmarks/options` 的 `choices` 中模型为 `tela-int8` 或 `tela-w4a8` 的一项，省略时采用 `default_tela`（极速）。`fast_tela` 和 `quality_tela` 分别提供两个档位的完整组合。用 `GET /jobs/{job_id}` 核对 `params_summary.tela_recipe` 和 `metrics`。第二条相同配置的任务应显示 `engine_reused=true`、`session_run=2`（从空闲未装载开始）、`load_s=0`、`cache_hit=false`。检查两条成片是否分别符合各自提示词。原生推理返回后才有 `step_s` 和 `stage_wall_s`。字段 `elapsed_s` 含推理与封装，`total_s` 包括本次装载、校验和成片落盘，不含排队。引擎报告的 `tela_peak_gib` 与组合测试采样的整卡峰值口径不同。
 
 `GET /system/status` 的 `queue.tela_resident` 表示引擎是否驻留，`tela_idle_remaining_s` 表示空闲回收剩余秒数。手动释放使用 `POST /models/tela/unload`。该引擎独立于 Diffusers 模型池，运行时及权重要求见[视频组合测试](#视频组合测试)。
 

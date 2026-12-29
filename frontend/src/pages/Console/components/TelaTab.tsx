@@ -15,6 +15,7 @@ export interface TelaDraft {
   seed: string;
   resolution: "480p" | "720p";
   recipe?: VideoRecipe;
+  customRecipe?: VideoRecipe;
   batch: boolean;
 }
 
@@ -45,6 +46,12 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit }: Props) {
   }, [cuda]);
 
   const recipe = draft.recipe ?? catalog?.default_tela;
+  const presets = catalog?.fast_tela && catalog.quality_tela ? [
+    { name: "极速", value: catalog.fast_tela },
+    { name: "高质量", value: catalog.quality_tela },
+  ] : [];
+  const custom = recipe && !presets.some(({ value }) => matches(value, recipe))
+    ? recipe : draft.customRecipe;
   const { prompt, resolution, batch } = draft;
   const seed = Number(draft.seed);
   const prompts = (batch ? prompt.split("\n") : [prompt]).map((s) => s.trim()).filter(Boolean);
@@ -111,6 +118,25 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit }: Props) {
             每行生成一条视频
           </label>
         </div>
+        {catalog && recipe && (
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="视频生成档位">
+            {presets.map(({ name, value }) => (
+              <Button key={name} size="sm" variant={matches(value, recipe) ? "default" : "outline"}
+                aria-pressed={matches(value, recipe)}
+                onClick={() => onChange({ ...draft, recipe: value, customRecipe: custom })}>
+                {name} · {catalog.labels[value.sampler]}
+              </Button>
+            ))}
+            {custom && (
+              <Button size="sm" variant={matches(custom, recipe) ? "default" : "outline"}
+                aria-pressed={matches(custom, recipe)}
+                onClick={() => onChange({ ...draft, recipe: custom })}>我的组合</Button>
+            )}
+            <span className="text-xs text-muted-foreground">
+              {recipe.sampler === "piflow2" ? "可能出现额外人声或配乐" : "切换组合后首条需重新装载"}
+            </span>
+          </div>
+        )}
         <Textarea
           aria-label="Tela 视频提示词"
           className="min-h-32 text-sm leading-6"
@@ -143,7 +169,7 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit }: Props) {
             <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
               <StageSelectors catalog={catalog} recipe={recipe} onChange={r => onChange({ ...draft, recipe: r })} />
             </div>
-            <Button className="mt-2" variant="outline" size="xs" onClick={() => onChange({ ...draft, recipe: catalog.default_tela })}>恢复默认组合</Button>
+            <Button className="mt-2" variant="outline" size="xs" onClick={() => onChange({ ...draft, recipe: catalog.default_tela, customRecipe: custom })}>恢复默认组合</Button>
           </details>
         )}
         {queue && (

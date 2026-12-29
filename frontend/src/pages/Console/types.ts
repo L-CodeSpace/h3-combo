@@ -487,6 +487,8 @@ export type RecipeField = "model" | "encoder" | "sampler" | "attention" | "spect
 export type VideoRecipe = Record<RecipeField, string>;
 export interface RecipeCatalog {
   default_tela: VideoRecipe;
+  fast_tela: VideoRecipe;
+  quality_tela: VideoRecipe;
   choices: VideoRecipe[];
   labels: Record<string, string>;
   max_groups: number;

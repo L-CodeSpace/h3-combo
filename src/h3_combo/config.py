@@ -105,8 +105,8 @@ class AppSettings(BaseSettings):
     admin_secret: str = Field(
         default="",
         description=(
-            "可选的管理员全员视角密钥（环境变量 H3_ADMIN_SECRET）。"
-            "留空时禁用全员产物视角；非空时浏览器通过 localStorage 注入后可查看全部用户产物。"
+            "全员产物视角和 Colab 服务管理共用的可选密钥（环境变量 H3_ADMIN_SECRET）。"
+            "留空时同时禁用全员产物视角和服务管理接口。"
         ),
     )
     tela_idle_s: int = Field(

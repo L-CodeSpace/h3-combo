@@ -113,7 +113,7 @@ def _supported() -> tuple[VideoRecipe, ...]:
 SUPPORTED = _supported()
 
 
-DEFAULT_TELA = VideoRecipe(
+QUALITY_TELA = VideoRecipe(
     model="tela-int8",
     encoder="text-w4a8",
     sampler="anyflow4",
@@ -122,9 +122,22 @@ DEFAULT_TELA = VideoRecipe(
     decoder="vae-int8",
 )
 
+FAST_TELA = VideoRecipe(
+    model="tela-int8",
+    encoder="text-w4a8",
+    sampler="piflow2",
+    attention="spark",
+    spectral="off",
+    decoder="dwd",
+)
+
+DEFAULT_TELA = FAST_TELA
+
 
 class RecipeCatalog(BaseModel):
     default_tela: VideoRecipe = DEFAULT_TELA
+    fast_tela: VideoRecipe = FAST_TELA
+    quality_tela: VideoRecipe = QUALITY_TELA
     choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: SUPPORTED)
     labels: dict[str, str] = LABELS
     max_groups: int = MAX_RECIPES
