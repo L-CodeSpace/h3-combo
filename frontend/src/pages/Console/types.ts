@@ -292,6 +292,13 @@ export type H3TextEncoderMode =
   | "4b_clipproj"
   | "32b_full";
 
+export type H3VideoVaeMode =
+  | "auto"
+  | "fast_8l"
+  | "light_12l"
+  | "sol_24l"
+  | "stock_36l";
+
 export type JobStatus =
   | "queued"
   | "running"
@@ -439,6 +446,7 @@ export interface AccelerationConfig {
   enable_tf32: boolean;
   enable_tiled_vae: boolean;
   use_light_vae: boolean;
+  h3_video_vae_mode?: H3VideoVaeMode;
   enable_prompt_cache: boolean;
   enable_late_cfg_skip: boolean;
 }
@@ -455,6 +463,7 @@ interface ResolvedAccelerationPlan {
   enable_tf32: boolean;
   enable_tiled_vae: boolean;
   use_light_vae: boolean;
+  h3_video_vae_mode?: H3VideoVaeMode;
   enable_prompt_cache: boolean;
   enable_late_cfg_skip: boolean;
   available_attention_backends: AttentionBackend[];

@@ -15,6 +15,7 @@ from h3_combo.acceleration.config import (
     CacheStrategy,
     CompileMode,
     H3TextEncoderMode,
+    H3VideoVaeMode,
     OffloadEngine,
     ResolvedAccelerationPlan,
 )
@@ -57,6 +58,48 @@ def resolve_h3_text_encoder_mode(
                     "已手动指定 32B 原版编码器（低内存容器需双阶段磁盘重载，新提示词耗时较长）。",
                 )
             return H3TextEncoderMode.FULL_32B, None
+        case _:
+            assert_never(requested)
+
+
+def resolve_h3_video_vae_mode(
+    requested: H3VideoVaeMode,
+    *,
+    use_light_vae: bool,
+) -> tuple[H3VideoVaeMode, bool, str | None]:
+    """解析最终生效的 H3 视频 VAE 档位与快速开关状态（保持 use_light_vae 向后兼容）。"""
+    match requested:
+        case H3VideoVaeMode.AUTO:
+            if use_light_vae:
+                return (
+                    H3VideoVaeMode.LIGHT_12L,
+                    True,
+                    "已启用快速视频 VAE（默认 LightVAE-Lite 12 层 + SM89 FP8，Apache-2.0）。",
+                )
+            return H3VideoVaeMode.STOCK_36L, False, None
+        case H3VideoVaeMode.STOCK_36L:
+            return H3VideoVaeMode.STOCK_36L, False, None
+        case H3VideoVaeMode.FAST_8L:
+            return (
+                H3VideoVaeMode.FAST_8L,
+                True,
+                (
+                    "已启用 FastH3 8 层极速视频解码器"
+                    "（1.02 GB + SM89 FP8，较原版 36 层省 4.5× 层数）。"
+                ),
+            )
+        case H3VideoVaeMode.LIGHT_12L:
+            return (
+                H3VideoVaeMode.LIGHT_12L,
+                True,
+                "已启用 LightVAE-Lite 12 层均衡视频解码器（Apache-2.0 + SM89 FP8）。",
+            )
+        case H3VideoVaeMode.SOL_24L:
+            return (
+                H3VideoVaeMode.SOL_24L,
+                True,
+                "已启用 Sol-H3-VAE 24 层非因果高清视频解码器（45.4 dB 无损 + SM89 FP8）。",
+            )
         case _:
             assert_never(requested)
 
@@ -149,8 +192,12 @@ def resolve_acceleration_plan(
     if compile_note:
         notes.append(compile_note)
 
-    if config.use_light_vae:
-        notes.append("已开启 LightVAE 极速视频解码（未检测到轻量权重时自动安全回退标准 VAE）。")
+    eff_vae_mode, eff_use_light_vae, vae_note = resolve_h3_video_vae_mode(
+        config.h3_video_vae_mode,
+        use_light_vae=config.use_light_vae,
+    )
+    if vae_note:
+        notes.append(vae_note)
 
     return ResolvedAccelerationPlan(
         attention_backend=eff_attn,
@@ -163,7 +210,8 @@ def resolve_acceleration_plan(
         compile_mode=eff_compile,
         enable_tf32=config.enable_tf32,
         enable_tiled_vae=config.enable_tiled_vae,
-        use_light_vae=config.use_light_vae,
+        use_light_vae=eff_use_light_vae,
+        h3_video_vae_mode=eff_vae_mode,
         enable_prompt_cache=config.enable_prompt_cache,
         enable_late_cfg_skip=config.enable_late_cfg_skip,
         available_attention_backends=avail_attn,

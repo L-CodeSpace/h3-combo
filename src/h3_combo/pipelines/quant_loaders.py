@@ -99,10 +99,16 @@ def _run_fp8_scaled_mm(
     if scale_b.ndim > 0:
         scale_b = scale_b.reshape(())
 
+    # cuBLASLt SM89 _scaled_mm 要求输出精度为 BF16/FP16；若上游处于 FP32 路径，先出 BF16 再还原
+    mm_out_dtype = (
+        torch_mod.bfloat16
+        if out_dtype == torch_mod.float32 and hasattr(torch_mod, "bfloat16")
+        else out_dtype
+    )
     mm_kwargs: dict[str, Any] = {
         "scale_a": scale_a,
         "scale_b": scale_b,
-        "out_dtype": out_dtype,
+        "out_dtype": mm_out_dtype,
         "use_fast_accum": True,
     }
     out_2d = torch_mod._scaled_mm(a_fp8, b_col_major, **mm_kwargs)
@@ -110,6 +116,8 @@ def _run_fp8_scaled_mm(
         out_2d = out_2d[0]
     if pad_m:
         out_2d = out_2d[:orig_m]
+    if mm_out_dtype != out_dtype:
+        out_2d = out_2d.to(dtype=out_dtype)
     if bias is not None:
         if bias.dtype != out_dtype or bias.device != out_2d.device:
             bias = bias.to(device=out_2d.device, dtype=out_dtype)
@@ -173,14 +181,21 @@ def _wrap_raw_fp8_modules(model: Any, compute_dtype: Any) -> int:
             )
 
         def forward(self, x: Any) -> Any:
+            in_autocast = bool(
+                hasattr(torch_mod, "is_autocast_enabled") and torch_mod.is_autocast_enabled()
+            )
             target_dtype = (
-                x.dtype
-                if (
-                    hasattr(x, "is_floating_point")
-                    and x.is_floating_point()
-                    and x.dtype not in fp8_dtypes
+                self._h3_compute_dtype
+                if in_autocast
+                else (
+                    x.dtype
+                    if (
+                        hasattr(x, "is_floating_point")
+                        and x.is_floating_point()
+                        and x.dtype not in fp8_dtypes
+                    )
+                    else self._h3_compute_dtype
                 )
-                else self._h3_compute_dtype
             )
             if x.dtype != target_dtype:
                 x = x.to(dtype=target_dtype)
@@ -334,14 +349,21 @@ def _wrap_scaled_fp8_modules(
             self._lora_scale = 1.0
 
         def forward(self, x: Any) -> Any:
+            in_autocast = bool(
+                hasattr(torch_mod, "is_autocast_enabled") and torch_mod.is_autocast_enabled()
+            )
             target_dtype = (
-                x.dtype
-                if (
-                    hasattr(x, "is_floating_point")
-                    and x.is_floating_point()
-                    and x.dtype not in fp8_dtypes
+                self._h3_compute_dtype
+                if in_autocast
+                else (
+                    x.dtype
+                    if (
+                        hasattr(x, "is_floating_point")
+                        and x.is_floating_point()
+                        and x.dtype not in fp8_dtypes
+                    )
+                    else self._h3_compute_dtype
                 )
-                else self._h3_compute_dtype
             )
             if x.dtype != target_dtype:
                 x = x.to(dtype=target_dtype)

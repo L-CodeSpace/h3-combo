@@ -18,6 +18,7 @@ from h3_combo.acceleration.cache_compile import (
     resolve_cache_strategy,
     resolve_compile_mode,
     resolve_h3_text_encoder_mode,
+    resolve_h3_video_vae_mode,
     unwrap_compiled_modules,
 )
 from h3_combo.acceleration.chunked_ffn import (
@@ -32,6 +33,7 @@ from h3_combo.acceleration.config import (
     CacheStrategy,
     CompileMode,
     H3TextEncoderMode,
+    H3VideoVaeMode,
     OffloadEngine,
     ResolvedAccelerationPlan,
 )
@@ -54,6 +56,7 @@ __all__ = [
     "CacheStrategy",
     "CompileMode",
     "H3TextEncoderMode",
+    "H3VideoVaeMode",
     "OffloadEngine",
     "PartialBlockSwapPlan",
     "ResolvedAccelerationPlan",
@@ -82,6 +85,7 @@ __all__ = [
     "resolve_cache_strategy",
     "resolve_compile_mode",
     "resolve_h3_text_encoder_mode",
+    "resolve_h3_video_vae_mode",
     "resolve_offload_engine",
     "resolve_quant_mode",
     "unwrap_compiled_modules",

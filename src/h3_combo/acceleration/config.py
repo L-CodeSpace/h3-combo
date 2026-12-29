@@ -60,6 +60,16 @@ class H3TextEncoderMode(StrEnum):
     FULL_32B = "32b_full"
 
 
+class H3VideoVaeMode(StrEnum):
+    """MiniMax-H3 视频 VAE 解码器档位（均零 C++ 依赖且支持 SM89 FP8 加速）。"""
+
+    AUTO = "auto"
+    FAST_8L = "fast_8l"
+    LIGHT_12L = "light_12l"
+    SOL_24L = "sol_24l"
+    STOCK_36L = "stock_36l"
+
+
 class AccelerationConfig(BaseModel):
     """用户可热更新的 CUDA 加速配置项。"""
 
@@ -124,8 +134,18 @@ class AccelerationConfig(BaseModel):
     use_light_vae: bool = Field(
         default=False,
         description=(
-            "开启 Sol-H3-VAE 24 层非因果极速视频解码（约 2.5× 解码提速 / 45.4 dB 无损画质，"
-            "首次自动下载 6.5 GB，不可用时自动回退 26 层 LightVAE 或标准 36 层 VAE）。"
+            "开启快速 H3 视频 VAE 解码（配合 h3_video_vae_mode：默认 light_12l "
+            "12 层 Apache-2.0 解码器，亦可选 fast_8l 8 层极速或 sol_24l 24 层高清）。"
+        ),
+    )
+    h3_video_vae_mode: H3VideoVaeMode = Field(
+        default=H3VideoVaeMode.AUTO,
+        description=(
+            "H3 视频 VAE 解码器档位：auto（跟随 use_light_vae 开关，开启时默认 light_12l）/"
+            " fast_8l（FastH3 8层极速，1.02 GB）/"
+            " light_12l（LightVAE-Lite 12层均衡，Apache-2.0）/"
+            " sol_24l（Sol-H3-VAE 24层高清 45.4 dB）/"
+            " stock_36l（原版 36 层）。"
         ),
     )
     enable_prompt_cache: bool = Field(
@@ -161,6 +181,12 @@ class ResolvedAccelerationPlan(BaseModel):
     enable_tf32: bool = Field(description="是否启用 TF32 与 cuDNN benchmark。")
     enable_tiled_vae: bool = Field(description="是否启用 Tiled VAE 分块解码。")
     use_light_vae: bool = Field(default=False, description="是否启用 LightVAE 极速视频解码。")
+    h3_video_vae_mode: H3VideoVaeMode = Field(
+        default=H3VideoVaeMode.STOCK_36L,
+        description=(
+            "实际生效的 H3 视频 VAE 解码器档位（fast_8l / light_12l / sol_24l / stock_36l）。"
+        ),
+    )
     enable_prompt_cache: bool = Field(
         default=True, description="是否启用跨请求提示词 Embedding 缓存。"
     )

@@ -57,6 +57,11 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
     await consoleData.handleUpdateAccel({
       ...cur,
       use_light_vae: enabled,
+      h3_video_vae_mode: enabled
+        ? cur.h3_video_vae_mode === "stock_36l"
+          ? "auto"
+          : (cur.h3_video_vae_mode ?? "auto")
+        : "stock_36l",
     });
   };
 

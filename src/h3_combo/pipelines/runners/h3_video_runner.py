@@ -116,7 +116,12 @@ def run_h3_video(
         usable_vram_gb=engine.hardware.usable_vram_gb,
         vae=vae_handle,
     )
-    engine._try_enable_light_vae(pipe, rc.plan.use_light_vae, vae=vae_handle)
+    engine._try_enable_light_vae(
+        pipe,
+        rc.plan.use_light_vae,
+        vae=vae_handle,
+        vae_mode=rc.plan.h3_video_vae_mode.value,
+    )
     if not rc.isolate_h3_phases:
         audio_vae = getattr(pipe, "audio_vae", None)
         if audio_vae is not None and hasattr(audio_vae, "set_attention_backend"):

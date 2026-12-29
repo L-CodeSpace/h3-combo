@@ -24,6 +24,7 @@ import {
   COMPILE_OPTIONS,
   DIT_QUANT_OPTIONS,
   H3_TEXT_ENCODER_MODE_OPTIONS,
+  H3_VIDEO_VAE_MODE_OPTIONS,
   OFFLOAD_OPTIONS,
   TEXT_ENCODER_QUANT_OPTIONS,
   findLabel,
@@ -35,6 +36,7 @@ import type {
   CacheStrategy,
   CompileMode,
   H3TextEncoderMode,
+  H3VideoVaeMode,
   OffloadEngine,
   QuantMode,
 } from "../types";
@@ -57,6 +59,7 @@ const DEFAULT_CONFIG: AccelerationConfig = {
   enable_tf32: true,
   enable_tiled_vae: true,
   use_light_vae: false,
+  h3_video_vae_mode: "auto",
   enable_prompt_cache: true,
   enable_late_cfg_skip: true,
 };
@@ -223,6 +226,47 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
               </Select>
             </div>
 
+            <div className="space-y-1.5 sm:col-span-2">
+              <Label className="text-xs text-muted-foreground">
+                H3 视频 VAE 解码器（多档位提速）
+              </Label>
+              <Select
+                value={draft.h3_video_vae_mode ?? "auto"}
+                onValueChange={(val) => {
+                  if (!val) return;
+                  const nextMode = val as H3VideoVaeMode;
+                  setDraft((prev) => ({
+                    ...prev,
+                    h3_video_vae_mode: nextMode,
+                    use_light_vae:
+                      nextMode === "stock_36l"
+                        ? false
+                        : nextMode === "auto"
+                          ? prev.use_light_vae
+                          : true,
+                  }));
+                }}
+              >
+                <SelectTrigger size="sm" className="w-full bg-background">
+                  <SelectValue>
+                    {() =>
+                      findLabel(
+                        H3_VIDEO_VAE_MODE_OPTIONS,
+                        draft.h3_video_vae_mode ?? "auto"
+                      )
+                    }
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  {H3_VIDEO_VAE_MODE_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
             <div className="space-y-1.5">
               <Label className="text-xs text-muted-foreground">
                 共享文本编码器量化
@@ -363,10 +407,18 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
                 size="sm"
                 checked={draft.use_light_vae}
                 onCheckedChange={(checked) =>
-                  setDraft((prev) => ({ ...prev, use_light_vae: checked }))
+                  setDraft((prev) => ({
+                    ...prev,
+                    use_light_vae: checked,
+                    h3_video_vae_mode: checked
+                      ? prev.h3_video_vae_mode === "stock_36l"
+                        ? "auto"
+                        : (prev.h3_video_vae_mode ?? "auto")
+                      : "stock_36l",
+                  }))
                 }
               />
-              <span>Sol-H3-VAE 极速视频解码（~2.5× 提速 · 45.4 dB 无损）</span>
+              <span>极速 H3 视频 VAE 解码（8L / 12L / 24L + SM89 FP8）</span>
             </label>
 
             <label className="flex cursor-pointer items-center gap-2 text-xs">
@@ -415,6 +467,14 @@ export function AccelerationCard({ status, onSave }: AccelerationCardProps) {
                     className="font-mono text-[10px] font-normal"
                   >
                     H3 TE: {status.resolved_flash_vram.h3_text_encoder_mode}
+                  </Badge>
+                )}
+                {status.resolved_flash_vram.h3_video_vae_mode && (
+                  <Badge
+                    variant="secondary"
+                    className="font-mono text-[10px] font-normal"
+                  >
+                    H3 VAE: {status.resolved_flash_vram.h3_video_vae_mode}
                   </Badge>
                 )}
                 <Badge

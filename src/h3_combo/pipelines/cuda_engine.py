@@ -518,13 +518,18 @@ class H3CudaEngine:
                 pipe.unload_lora_weights()
 
     def _try_enable_light_vae(
-        self, pipe: Any, use_light_vae: bool, *, vae: Any | None = None
+        self,
+        pipe: Any,
+        use_light_vae: bool,
+        *,
+        vae: Any | None = None,
+        vae_mode: str = "light_12l",
     ) -> bool:
-        """按开关挂载或还原真实快速视频解码器（Sol-H3-VAE 24层主力 + LightVAE 26层回退）。"""
+        """按档位挂载或还原真实快速视频解码器（FastH3-8L / LightVAE-12L / Sol-24L）。"""
         target_vae = vae if vae is not None else getattr(pipe, "vae", None)
         if target_vae is None:
             return False
-        if not use_light_vae:
+        if not use_light_vae or vae_mode == "stock_36l":
             detach_light_video_vae_decoder(pipe, vae=target_vae)
             return False
 
@@ -542,6 +547,8 @@ class H3CudaEngine:
             hf_token=self.settings.hf_token,
             decoder_cache=decoder_cache,
             vae=target_vae,
+            preferred_mode=vae_mode,
+            supports_fp8=self.hardware.supports_fp8,
         )
         if active_mode is not None:
             return True

@@ -6,6 +6,7 @@ import type {
   FeatureCategory,
   FeatureLifecycleState,
   H3TextEncoderMode,
+  H3VideoVaeMode,
   ImageModelId,
   JobStage,
   JobStatus,
@@ -88,6 +89,17 @@ export const H3_TEXT_ENCODER_MODE_OPTIONS: ReadonlyArray<{
   { value: "8b_clipproj", label: "8B ClipProj 均衡（复用 Qwen 8B · ~35s 出图）" },
   { value: "4b_clipproj", label: "4B ClipProj 极速（仅 5 GB · 最省内存）" },
   { value: "32b_full", label: "32B 原版旗舰（精度最高 · 低内存需重载）" },
+];
+
+export const H3_VIDEO_VAE_MODE_OPTIONS: ReadonlyArray<{
+  value: H3VideoVaeMode;
+  label: string;
+}> = [
+  { value: "auto", label: "自动（开启快速 VAE 时默认 12 层均衡）" },
+  { value: "fast_8l", label: "FastH3 8 层极速（1.02 GB · 4.5× 省层 · SM89 FP8）" },
+  { value: "light_12l", label: "LightVAE 12 层均衡（Apache-2.0 · 3× 省层 · SM89 FP8）" },
+  { value: "sol_24l", label: "Sol-H3 24 层高清（45.4 dB 无损 · SM89 FP8 + 零 D2H）" },
+  { value: "stock_36l", label: "原版 36 层标准 VAE（不替换）" },
 ];
 
 export const CACHE_OPTIONS: ReadonlyArray<{
