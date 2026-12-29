@@ -9,6 +9,7 @@ from h3_combo.acceleration import (
     AccelerationConfig,
     ResolvedAccelerationPlan,
 )
+from h3_combo.benchmark import COMPARISONS
 from h3_combo.catalog import (
     ComponentId,
     FeatureId,
@@ -46,6 +47,19 @@ class SystemStatusResponse(BaseModel):
     activity: ServerActivitySnapshot = Field(
         description="类 WanGP 的服务器实时活动状态（下载/载入/推理步数与时间线）。"
     )
+
+
+class BenchmarkRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    profile: str = Field(default="tela-quick", json_schema_extra={"enum": list(COMPARISONS)})
+    runs: int = Field(default=2, ge=2, le=5, strict=True)
+
+    @model_validator(mode="after")
+    def validate_profile(self) -> BenchmarkRequest:
+        if self.profile not in COMPARISONS:
+            raise ValueError("未知的 Tela 对比方案")
+        return self
 
 
 class DryRunRequest(BaseModel):

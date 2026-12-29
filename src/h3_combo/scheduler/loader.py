@@ -61,6 +61,11 @@ class AsyncModelLoader:
         self._queue: deque[_LoadTask] = deque()
         self._active_feature: FeatureId | None = None
 
+    @property
+    def busy(self) -> bool:
+        with self._lock:
+            return bool(self._queue) or self._active_feature is not None
+
     def start(self) -> None:
         with self._lock:
             if self._worker is not None and self._worker.is_alive():

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from h3_combo.catalog import ComponentId, FeatureId, QuantMode, StorageTier
@@ -35,6 +35,7 @@ class AppContainer:
     loader: AsyncModelLoader
     prefetcher: BackgroundPrefetchManager
     queue: VramPriorityJobQueue
+    admission_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def build_container(settings: AppSettings | None = None) -> AppContainer:

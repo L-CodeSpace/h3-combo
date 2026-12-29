@@ -168,7 +168,7 @@ def run_native(
     lib = load_library(release / "lib/libtela.so")
     opts = [f"models={models}", f"tokenizer={release / 'assets/qwen2-tokenizer'}", *case.options()]
     start = time.monotonic()
-    assets.prepare_weights(models, case.weights(), report["weights"])
+    assets.prepare_weights(models, case.weights(), report["weights"], checkpoint)
     report["fetch_s"] = round(time.monotonic() - start, 3)
     check_idle()
     checkpoint()
@@ -181,6 +181,7 @@ def run_native(
             seed = 1729 + idx
             row: dict[str, Any] = {"round": idx + 1, "seed": seed}
             report["results"].append(row)
+            checkpoint()
             print(f"Tela {report['case']} · 第 {idx + 1} 轮 · seed {seed}", flush=True)
             filename = f"{idx + 1:02d}-output." + ("png" if image else "mp4")
             path = folder / filename

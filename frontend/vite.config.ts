@@ -23,6 +23,7 @@ export default defineConfig({
       "/loras": BACKEND_TARGET,
       "/prompts": BACKEND_TARGET,
       "/jobs": BACKEND_TARGET,
+      "/benchmarks": BACKEND_TARGET,
       "/docs": BACKEND_TARGET,
       "/redoc": BACKEND_TARGET,
       "/openapi.json": BACKEND_TARGET,

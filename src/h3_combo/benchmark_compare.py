@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import importlib
 import json
+import os
+import signal
 import statistics
 import subprocess
 import sys
@@ -12,7 +14,8 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -128,7 +131,8 @@ def _worker(case: str, folder: Path, runs: int, binary: Path, url: str) -> None:
         ):
 
             def check_idle() -> None:
-                _check_service(client)
+                if url:
+                    _check_service(client)
 
             check_idle()
             root = Path(tmp)
@@ -143,7 +147,65 @@ def _worker(case: str, folder: Path, runs: int, binary: Path, url: str) -> None:
         checkpoint()
 
 
-def _run_group(group: dict[str, Any], folder: Path, runs: int, binary: Path, url: str) -> None:
+@dataclass
+class ManagedRun:
+    cancel: threading.Event
+    notify: Callable[[int, str], None]
+    completed: int = 0
+
+    def check(self) -> None:
+        if self.cancel.is_set():
+            raise InterruptedError("对比测试已取消")
+
+    def monitor(self, cmd: list[str], path: Path, timeout: int) -> int:
+        self.check()
+        deadline = time.monotonic() + timeout
+        last = ""
+        # 子进程可能在原生推理或下载中阻塞。取消时回收整组和隔离的临时目录。
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.Popen(cmd, start_new_session=True, env={**os.environ, "TMPDIR": tmp})
+            try:
+                while proc.poll() is None:
+                    self.cancel.wait(0.5)
+                    self.check()
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("测试组超时")
+                    if not path.is_file():
+                        continue
+                    checkpoint = json.loads(path.read_text(encoding="utf-8"))
+                    rows = checkpoint["results"]
+                    valid = sum(bool(row.get("output")) for row in rows)
+                    message = f"{checkpoint['case']} · 已校验 {valid} 轮"
+                    if len(rows) > valid:
+                        message += f" · 正在执行第 {len(rows)} 轮"
+                        if stage := rows[-1].get("stage"):
+                            message += f" · {stage}"
+                    elif rows:
+                        message += f" · 本轮 {rows[-1]['metrics']['elapsed_s']}s"
+                    elif weights := checkpoint.get("weights"):
+                        message += f" · 已准备 {len(weights)} 份权重"
+                    if last != message:
+                        last = message
+                        self.notify(self.completed + valid, message)
+                return proc.returncode
+            finally:
+                if proc.poll() is None:
+                    with suppress(ProcessLookupError):
+                        if sys.platform == "win32":
+                            proc.kill()
+                        else:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+
+
+def _run_group(
+    group: dict[str, Any],
+    folder: Path,
+    runs: int,
+    binary: Path,
+    url: str,
+    managed: ManagedRun | None = None,
+) -> None:
     # 即使原生库崩溃或被 OOM Killer 终止，父进程仍能导出此前每一轮的成片和指标。
     cmd = [
         sys.executable,
@@ -158,13 +220,17 @@ def _run_group(group: dict[str, Any], folder: Path, runs: int, binary: Path, url
     ]
     path = folder / "worker.json"
     try:
-        proc = subprocess.run(cmd, timeout=3600 * (runs + 2), check=False)
+        timeout = 3600 * (runs + 2)
+        if managed:
+            code = managed.monitor(cmd, path, timeout)
+        else:
+            code = subprocess.run(cmd, timeout=timeout, check=False).returncode
     finally:
         if path.is_file():
             group.update(json.loads(path.read_text(encoding="utf-8")))
             path.unlink()
-    if proc.returncode or not group["passed"]:
-        raise RuntimeError(group.get("error") or f"测试进程异常退出 {proc.returncode}")
+    if code or not group["passed"]:
+        raise RuntimeError(group.get("error") or f"测试进程异常退出 {code}")
     if len(group["results"]) != runs or any(not row.get("output") for row in group["results"]):
         raise RuntimeError("未收齐所有轮次的成片")
 
@@ -253,10 +319,23 @@ def _summarize(report: dict[str, Any], directory: Path) -> None:
         writer.writerows(summary)
 
 
-def compare(client: httpx.Client, report: dict[str, Any], directory: Path, runs: int) -> None:
+def compare(
+    client: httpx.Client | None,
+    report: dict[str, Any],
+    directory: Path,
+    runs: int,
+    *,
+    managed: ManagedRun | None = None,
+) -> None:
     cases = COMPARISONS[report["profile"]]
     report.update(groups=[], planned=cases, runs=runs, seeds=list(range(1729, 1729 + runs)))
-    report["hardware"] = _check_service(client)
+    if client is not None:
+        report["hardware"] = _check_service(client)
+    elif managed is None:
+        raise ValueError("对比测试需要工作台状态检查或队列独占执行")
+    if managed:
+        managed.check()
+        managed.notify(0, "正在准备并校验 Tela 运行环境")
     if sys.platform != "linux":
         raise RuntimeError("Tela 需要 Linux x86_64 Colab GPU 运行时")
     root = Path.home() / ".cache/h3-combo/tela"
@@ -264,9 +343,13 @@ def compare(client: httpx.Client, report: dict[str, Any], directory: Path, runs:
     lock = importlib.import_module("fcntl")
     with (root / "benchmark.lock").open("a") as handle:
         lock.flock(handle, lock.LOCK_EX | lock.LOCK_NB)
-        binary = prepare_runtime(root, report)
+        binary = prepare_runtime(root, report, check_cancel=managed.check if managed else None)
         for case in cases:
-            _check_service(client)
+            if client is not None:
+                _check_service(client)
+            if managed:
+                managed.check()
+                managed.notify(managed.completed, f"{case} · {LABELS[case]} · 准备模型")
             print(f"\n=== {case} · {LABELS[case]} ===", flush=True)
             folder = directory / case
             folder.mkdir()
@@ -280,8 +363,11 @@ def compare(client: httpx.Client, report: dict[str, Any], directory: Path, runs:
             start = time.monotonic()
             try:
                 with _sample_memory(group):
-                    _run_group(group, folder, runs, binary, str(client.base_url))
-                _check_service(client)
+                    _run_group(
+                        group, folder, runs, binary, str(client.base_url) if client else "", managed
+                    )
+                if client is not None:
+                    _check_service(client)
             except Exception as exc:
                 group.update(passed=False, error=f"{type(exc).__name__} {exc}")
                 print(f"{case} 失败 · {group['error']}", flush=True)
@@ -289,6 +375,18 @@ def compare(client: httpx.Client, report: dict[str, Any], directory: Path, runs:
                 group["total_s"] = round(time.monotonic() - start, 3)
                 _summarize(report, directory)
                 _save(directory / "report.json", report)
+                if managed:
+                    summary = report["summary"][-1]
+                    managed.completed += summary["valid"]
+                    message = f"{case} · 已校验 {summary['valid']}/{runs} 轮"
+                    if group["passed"]:
+                        message += (
+                            f" · 首轮 {summary['first_s']}s · 热跑中位 {summary['warm_median_s']}s"
+                        )
+                    else:
+                        message += " · 测试组未完成，详见报告"
+                    managed.notify(managed.completed, message)
+                    managed.check()
     failed = [g["case"] for g in report["groups"] if not g["passed"]]
     if failed:
         raise RuntimeError(f"未通过的测试组 {', '.join(failed)}，已保留可用成片和分组错误。")

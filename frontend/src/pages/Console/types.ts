@@ -295,6 +295,7 @@ export type JobStatus =
 
 export type JobStage =
   | "queued"
+  | "benchmark"
   | "encode"
   | "denoise"
   | "decode"

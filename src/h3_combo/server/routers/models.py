@@ -13,7 +13,7 @@ from h3_combo.scheduler import (
     build_features_readiness,
     plan_smart_load,
 )
-from h3_combo.server.deps import ContainerDep, ensure_cuda_feature_supported
+from h3_combo.server.deps import ContainerDep, ensure_cuda_feature_supported, model_admission
 from h3_combo.server.schemas import (
     BudgetSnapshot,
     ComponentTierRequest,
@@ -93,10 +93,11 @@ def prefetch_feature_weights(
     budget_snap = container.queue.get_budget_snapshot()
     loaded_cids = {c.component_id for c in budget_snap.budget.components}
     try:
-        prefetch_status, started_async = container.prefetcher.start_prefetch(
-            feature_id,
-            loaded_components=loaded_cids,
-        )
+        with model_admission(container):
+            prefetch_status, started_async = container.prefetcher.start_prefetch(
+                feature_id,
+                loaded_components=loaded_cids,
+            )
     except PrefetchBusyError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -184,12 +185,13 @@ def execute_smart_model_load(
         video_duration_sec=body.video_duration_sec,
     )
     try:
-        info, is_async = container.loader.enqueue_smart_load(
-            plan,
-            container.queue,
-            quality_preset=body.quality_preset,
-            video_duration_sec=body.video_duration_sec,
-        )
+        with model_admission(container):
+            info, is_async = container.loader.enqueue_smart_load(
+                plan,
+                container.queue,
+                quality_preset=body.quality_preset,
+                video_duration_sec=body.video_duration_sec,
+            )
         response.status_code = status.HTTP_202_ACCEPTED if is_async else status.HTTP_200_OK
     except (FeatureDrainingError, BudgetExceededError) as exc:
         raise HTTPException(
@@ -220,13 +222,14 @@ def load_feature(
     ensure_cuda_feature_supported(container, feature_id)
     req = body or FeatureLoadRequest()
     try:
-        info, is_async = container.loader.enqueue_load(
-            feature_id,
-            target_tier=req.target_tier,
-            quant_mode=req.quant_mode,
-            quality_preset=req.quality_preset,
-            video_duration_sec=req.video_duration_sec,
-        )
+        with model_admission(container):
+            info, is_async = container.loader.enqueue_load(
+                feature_id,
+                target_tier=req.target_tier,
+                quant_mode=req.quant_mode,
+                quality_preset=req.quality_preset,
+                video_duration_sec=req.video_duration_sec,
+            )
         response.status_code = status.HTTP_202_ACCEPTED if is_async else status.HTTP_200_OK
     except FeatureDrainingError as exc:
         raise HTTPException(

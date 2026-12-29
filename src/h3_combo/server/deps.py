@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hmac
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -26,6 +28,15 @@ def get_container(request: Request) -> AppContainer:
 
 
 ContainerDep = Annotated[AppContainer, Depends(get_container)]
+
+
+@contextmanager
+def model_admission(container: AppContainer) -> Iterator[None]:
+    """串行化测试和模型操作的准入检查与入队，不在加载、下载或推理期间持锁。"""
+    with container.admission_lock:
+        if container.queue.benchmark_active:
+            raise HTTPException(status.HTTP_409_CONFLICT, "正在执行对比测试，请稍后再试。")
+        yield
 
 
 @dataclass(frozen=True)

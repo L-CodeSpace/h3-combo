@@ -541,7 +541,7 @@ export function JobActiveProgress({
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
         <span>
-          {snap.is_long_video && snap.message
+          {(snap.is_long_video || snap.stage === "benchmark") && snap.message
             ? snap.message
             : snap.status === "queued" && snap.queue_position !== null
               ? `前面还有 ${Math.max(snap.queue_position - 1, 0)} 个作品排队中...`
@@ -549,7 +549,8 @@ export function JobActiveProgress({
         </span>
         {snap.status === "running" && snap.total_steps > 0 && (
           <span className="font-mono">
-            第 {snap.step}/{snap.total_steps} 步
+            {snap.stage === "benchmark" ? "已校验" : "第"} {snap.step}/{snap.total_steps}{" "}
+            {snap.stage === "benchmark" ? "轮" : "步"}
             {typeof snap.eta_seconds === "number" && snap.eta_seconds > 0
               ? ` · 约 ${Math.ceil(snap.eta_seconds)} 秒`
               : ""}

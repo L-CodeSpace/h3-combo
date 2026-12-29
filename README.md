@@ -72,9 +72,20 @@ Cell 3 的 `PRELOAD_FEATURES`、`COMPONENT_REPO_OVERRIDES` 也可通过同名 Se
 - 结果包包含 `report.json` 和已校验的成片。报告区分模型加载等待与推理墙钟时间，记录分阶段耗时、PyTorch 峰值显存、缓存命中和媒体规格。首轮可能已有缓存或包含编译开销，后续相对首轮倍率不能视作跨版本提速率。流式解码会核对帧数，H3 还核对 32 kHz 双声道。5 秒 H3 单段实际为 124 帧（约 5.17 秒）。
 - 20B/33B FL2VA 的内置 Turbo 预设绑定 4 或 8 次去噪和 CFG 1.0。当前 H3 标准流水线不接收源视频和重绘强度。CUDA 模式隐藏高清精修按钮，直接通过 API 提交的精修任务会明确报错，避免丢弃原片重新生成。
 
-### Tela 独立对比（P0）
+### Tela 性能对比（P0）
 
-**首次建议选择 `tela-quick`，每组两轮，共四条视频。** 使用独立的 Linux x86_64 Colab L4 运行时，执行 Cell 1–3，保持 CUDA 模式，预加载列表和同名 Secret 都留空，关闭两个预加载快捷选项。跳过 Cell 4，运行 Cell 5，在下拉框选方案和每组轮数（2–5），点击「开始 CUDA 实测」。也可以在 Cell 5 填 `PROFILE = "tela-quick"` 并勾选 `AUTO_RUN`。命令行沿用上面的命令，替换 `--profile` 即可。
+**直接使用项目 API。** 在 Linux x86_64 CUDA 实例启动项目并打开所需访问入口即可，无需执行 Cell 5。预加载列表、同名 Secret 和预加载快捷选项保持关闭或留空。首次使用 `tela-quick`，每组两轮，共四条视频。请求使用服务的实际根地址，遇到域名跳转时请向跳转后的地址发送 POST。
+
+```bash
+BASE=http://127.0.0.1:8000
+curl -fsS "$BASE/benchmarks/profiles"
+curl -fsS "$BASE/jobs/benchmark" -H 'Content-Type: application/json' \
+  -d '{"profile":"tela-quick","runs":2}'
+```
+
+- 提交返回 HTTP 202 和现有任务快照。可沿用 `X-H3-User-Id` 关联作品库。请求体仅接受下表方案和每组 2–5 轮，默认值如上。非 CUDA、排队或推理中、模型加载或预下载中、已有驻留组件时返回 409。测试不会主动卸载工作台模型。
+- 整个方案占用队列中一个任务位。用 `GET /jobs/{job_id}` 查状态、`GET /jobs/{job_id}/events` 订阅进度，或在 `GET /system/logs` 中查任务 ID 前八位。运行阶段为 `benchmark`，`step/total_steps` 表示已校验和计划的轮数。任务按首个基线的 `feature_id` 归类，具体方案见 `params_summary.benchmark_profile`。
+- 通过 `POST /jobs/{job_id}/cancel` 取消，等待任务进入终态后再加载模型。用 `GET /jobs/{job_id}/artifacts` 枚举文件，按返回的 `download_url` 下载单个成片或 `benchmark.zip`。报告和文件随任务保留，遵循相同的清理策略。失败或取消时保留已校验的轮次。任务的 `metrics.summary` 和 `metrics.paired` 提供已完成的汇总与同条件对照。
 
 | 方案 | 按顺序执行的测试组 | 对比重点 |
 | --- | --- | --- |
@@ -86,11 +97,13 @@ Cell 3 的 `PRELOAD_FEATURES`、`COMPONENT_REPO_OVERRIDES` 也可通过同名 Se
 | `tela-turbo` | C0 · Diffusers Pruned 20B，C · Tela Pruned INT8 | 832×480，同为 LightX2V Turbo v1.2、4 步、CFG 1。权重格式、量化和编解码组件不同 |
 | `tela-all` | A、B、C、D、E0、E、F、G、H、I0、I、C0 | 全部 12 组，默认 24 个产物，建议先确认磁盘和可用时长 |
 
-**运行与资源。** 测试只读取 Cell 3 的状态和模型预算，发现已有任务、加载或驻留模型时会停止，不自动卸载。请保持独占 GPU，测试期间不要向工作台提交任务。每组使用独立子进程，组内连续复用引擎，退出释放资源。基线通过进程内 FastAPI 调用真实 CUDA 队列，用独立目录保存测试任务。Tela 直接调用原生库，不开新端口。测试不会切换工作台引擎，也不会把测试组任务放入工作台历史。
+**运行与资源。** API 测试期间会阻止新的加载、预下载及其它对比测试。每组使用独立子进程，组内连续复用引擎，退出释放资源。基线通过进程内 FastAPI 调用真实 CUDA 队列，使用默认加速配置及独立任务目录，实际配置保存在报告中。Tela 直接调用原生库，不开新端口，不更改工作台推理引擎。
+
+若使用独立命令行或 Cell 5，可直接选择上表方案。独立入口只检查工作台状态，不创建工作台对比任务，结果导出到独立目录。运行期间请保持工作台空闲。
 
 仅 `tela-*` 方案按驱动选择 [Tela 0.6.1](https://github.com/sfumato-ai/tela/releases/tag/v0.6.1) 的 Linux 预编译包（R570 起使用 cu128，R580 起使用 cu134），校验 SHA256、GPU 内核和 C ABI。程序缓存于 `~/.cache/h3-combo/tela`。模型按[固定版本清单](src/h3_combo/tela_assets.py)下载到 Hugging Face 缓存，使用临时链接共享文件。仅 Tela 侧，quick 首次约 50 GiB，全套去重约 88 GiB，另需 Diffusers 基线、uv 环境和临时空间。建议 quick 预留 100 GiB，全套预留 220 GiB，实际取决于缓存命中。使用须遵守 [Tela 许可](https://github.com/sfumato-ai/tela/blob/v0.6.1/LICENSE) 和相应模型许可。
 
-**读报告。** Notebook 预览各组首轮，ZIP 包含 `report.json`、`summary.csv` 和各组所有通过校验的成片。预检失败可能仅有 JSON。单组失败会记录错误，空闲条件仍满足时继续后续组，最终标记整体失败并导出已有结果。各组使用相同提示词和从 1729 递增的种子。建议按同轮比较运动连续性、细节、音画同步和耗时，自动校验只覆盖媒体规格及可解码性。
+**读报告。** API 导出的 ZIP 使用分组前缀文件名，例如 `A-01-output.mp4`，独立入口按分组建目录。ZIP 包含 `report.json`、`summary.csv` 和各组所有通过校验的成片。预检失败可能仅有 JSON。单组失败会记录错误，空闲条件仍满足时继续后续组，最终标记整体失败并导出已有结果。各组使用相同提示词和从 1729 递增的种子。建议按同轮比较运动连续性、细节、音画同步和耗时，自动校验只覆盖媒体规格及可解码性。
 
 - `groups[].results[].metrics` 保留每轮推理至封装的耗时、阶段计时、逐步时间和缓存状态。Diffusers 的 `step_s` 是进度回调间隔，Tela 是原生步骤计时。Tela 的 `decode` 为音视频合计，`mux` 含 RGB/PCM 转换与 MP4 编码。Diffusers 能观测到的独立音视频解码调用耗时保存在 `call_wall_s`。
 - Tela 的 `fetch_s` 是权重准备时间，`load_s` 是打开引擎的时间。Diffusers 的 `fetch_s` 是已观测到的组件预下载调用总耗时，可能包含缓存检查，部分包含在加载或生成中。各计时不可直接累加。显存和内存按约 0.5 秒间隔采样整卡和整机，可能漏掉瞬时峰值。

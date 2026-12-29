@@ -62,6 +62,7 @@ class JobStage(StrEnum):
     """进度遥测中上报的细粒度流水线阶段。"""
 
     QUEUED = "queued"
+    BENCHMARK = "benchmark"
     ENCODE = "encode"
     DENOISE = "denoise"
     DECODE = "decode"
@@ -130,9 +131,11 @@ class JobProgressSnapshot(BaseModel):
         default_factory=dict, description="推理实测指标，长视频按段记录。"
     )
     status: JobStatus = Field(description="任务状态（queued/running/completed/failed/cancelled）。")
-    stage: JobStage = Field(description="当前执行阶段（encode/denoise/decode/mux/done）。")
-    step: int = Field(description="当前已完成去噪步数。")
-    total_steps: int = Field(description="总去噪步数。")
+    stage: JobStage = Field(
+        description="当前执行阶段（encode/denoise/decode/mux/benchmark/done）。"
+    )
+    step: int = Field(description="已完成去噪步数或对比测试轮次。")
+    total_steps: int = Field(description="总去噪步数或对比测试轮次。")
     progress: float = Field(description="进度百分比（0.0 ~ 1.0）。")
     message: str = Field(description="当前阶段状态描述。")
     queue_position: int | None = Field(description="排队中的实际执行顺位（运行或完成后为 null）。")
@@ -201,6 +204,20 @@ JobExecutorFn = Callable[
 ]
 
 
+@dataclass(frozen=True)
+class BenchmarkResult:
+    artifacts: list[Path]
+    metrics: dict[str, Any]
+    error: str | None
+
+
+BenchmarkRunner = Callable[[Path, threading.Event, Callable[[int, str], None]], BenchmarkResult]
+
+
+class BenchmarkBusyError(RuntimeError):
+    """模型或队列尚未空闲。"""
+
+
 class JobCancelledError(RuntimeError):
     """推理回调收到明确取消信号。"""
 
@@ -256,6 +273,13 @@ class _JobRecord:
     artifact_paths: dict[str, Path] = field(default_factory=dict)
     error: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    benchmark: BenchmarkRunner | None = None
+
+    @property
+    def display_name(self) -> str:
+        if self.benchmark is not None:
+            return f"Tela 对比 · {self.params_summary['benchmark_profile']}"
+        return FEATURES[self.feature_id].display_name
 
 
 class VramPriorityJobQueue:
@@ -456,6 +480,13 @@ class VramPriorityJobQueue:
             summary["duration_sec"] = video_duration_sec
         return prompt_preview, summary
 
+    @property
+    def benchmark_active(self) -> bool:
+        with self._lock:
+            if self._running_job_id and self._jobs[self._running_job_id].benchmark:
+                return True
+            return any(self._jobs[j].benchmark is not None for j in self._pending_ids)
+
     def submit_job(
         self,
         *,
@@ -466,17 +497,28 @@ class VramPriorityJobQueue:
         priority: JobPriority = JobPriority.NORMAL,
         segment_durations: tuple[float, ...] = (),
         owner_id: str | None = None,
+        benchmark: BenchmarkRunner | None = None,
     ) -> JobProgressSnapshot:
         """准入受控入队：支持显式优先级、多段长视频自动链式续写与多用户归属绑定。"""
         with self._lock:
-            state = self._manager.get_feature_state(feature_id)
-            if state.value == "UNLOADED":
-                raise ModelNotLoadedError(feature_id)
-            if state.value == "LOADING":
-                raise FeatureLoadingError(feature_id)
-            if state.value == "DRAINING":
-                remaining = self._pending_counts[feature_id] + self._running_counts[feature_id]
-                raise FeatureDrainingError(feature_id, remaining_jobs=remaining)
+            if benchmark is not None:
+                budget = self.get_budget_snapshot()
+                if (
+                    self._running_job_id
+                    or self._pending_ids
+                    or budget.budget.components
+                    or any(f.state.value != "UNLOADED" for f in budget.features)
+                ):
+                    raise BenchmarkBusyError("对比测试需要空闲队列且所有模型和组件已卸载。")
+            else:
+                state = self._manager.get_feature_state(feature_id)
+                if state.value == "UNLOADED":
+                    raise ModelNotLoadedError(feature_id)
+                if state.value == "LOADING":
+                    raise FeatureLoadingError(feature_id)
+                if state.value == "DRAINING":
+                    remaining = self._pending_counts[feature_id] + self._running_counts[feature_id]
+                    raise FeatureDrainingError(feature_id, remaining_jobs=remaining)
 
             job_id = uuid.uuid4().hex
             job_dir = self._output_root / job_id
@@ -492,7 +534,10 @@ class VramPriorityJobQueue:
                 video_duration_sec=float(payload.get("duration_sec", video_duration_sec)),
             )
 
+            if benchmark is not None:
+                params_summary = dict(payload)
             rec = _JobRecord(
+                benchmark=benchmark,
                 job_id=job_id,
                 feature_id=feature_id,
                 payload=dict(payload),
@@ -522,7 +567,8 @@ class VramPriorityJobQueue:
             self._jobs[job_id] = rec
             self._pending_ids.append(job_id)
             self._pending_counts[feature_id] += 1
-            self._manager.touch_feature_used(feature_id)
+            if benchmark is None:
+                self._manager.touch_feature_used(feature_id)
             self._persist_job_meta_locked(rec)
             snapshot = self._build_snapshot_locked(rec)
             self._cond.notify_all()
@@ -963,24 +1009,24 @@ class VramPriorityJobQueue:
     def _publish_inference_activity(self, rec: _JobRecord) -> None:
         if self._activity is None:
             return
-        spec = FEATURES[rec.feature_id]
         prompt_text = str(rec.payload.get("prompt", "")).strip()
         prompt_short = prompt_text[:60] + ("..." if len(prompt_text) > 60 else "")
         pct = round(rec.progress * 100.0, 1)
         stage_label = {
+            JobStage.BENCHMARK: rec.message,
             JobStage.ENCODE: "文本/参考编码",
             JobStage.DENOISE: f"去噪第 {rec.step}/{max(rec.total_steps, 1)} 步",
             JobStage.DECODE: "VAE 解码",
             JobStage.MUX: "音视频混流",
         }.get(rec.stage, rec.stage.value)
         headline = (
-            f"正在推理：{spec.display_name} · {stage_label} ({pct:.0f}%)"
+            f"正在推理：{rec.display_name} · {stage_label} ({pct:.0f}%)"
             f" · job={rec.job_id[:8]}" + (f' · "{prompt_short}"' if prompt_short else "")
         )
         self._activity.update_inference(
             job_id=rec.job_id,
             feature_id=rec.feature_id,
-            feature_name=spec.display_name,
+            feature_name=rec.display_name,
             prompt_preview=prompt_short,
             stage=rec.stage.value,
             step=rec.step,
@@ -1063,6 +1109,65 @@ class VramPriorityJobQueue:
             seg_payload["last_frame_path"] = None
         return seg_payload
 
+    def _finish_single_job(
+        self, rec: _JobRecord, output_paths: list[Path], failure: str | None = None
+    ) -> None:
+        with self._lock:
+            cancelled = rec.cancel_event.is_set()
+            if not cancelled or rec.benchmark:
+                for path in output_paths:
+                    self._register_artifact_locked(rec, path)
+            if cancelled:
+                rec.status = JobStatus.CANCELLED
+                rec.stage = JobStage.CANCELLED
+                rec.message = "任务已在执行过程中取消。"
+                rec.finished_at = datetime.now(UTC)
+            elif failure:
+                raise RuntimeError(failure)
+            else:
+                rec.status = JobStatus.COMPLETED
+                rec.stage = JobStage.DONE
+                rec.progress = 1.0
+                rec.step = max(rec.total_steps, 1)
+                rec.eta_seconds = 0.0
+                rec.message = "已完成"
+                rec.finished_at = datetime.now(UTC)
+            self._persist_job_meta_locked(rec)
+            self._publish_locked(self._build_snapshot_locked(rec))
+            if self._activity is not None:
+                if rec.status == JobStatus.COMPLETED:
+                    self._activity.record_event(
+                        level=ActivityEventLevel.SUCCESS,
+                        phase=ActivityPhase.INFERENCING,
+                        feature_id=rec.feature_id,
+                        job_id=rec.job_id,
+                        message=(
+                            f"任务完成 {rec.job_id[:8]}"
+                            f"（{rec.display_name}，"
+                            f"产出 {len(rec.artifacts)} 个文件）"
+                        ),
+                    )
+                else:
+                    self._activity.record_event(
+                        level=ActivityEventLevel.WARNING,
+                        phase=ActivityPhase.INFERENCING,
+                        feature_id=rec.feature_id,
+                        job_id=rec.job_id,
+                        message=f"任务已取消 {rec.job_id[:8]}",
+                    )
+
+    def _run_benchmark(self, rec: _JobRecord, run: BenchmarkRunner) -> None:
+        report = self._make_progress_reporter(rec)
+
+        def notify(completed: int, message: str) -> None:
+            logger.info("Tela [%s] %s", rec.job_id[:8], message)
+            report(JobStage.BENCHMARK, completed, rec.total_steps, message)
+
+        result = run(rec.output_dir, rec.cancel_event, notify)
+        with self._lock:
+            rec.metrics = result.metrics
+        self._finish_single_job(rec, result.artifacts, result.error)
+
     def _worker_loop(self) -> None:
         """单卡后台工作线程主循环，支持单段任务与多段长视频高优自动续写队列。"""
         while True:
@@ -1078,7 +1183,7 @@ class VramPriorityJobQueue:
                 seg_idx = rec.completed_segments
                 rec.current_segment = seg_idx + 1 if rec.is_long_video else 1
                 rec.status = JobStatus.RUNNING
-                rec.stage = JobStage.ENCODE
+                rec.stage = JobStage.BENCHMARK if rec.benchmark else JobStage.ENCODE
                 if rec.started_at is None:
                     rec.started_at = datetime.now(UTC)
                 rec.denoise_started_mono = time.monotonic()
@@ -1088,6 +1193,8 @@ class VramPriorityJobQueue:
                     if rec.is_long_video
                     else "正在准备显存中的模型..."
                 )
+                if rec.benchmark:
+                    rec.message = "正在准备对比测试..."
                 self._publish_locked(self._build_snapshot_locked(rec))
                 self._publish_inference_activity(rec)
                 if self._activity is not None:
@@ -1101,14 +1208,14 @@ class VramPriorityJobQueue:
                         phase=ActivityPhase.INFERENCING,
                         feature_id=rec.feature_id,
                         job_id=rec.job_id,
-                        message=(
-                            f"开始执行任务 {rec.job_id[:8]}"
-                            f"（{FEATURES[rec.feature_id].display_name}{seg_note}）"
-                        ),
+                        message=(f"开始执行任务 {rec.job_id[:8]}（{rec.display_name}{seg_note}）"),
                     )
 
             merging = False
             try:
+                if rec.benchmark is not None:
+                    self._run_benchmark(rec, rec.benchmark)
+                    continue
                 exec_tier = self._manager.promote_feature_for_execution(
                     rec.feature_id,
                     quality_preset=rec.quality_preset,
@@ -1129,45 +1236,7 @@ class VramPriorityJobQueue:
                     )
                     output_paths = self._execute_or_cancel(ctx, rec)
 
-                    with self._lock:
-                        if rec.cancel_event.is_set():
-                            rec.status = JobStatus.CANCELLED
-                            rec.stage = JobStage.CANCELLED
-                            rec.message = "任务已在执行过程中取消。"
-                            rec.finished_at = datetime.now(UTC)
-                        else:
-                            for p in output_paths:
-                                self._register_artifact_locked(rec, p)
-                            rec.status = JobStatus.COMPLETED
-                            rec.stage = JobStage.DONE
-                            rec.progress = 1.0
-                            rec.step = max(rec.total_steps, 1)
-                            rec.eta_seconds = 0.0
-                            rec.message = "已完成"
-                            rec.finished_at = datetime.now(UTC)
-                        self._persist_job_meta_locked(rec)
-                        self._publish_locked(self._build_snapshot_locked(rec))
-                        if self._activity is not None:
-                            if rec.status == JobStatus.COMPLETED:
-                                self._activity.record_event(
-                                    level=ActivityEventLevel.SUCCESS,
-                                    phase=ActivityPhase.INFERENCING,
-                                    feature_id=rec.feature_id,
-                                    job_id=rec.job_id,
-                                    message=(
-                                        f"任务完成 {rec.job_id[:8]}"
-                                        f"（{FEATURES[rec.feature_id].display_name}，"
-                                        f"产出 {len(rec.artifacts)} 个文件）"
-                                    ),
-                                )
-                            else:
-                                self._activity.record_event(
-                                    level=ActivityEventLevel.WARNING,
-                                    phase=ActivityPhase.INFERENCING,
-                                    feature_id=rec.feature_id,
-                                    job_id=rec.job_id,
-                                    message=f"任务已取消 {rec.job_id[:8]}",
-                                )
+                    self._finish_single_job(rec, output_paths)
                 else:
                     # 长视频自动链式分段：每跑完 1 段立即发布分段产物并高优续排下一段
                     seg_num = seg_idx + 1

@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,7 +33,7 @@ def cuda_build(driver: str) -> str:
     return "cu134" if major >= 580 else "cu128"
 
 
-def install(root: Path, build: str) -> Path:
+def install(root: Path, build: str, check_cancel: Callable[[], None] | None = None) -> Path:
     target = root / f"v{VERSION}-{build}"
     binary = target / "bin/tela"
     if not binary.is_file():
@@ -51,6 +52,8 @@ def install(root: Path, build: str) -> Path:
             ):
                 response.raise_for_status()
                 for chunk in response.iter_bytes(1024 * 1024):
+                    if check_cancel:
+                        check_cancel()
                     digest.update(chunk)
                     out.write(chunk)
             if digest.hexdigest() != ARCHIVES[build]:
@@ -66,7 +69,9 @@ def install(root: Path, build: str) -> Path:
     return binary
 
 
-def prepare_runtime(root: Path, report: dict[str, Any]) -> Path:
+def prepare_runtime(
+    root: Path, report: dict[str, Any], *, check_cancel: Callable[[], None] | None = None
+) -> Path:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError("Tela 对比仅支持 Linux x86_64 CUDA 环境")
     if not shutil.which("nvidia-smi"):
@@ -85,7 +90,9 @@ def prepare_runtime(root: Path, report: dict[str, Any]) -> Path:
     }
     report["tela"] = info
     start = time.monotonic()
-    binary = install(root, build)
+    binary = install(root, build, check_cancel)
+    if check_cancel:
+        check_cancel()
     info["install_s"] = round(time.monotonic() - start, 3)
 
     probe = subprocess.run(
@@ -168,7 +175,10 @@ OSTRIS = Weight(
 
 
 def prepare_weights(
-    models: Path, weights: list[tuple[str, Weight]], records: list[dict[str, Any]]
+    models: Path,
+    weights: list[tuple[str, Weight]],
+    records: list[dict[str, Any]],
+    checkpoint: Callable[[], None],
 ) -> None:
     hub = importlib.import_module("huggingface_hub")
     cache = Path(importlib.import_module("huggingface_hub.constants").HF_HUB_CACHE)
@@ -205,3 +215,4 @@ def prepare_weights(
                 "fetch_s": round(time.monotonic() - start, 3),
             }
         )
+        checkpoint()

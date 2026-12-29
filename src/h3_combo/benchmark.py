@@ -194,11 +194,18 @@ def _run(
         job_id = post(endpoint, dict(body, seed=seed))["job_id"]
         row: dict[str, Any] = {"round": i + 1, "seed": seed, "job_id": job_id}
         report["results"].append(row)
+        if checkpoint:
+            checkpoint()
         print(f"第 {i + 1} 轮 · seed {seed} · {job_id}", flush=True)
         while True:
             job = get(f"/jobs/{job_id}")
             if job["status"] not in ("queued", "running"):
                 break
+            if checkpoint:
+                stage = f"{job['stage']} {job['step']}/{job['total_steps']}"
+                if row.get("stage") != stage:
+                    row["stage"] = stage
+                    checkpoint()
             if time.monotonic() - start > 3600:
                 raise TimeoutError(f"任务 {job_id} 等待超时，未取消或重复提交。")
             print(
@@ -207,6 +214,7 @@ def _run(
                 flush=True,
             )
             time.sleep(1)
+        row.pop("stage", None)
         row.update(status=job["status"], request_wall_s=round(time.monotonic() - start, 3))
         row["metrics"] = m = job.get("metrics", {})
         if m.get("attention"):
@@ -251,22 +259,26 @@ def _run(
     report["passed"] = True
 
 
-def benchmark(client: Any, profile: str, output: Path, runs: int = 2) -> Path:
-    directory = output / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    directory.mkdir(parents=True)
-    report_path = directory / "report.json"
+def new_report(profile: str) -> dict[str, Any]:
     dependencies: dict[str, str | None] = {}
     for name in ("h3-combo", "diffusers", "torch", "torchao", "peft", "av", "hyperflow-h3-flash"):
         try:
             dependencies[name] = version(name)
         except PackageNotFoundError:
             dependencies[name] = None
-    report: dict[str, Any] = {
+    return {
         "profile": profile,
         "versions": dependencies,
         "passed": False,
         "results": [],
     }
+
+
+def benchmark(client: Any, profile: str, output: Path, runs: int = 2) -> Path:
+    directory = output / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    directory.mkdir(parents=True)
+    report_path = directory / "report.json"
+    report = new_report(profile)
     try:
         if profile in COMPARISONS:
             from h3_combo.benchmark_compare import compare

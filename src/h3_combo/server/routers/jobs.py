@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from functools import partial
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from sse_starlette.sse import EventSourceResponse
 
+from h3_combo.benchmark import COMPARISONS
 from h3_combo.catalog import FEATURES, FeatureId
+from h3_combo.config import EngineMode
 from h3_combo.pipelines import plan_long_video_segments
 from h3_combo.scheduler import (
     ArtifactNotFoundError,
@@ -17,16 +20,19 @@ from h3_combo.scheduler import (
     JobStatus,
     ModelNotLoadedError,
 )
+from h3_combo.scheduler.queue import BenchmarkBusyError
 from h3_combo.server.deps import (
     ClientIdentityDep,
     ContainerDep,
     build_image_job_payload,
+    model_admission,
     resolve_assets_or_404,
     resolve_image_feature_and_validate,
     resolve_loras_or_404,
 )
 from h3_combo.server.lora_presets import TURBO_STEPS
 from h3_combo.server.schemas import (
+    BenchmarkRequest,
     ImageEditRequest,
     ImageGenerateRequest,
     JobArtifactsResponse,
@@ -39,6 +45,49 @@ from h3_combo.server.schemas import (
 )
 
 router = APIRouter()
+
+
+@router.get("/benchmarks/profiles", operation_id="listBenchmarkProfiles", tags=["任务提交"])
+def list_benchmark_profiles() -> dict[str, tuple[str, ...]]:
+    """获取可用的固定 Tela 测试方案及分组顺序。"""
+    return COMPARISONS
+
+
+@router.post(
+    "/jobs/benchmark",
+    status_code=status.HTTP_202_ACCEPTED,
+    operation_id="submitBenchmarkJob",
+    summary="提交独占 GPU 的 Tela 对比测试",
+    tags=["任务提交"],
+)
+def submit_benchmark_job(
+    body: BenchmarkRequest, container: ContainerDep, identity: ClientIdentityDep
+) -> JobProgressSnapshot:
+    from h3_combo.benchmark_job import run_comparison
+
+    if container.hardware.effective_engine != EngineMode.CUDA:
+        raise HTTPException(status.HTTP_409_CONFLICT, "对比测试需要真实 CUDA 环境。")
+    cases = COMPARISONS[body.profile]
+    baseline = {"I0": FeatureId.IMAGE_T2I, "C0": FeatureId.VIDEO_PRUNED_FL2VA}.get(
+        cases[0], FeatureId.VIDEO_FLASH_FL2VA
+    )
+    with model_admission(container):
+        prefetch = container.prefetcher.get_status()
+        if container.loader.busy or prefetch.active or prefetch.queued_features:
+            raise HTTPException(status.HTTP_409_CONFLICT, "请等待模型加载和预下载完成。")
+        try:
+            return container.queue.submit_job(
+                feature_id=baseline,
+                owner_id=identity.user_id,
+                payload={
+                    "benchmark_profile": body.profile,
+                    "runs": body.runs,
+                    "steps": len(cases) * body.runs,
+                },
+                benchmark=partial(run_comparison, body.profile, body.runs, container.hardware),
+            )
+        except BenchmarkBusyError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
 
 
 @router.post(
