@@ -217,7 +217,9 @@ def _apply_early_creativity_churn(
     seed: int,
 ) -> Any:
     """在构图前 40% 去噪步注入方差守恒的轻量 SDE 潜空间扰动，不破坏后 60% 细节与缓存。"""
-    eff_total = max(int(total_steps), len(getattr(scheduler, "timesteps", ()) or ()), 1)
+    ts = getattr(scheduler, "timesteps", None)
+    ts_len = len(ts) if ts is not None and hasattr(ts, "__len__") else 0
+    eff_total = max(int(total_steps), ts_len, 1)
     churn_cutoff = max(1, int(eff_total * 0.4))
     if step_idx >= churn_cutoff:
         return out
@@ -233,6 +235,7 @@ def _apply_early_creativity_churn(
         prev_sample is None
         or not hasattr(prev_sample, "is_floating_point")
         or not prev_sample.is_floating_point()
+        or (hasattr(prev_sample, "numel") and int(prev_sample.numel()) < 2)
     ):
         return out
 

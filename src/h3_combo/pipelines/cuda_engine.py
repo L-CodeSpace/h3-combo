@@ -1576,13 +1576,23 @@ class H3CudaEngine:
             if plan.cache_strategy not in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):
                 remove_taylor_cache(transformer)
             if spec.primary_component not in self._compiled_ids:
+                eff_compile_mode = plan.compile_mode
+                if (
+                    ctx.feature_id == FeatureId.IMAGE_QWEN_21_TURBO
+                    and eff_compile_mode.value != "off"
+                ):
+                    eff_compile_mode = eff_compile_mode.OFF
+                    logger.info(
+                        "Qwen-Image 2.1 Turbo（8步）跳过区域编译以消除每次换新提示词的"
+                        " ~12s 重编译开销（保留 SageAttention + FP8 Tensor Core）。"
+                    )
                 transformer, _ = apply_cache_and_compile(
                     transformer,
                     cache_strategy=plan.cache_strategy,
                     cache_threshold=plan.cache_threshold,
-                    compile_mode=plan.compile_mode,
+                    compile_mode=eff_compile_mode,
                 )
-                if plan.compile_mode.value != "off":
+                if eff_compile_mode.value != "off":
                     self._compiled_ids.add(spec.primary_component)
                     primary_entry.handle = transformer
             elif plan.cache_strategy in (CacheStrategy.TAYLOR_SEER, CacheStrategy.MAG_CACHE):

@@ -22,64 +22,6 @@ from h3_combo.scheduler.queue import JobStage
 
 logger = logging.getLogger(__name__)
 
-_QWEN_PROMPT_BUCKETS: tuple[int, ...] = (64, 128, 256, 512, 1024)
-
-
-def _pad_prompt_embeds_to_bucket(
-    embeds: Any,
-    mask: Any | None,
-    torch_mod: Any,
-    *,
-    buckets: tuple[int, ...] = _QWEN_PROMPT_BUCKETS,
-) -> tuple[Any, Any | None]:
-    """将 Qwen-Image 2.1 文本条件右侧零填充到固定分桶长度并同步补零 mask。
-
-    上游 `QwenImage21Transformer2DModel` 原生依据 `encoder_hidden_states_mask` 将右侧
-    padding 位置从注意力 key 中屏蔽，因此数学结果与未填充完全等价；同时令不同长度的
-    提示词复用同一张 `torch.compile` 计算图，彻底消除新提示词 ~12.5s 二次编译开销。
-    """
-    if embeds is None or not hasattr(embeds, "ndim") or embeds.ndim != 3:
-        return embeds, mask
-    batch_size, seq_len, hidden_dim = embeds.shape
-    if seq_len <= 0:
-        return embeds, mask
-
-    target_len = next((b for b in buckets if b >= seq_len), ((seq_len + 127) // 128) * 128)
-    if target_len <= seq_len:
-        return embeds, mask
-
-    pad_len = target_len - seq_len
-    if mask is not None and (
-        not hasattr(mask, "ndim")
-        or mask.ndim != 2
-        or mask.shape[0] != batch_size
-        or mask.shape[1] != seq_len
-    ):
-        return embeds, mask
-
-    pad_embeds = torch_mod.zeros(
-        (batch_size, pad_len, hidden_dim),
-        dtype=embeds.dtype,
-        device=embeds.device,
-    )
-    padded_embeds = torch_mod.cat([embeds, pad_embeds], dim=1)
-
-    if mask is None:
-        base_mask = torch_mod.ones(
-            (batch_size, seq_len),
-            dtype=torch_mod.int64,
-            device=embeds.device,
-        )
-    else:
-        base_mask = mask
-    pad_mask = torch_mod.zeros(
-        (batch_size, pad_len),
-        dtype=base_mask.dtype,
-        device=base_mask.device,
-    )
-    padded_mask = torch_mod.cat([base_mask, pad_mask], dim=1)
-    return padded_embeds, padded_mask
-
 
 def _stage_module_to_cuda_zero_d2h(mod: Any, target_dev: Any, torch_mod: Any) -> None:
     """将常驻 CPU RAM 的只读模型异步上卡并记录 CPU 影子引用，卸载时免 D2H 拷贝。"""
@@ -607,17 +549,6 @@ def _apply_qwen_prompt_cache(
             if isinstance(enc_pos, tuple) and len(enc_pos) >= 2
             else (enc_pos, None)
         )
-        if not enc_extra:
-            orig_len = int(pe.shape[1]) if hasattr(pe, "shape") and len(pe.shape) >= 2 else 0
-            pe, pe_mask = _pad_prompt_embeds_to_bucket(pe, pe_mask, torch_mod)
-            new_len = int(pe.shape[1]) if hasattr(pe, "shape") and len(pe.shape) >= 2 else 0
-            if new_len > orig_len > 0:
-                logger.info(
-                    "Qwen-Image 2.1 提示词已固定分桶对齐（tokens %d -> bucket %d，"
-                    "避免 torch.compile 变长重编译）",
-                    orig_len,
-                    new_len,
-                )
         store_q: dict[str, Any] = {"prompt_embeds": pe}
         if pe_mask is not None:
             store_q["prompt_embeds_mask"] = pe_mask
@@ -631,8 +562,6 @@ def _apply_qwen_prompt_cache(
                 if isinstance(enc_neg, tuple) and len(enc_neg) >= 2
                 else (enc_neg, None)
             )
-            if not enc_extra:
-                npe, npe_mask = _pad_prompt_embeds_to_bucket(npe, npe_mask, torch_mod)
             store_q["negative_prompt_embeds"] = npe
             if npe_mask is not None:
                 store_q["negative_prompt_embeds_mask"] = npe_mask
