@@ -25,8 +25,85 @@ from h3_combo.scheduler.activity import ActivityPhase, ServerActivityTracker
 logger = logging.getLogger(__name__)
 
 _TQDM_LOCK = threading.RLock()
+_ETAG_LOCKS_GUARD = threading.Lock()
+_ETAG_LOCKS: dict[str, threading.Lock] = {}
 _ARIA2_MIN_FILE_BYTES = 16 * 1024 * 1024  # ≥16 MB 走多线程并发加速
 _PARALLEL_CHUNK_BYTES = 16 * 1024 * 1024  # 每块 16 MB，单块独立重试防单流卡死
+_FADVISE_STEP_BYTES = 512 * 1024 * 1024  # aria2c 写入每满 512 MiB 主动刷盘并释放页缓存
+_DISK_RESERVE_BYTES = 3 * (1024**3)  # 下载前至少预留 3 GiB 安全磁盘空间
+
+
+def _get_etag_lock(repo_id: str, etag: str) -> threading.Lock:
+    """按 (repo_id, etag) 返回共享互斥锁，杜绝预下载与加载线程并发覆写同一 .incomplete。"""
+    key = f"{repo_id}:{etag}"
+    with _ETAG_LOCKS_GUARD:
+        lock = _ETAG_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ETAG_LOCKS[key] = lock
+        return lock
+
+
+def _drop_file_page_cache(
+    path_or_fd: Path | int,
+    offset: int = 0,
+    length: int = 0,
+    *,
+    sync: bool = False,
+) -> None:
+    """在 Linux 上刷盘并释放页缓存（POSIX_FADV_DONTNEED），防止 53 GB 容器内存被下载撑爆。"""
+    fadvise_fn: Any = getattr(os, "posix_fadvise", None)
+    dontneed: Any = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise_fn is None or dontneed is None:
+        return
+    fdatasync_fn: Any = getattr(os, "fdatasync", None)
+    if isinstance(path_or_fd, int):
+        with contextlib.suppress(OSError):
+            if sync and callable(fdatasync_fn):
+                fdatasync_fn(path_or_fd)
+            fadvise_fn(path_or_fd, offset, length, dontneed)
+        return
+    try:
+        fd = os.open(str(path_or_fd), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        with contextlib.suppress(OSError):
+            if sync and callable(fdatasync_fn):
+                fdatasync_fn(fd)
+            fadvise_fn(fd, offset, length, dontneed)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _ensure_sufficient_disk_space(
+    cache_dir: Path,
+    required_bytes: int,
+    *,
+    label: str = "",
+) -> None:
+    """下载大文件前校验目标磁盘剩余空间（须 >= 待下体积 + 3 GiB），避免半途写满磁盘崩溃。"""
+    if required_bytes < _ARIA2_MIN_FILE_BYTES:
+        return
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        usage = shutil.disk_usage(cache_dir)
+    except OSError:
+        return
+    needed = required_bytes + _DISK_RESERVE_BYTES
+    if usage.free < needed:
+        free_gb = usage.free / (1024**3)
+        req_gb = required_bytes / (1024**3)
+        res_gb = _DISK_RESERVE_BYTES / (1024**3)
+        msg = (
+            f"磁盘剩余空间不足，无法下载 {label or '模型权重'}："
+            f"当前可用 {free_gb:.1f} GB，至少需要 {req_gb + res_gb:.1f} GB"
+            f"（文件 {req_gb:.1f} GB + 安全预留 {res_gb:.0f} GB）。请先清理旧缓存或产物后再试。"
+        )
+        raise RuntimeError(msg)
+
+
 _ARIA2_PROGRESS_RE = re.compile(
     r"(\d+(?:\.\d+)?)(B|KiB|MiB|GiB|TiB)/(\d+(?:\.\d+)?)(B|KiB|MiB|GiB|TiB)"
     r"(?:\(\d+%\))?"
@@ -148,173 +225,185 @@ def _try_aria2c_download_into_hf_cache(
     blob_path = blobs_dir / etag
     snapshot_path = repo_folder / "snapshots" / commit_hash / rfilename
 
-    # 1. 缓存已存在且大小一致：0 秒直接命中，顺带补齐 refs/snapshots
-    if blob_path.is_file() and (expected_size <= 0 or blob_path.stat().st_size == expected_size):
+    with _get_etag_lock(repo_id, etag):
+        # 1. 缓存已存在且大小一致：0 秒直接命中，顺带补齐 refs/snapshots
+        if blob_path.is_file() and (
+            expected_size <= 0 or blob_path.stat().st_size == expected_size
+        ):
+            refs_dir.mkdir(parents=True, exist_ok=True)
+            (refs_dir / "main").write_text(commit_hash, encoding="utf-8")
+            if not snapshot_path.exists():
+                _link_or_copy_blob(blob_path, snapshot_path)
+            logger.info("命中本地缓存（跳过下载）：%s", short_name)
+            return snapshot_path
+
+        _ensure_sufficient_disk_space(cache_dir, expected_size, label=short_name)
+
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        incomplete_path = blobs_dir / f"{etag}.incomplete"
+        connections = os.environ.get("H3_ARIA2_CONNECTIONS", "16").strip() or "16"
+
+        cmd = [
+            aria2_bin,
+            "-x",
+            connections,
+            "-s",
+            connections,
+            "-k",
+            "1M",
+            "--disk-cache=0",
+            "--file-allocation=none",
+            "--continue=true",
+            "--allow-overwrite=true",
+            "--auto-file-renaming=false",
+            "--max-tries=5",
+            "--retry-wait=2",
+            "--timeout=20",
+            "--connect-timeout=15",
+            "--lowest-speed-limit=10K",
+            "--summary-interval=1",
+            "--console-log-level=notice",
+            "-d",
+            str(blobs_dir),
+            "-o",
+            incomplete_path.name,
+        ]
+        # 仅当目标仍在 huggingface.co（非预签名 S3/GCS 直链）时附带 Bearer Token，防云存储 400
+        host = (urlparse(location).hostname or "").lower()
+        if token and (host.endswith("huggingface.co") or host.endswith("hf.co")):
+            cmd.extend(["--header", f"Authorization: Bearer {token}"])
+        cmd.append(location)
+
+        logger.info(
+            "启动 aria2c %s 并发高速下载 %s（%.2f GB）...",
+            connections,
+            short_name,
+            expected_size / (1024**3) if expected_size > 0 else 0.0,
+        )
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+
+        # 读取 aria2c 实时输出的最新进度（兼容 \r 刷新与 \n 换行）
+        latest_state: dict[str, float] = {"dl": 0.0, "spd": 0.0, "updated": 0.0}
+        state_lock = threading.Lock()
+        tail_lines: deque[str] = deque(maxlen=8)
+
+        def _read_stdout() -> None:
+            assert proc.stdout is not None
+            buf = ""
+            while True:
+                ch = proc.stdout.read(256)
+                if not ch:
+                    break
+                buf += ch
+                parts = re.split(r"[\r\n]+", buf)
+                buf = parts[-1]
+                for seg in parts[:-1]:
+                    cleaned = seg.strip()
+                    if not cleaned:
+                        continue
+                    tail_lines.append(cleaned)
+                    parsed = _parse_aria2_progress(cleaned)
+                    if parsed is not None:
+                        dl_b, _tot_b, spd_mb = parsed
+                        with state_lock:
+                            latest_state["dl"] = float(dl_b)
+                            latest_state["spd"] = float(spd_mb)
+                            latest_state["updated"] = time.monotonic()
+
+        reader = threading.Thread(target=_read_stdout, daemon=True)
+        reader.start()
+
+        last_emit = 0.0
+        last_fadvise_bytes = 0
+        try:
+            while proc.poll() is None:
+                if stop_event is not None and stop_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.5)
+                    raise DownloadCancelledError(f"已中止 aria2c 下载：{short_name}")
+
+                now = time.monotonic()
+                if (now - last_emit) >= 0.8:
+                    last_emit = now
+                    with state_lock:
+                        dl_b = latest_state["dl"]
+                        spd_mb = latest_state["spd"]
+                        has_parsed = latest_state["updated"] > 0.0
+                    if not has_parsed and incomplete_path.is_file():
+                        try:
+                            st = incomplete_path.stat()
+                            # POSIX 使用实际落盘块数，避免稀疏文件 st_size 虚高
+                            blocks = getattr(st, "st_blocks", 0)
+                            dl_b = float(blocks * 512) if blocks > 0 else float(st.st_size)
+                        except OSError:
+                            dl_b = 0.0
+                    if expected_size > 0:
+                        dl_b = min(dl_b, float(expected_size))
+                    # 边下边每 512 MiB 释放一次内核文件页缓存，防止高速写盘顶爆 Colab 容器内存
+                    if int(dl_b) - last_fadvise_bytes >= _FADVISE_STEP_BYTES:
+                        last_fadvise_bytes = int(dl_b)
+                        _drop_file_page_cache(incomplete_path, sync=True)
+                    cur_done = base_completed_bytes + int(dl_b)
+                    frac = min(cur_done / total_bytes, 0.995) if total_bytes > 0 else 0.0
+                    rem_mb = max(total_bytes - cur_done, 0) / (1024**2)
+                    eta_s = rem_mb / spd_mb if spd_mb > 0.1 else None
+                    emit(
+                        frac,
+                        cur_done / (1024**3),
+                        total_gb,
+                        spd_mb if has_parsed else None,
+                        eta_s,
+                        f"{short_name} [aria2c×{connections}]",
+                    )
+                time.sleep(0.2)
+        finally:
+            reader.join(timeout=1.5)
+
+        if stop_event is not None and stop_event.is_set():
+            raise DownloadCancelledError(f"已中止 aria2c 下载：{short_name}")
+
+        if proc.returncode != 0 or not incomplete_path.is_file():
+            logger.warning(
+                "aria2c 下载 %s 退出码=%s（末尾输出：%s），将回退标准断点续传通道。",
+                short_name,
+                proc.returncode,
+                " | ".join(list(tail_lines)[-2:]),
+            )
+            return None
+
+        actual_size = incomplete_path.stat().st_size
+        if expected_size > 0 and actual_size != expected_size:
+            logger.warning(
+                "aria2c 下载 %s 体积校验不一致（实际 %d != 期望 %d），将回退标准通道。",
+                short_name,
+                actual_size,
+                expected_size,
+            )
+            return None
+
+        # 原子落位到 HF 标准 blobs/ + refs/main + snapshots/ 软链，并立即释放页缓存
+        os.replace(incomplete_path, blob_path)
+        _drop_file_page_cache(blob_path, sync=True)
+        aria2_ctrl = blobs_dir / f"{incomplete_path.name}.aria2"
+        if aria2_ctrl.exists():
+            aria2_ctrl.unlink(missing_ok=True)
         refs_dir.mkdir(parents=True, exist_ok=True)
         (refs_dir / "main").write_text(commit_hash, encoding="utf-8")
-        if not snapshot_path.exists():
-            _link_or_copy_blob(blob_path, snapshot_path)
-        logger.info("命中本地缓存（跳过下载）：%s", short_name)
+        _link_or_copy_blob(blob_path, snapshot_path)
         return snapshot_path
-
-    blobs_dir.mkdir(parents=True, exist_ok=True)
-    incomplete_path = blobs_dir / f"{etag}.incomplete"
-    connections = os.environ.get("H3_ARIA2_CONNECTIONS", "16").strip() or "16"
-
-    cmd = [
-        aria2_bin,
-        "-x",
-        connections,
-        "-s",
-        connections,
-        "-k",
-        "1M",
-        "--file-allocation=none",
-        "--continue=true",
-        "--allow-overwrite=true",
-        "--auto-file-renaming=false",
-        "--max-tries=5",
-        "--retry-wait=2",
-        "--timeout=20",
-        "--connect-timeout=15",
-        "--lowest-speed-limit=10K",
-        "--summary-interval=1",
-        "--console-log-level=notice",
-        "-d",
-        str(blobs_dir),
-        "-o",
-        incomplete_path.name,
-    ]
-    # 仅当目标仍在 huggingface.co（非预签名 S3/GCS 直链）时附带 Bearer Token，防止云存储 400 拒收
-    host = (urlparse(location).hostname or "").lower()
-    if token and (host.endswith("huggingface.co") or host.endswith("hf.co")):
-        cmd.extend(["--header", f"Authorization: Bearer {token}"])
-    cmd.append(location)
-
-    logger.info(
-        "启动 aria2c %s 并发高速下载 %s（%.2f GB）...",
-        connections,
-        short_name,
-        expected_size / (1024**3) if expected_size > 0 else 0.0,
-    )
-
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-    )
-
-    # 读取 aria2c 实时输出的最新进度（兼容 \r 刷新与 \n 换行）
-    latest_state: dict[str, float] = {"dl": 0.0, "spd": 0.0, "updated": 0.0}
-    state_lock = threading.Lock()
-    tail_lines: deque[str] = deque(maxlen=8)
-
-    def _read_stdout() -> None:
-        assert proc.stdout is not None
-        buf = ""
-        while True:
-            ch = proc.stdout.read(256)
-            if not ch:
-                break
-            buf += ch
-            parts = re.split(r"[\r\n]+", buf)
-            buf = parts[-1]
-            for seg in parts[:-1]:
-                cleaned = seg.strip()
-                if not cleaned:
-                    continue
-                tail_lines.append(cleaned)
-                parsed = _parse_aria2_progress(cleaned)
-                if parsed is not None:
-                    dl_b, _tot_b, spd_mb = parsed
-                    with state_lock:
-                        latest_state["dl"] = float(dl_b)
-                        latest_state["spd"] = float(spd_mb)
-                        latest_state["updated"] = time.monotonic()
-
-    reader = threading.Thread(target=_read_stdout, daemon=True)
-    reader.start()
-
-    last_emit = 0.0
-    try:
-        while proc.poll() is None:
-            if stop_event is not None and stop_event.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=1.5)
-                raise DownloadCancelledError(f"已中止 aria2c 下载：{short_name}")
-
-            now = time.monotonic()
-            if (now - last_emit) >= 0.8:
-                last_emit = now
-                with state_lock:
-                    dl_b = latest_state["dl"]
-                    spd_mb = latest_state["spd"]
-                    has_parsed = latest_state["updated"] > 0.0
-                if not has_parsed and incomplete_path.is_file():
-                    try:
-                        st = incomplete_path.stat()
-                        # POSIX 使用实际落盘块数，避免稀疏文件 st_size 虚高
-                        blocks = getattr(st, "st_blocks", 0)
-                        dl_b = float(blocks * 512) if blocks > 0 else float(st.st_size)
-                    except OSError:
-                        dl_b = 0.0
-                if expected_size > 0:
-                    dl_b = min(dl_b, float(expected_size))
-                cur_done = base_completed_bytes + int(dl_b)
-                frac = min(cur_done / total_bytes, 0.995) if total_bytes > 0 else 0.0
-                rem_mb = max(total_bytes - cur_done, 0) / (1024**2)
-                eta_s = rem_mb / spd_mb if spd_mb > 0.1 else None
-                emit(
-                    frac,
-                    cur_done / (1024**3),
-                    total_gb,
-                    spd_mb if has_parsed else None,
-                    eta_s,
-                    f"{short_name} [aria2c×{connections}]",
-                )
-            time.sleep(0.2)
-    finally:
-        reader.join(timeout=1.5)
-
-    if stop_event is not None and stop_event.is_set():
-        raise DownloadCancelledError(f"已中止 aria2c 下载：{short_name}")
-
-    if proc.returncode != 0 or not incomplete_path.is_file():
-        logger.warning(
-            "aria2c 下载 %s 退出码=%s（末尾输出：%s），将回退标准断点续传通道。",
-            short_name,
-            proc.returncode,
-            " | ".join(list(tail_lines)[-2:]),
-        )
-        return None
-
-    actual_size = incomplete_path.stat().st_size
-    if expected_size > 0 and actual_size != expected_size:
-        logger.warning(
-            "aria2c 下载 %s 体积校验不一致（实际 %d != 期望 %d），将回退标准通道。",
-            short_name,
-            actual_size,
-            expected_size,
-        )
-        return None
-
-    # 原子落位到 HF 标准 blobs/ + refs/main + snapshots/ 软链
-    os.replace(incomplete_path, blob_path)
-    aria2_ctrl = blobs_dir / f"{incomplete_path.name}.aria2"
-    if aria2_ctrl.exists():
-        aria2_ctrl.unlink(missing_ok=True)
-    refs_dir.mkdir(parents=True, exist_ok=True)
-    (refs_dir / "main").write_text(commit_hash, encoding="utf-8")
-    _link_or_copy_blob(blob_path, snapshot_path)
-    return snapshot_path
 
 
 def _try_parallel_range_download_into_hf_cache(
@@ -364,15 +453,65 @@ def _try_parallel_range_download_into_hf_cache(
     blob_path = blobs_dir / etag
     snapshot_path = repo_folder / "snapshots" / commit_hash / rfilename
 
-    # 1. 缓存已存在且字节完整：0 秒直接命中
-    if blob_path.is_file() and blob_path.stat().st_size == expected_size:
-        refs_dir.mkdir(parents=True, exist_ok=True)
-        (refs_dir / "main").write_text(commit_hash, encoding="utf-8")
-        if not snapshot_path.exists():
-            _link_or_copy_blob(blob_path, snapshot_path)
-        logger.info("命中本地缓存（跳过下载）：%s", short_name)
-        return snapshot_path
+    with _get_etag_lock(repo_id, etag):
+        # 1. 缓存已存在且字节完整：0 秒直接命中
+        if blob_path.is_file() and blob_path.stat().st_size == expected_size:
+            refs_dir.mkdir(parents=True, exist_ok=True)
+            (refs_dir / "main").write_text(commit_hash, encoding="utf-8")
+            if not snapshot_path.exists():
+                _link_or_copy_blob(blob_path, snapshot_path)
+            logger.info("命中本地缓存（跳过下载）：%s", short_name)
+            return snapshot_path
 
+        _ensure_sufficient_disk_space(cache_dir, expected_size, label=short_name)
+
+        return _run_parallel_range_locked(
+            hf_hub=hf_hub,
+            repo_id=repo_id,
+            rfilename=rfilename,
+            token=token,
+            short_name=short_name,
+            location=location,
+            commit_hash=commit_hash,
+            expected_size=expected_size,
+            blobs_dir=blobs_dir,
+            refs_dir=refs_dir,
+            blob_path=blob_path,
+            snapshot_path=snapshot_path,
+            etag=etag,
+            base_completed_bytes=base_completed_bytes,
+            total_bytes=total_bytes,
+            total_gb=total_gb,
+            emit=emit,
+            stop_event=stop_event,
+            max_workers=max_workers,
+            chunk_bytes=chunk_bytes,
+        )
+
+
+def _run_parallel_range_locked(
+    *,
+    hf_hub: Any,
+    repo_id: str,
+    rfilename: str,
+    token: str | None,
+    short_name: str,
+    location: str,
+    commit_hash: str,
+    expected_size: int,
+    blobs_dir: Path,
+    refs_dir: Path,
+    blob_path: Path,
+    snapshot_path: Path,
+    etag: str,
+    base_completed_bytes: int,
+    total_bytes: int,
+    total_gb: float,
+    emit: ProgressEmitFn,
+    stop_event: threading.Event | None,
+    max_workers: int | None,
+    chunk_bytes: int,
+) -> Path | None:
     # 2. 确定并发数（默认 12 并发，Colab 上可将单流 55 MB/s 拉高至 350-600 MB/s）
     if max_workers is None:
         raw_workers = os.environ.get("H3_DOWNLOAD_WORKERS", "12").strip()
@@ -493,6 +632,8 @@ def _try_parallel_range_download_into_hf_cache(
             if received_box[0] != chunk_len:
                 msg = f"分块长度不足（实际 {received_box[0]} != 期望 {chunk_len}）"
                 raise OSError(msg)
+            # 每写完一个 16 MB 分块即通知内核释放对应区间页缓存，100 GB 权重几乎 0 内存增长
+            _drop_file_page_cache(fd, start, chunk_len, sync=False)
             return received_box[0]
 
         try:
@@ -613,6 +754,7 @@ def _try_parallel_range_download_into_hf_cache(
         return None
 
     os.replace(incomplete_path, blob_path)
+    _drop_file_page_cache(blob_path, sync=True)
     refs_dir.mkdir(parents=True, exist_ok=True)
     (refs_dir / "main").write_text(commit_hash, encoding="utf-8")
     _link_or_copy_blob(blob_path, snapshot_path)
@@ -954,7 +1096,9 @@ def _download_one_file_resilient(
             raise DownloadCancelledError(f"下载已取消：{short_name}")
 
         if not stalled and result_box:
-            return Path(result_box[0])
+            out_path = Path(result_box[0])
+            _drop_file_page_cache(out_path, sync=True)
+            return out_path
 
         if stalled:
             last_err = TimeoutError(f"分片 {short_name} 连续 {stall_timeout_s:.0f}s 断流停滞")

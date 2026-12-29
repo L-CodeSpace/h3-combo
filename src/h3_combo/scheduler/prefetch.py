@@ -5,6 +5,7 @@ import importlib.util
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,7 +38,6 @@ from h3_combo.scheduler.activity import (
     ActivityPhase,
     ServerActivityTracker,
 )
-from h3_combo.scheduler.errors import PrefetchBusyError
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,10 @@ class PrefetchStatus(BaseModel):
     speed_mb_s: float | None = Field(default=None, description="当前实时下载速度（MB/s）。")
     eta_seconds: float | None = Field(default=None, description="预计下载剩余秒数。")
     message: str = Field(default="无预下载任务", description="人类可读的实时下载播报。")
+    queued_features: list[FeatureId] = Field(
+        default_factory=list,
+        description="后台串行排队等待预下载的功能列表（按点击顺序依次下载）。",
+    )
     last_error: str | None = Field(default=None, description="最近一次预下载错误（无则为 null）。")
     updated_at: datetime = Field(description="状态更新时间（UTC）。")
 
@@ -89,6 +93,8 @@ class BackgroundPrefetchManager:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._active_thread: threading.Thread | None = None
+        self._queued_features: deque[FeatureId] = deque()
+        self._queued_loaded_snapshot: dict[FeatureId, set[ComponentId]] = {}
         self._hf_probe_cache: dict[tuple[ComponentId, str], tuple[float, bool]] = {}
         self._status = PrefetchStatus(
             active=False,
@@ -304,25 +310,57 @@ class BackgroundPrefetchManager:
         *,
         loaded_components: set[ComponentId] | None = None,
     ) -> tuple[PrefetchStatus, bool]:
-        """启动单个功能的后台预下载（单任务制）。
+        """启动后台串行预下载（支持连续点击多个模型自动排队依次下载，0 显存不撞车）。
 
         返回 `(PrefetchStatus, started_async)`：
         - 若所有依赖已在本地缓存或已加载，直接返回 `(status, False)`；
-        - 若当前已有另一功能正在预下载，抛出 `PrefetchBusyError`；
-        - 若当前正好在预下载同一功能，幂等返回当前进度 `(status, True)`。
+        - 若当前已有另一功能正在预下载，自动加入后台串行队列并立即返回 `(status, True)`；
+        - 若当前正好在预下载或已排队同一功能，幂等返回当前进度 `(status, True)`。
         """
         with self._lock:
+            spec = FEATURES[feature_id]
             if self._status.active:
-                if self._status.feature_id == feature_id:
+                if self._status.feature_id == feature_id or feature_id in self._queued_features:
                     return self._status, True
-                assert self._status.feature_id is not None
-                raise PrefetchBusyError(self._status.feature_id)
+                missing = self.get_missing_components(
+                    feature_id,
+                    loaded_components=loaded_components,
+                )
+                if not missing:
+                    done_status = PrefetchStatus(
+                        active=False,
+                        feature_id=feature_id,
+                        feature_name=spec.display_name,
+                        progress=1.0,
+                        downloaded_gb=0.0,
+                        total_gb=0.0,
+                        queued_features=list(self._queued_features),
+                        message=f"{spec.display_name} 权重已在本地缓存，无需重复下载。",
+                        updated_at=datetime.now(UTC),
+                    )
+                    return done_status, False
+                self._queued_features.append(feature_id)
+                self._queued_loaded_snapshot[feature_id] = set(loaded_components or ())
+                queue_pos = len(self._queued_features)
+                self._status = self._status.model_copy(
+                    update={
+                        "queued_features": list(self._queued_features),
+                        "updated_at": datetime.now(UTC),
+                    }
+                )
+                if self._activity is not None:
+                    self._activity.record_event(
+                        level=ActivityEventLevel.INFO,
+                        phase=ActivityPhase.DOWNLOADING,
+                        feature_id=feature_id,
+                        message=(f"已加入后台预下载队列（第 {queue_pos} 位）：{spec.display_name}"),
+                    )
+                return self._status, True
 
             missing = self.get_missing_components(
                 feature_id,
                 loaded_components=loaded_components,
             )
-            spec = FEATURES[feature_id]
             if not missing:
                 self._status = PrefetchStatus(
                     active=False,
@@ -349,6 +387,7 @@ class BackgroundPrefetchManager:
                 progress=0.0,
                 downloaded_gb=0.0,
                 total_gb=total_gb,
+                queued_features=list(self._queued_features),
                 message=(
                     f"正在后台预下载 {spec.display_name}（共 {total_gb:.1f} GB，不影响当前生成）"
                 ),
@@ -372,7 +411,7 @@ class BackgroundPrefetchManager:
                 )
 
             worker = threading.Thread(
-                target=self._run_prefetch,
+                target=self._run_prefetch_loop,
                 args=(feature_id, list(missing), total_gb),
                 name=f"h3-prefetch-{feature_id.value}",
                 daemon=True,
@@ -407,6 +446,7 @@ class BackgroundPrefetchManager:
                 total_gb=round(total_gb, 3),
                 speed_mb_s=round(speed_mb_s, 1) if speed_mb_s is not None else None,
                 eta_seconds=round(eta_seconds, 1) if eta_seconds is not None else None,
+                queued_features=list(self._queued_features),
                 message=message,
                 updated_at=datetime.now(UTC),
             )
@@ -423,7 +463,83 @@ class BackgroundPrefetchManager:
                 message=message,
             )
 
-    def _run_prefetch(
+    def _run_prefetch_loop(
+        self,
+        first_feature_id: FeatureId,
+        first_missing: list[ComponentId],
+        first_total_gb: float,
+    ) -> None:
+        cur_fid: FeatureId | None = first_feature_id
+        cur_missing: list[ComponentId] = first_missing
+        cur_total_gb: float = first_total_gb
+        try:
+            while cur_fid is not None and not self._stop_event.is_set():
+                self._run_prefetch_one(cur_fid, cur_missing, cur_total_gb)
+                cur_fid = None
+                while not self._stop_event.is_set():
+                    with self._lock:
+                        if not self._queued_features:
+                            break
+                        next_fid = self._queued_features.popleft()
+                        loaded_snap = self._queued_loaded_snapshot.pop(next_fid, set())
+                    next_missing = self.get_missing_components(
+                        next_fid,
+                        loaded_components=loaded_snap,
+                    )
+                    if not next_missing:
+                        continue
+                    next_total = round(
+                        sum(self.get_component_missing_download_gb(c) for c in next_missing),
+                        2,
+                    )
+                    next_spec = FEATURES[next_fid]
+                    with self._lock:
+                        self._status = PrefetchStatus(
+                            active=True,
+                            feature_id=next_fid,
+                            feature_name=next_spec.display_name,
+                            component_id=next_missing[0],
+                            component_name=COMPONENTS[next_missing[0]].display_name,
+                            progress=0.0,
+                            downloaded_gb=0.0,
+                            total_gb=next_total,
+                            queued_features=list(self._queued_features),
+                            message=(
+                                f"正在后台预下载 {next_spec.display_name}"
+                                f"（共 {next_total:.1f} GB，不影响当前生成）"
+                            ),
+                            updated_at=datetime.now(UTC),
+                        )
+                    if self._activity is not None:
+                        self._activity.record_event(
+                            level=ActivityEventLevel.INFO,
+                            phase=ActivityPhase.DOWNLOADING,
+                            feature_id=next_fid,
+                            message=(
+                                f"开始队列预下载 {next_spec.display_name}（约 {next_total:.1f} GB）"
+                            ),
+                        )
+                    cur_fid = next_fid
+                    cur_missing = next_missing
+                    cur_total_gb = next_total
+                    break
+        finally:
+            if self._activity is not None:
+                self._activity.clear_prefetch()
+            with self._lock:
+                self._queued_features.clear()
+                self._queued_loaded_snapshot.clear()
+                if self._status.active:
+                    self._status = self._status.model_copy(
+                        update={
+                            "active": False,
+                            "queued_features": [],
+                            "updated_at": datetime.now(UTC),
+                        }
+                    )
+                self._active_thread = None
+
+    def _run_prefetch_one(
         self,
         feature_id: FeatureId,
         missing: list[ComponentId],
@@ -603,13 +719,15 @@ class BackgroundPrefetchManager:
                 done_gb += comp_size
 
             with self._lock:
+                has_more = bool(self._queued_features)
                 self._status = PrefetchStatus(
-                    active=False,
+                    active=has_more,
                     feature_id=feature_id,
                     feature_name=feat_spec.display_name,
                     progress=1.0,
                     downloaded_gb=round(total_gb, 2),
                     total_gb=round(total_gb, 2),
+                    queued_features=list(self._queued_features),
                     message=f"{feat_spec.display_name} 预下载完成，已就绪待载入。",
                     updated_at=datetime.now(UTC),
                 )
@@ -624,13 +742,15 @@ class BackgroundPrefetchManager:
             err_msg = f"{type(exc).__name__}: {exc}"
             logger.exception("后台预下载失败（feature=%s）", feature_id.value)
             with self._lock:
+                has_more = bool(self._queued_features)
                 self._status = PrefetchStatus(
-                    active=False,
+                    active=has_more,
                     feature_id=feature_id,
                     feature_name=feat_spec.display_name,
                     progress=0.0,
                     downloaded_gb=round(done_gb, 2),
                     total_gb=round(total_gb, 2),
+                    queued_features=list(self._queued_features),
                     message=f"{feat_spec.display_name} 预下载失败",
                     last_error=err_msg,
                     updated_at=datetime.now(UTC),
@@ -643,8 +763,3 @@ class BackgroundPrefetchManager:
                     message=f"后台预下载失败（{feat_spec.display_name}）：{err_msg}",
                     set_last_error=True,
                 )
-        finally:
-            if self._activity is not None:
-                self._activity.clear_prefetch()
-            with self._lock:
-                self._active_thread = None

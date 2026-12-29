@@ -207,21 +207,29 @@ def run_qwen_image_21(engine: Any, rc: RunnerContext) -> RunnerResult:
         ):
             # 22-24 GB 卡（L4 / 4090）：仅让当前 6.8 GB DiT + 0.63 GB VAE 永久常驻 CUDA
             # （保留区域编译 0.8s/步 + 免分块 VAE 解码 14 GB 充裕余量），
-            # 若显存里还并存另一款闲置 DiT（例如 Turbo 与标准版同时驻留），先将其迁回 CPU RAM
-            # 腾出空间，避免 8.8 GB text_encoder 临时上卡时差几十 MB 触发 OOM。
-            other_dit_id = (
-                ComponentId.QWEN_IMAGE_21_DIT_7B
-                if is_turbo
-                else ComponentId.QWEN_IMAGE_21_TURBO_DIT_7B
-            )
-            other_entry = engine._manager.get_component_entry(other_dit_id)
-            if (
-                other_entry is not None
-                and other_entry.handle is not None
-                and hasattr(other_entry.handle, "to")
-            ):
-                with contextlib.suppress(Exception):
-                    other_entry.handle.to("cpu")
+            # 将显存里所有其他闲置模型（另一款 Qwen DiT、FLUX.3 Klein、H3 等）迁回 CPU RAM，
+            # 杜绝并存模型挤占导致 VAE 解码或 8.8 GB text_encoder 临时上卡触发 OOM。
+            keep_cids = {
+                rc.spec.primary_component,
+                ComponentId.QWEN_IMAGE_21_TEXT_ENCODER,
+                ComponentId.QWEN_IMAGE_21_VAE,
+            }
+            for cid in ComponentId:
+                if cid in keep_cids:
+                    continue
+                other_entry = engine._manager.get_component_entry(cid)
+                if (
+                    other_entry is not None
+                    and other_entry.handle is not None
+                    and hasattr(other_entry.handle, "to")
+                ):
+                    with contextlib.suppress(Exception):
+                        has_cuda = any(
+                            getattr(getattr(p, "device", None), "type", "") == "cuda"
+                            for p in other_entry.handle.parameters()
+                        )
+                        if has_cuda:
+                            other_entry.handle.to("cpu")
             if te_mod is not None and hasattr(te_mod, "to"):
                 with contextlib.suppress(Exception):
                     te_mod.to("cpu")

@@ -1397,7 +1397,11 @@ class H3CudaEngine:
 
             logger.warning("检测到 CUDA OOM，正在清理显存碎片并降级异步换页重试一次：%s", exc)
             # 先卸除区域编译包装再挂 Group Offload，避免 torch._dynamo 触发 cuda/cpu 设备错配崩溃
-            unwrap_compiled_modules(transformer)
+            if unwrap_compiled_modules(transformer) > 0 and self._manager is not None:
+                for cid in list(self._compiled_ids):
+                    entry = self._manager.get_component_entry(cid)
+                    if entry is not None and entry.handle is transformer:
+                        self._compiled_ids.discard(cid)
             vae_mod = getattr(pipe, "vae", None)
             if vae_mod is not None and hasattr(vae_mod, "enable_tiling"):
                 with contextlib.suppress(Exception):

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import importlib
-import importlib.util
 import inspect
 import logging
 import math
@@ -139,40 +138,14 @@ def apply_chunked_feed_forward(
     return len(wrapped_modules) + native_chunked_count
 
 
-_SGL_KERNEL_PROBED: bool | None = None
 _INT8_GEMM_SELECTED: str | None = None
 
 
-def _probe_sgl_int8_scaled_mm_ready() -> bool:
-    """运行期探测 sgl_kernel.int8_scaled_mm 是否可安全导入调用（防 CUDA/PyTorch ABI 符号缺失）。"""
-    global _SGL_KERNEL_PROBED
-    if _SGL_KERNEL_PROBED is not None:
-        return _SGL_KERNEL_PROBED
-    if importlib.util.find_spec("sgl_kernel") is None:
-        _SGL_KERNEL_PROBED = False
-        return False
-    try:
-        mod = importlib.import_module("sgl_kernel")
-        ready = callable(getattr(mod, "int8_scaled_mm", None))
-    except Exception as exc:
-        logger.warning(
-            "检测到 sgl_kernel 已安装但当前 CUDA/PyTorch ABI 加载失败（%s），"
-            "将自动择优 PyTorch 原生 cuBLASLt (torch._int_mm) 或 Triton INT8 核。",
-            exc,
-        )
-        ready = False
-    _SGL_KERNEL_PROBED = ready
-    return ready
-
-
 def _select_best_int8_gemm(int8_mods: list[Any]) -> str | None:
-    """选择当前 GPU 上最快的 W8A8 INT8 GEMM 后端（sgl > 实机 30ms 微基准择优 cublas vs triton）。"""
+    """通过 30ms 实机微基准择优当前 GPU 最快原生 W8A8 INT8 GEMM（cublas vs triton）。"""
     global _INT8_GEMM_SELECTED
     if _INT8_GEMM_SELECTED is not None:
         return _INT8_GEMM_SELECTED
-    if _probe_sgl_int8_scaled_mm_ready():
-        _INT8_GEMM_SELECTED = "sgl"
-        return "sgl"
 
     try:
         torch_mod = importlib.import_module("torch")
@@ -285,7 +258,7 @@ def apply_hyperflow_flash_optimizations(
     result["is_hyperflow_flash"] = True
 
     # 1) W8A8 INT8 Hadamard 旋转量化切至 factored（8.5 KiB 共享内存），
-    #    并自动选择当前 GPU 最快 INT8 GEMM（sgl > 实机择优 cublas vs triton）
+    #    并通过实机微基准自动择优 PyTorch 原生 cublas vs triton INT8 GEMM
     int8_mods: list[Any] = []
     int8_cls = getattr(model_mod, "Int8RotLinear", None)
     if int8_cls is not None:
