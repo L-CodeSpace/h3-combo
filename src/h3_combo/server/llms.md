@@ -1,0 +1,70 @@
+# H3-Combo v__VERSION__ — AI Agent Guide
+
+> Zero-PyTorch native C++/CUDA Tela image & video generation service (FastAPI + OpenAPI).
+> Repository: https://github.com/L-CodeSpace/h3-combo/
+> Full machine-readable schema: `/openapi.json` | Swagger UI: `/docs` | ReDoc: `/redoc`
+
+## Live Runtime
+- Engine: `__ENGINE__` | Device: `__DEVICE__`
+- Resident Model: __RESIDENT_MODEL__
+- Queue: active=__RUNNING__, queued=__QUEUED__
+
+## Capabilities
+1. **Image Generation (`POST /jobs/image/tela`, batch `count: 1..10`)**
+   - `tela-image` (MiniMax H3-Image, default): up to 16.82 MP (width/height multiples of 32), fixed 6 steps, SLERP `variation_strength: 0..100`.
+   - `ideogram-4.6` (Ideogram 4.6 dev): typography & 1..4 reference image editing (`reference_asset_ids`, `match_ref_size`, `steps: 4..24`, width/height multiples of 16).
+   - Optional transparent PNG cutout (ONNX Runtime CPU, zero GPU contention): set `remove_background: true` and `matting_model: "ben2" | "birefnet"` (keeps original PNG + outputs `output_transparent.png`).
+2. **Video Generation (`POST /jobs/video/tela`, batch `count: 1..4`)**
+   - `mode: "t2v"`: Text-to-Video (`π-H3 1.5` 4-step/2-step or `AnyFlow 2.0`, 3..15s, 24fps, optional 32kHz stereo audio, optional RelayVSR ×2).
+   - `mode: "fl2va"`: First/Last-Frame Image-to-Video (`first_frame_asset_id`, optional `last_frame_asset_id`; pass identical ID for seamless loop).
+   - `mode: "ref2va"`: Multi-reference Video (`reference_image_asset_ids` up to 8 `<Picture 1..8>`, `reference_video_asset_ids` up to 4 `<Video 1..4>`, `reference_audio_asset_ids` up to 4 `<Audio 1..4>`, `audio_mode: "auto" | "generate" | "forced" | "none"`).
+3. **Dynamic Prompts (Enabled by Default on Both Image & Video)**
+   - Fields: `prompt` (template up to 16,000 chars; each expanded prompt must be 1..4,000 chars), `dynamic_prompts: true | false` (default `true`), `dynamic_prompt_mode: "random" | "combinatorial"` (default `"random"`).
+   - Syntax:
+     - Choices: `{A|B|C}` (multi-line supported, empty branch `{|glowing}` supported).
+     - Weights: `{3::A|1::B}` or `{0.5::A|2::B}`.
+     - Multi-select / range / custom separator: `{2$$A|B|C}`, `{1-3$$A|B|C|D}`, `{2$$、$$A|B|C}` (distinct picks, default separator `", "`).
+     - Arbitrary nesting (`{golden {armor|robe}|suit}`) and escapes (`\{`, `\}`, `\|`, `\\`).
+     - Single-branch `{literal}` without `|` or `$$` passes through verbatim.
+   - Batch behavior: every item in `count` expands independently (`random` deduplicates within batch; `combinatorial` yields lazy Cartesian combinations). Each returned job stores the resolved prompt in `prompt_preview` and preserves the original template in `params_summary.dynamic_prompt_template`.
+
+## Standard Call Workflow
+1. **Check status & resident model**: `GET /system/status` (check `queue.resident_model` to reuse the already-loaded model with zero reload latency).
+2. **(Optional) Upload or reuse assets**:
+   - Upload new file: `POST /assets/upload` (multipart `file`, returns `asset_id`).
+   - Zero-upload reuse from an existing job artifact or archived reference: `POST /assets/from-artifact` (`{"job_id", "filename", "source": "artifact" | "reference", "extract_frame": "none" | "first" | "last"}`).
+3. **Submit job(s)**: `POST /jobs/image/tela` or `POST /jobs/video/tela` -> returns `202 Accepted` with `list[JobProgressSnapshot]`.
+4. **Track progress**: poll `GET /jobs/{job_id}` or subscribe to SSE `GET /jobs/{job_id}/events` until `status` is `"completed" | "failed" | "cancelled"`.
+5. **Download outputs & references**:
+   - Artifacts: `GET /jobs/{job_id}/artifacts/{filename}`
+   - Archived inputs: `GET /jobs/{job_id}/references/{filename}`
+   - Post-hoc transparent PNG cutout on any generated image: `POST /jobs/{job_id}/artifacts/{filename}/remove-background` (`{"matting_model": "ben2" | "birefnet"}`)
+6. **Search historical jobs & artifacts**:
+   - Flat artifact search: `GET /artifacts?job_id=...&media_type=image|video&started_after=<unix_or_iso>&started_before=<unix_or_iso>&q=...`
+   - Job search: `GET /jobs?job_id=...&media_type=image|video&started_after=...&started_before=...&q=...`
+   - Timestamps: `started_at_ts` and `artifacts[].generated_at` are Unix epoch seconds (float).
+
+## Headers & Visibility
+- No login required for generation.
+- `X-H3-Owner-Id`: optional user identifier. **Omit it** to create public artifacts visible to everyone; set it to isolate your jobs.
+- `X-H3-Admin-Secret`: optional admin secret for cross-user listing, `GET /system/resources`, and deployment endpoints (`POST /system/update`, `/restart`, `/stop`, `/rollback`).
+
+## Example: Batch Image Generation with Dynamic Prompts
+```json
+POST /jobs/image/tela
+{
+  "prompt": "Fantasy RPG character, {Egyptian Pharaoh|Golden Dragon|Lucky Goddess}, wearing {golden armor|velvet robe}, {black and gold|blue and gold} palette, cinematic lighting",
+  "dynamic_prompts": true,
+  "dynamic_prompt_mode": "random",
+  "width": 768,
+  "height": 1024,
+  "count": 2,
+  "remove_background": false
+}
+```
+
+## Operational Endpoints
+- `GET /benchmarks/options` — list all supported video/image presets and valid `recipe` combinations.
+- `GET /system/weights` & `POST /system/weights/prefetch` — inspect or pre-download weight bundles (`pih3_vae`, `ref2va`, `pih3_dwd`, `h3_image`, `ideogram_46`, `matting_ben2`, `matting_birefnet`).
+- `POST /system/tela/release` — free VRAM (`{"mode": "vram"}` hot-parks in RAM for fast resume; `{"mode": "full"}` exits worker).
+- `GET /system/logs` — query runtime logs.

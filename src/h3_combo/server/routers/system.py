@@ -9,7 +9,7 @@ from typing import Annotated
 
 import psutil
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
@@ -27,6 +27,7 @@ from h3_combo.server.schemas import (
 )
 
 WEB_DIR = Path(__file__).resolve().parent.parent.parent / "web"
+LLMS_MD_PATH = Path(__file__).resolve().parent.parent / "llms.md"
 REDOC_V3_JS_URL = "https://cdn.redoc.ly/redoc/v3.x/bundles/redoc.standalone.js"
 
 router = APIRouter()
@@ -171,6 +172,38 @@ def prefetch_tela_weights(
 @router.get("/", include_in_schema=False)
 def web_console() -> FileResponse:
     return FileResponse(WEB_DIR / "index.html", media_type="text/html; charset=utf-8")
+
+
+@router.get(
+    "/llms.txt",
+    response_class=PlainTextResponse,
+    operation_id="getLlmsTxt",
+    summary="面向外部 AI Agent / LLM 的精简项目说明与 API 速查（Markdown）",
+    tags=["系统状态"],
+)
+def get_llms_txt(request: Request, container: ContainerDep) -> PlainTextResponse:
+    """返回符合 llms.txt 惯例的纯 Markdown 接入指南（含实时状态与 Dynamic Prompts 语法）。"""
+    app_version = str(getattr(request.app, "version", "0.5.10"))
+    hw = container.hardware
+    summary = container.queue.get_queue_summary()
+    resident = summary.resident_model
+    if resident is not None:
+        state_label = "热停泊(主机内存)" if summary.tela_parked else "显存驻留(零重载直出)"
+        resident_line = f"{resident.detail_label} [{state_label}]"
+    else:
+        resident_line = "无（空闲，按首次请求自动装载）"
+
+    template = LLMS_MD_PATH.read_text(encoding="utf-8")
+    running_count = 1 if summary.running_feature is not None else 0
+    content = (
+        template.replace("__VERSION__", app_version)
+        .replace("__ENGINE__", hw.effective_engine.value)
+        .replace("__DEVICE__", hw.device_name)
+        .replace("__RESIDENT_MODEL__", resident_line)
+        .replace("__RUNNING__", str(running_count))
+        .replace("__QUEUED__", str(summary.total_queued))
+    )
+    return PlainTextResponse(content=content, media_type="text/markdown; charset=utf-8")
 
 
 @router.get("/redoc", include_in_schema=False)

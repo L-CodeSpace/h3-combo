@@ -18,24 +18,39 @@ from h3_combo.server.routers.deployment import router as deployment_router
 from h3_combo.server.state import build_container
 
 OPENAPI_TAGS: list[dict[str, str]] = [
-    {"name": "系统状态", "description": "硬件探测、实时显存/内存遥测、Tela 会话释放与运行日志。"},
+    {
+        "name": "系统状态",
+        "description": (
+            "硬件探测、实时显存/内存遥测、显存驻留模型、权重预下载、"
+            "Tela 热停泊释放、运行日志与 Agent 引导文档（/llms.txt）。"
+        ),
+    },
     {
         "name": "素材上传",
         "description": (
-            "上传参考图片/视频或零上传复用已有产物，供 FL2VA、Ref2VA 与 Ideogram 4.6 使用。"
+            "上传参考图片/视频/音频或零上传复用已有产物与归档参考素材，"
+            "供 FL2VA、Ref2VA 与 Ideogram 4.6 使用。"
         ),
     },
     {
         "name": "任务提交",
-        "description": "提交 Tela 视频（pi-H3 1.5 / AnyFlow 2.0）、H3-Image 与 Ideogram 4.6 任务。",
+        "description": (
+            "提交 Tela 视频（t2v / fl2va / ref2va）、H3-Image 与 Ideogram 4.6 任务；"
+            "全面支持 Dynamic Prompts（动态提示词）批量独立展开与可选 ONNX 透明背景抠图。"
+        ),
     },
     {
         "name": "进度监控",
-        "description": "按 job_id 轮询或通过 SSE 实时监控推理进度与排队位次。",
+        "description": (
+            "按 job_id 轮询或通过 SSE 实时监控推理进度、排队位次、多条件历史筛选与真删除。"
+        ),
     },
     {
         "name": "产物获取",
-        "description": "严格凭 job_id 获取对应任务生成的 PNG 或 MP4，杜绝多用户混淆。",
+        "description": (
+            "凭 job_id 获取生成产物（PNG/MP4）、归档参考素材、"
+            "按时间戳/类型筛选扁平产物（/artifacts）以及一键 ONNX 抠图。"
+        ),
     },
 ]
 
@@ -76,7 +91,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             level="INFO",
             logger_name="h3_combo.server",
             message=(
-                f"H3-Combo v0.5.9 服务已启动（引擎={container.hardware.effective_engine.value}，"
+                f"H3-Combo v0.5.10 服务已启动（引擎={container.hardware.effective_engine.value}，"
                 f"设备={container.hardware.device_name}，日志={container.log_store.log_file}）"
             ),
         )
@@ -90,13 +105,42 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：纯 Tela 原生视频与图像创作引擎",
-        version="0.5.9",
+        version="0.5.10",
         description=(
-            "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务："
-            "集成 MiniMax-H3 视频（文生 π-H3 1.5 / 首尾帧 FL2VA / 多图与视频参考 Ref2VA + "
-            "AnyFlow 2.0 + Pika Flex + RelayVSR ×2 + 立体声）、"
-            "MiniMax-H3-Image 16.82 MP 极速生图，以及 Ideogram 4.6 dev 排版与多图参考编辑。"
-            "支持驻留会话热复用、严格按 job_id 隔离的 SSE 进度监控与产物下载。"
+            "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务（项目仓库："
+            "https://github.com/L-CodeSpace/h3-combo/ ）。\n\n"
+            "> **AI Agent 快速接入**：直接读取 [`GET /llms.txt`](/llms.txt) 获取精简 Markdown"
+            " 调用指南，或读取 [`/openapi.json`](/openapi.json) 获取完整 Schema。\n\n"
+            "### 核心能力\n"
+            "- **Tela 视频生成**（`POST /jobs/video/tela`，1～4 条批量）：支持文生视频 `t2v`"
+            "（π-H3 1.5 / AnyFlow 2.0）、首尾帧图生 `fl2va`（支持首尾同图循环）与多模态参考"
+            " `ref2va`（最多 8 张参考图 `<Picture 1..8>` + 4 段参考视频 `<Video 1..4>` + "
+            "4 段参考音频 `<Audio 1..4>`，AnyFlow 2.0 / Pika Flex / RelayVSR ×2 / 立体声）。\n"
+            "- **Tela 图像生成**（`POST /jobs/image/tela`，1～10 张批量）：支持 MiniMax-H3-Image"
+            "（最高 16.82 MP、6 步 PDD、SLERP 随机度）与 Ideogram 4.6 dev（精准文字排版与 "
+            "1～4 张参考图 `--snapback` 编辑）。\n"
+            "- **Dynamic Prompts（动态提示词）**：默认开启（`dynamic_prompts=true`），支持多行"
+            " `{A|B|C}`、空分支 `{|发光}`、权重 `{3::A|1::B}`、多选与范围 `{2$$A|B|C}` / "
+            "`{1-3$$、$$A|B|C}`、任意嵌套与转义（`\\{` `\\}` `\\|` `\\\\`）。模板最长 `16000` "
+            "字符，单条展开后校验 `1..4000` 字符；批量生成逐条独立展开（`random` 批内去重 / "
+            "`combinatorial` 顺序组合），`prompt_preview` 记录实际展开文本，"
+            "`params_summary.dynamic_prompt_template` 保留原模板。\n"
+            "- **零 PyTorch 透明通道 PNG 抠图**：ONNX Runtime CPU 推理（不抢占 Tela 显存），"
+            "支持 `ben2`（极速 213MB）与 `birefnet`（发丝精细 897MB）；生图可设 "
+            "`remove_background=true` 自动附带透明 PNG（保留原图），也可对已有图片调用 "
+            "`POST /jobs/{job_id}/artifacts/{filename}/remove-background`。\n"
+            "- **参考素材归档、时间戳筛选与零上传复用**：`GET /artifacts` 与 `GET /jobs` 支持按"
+            " `job_id`、`started_after`/`started_before`（Unix 秒/毫秒或 ISO-8601）、"
+            "`media_type`（`image`/`video`）与 `q` 组合检索；`POST /assets/from-artifact` 支持"
+            "复用产物或归档参考素材。\n"
+            "- **显存驻留感知与热停泊**：`GET /system/status` 返回 `queue.resident_model`"
+            "（同家族直出免重载）；`POST /system/tela/release` 支持热停泊归还显存"
+            "（`mode=vram`）或彻底释放（`mode=full`）。\n\n"
+            "### 身份隔离与请求头\n"
+            "- **普通调用免登录**：不传 `X-H3-Owner-Id` 提交的任务归为公开产物"
+            "（`owner_id=null`，所有访客可见且可删）；传入 `X-H3-Owner-Id` 则仅本人可见/可删。\n"
+            "- **管理员密钥**：传入 `X-H3-Admin-Secret` 可查看/管理全部任务、采集资源并调用"
+            "热更新接口（`POST /system/update`）。"
         ),
         openapi_tags=OPENAPI_TAGS,
         docs_url="/docs",

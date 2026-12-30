@@ -179,7 +179,13 @@ def _resolve_batch_prompts(
 def submit_tela_images(
     body: TelaImageRequest, container: ContainerDep, identity: ClientIdentityDep
 ) -> list[JobProgressSnapshot]:
-    """按同一配方提交 1～10 张独立 PNG（支持 MiniMax H3-Image 与 Ideogram 4.6 dev）。"""
+    """按同一配方提交 1～10 张独立 PNG（支持 MiniMax H3-Image 与 Ideogram 4.6 dev）。
+
+    - 支持 Dynamic Prompts（默认开启）：批内每张图独立展开不同组合，`prompt_preview` 显示展开文本，
+      `params_summary.dynamic_prompt_template` 保留原模板。
+    - 可开启 `remove_background=true` 在出图后由 ONNX CPU 抠出透明 PNG（保留原图）。
+    - 不传 `X-H3-Owner-Id` 时创建的任务为公开产物，所有人可见。
+    """
     recipe = body.resolved_recipe
     is_ideogram = recipe.model == "ideogram-4.6"
     _check_tela_variation(container, body.variation_strength, is_ideogram=is_ideogram)
@@ -242,7 +248,12 @@ def submit_tela_images(
 def submit_tela_video(
     body: TelaVideoRequest, container: ContainerDep, identity: ClientIdentityDep
 ) -> list[JobProgressSnapshot]:
-    """提交 1～4 条纯 Tela 视频任务，覆盖 t2v、fl2va 首尾帧图生与 ref2va 多图/视频参考。"""
+    """提交 1～4 条纯 Tela 视频任务，覆盖 `t2v`、`fl2va` 与 `ref2va` 多图/视频/音频参考。
+
+    - 支持 Dynamic Prompts（默认开启）：批内逐条独立展开，并在 `params_summary` 保留原模板。
+    - `ref2va` 支持 8 张参考图（`<Picture 1..8>`）、4 段参考视频（`<Video 1..4>`）与 4 段音频
+      （`<Audio 1..4>`），所有参考素材自动归档至 `GET /jobs/{job_id}/references/{filename}`。
+    """
     _check_tela_variation(container, body.variation_strength)
     recipe = body.resolved_recipe
     width, height = body.resolved_size

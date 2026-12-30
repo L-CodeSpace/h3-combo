@@ -150,17 +150,47 @@ class TelaNoise(BaseModel):
         ]
 
 
-class TelaImageRequest(TelaNoise):
-    """Tela 文生图与 Ideogram 4.6 多图参考编辑（支持灵活尺寸、步数与 1～10 张批量生成）。"""
+_DYNAMIC_PROMPT_FIELD_DOC = (
+    "正向提示词（支持 Dynamic Prompts 动态模板，模板最长 16000 字符，"
+    "单条展开后须在 1～4000 字符内）。"
+    "语法支持：{A|B|C} 随机/顺序选项、{|空分支}、权重 {3::A|1::B}、"
+    "多选与范围 {2$$A|B|C} / {1-3$$、$$A|B|C}、任意嵌套与转义（\\{ \\} \\| \\\\）；"
+    "不含 | 与 $$ 的 {text} 原样保留。"
+)
+_DYNAMIC_PROMPTS_TOGGLE_DOC = (
+    "是否解析并展开 Dynamic Prompts 语法（默认 true）。"
+    "开启后批量任务（count > 1）会为每条独立展开组合，"
+    "并在 params_summary.dynamic_prompt_template 中保留原模板；"
+    "设为 false 时按字面原样传给模型。"
+)
+_DYNAMIC_PROMPT_MODE_DOC = (
+    "动态提示词展开策略："
+    "random（默认，按种子独立随机抽取并在批内最多重试 16 次去重）"
+    "或 combinatorial（按出现顺序惰性遍历笛卡尔积组合）。"
+)
 
-    prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
+
+class TelaImageRequest(TelaNoise):
+    """Tela 文生图与 Ideogram 4.6 多图编辑（支持 Dynamic Prompts 与 1～10 张批量）。"""
+
+    prompt: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=16000),
+        Field(
+            description=_DYNAMIC_PROMPT_FIELD_DOC,
+            examples=[
+                "奇幻游戏角色，核心角色为{埃及法老|黄金巨龙|幸运女神}，采用{黑金色|蓝金色}配色，电影级光影",
+                "赛博朋克霓虹雨夜，{2$$、$$发光霓虹牌|全息投影|悬浮列车|雨滴倒影}",
+            ],
+        ),
+    ]
     dynamic_prompts: bool = Field(
         default=True,
-        description="是否解析并展开 {A|B|C} 动态提示词语法（批内每条独立展开）。",
+        description=_DYNAMIC_PROMPTS_TOGGLE_DOC,
     )
     dynamic_prompt_mode: Literal["random", "combinatorial"] = Field(
         default="random",
-        description="动态提示词展开模式：random（随机去重）或 combinatorial（顺序穷举）。",
+        description=_DYNAMIC_PROMPT_MODE_DOC,
     )
     width: int = Field(default=1024, ge=256, le=4736, strict=True)
     height: int = Field(default=1024, ge=256, le=4736, strict=True)
@@ -234,16 +264,29 @@ class TelaImageRequest(TelaNoise):
 
 
 class TelaVideoRequest(TelaNoise):
-    """Tela 视频生成：支持文生视频（t2v）、首尾帧图生（fl2va）与多图/视频参考（ref2va）。"""
+    """Tela 视频生成（t2v / fl2va / ref2va 多图视频音频参考 + Dynamic Prompts）。"""
 
-    prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
+    prompt: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=16000),
+        Field(
+            description=(
+                _DYNAMIC_PROMPT_FIELD_DOC
+                + " Ref2VA 模式可用 <Picture 1..8>、<Video 1..4>、<Audio 1..4> 指向对应参考素材。"
+            ),
+            examples=[
+                "电影级镜头缓缓推进，{黄金巨龙|机械机甲}在{暴雨都市|星际空间}中起飞，史诗级配乐",
+                "<Picture 1> 中的角色沿 <Video 1> 的运镜转身微笑，配合 <Audio 1> 的节奏",
+            ],
+        ),
+    ]
     dynamic_prompts: bool = Field(
         default=True,
-        description="是否解析并展开 {A|B|C} 动态提示词语法（批内每条独立展开）。",
+        description=_DYNAMIC_PROMPTS_TOGGLE_DOC,
     )
     dynamic_prompt_mode: Literal["random", "combinatorial"] = Field(
         default="random",
-        description="动态提示词展开模式：random（随机去重）或 combinatorial（顺序穷举）。",
+        description=_DYNAMIC_PROMPT_MODE_DOC,
     )
     mode: Literal["t2v", "fl2va", "ref2va"] = Field(
         default="t2v",
