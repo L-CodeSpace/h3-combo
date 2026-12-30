@@ -9,10 +9,10 @@ Supported models & capabilities:
 - **MiniMax-H3 Video (`POST /jobs/video/tela`)**: `t2v` (π-H3 1.5 / AnyFlow 2.0), `fl2va` (first/last frame I2V), `ref2va` (up to 8 ref images `<Picture 1..8>`, 4 ref videos `<Video 1..4>`, 4 ref audios `<Audio 1..4>`, AnyFlow 2.0 4-step / Pika Flex 6-step / RelayVSR ×2 / 32kHz stereo audio).
 - **MiniMax-H3-Image & Ideogram 4.6 dev (`POST /jobs/image/tela`)**: H3-Image up to 16.82 MP (6-step PDD, SLERP variation) and Ideogram 4.6 dev (typography + 1–4 ref image `--snapback` editing).
 - **Dynamic Prompts**: zero-dependency recursive-descent parser shared symmetrically in Python (`src/h3_combo/pipelines/dynamic_prompts.py`) and TypeScript (`frontend/src/pages/Console/services/dynamicPrompts.ts`). Supports `{A|B|C}`, empty branches, weights `{3::A|1::B}`, multi-select/range/custom separator `{2$$、$$A|B|C}`, nesting, escapes, `random` (batch-deduped) & `combinatorial` (lazy Cartesian).
-- **Zero-PyTorch Transparent PNG Matting & Batch Actions**: ONNX Runtime CPU (`BEN2` 213 MB / `BiRefNet` 897 MB) inline during generation, post-hoc via `POST /jobs/{job_id}/artifacts/{filename}/remove-background`, batch via `POST /jobs/batch-remove-background`, and zero-recompression batch download via `POST /jobs/batch-zip`.
+- **Zero-PyTorch Transparent PNG Matting & Batch Actions**: ONNX Runtime CPU (`BEN2` 213 MB / `BiRefNet` 897 MB) inline during generation, post-hoc via `POST /jobs/{job_id}/artifacts/{filename}/remove-background`, batch via `POST /jobs/batch-remove-background`, zero-upload batch FL2VA loop video via `POST /jobs/batch-fl2va`, and zero-recompression batch download via `POST /jobs/batch-zip`.
 - **Skills-Free Prompt Refinement (`POST /prompts/enhance`)**: directly forwards structured invocation parameters (`PromptCallContext`: target model, mode, resolution, steps, audio/matting flags, refs, recipe) + optional multimodal images to the LLM with no hardcoded prompt skills directory.
 - **Queue Scheduling, Page Cache Prewarmer & Persistent EMA**: 120s time-budget model-affinity queue, background Linux Page Cache prewarmer (`WeightPageCachePrewarmer`, >= 15 GiB RAM guard), persistent timing EMA (`cache_dir/timing_ema.json`), live queue inspection (`GET /system/queue`), and side-effect-free pre-submit estimation (`POST /system/queue/estimate`).
-- **Operational, Gallery & MCP Features**: VRAM hot-parking (`tela_free_vram` / `POST /system/tela/release`), resident model awareness (`queue.resident_model`), reference archival & zero-upload reuse (`POST /assets/from-artifact`), Unix start timestamps & filtering (`GET /artifacts`, `GET /jobs`), browser Cache Storage video caching (`mediaCache.ts`), local prompt templates/wildcards, lightbox alpha backdrop switcher, agent discovery (`GET /llms.txt`, `/openapi.json`), and zero-extra-dependency stdio MCP server (`h3-combo-mcp` / `src/h3_combo/mcp_server.py`).
+- **Operational, Gallery & MCP Features**: VRAM hot-parking (`tela_free_vram` / `POST /system/tela/release`), resident model awareness (`queue.resident_model`), reference archival & zero-upload reuse (`POST /assets/from-artifact`), Unix start timestamps & filtering (`GET /artifacts`, `GET /jobs`), browser Cache Storage video caching (`mediaCache.ts`), frontend IndexedDB recent reference images cache (`recentReferences.ts`), dual-image split curtain compare (`ImageCompareModal.tsx`), lightbox alpha backdrop switcher, agent discovery (`GET /llms.txt`, `GET /tips.md`, `/openapi.json`), and zero-extra-dependency stdio MCP server (`h3-combo-mcp` / `src/h3_combo/mcp_server.py`).
 
 ## 2. Hard Invariants (NEVER Violate)
 1. **Zero PyTorch / Diffusers in `src/h3_combo/`**: Never import `torch`, `diffusers`, `torchvision`, `transformers`, `peft`, or `accelerate`. Enforced by `test_zero_diffusers_or_pytorch_imports_in_src`.
@@ -55,16 +55,17 @@ src/h3_combo/
 │   └── routers/
 │       ├── system.py          # /, /llms.txt, /redoc, /system/*, /system/queue, /system/queue/estimate
 │       ├── jobs.py            # /jobs/*, /artifacts, SSE progress, matting, deletion
-│       ├── batch.py           # /jobs/batch-zip, /jobs/batch-remove-background
+│       ├── batch.py           # /jobs/batch-zip, /jobs/batch-remove-background, /jobs/batch-fl2va
 │       ├── assets_prompts.py  # /assets/upload, /assets/from-artifact, prompt LLM refine
 │       └── deployment.py      # /system/update, /restart, /stop, /rollback (admin)
 └── web/index.html             # Built single-file React console (do not hand-edit)
 
 frontend/src/pages/Console/
-├── services/                  # h3Api.ts, dynamicPrompts.ts, promptTemplates.ts, mediaCache.ts, jobStorage.ts
+├── services/                  # h3Api.ts, dynamicPrompts.ts, recentReferences.ts, mediaCache.ts, jobStorage.ts
 ├── hooks/                     # useJobMonitor.ts, useSystemTelemetry.ts, etc.
 └── components/                # WorkbenchCard, TelaTab, TelaImageTab, IdeogramQuickTemplates,
-                               # DynamicPromptBar, PromptMentionTextarea, QueueDrawerModal,
+                               # DynamicPromptBar, RecentReferencesBar, PromptMentionTextarea,
+                               # QueueDrawerModal, BatchFl2vaModal, ImageCompareModal,
                                # JobsPanel, JobCard, JobCardPrimitives, ArtifactLightbox,
                                # ConsoleHeader, TelaWeightsModal
 ```

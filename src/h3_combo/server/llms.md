@@ -15,9 +15,9 @@
    - `tela-image` (MiniMax H3-Image, default): up to 16.82 MP (width/height multiples of 32), fixed 6 steps, SLERP `variation_strength: 0..100`.
    - `ideogram-4.6` (Ideogram 4.6 dev): typography & 1..4 reference image editing (`reference_asset_ids`, `match_ref_size`, `steps: 4..24`, width/height multiples of 16).
    - Optional transparent PNG cutout (ONNX Runtime CPU, zero GPU contention): set `remove_background: true` and `matting_model: "ben2" | "birefnet"` (keeps original PNG + outputs `output_transparent.png`).
-2. **Video Generation (`POST /jobs/video/tela`, batch `count: 1..4`)**
+2. **Video Generation (`POST /jobs/video/tela`, batch `count: 1..4`; `POST /jobs/batch-fl2va`, batch 1..10 images)**
    - `mode: "t2v"`: Text-to-Video (`π-H3 1.5` 4-step/2-step or `AnyFlow 2.0`, 3..15s, 24fps, optional 32kHz stereo audio, optional RelayVSR ×2).
-   - `mode: "fl2va"`: First/Last-Frame Image-to-Video (`first_frame_asset_id`, optional `last_frame_asset_id`; pass identical ID for seamless loop).
+   - `mode: "fl2va"`: First/Last-Frame Image-to-Video (`first_frame_asset_id`, optional `last_frame_asset_id`; pass identical ID for seamless loop). Use `POST /jobs/batch-fl2va` to queue 1..10 completed image jobs directly from disk (zero-upload, defaults to `loop_same_frame: true`, `match_image_aspect: true`, `audio_mode: "none"`, auto-fallback to original PNG when transparent).
    - `mode: "ref2va"`: Multi-reference Video (`reference_image_asset_ids` up to 8 `<Picture 1..8>`, `reference_video_asset_ids` up to 4 `<Video 1..4>`, `reference_audio_asset_ids` up to 4 `<Audio 1..4>`, `audio_mode: "auto" | "generate" | "forced" | "none"`).
 3. **Dynamic Prompts (Enabled by Default on Both Image & Video)**
    - Fields: `prompt` (template up to 16,000 chars; each expanded prompt must be 1..4,000 chars), `dynamic_prompts: true | false` (default `true`), `dynamic_prompt_mode: "random" | "combinatorial"` (default `"random"`).
@@ -32,6 +32,7 @@
 4. **Prompt Refinement (`POST /prompts/enhance`)**
    - Skills-free structured invocation parameter forwarding: pass `target_model`, `video_mode`, `width`, `height`, `duration_sec`, `steps`, `audio_mode`, `has_first_frame`, `has_last_frame`, `ref_video_count`, `ref_audio_count`, `remove_background`, `recipe`, plus optional multimodal reference images; returns `{"prompt", "negative_prompt", "provider", "model", "used_vision"}`.
 5. **Batch Artifact Operations & Stdio MCP Server**
+   - `POST /jobs/batch-fl2va`: turn 1..10 completed image jobs into FL2VA loop videos zero-upload from disk (aspect-aligned 32px resolution, Dynamic Prompts per item, same-backbone affinity queue).
    - `POST /jobs/batch-zip`: bundle 1..50 completed jobs' artifacts (excluding `thumb.webp`, optional `include_transparent_only: true`) into a zero-recompression `ZIP_STORED` archive.
    - `POST /jobs/batch-remove-background`: run sequential CPU ONNX matting (`ben2` / `birefnet`) across 1..20 completed image jobs with double-matting guard.
    - `h3-combo-mcp` (`python -m h3_combo.mcp_server`): zero-extra-dependency stdio JSON-RPC 2.0 MCP server (`protocolVersion: "2024-11-05"`, `H3_COMBO_URL` / `H3_OWNER_ID` / `H3_ADMIN_SECRET`) exposing `h3_status`, `h3_generate_image`, `h3_generate_video`, `h3_get_job`, `h3_search_artifacts`, and `h3_remove_background`.

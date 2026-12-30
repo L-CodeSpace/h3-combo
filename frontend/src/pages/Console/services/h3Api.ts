@@ -2,6 +2,8 @@ import type {
   ArtifactSearchResponse,
   AssetRecord,
   BatchDeleteJobsResponse,
+  BatchFl2vaRequest,
+  BatchFl2vaResponse,
   BatchMattingResponse,
   ComparisonPayload,
   DynamicPromptMode,
@@ -685,6 +687,17 @@ export async function batchRemoveBackground(
       }),
     }
   );
+  return data;
+}
+
+export async function submitBatchFl2va(
+  payload: BatchFl2vaRequest
+): Promise<BatchFl2vaResponse> {
+  const { data } = await apiRequest<BatchFl2vaResponse>("/jobs/batch-fl2va", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
   return data;
 }
 

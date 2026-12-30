@@ -32,6 +32,10 @@ import {
   readTelaRecipe,
 } from "../services/jobStorage";
 import {
+  recordRecentReferenceFiles,
+  type RecentReferenceItem,
+} from "../services/recentReferences";
+import {
   compressImageFileForVision,
   fetchArtifactAsFile,
 } from "../services/thumbnailCache";
@@ -289,6 +293,13 @@ export function WorkbenchCard({
         } else if (usedFallbackThumbnail) {
           toast.warning("原产物已不在服务端，已使用本地缓存缩略图加入参考");
         }
+        if (artifact.content_type.startsWith("image/")) {
+          void recordRecentReferenceFiles([file], {
+            sourceJobId: jobId,
+            sourceFilename: artifact.filename,
+            sourceKind: "artifact",
+          });
+        }
         return file;
       } catch (err) {
         toast.error("引用产物失败", {
@@ -465,6 +476,31 @@ export function WorkbenchCard({
     serverAssetMapRef.current.set(file, uploaded.asset_id);
     return uploaded.asset_id;
   };
+
+  const prepareRecentReferenceFile = useCallback(
+    async (item: RecentReferenceItem, file: File): Promise<File> => {
+      if (item.sourceJobId && item.sourceFilename) {
+        try {
+          const rec = await createAssetFromArtifact(
+            item.sourceJobId,
+            item.sourceFilename,
+            "none",
+            item.sourceKind ?? "artifact"
+          );
+          serverAssetMapRef.current.set(file, rec.asset_id);
+        } catch {
+          // 服务端旧任务若已删除，提交时自动回退上传本地缓存的 File
+        }
+      }
+      void recordRecentReferenceFiles([file], {
+        sourceJobId: item.sourceJobId,
+        sourceFilename: item.sourceFilename,
+        sourceKind: item.sourceKind,
+      });
+      return file;
+    },
+    []
+  );
 
   const effectiveVideoRecipe = useMemo(() => {
     const isRef2va = tela.videoMode === "ref2va";
@@ -807,6 +843,17 @@ export function WorkbenchCard({
                 if (zeroUploadAssetId) {
                   serverAssetMapRef.current.set(file, zeroUploadAssetId);
                 }
+                if (
+                  ref.role === "image" ||
+                  ref.role === "first_frame" ||
+                  ref.role === "last_frame"
+                ) {
+                  void recordRecentReferenceFiles([file], {
+                    sourceJobId: entry.job_id,
+                    sourceFilename: ref.filename,
+                    sourceKind: "reference",
+                  });
+                }
                 return { ref, file };
               } catch {
                 return null;
@@ -1039,6 +1086,7 @@ export function WorkbenchCard({
               return;
             }
             serverAssetMapRef.current.set(file, rec.asset_id);
+            void recordRecentReferenceFiles([file]);
           } else {
             let zeroUploadAssetId: string | null = null;
             try {
@@ -1057,6 +1105,13 @@ export function WorkbenchCard({
 
             if (zeroUploadAssetId) {
               serverAssetMapRef.current.set(file, zeroUploadAssetId);
+            }
+            if (artifact.content_type.startsWith("image/")) {
+              void recordRecentReferenceFiles([file], {
+                sourceJobId: jobId,
+                sourceFilename: artifact.filename,
+                sourceKind: "artifact",
+              });
             }
           }
 
@@ -1185,6 +1240,7 @@ export function WorkbenchCard({
             draft={tela}
             onChange={setTela}
             resolveAssetId={resolveAssetId}
+            onPrepareRecentRef={prepareRecentReferenceFile}
             ref2vaUploadedMentions={ref2vaUploadedMentions}
             fl2vaUploadedMentions={fl2vaUploadedMentions}
             cachedAllMentions={cachedAllMentions}
@@ -1208,6 +1264,7 @@ export function WorkbenchCard({
             draft={telaImage}
             onChange={setTelaImage}
             resolveAssetId={resolveAssetId}
+            onPrepareRecentRef={prepareRecentReferenceFile}
             ideogramUploadedMentions={ideogramUploadedMentions}
             cachedImageMentions={cachedImageMentions}
             onSelectCachedForIdeogram={handleSelectCachedForIdeogram}

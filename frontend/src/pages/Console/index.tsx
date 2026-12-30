@@ -143,6 +143,15 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
                 target
               );
             }}
+            onBatchJobsSubmitted={(snapshots, prompt) => {
+              for (const snap of snapshots) {
+                jobMonitor.registerSubmittedJob(
+                  snap,
+                  snap.prompt_preview || prompt
+                );
+              }
+              void consoleData.refreshAll(true);
+            }}
           />
         </div>
       </main>

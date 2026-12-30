@@ -1,4 +1,10 @@
-import { Download, ExternalLink, FileAudio, Loader2 } from "lucide-react";
+import {
+  Columns2,
+  Download,
+  ExternalLink,
+  FileAudio,
+  Loader2,
+} from "lucide-react";
 import { useEffect, useState, type CSSProperties } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -64,9 +70,16 @@ const CHECKERBOARD_STAGE_STYLE: CSSProperties = {
 interface ArtifactLightboxProps {
   artifact: LightboxMediaItem | null;
   onClose: () => void;
+  onOpenCompare?: () => void;
+  compareLabel?: string;
 }
 
-export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
+export function ArtifactLightbox({
+  artifact,
+  onClose,
+  onOpenCompare,
+  compareLabel = "双图卷帘对比",
+}: ArtifactLightboxProps) {
   const isImage = Boolean(artifact?.content_type.startsWith("image/"));
   const isVideo = Boolean(artifact?.content_type.startsWith("video/"));
   const isAudio = Boolean(artifact?.content_type.startsWith("audio/"));
@@ -189,34 +202,48 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
                     ? "透明通道预览 · 切换底色检查抠图边缘"
                     : "预览底色"}
                 </span>
-                <div
-                  className="inline-flex items-center rounded-full border border-border/80 bg-muted/40 p-0.5"
-                  role="group"
-                  aria-label="预览背景模式"
-                >
-                  {BACKDROP_OPTIONS.map((opt) => {
-                    const active = backdropMode === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => setBackdropMode(opt.id)}
-                        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
-                          active
-                            ? "bg-background text-foreground shadow-2xs ring-1 ring-border/70"
-                            : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        <span
-                          aria-hidden="true"
-                          style={opt.swatchStyle}
-                          className={`size-2.5 shrink-0 rounded-full ${opt.swatchClass}`}
-                        />
-                        <span>{opt.label}</span>
-                      </button>
-                    );
-                  })}
+                <div className="flex flex-wrap items-center gap-2">
+                  {onOpenCompare && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={onOpenCompare}
+                      className="h-6.5 gap-1 px-2 text-[11px]"
+                    >
+                      <Columns2 className="size-3 text-primary" />
+                      <span>{compareLabel}</span>
+                    </Button>
+                  )}
+                  <div
+                    className="inline-flex items-center rounded-full border border-border/80 bg-muted/40 p-0.5"
+                    role="group"
+                    aria-label="预览背景模式"
+                  >
+                    {BACKDROP_OPTIONS.map((opt) => {
+                      const active = backdropMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setBackdropMode(opt.id)}
+                          className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                            active
+                              ? "bg-background text-foreground shadow-2xs ring-1 ring-border/70"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            style={opt.swatchStyle}
+                            className={`size-2.5 shrink-0 rounded-full ${opt.swatchClass}`}
+                          />
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             )}

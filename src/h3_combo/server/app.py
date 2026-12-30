@@ -94,7 +94,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             level="INFO",
             logger_name="h3_combo.server",
             message=(
-                f"H3-Combo v0.6.3 服务已启动（引擎={container.hardware.effective_engine.value}，"
+                f"H3-Combo v0.6.4 服务已启动（引擎={container.hardware.effective_engine.value}，"
                 f"设备={container.hardware.device_name}，日志={container.log_store.log_file}）"
             ),
         )
@@ -108,7 +108,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：纯 Tela 原生视频与图像创作引擎",
-        version="0.6.3",
+        version="0.6.4",
         description=(
             "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务（项目仓库："
             "https://github.com/L-CodeSpace/h3-combo/ ）。\n\n"
@@ -117,7 +117,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             "读取 [`/openapi.json`](/openapi.json) 获取完整 Schema，"
             "或直接通过零额外依赖标准 MCP 服务 `h3-combo-mcp`（stdio JSON-RPC 2.0）接入。\n\n"
             "### 核心能力\n"
-            "- **Tela 视频生成**（`POST /jobs/video/tela`，1～4 条批量）：支持文生视频 `t2v`"
+            "- **Tela 视频生成**（`POST /jobs/video/tela`，1～4 条批量；批量图生 "
+            "`POST /jobs/batch-fl2va`，1～10 条）：支持文生视频 `t2v`"
             "（π-H3 1.5 / AnyFlow 2.0）、首尾帧图生 `fl2va`（支持首尾同图循环）与多模态参考"
             " `ref2va`（最多 8 张参考图 `<Picture 1..8>` + 4 段参考视频 `<Video 1..4>` + "
             "4 段参考音频 `<Audio 1..4>`，AnyFlow 2.0 / Pika Flex / RelayVSR ×2 / 立体声）。\n"

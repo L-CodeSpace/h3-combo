@@ -2,8 +2,10 @@ import {
   CalendarClock,
   CheckSquare,
   ChevronDown,
+  Columns2,
   Download,
   Eraser,
+  Film,
   Filter,
   Fingerprint,
   History,
@@ -51,12 +53,22 @@ import type {
   CachedArtifactSummary,
   JobCacheEntry,
   JobOwnerSummary,
+  JobProgressSnapshot,
   LightboxMediaItem,
   MattingModelId,
   ServerJobFilterParams,
   StoredJobEntry,
 } from "../types";
 import { ArtifactLightbox } from "./ArtifactLightbox";
+import {
+  BatchFl2vaModal,
+  type BatchFl2vaCandidate,
+} from "./BatchFl2vaModal";
+import {
+  ImageCompareModal,
+  type CompareImageArtifact,
+  type CompareSideData,
+} from "./ImageCompareModal";
 import { JobCard, type JobCardLayout } from "./JobCard";
 import { UserIdentityDialog } from "./UserIdentityDialog";
 
@@ -106,6 +118,10 @@ interface JobsPanelProps {
     artifact: CachedArtifactSummary,
     target: ArtifactReuseTarget
   ) => Promise<void>;
+  onBatchJobsSubmitted?: (
+    snapshots: JobProgressSnapshot[],
+    prompt: string
+  ) => void;
 }
 
 type HistoryFilterKind = "all" | "image" | "video";
@@ -177,11 +193,17 @@ export function JobsPanel({
   onReuseJob,
   onRerollJob,
   onAddArtifactRef,
+  onBatchJobsSubmitted,
 }: JobsPanelProps) {
   const [lookupInput, setLookupInput] = useState("");
   const [saveLocal, setSaveLocal] = useState(true);
   const [previewArtifact, setPreviewArtifact] =
     useState<LightboxMediaItem | null>(null);
+  const [batchFl2vaOpen, setBatchFl2vaOpen] = useState(false);
+  const [compareSides, setCompareSides] = useState<{
+    left: CompareSideData;
+    right: CompareSideData;
+  } | null>(null);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [confirmBatchOpen, setConfirmBatchOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -331,6 +353,143 @@ export function JobsPanel({
     () => filteredEntries.map(({ meta }) => meta.job_id),
     [filteredEntries]
   );
+
+  const getJobImageArtifacts = (jobId: string): CompareImageArtifact[] => {
+    const cached = jobCache[jobId];
+    const snap = cached?.kind === "snapshot" ? cached.snapshot : null;
+    if (snap && snap.artifacts.length > 0) {
+      return snap.artifacts
+        .filter(
+          (a) =>
+            a.filename !== "thumb.webp" && a.content_type.startsWith("image/")
+        )
+        .map((a) => ({
+          filename: a.filename,
+          downloadUrl: a.download_url,
+          sha256: a.sha256,
+          label: a.filename.toLowerCase().includes("transparent")
+            ? a.filename.toLowerCase().includes("birefnet")
+              ? "透明 (BiRefNet)"
+              : a.filename.toLowerCase().includes("ben2")
+                ? "透明 (BEN2)"
+                : "透明 PNG"
+            : "原图",
+        }));
+    }
+    const meta = storedJobs.find((j) => j.job_id === jobId);
+    return (meta?.artifacts ?? [])
+      .filter(
+        (a) =>
+          a.filename !== "thumb.webp" && a.content_type.startsWith("image/")
+      )
+      .map((a) => ({
+        filename: a.filename,
+        downloadUrl: a.download_url,
+        label: a.filename.toLowerCase().includes("transparent")
+          ? "透明 PNG"
+          : "原图",
+      }));
+  };
+
+  const selectedFl2vaInfo = useMemo(() => {
+    const candidates: BatchFl2vaCandidate[] = [];
+    let skipped = 0;
+    for (const jid of selectedIds) {
+      const cached = jobCache[jid];
+      const snap = cached?.kind === "snapshot" ? cached.snapshot : null;
+      const meta = storedJobs.find((j) => j.job_id === jid);
+      if (snap && snap.status !== "completed") {
+        skipped++;
+        continue;
+      }
+      const imgs = getJobImageArtifacts(jid);
+      if (imgs.length === 0) {
+        skipped++;
+        continue;
+      }
+      // Prefer original image preview if available
+      const preferred =
+        imgs.find((a) => !a.filename.toLowerCase().includes("transparent")) ??
+        imgs[0];
+      if (!preferred) {
+        skipped++;
+        continue;
+      }
+      candidates.push({
+        jobId: jid,
+        prompt: snap?.prompt_preview || meta?.prompt || "",
+        thumbnailUrl: preferred.downloadUrl,
+        filename: preferred.filename,
+      });
+    }
+    return { candidates, skipped };
+  }, [selectedIds, jobCache, storedJobs]);
+
+  const selectedComparePair = useMemo(() => {
+    if (selectedIds.length !== 2) return null;
+    const [idA, idB] = selectedIds;
+    if (!idA || !idB) return null;
+    const imgsA = getJobImageArtifacts(idA);
+    const imgsB = getJobImageArtifacts(idB);
+    if (imgsA.length === 0 || imgsB.length === 0) return null;
+    const metaA = storedJobs.find((j) => j.job_id === idA);
+    const metaB = storedJobs.find((j) => j.job_id === idB);
+    const snapA =
+      jobCache[idA]?.kind === "snapshot" ? jobCache[idA].snapshot : null;
+    const snapB =
+      jobCache[idB]?.kind === "snapshot" ? jobCache[idB].snapshot : null;
+    return {
+      left: {
+        jobId: idA,
+        title: `#${idA.slice(0, 8)}`,
+        subtitle: snapA?.prompt_preview || metaA?.prompt || "",
+        artifacts: imgsA,
+      } satisfies CompareSideData,
+      right: {
+        jobId: idB,
+        title: `#${idB.slice(0, 8)}`,
+        subtitle: snapB?.prompt_preview || metaB?.prompt || "",
+        artifacts: imgsB,
+      } satisfies CompareSideData,
+    };
+  }, [selectedIds, jobCache, storedJobs]);
+
+  const lightboxComparePair = useMemo(() => {
+    if (!previewArtifact || !previewArtifact.content_type.startsWith("image/")) {
+      return null;
+    }
+    const match = previewArtifact.download_url.match(/\/jobs\/([^/]+)\/artifacts\//);
+    const jid = match?.[1] ? decodeURIComponent(match[1]) : null;
+    if (!jid) return null;
+    const imgs = getJobImageArtifacts(jid);
+    if (imgs.length < 2) return null;
+    const original =
+      imgs.find((a) => !a.filename.toLowerCase().includes("transparent")) ??
+      imgs[0];
+    const other =
+      imgs.find((a) => a.filename !== original?.filename) ?? imgs[1];
+    if (!original || !other) return null;
+    const meta = storedJobs.find((j) => j.job_id === jid);
+    const snap =
+      jobCache[jid]?.kind === "snapshot" ? jobCache[jid].snapshot : null;
+    const subtitle = snap?.prompt_preview || meta?.prompt || "";
+    return {
+      left: {
+        jobId: jid,
+        title: `#${jid.slice(0, 8)}`,
+        subtitle,
+        artifacts: imgs,
+        initialFilename: original.filename,
+      } satisfies CompareSideData,
+      right: {
+        jobId: jid,
+        title: `#${jid.slice(0, 8)}`,
+        subtitle,
+        artifacts: imgs,
+        initialFilename: other.filename,
+      } satisfies CompareSideData,
+    };
+  }, [previewArtifact, jobCache, storedJobs]);
 
   const toggleSelectId = (jobId: string) => {
     setSelectedIds((prev) =>
@@ -804,6 +963,44 @@ export function JobsPanel({
                   type="button"
                   size="xs"
                   variant="outline"
+                  disabled={
+                    selectedFl2vaInfo.candidates.length === 0 || isBatchBusy
+                  }
+                  onClick={() => setBatchFl2vaOpen(true)}
+                  title={
+                    selectedFl2vaInfo.candidates.length > 0
+                      ? `将所选 ${selectedFl2vaInfo.candidates.length} 张已完成图片批量转为 FL2VA 循环视频`
+                      : "请勾选至少 1 条已完成图片产物"
+                  }
+                  className="gap-1 whitespace-nowrap bg-background/80"
+                >
+                  <Film className="size-3.5 text-primary" />
+                  批量转视频 (FL2VA)
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={!selectedComparePair || isBatchBusy}
+                  onClick={() => {
+                    if (selectedComparePair) {
+                      setCompareSides(selectedComparePair);
+                    }
+                  }}
+                  title={
+                    selectedComparePair
+                      ? "左右卷帘对比所选 2 张图片"
+                      : "请勾选恰好 2 条含图片产物开启双图卷帘对比"
+                  }
+                  className="gap-1 whitespace-nowrap bg-background/80"
+                >
+                  <Columns2 className="size-3.5 text-primary" />
+                  双图对比
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
                   disabled={selectedIds.length === 0 || isBatchBusy}
                   onClick={() => void handleBatchDownloadZip()}
                   className="gap-1 whitespace-nowrap bg-background/80"
@@ -1038,6 +1235,38 @@ export function JobsPanel({
       <ArtifactLightbox
         artifact={previewArtifact}
         onClose={() => setPreviewArtifact(null)}
+        onOpenCompare={
+          lightboxComparePair
+            ? () => {
+                setPreviewArtifact(null);
+                setCompareSides(lightboxComparePair);
+              }
+            : undefined
+        }
+        compareLabel="对比原图 / 透明图"
+      />
+
+      {/* Batch FL2VA Loop Video Modal */}
+      <BatchFl2vaModal
+        open={batchFl2vaOpen}
+        onOpenChange={setBatchFl2vaOpen}
+        candidates={selectedFl2vaInfo.candidates}
+        skippedCount={selectedFl2vaInfo.skipped}
+        onSubmitted={(snapshots, prompt) => {
+          onBatchJobsSubmitted?.(snapshots, prompt);
+          setSelectedIds([]);
+          setSelectMode(false);
+        }}
+      />
+
+      {/* Dual-Image Split Curtain Compare Modal */}
+      <ImageCompareModal
+        open={compareSides !== null}
+        onOpenChange={(open) => {
+          if (!open) setCompareSides(null);
+        }}
+        left={compareSides?.left ?? null}
+        right={compareSides?.right ?? null}
       />
 
       {/* Browser Fingerprint Identity Copy / Restore Dialog */}

@@ -30,17 +30,18 @@
   - > 注意：`Ideogram/ideogram-4.6-dev` 为 HuggingFace 门控仓库，首次下载前需在页面同意许可并配置 `HF_TOKEN`。
 - **零 PyTorch 透明通道 PNG 抠图与灯箱 Alpha 检查**：基于 **ONNX Runtime CPU**（不抢占 Tela 显存），支持 **BEN2**（默认极速 213 MB）与 **BiRefNet**（发丝/半透明精细 897 MB）；生图面板可直接勾选「输出透明背景（RGBA PNG）」（同时保留原图），支持历史单条/批量抠图（`POST /jobs/batch-remove-background`），灯箱内置 `棋盘格 / 纯黑 / 纯白 / 绿幕` 4 模背景切换检查边缘。
 
-### 4. Dynamic Prompts（动态提示词）、模板词库与结构化提示词润色
+### 4. Dynamic Prompts（动态提示词）与结构化提示词润色
 - 图像与视频提交接口默认开启（`dynamic_prompts=true`），支持最高 **16,000 字符**模板（单条展开后校验 `1..4000` 字符）：
   - 基础选项（支持多行与空分支）：`{埃及法老|黄金巨龙|幸运女神}`、`{|发光}`
   - 权重抽签：`{3::黄金盔甲|1::丝绒礼服}`、`{0.5::雨夜|2::晴空}`
   - 固定/范围多选与自定义分隔符：`{2$$A|B|C}`、`{1-3$$A|B|C|D}`、`{2$$、$$金光|符文|星辰}`
   - 任意深度嵌套与转义：`{华丽{黄金|银色}盔甲|长袍}`、`\{` `\}` `\|` `\\`
-- 批量生成（图片 1～10 / 视频 1～4）逐条独立展开，支持 `random`（批内去重）与 `combinatorial`（惰性顺序组合）；前端内置 **本地模板收藏夹与 `__词库__`（Wildcards）**，自动展示变量组数、组合空间、高亮抽签预览；点「**同款**」回填展开后提示词，点「**再拍**」回填原动态模板继续抽卡。
+- 批量生成（图片 1～10 / 视频 1～4 / 批量 FL2VA 1～10）逐条独立展开，支持 `random`（批内去重）与 `combinatorial`（惰性顺序组合）；前端自动展示变量组数、组合空间与高亮抽签预览；点「**同款**」回填展开后提示词，点「**再拍**」回填原动态模板继续抽卡。
 - **无硬编码 Skills 的结构化提示词润色（`POST /prompts/enhance`）**：直接向外部 LLM 透传目标模型、模式、分辨率、步数、音频/抠图与参考图等结构化调用参数，原生输出适配模型的高质量提示词。
 
-### 5. 作品库体验、批量 ZIP、参考归档、MCP 与多条件检索
-- **批量操作**：作品库批量工具栏支持一键 **打包下载 ZIP**（`POST /jobs/batch-zip`，`ZIP_STORED` 零重压）、**批量抠图 (BEN2 / BiRefNet)** 与批量删除。
+### 5. 作品库体验、批量操作、双图对比、最近参考图缓存与 MCP
+- **批量操作与双图卷帘对比**：作品库批量工具栏支持一键 **批量转视频 (FL2VA 循环动效)**（`POST /jobs/batch-fl2va`，零上传 + 自适应原图比例 + 0s 同主干亲和连跑）、**双图卷帘对比**（任意 2 张图或灯箱内原图/透明图左右拖拽对比 + 4 档底色切换）、**打包下载 ZIP**（`POST /jobs/batch-zip`，`ZIP_STORED` 零重压）、**批量抠图 (BEN2 / BiRefNet)** 与批量删除。
+- **快捷「最近参考图」本地缓存**：基于浏览器 IndexedDB 自动缓存最近在 Ideogram 4.6 / FL2VA / Ref2VA 中选过的参考图（LRU 16 张），跨模式一键秒填（FL2VA 支持一键首尾同图循环）。
 - **零额外依赖 MCP Server（`h3-combo-mcp`）**：仅用 Python 标准库 + `httpx` 实现 stdio JSON-RPC 2.0 MCP 服务（`H3_COMBO_URL` / `H3_OWNER_ID` / `H3_ADMIN_SECRET`），开箱提供 `h3_status`、`h3_generate_image`、`h3_generate_video`、`h3_get_job`、`h3_search_artifacts`、`h3_remove_background` 6 个工具。
 - **参考素材自包含归档**：自动硬链接归档首尾帧与全部参考图/视频/音频，卡片内展示缩略图条并支持灯箱放大/试听，点「同款 / 再拍」零上传自动回填参考素材。
 - **浏览器持久化视频缓存**：基于 Cache Storage（`h3-combo-media-v1`）与不可变缓存头，跨筛选与整页刷新秒开播放。
@@ -77,6 +78,7 @@
 | `POST /jobs/image/tela` | 提交 H3-Image / Ideogram 4.6 生图（1～10 张），支持 Dynamic Prompts、多图参考与 ONNX 透明抠图。 |
 | `POST /jobs/video/tela` | 提交 Tela 视频（1～4 条），覆盖 `t2v` / `fl2va` / `ref2va`（8图/4视频/4音频）与 Dynamic Prompts。 |
 | `POST /jobs/{job_id}/artifacts/{filename}/remove-background` | 对任意已生成图片产物执行 ONNX CPU 透明背景抠图（`ben2` / `birefnet`）。 |
+| `POST /jobs/batch-fl2va` | 批量将 1～10 条已完成图片任务零上传提交为 FL2VA 图生视频（默认首尾同图无缝循环与原图比例对齐）。 |
 | `POST /jobs/batch-zip` / `POST /jobs/batch-remove-background` | 批量将 1～50 条已完成任务产物打包为 ZIP，或对 1～20 条图片任务执行批量 ONNX 抠图。 |
 | `POST /prompts/enhance` | 无硬编码 Skills 的结构化调用参数透传提示词润色（支持多模态参考图）。 |
 | `GET /artifacts` / `GET /jobs` | 按 `job_id`、时间范围（Unix/ISO）、`media_type` 与关键词检索产物或任务。 |

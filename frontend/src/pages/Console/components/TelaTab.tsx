@@ -16,9 +16,9 @@ import { inferVideoQualityPreset } from "../constants";
 import { releaseTela, submitTelaVideo } from "../services/h3Api";
 import { readDynamicPrompt, readNoise } from "../services/jobStorage";
 import {
-  expandWildcardsToDynamicSyntax,
-  listWildcards,
-} from "../services/promptTemplates";
+  recordRecentReferenceFiles,
+  type RecentReferenceItem,
+} from "../services/recentReferences";
 import type {
   CachedArtifactSummary,
   DynamicPromptMode,
@@ -45,6 +45,7 @@ import {
   type MentionMediaKind,
   type UploadedMentionSource,
 } from "./PromptMentionTextarea";
+import { RecentReferencesBar } from "./RecentReferencesBar";
 import { ResolutionControl } from "./ResolutionControl";
 import { matches, StageSelectors } from "./StageSelectors";
 import {
@@ -100,6 +101,10 @@ interface Props extends TelaControls {
   draft: TelaDraft;
   onChange: (next: TelaDraft) => void;
   resolveAssetId: (file: File) => Promise<string>;
+  onPrepareRecentRef?: (
+    item: RecentReferenceItem,
+    file: File
+  ) => Promise<File>;
   enhanceAction?: ReactNode;
   ref2vaUploadedMentions: UploadedMentionSource[];
   fl2vaUploadedMentions: UploadedMentionSource[];
@@ -164,6 +169,7 @@ export function TelaTab({
   catalog,
   error,
   resolveAssetId,
+  onPrepareRecentRef,
   enhanceAction,
   ref2vaUploadedMentions,
   fl2vaUploadedMentions,
@@ -430,14 +436,10 @@ export function TelaTab({
         }
       }
 
-      const wildcards = draft.dynamicPrompts ? listWildcards() : [];
       for (const text of prompts) {
         const noise = noiseParams(draft, count);
-        const submitPrompt = draft.dynamicPrompts
-          ? expandWildcardsToDynamicSyntax(text, wildcards)
-          : text;
         const jobs = await submitTelaVideo({
-          prompt: submitPrompt,
+          prompt: text,
           mode: videoMode,
           recipe,
           width,
@@ -599,20 +601,47 @@ export function TelaTab({
                   accept="image/*"
                   required
                   files={firstFrameFiles}
-                  onChange={(files) =>
-                    onChange({ ...draft, firstFrameFiles: files })
-                  }
+                  onChange={(files) => {
+                    if (files.length > 0) {
+                      void recordRecentReferenceFiles(files);
+                    }
+                    onChange({ ...draft, firstFrameFiles: files });
+                  }}
                 />
                 <FileDropZone
                   label="尾帧图片（可选）"
                   hint="锁定结尾过渡"
                   accept="image/*"
                   files={lastFrameFiles}
-                  onChange={(files) =>
-                    onChange({ ...draft, lastFrameFiles: files })
-                  }
+                  onChange={(files) => {
+                    if (files.length > 0) {
+                      void recordRecentReferenceFiles(files);
+                    }
+                    onChange({ ...draft, lastFrameFiles: files });
+                  }}
                 />
               </div>
+              <RecentReferencesBar
+                hint="点击设为首帧，悬停循环图标设为首尾同图"
+                onPick={async (item, rawFile) => {
+                  const file = onPrepareRecentRef
+                    ? await onPrepareRecentRef(item, rawFile)
+                    : rawFile;
+                  onChange({ ...draft, firstFrameFiles: [file] });
+                  toast.success(`已填入首帧：${item.name}`);
+                }}
+                onPickLoopPair={async (item, rawFile) => {
+                  const file = onPrepareRecentRef
+                    ? await onPrepareRecentRef(item, rawFile)
+                    : rawFile;
+                  onChange({
+                    ...draft,
+                    firstFrameFiles: [file],
+                    lastFrameFiles: [file],
+                  });
+                  toast.success(`已设为首尾同图无缝循环：${item.name}`);
+                }}
+              />
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
                 <span>
                   复用 FL2VA INT8 + π-H3 1.5 4 步（Video VAE），首次使用会自动补齐 2.62 GiB Video VAE 编码器。
@@ -651,9 +680,14 @@ export function TelaTab({
                   tagPrefix="Picture"
                   onInsertTag={insertPromptTag}
                   files={refImageFiles}
-                  onChange={(files) =>
-                    onChange({ ...draft, refImageFiles: files })
-                  }
+                  onChange={(files) => {
+                    if (files.length > refImageFiles.length) {
+                      void recordRecentReferenceFiles(
+                        files.slice(refImageFiles.length)
+                      );
+                    }
+                    onChange({ ...draft, refImageFiles: files });
+                  }}
                 />
                 <FileDropZone
                   label="参考视频（动作 / 重拍）"
@@ -681,6 +715,25 @@ export function TelaTab({
                 onChange={(files) =>
                   onChange({ ...draft, refAudioFiles: files })
                 }
+              />
+              <RecentReferencesBar
+                hint="点击追加为下一张 <Picture N>"
+                onPick={async (item, rawFile) => {
+                  if (refImageFiles.length >= 8) {
+                    toast.warning("Ref2VA 最多支持 8 张参考图片");
+                    return;
+                  }
+                  const file = onPrepareRecentRef
+                    ? await onPrepareRecentRef(item, rawFile)
+                    : rawFile;
+                  onChange({
+                    ...draft,
+                    refImageFiles: [...refImageFiles, file].slice(0, 8),
+                  });
+                  toast.success(
+                    `已填入最近参考图作为 <Picture ${refImageFiles.length + 1}>`
+                  );
+                }}
               />
               <p className="text-[11px] leading-relaxed text-muted-foreground">
                 点击素材上的{" "}
@@ -798,12 +851,6 @@ export function TelaTab({
             mode={draft.dynamicPromptMode}
             batchCount={totalJobs}
             unitLabel="条"
-            category="video"
-            showTemplatesAlways
-            onApplyTemplate={(nextPrompt) =>
-              onChange({ ...draft, prompt: nextPrompt })
-            }
-            onInsertSnippet={insertPromptTag}
             onEnabledChange={(enabled) =>
               onChange({ ...draft, dynamicPrompts: enabled })
             }

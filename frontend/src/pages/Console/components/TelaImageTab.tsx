@@ -37,9 +37,9 @@ import {
 import { releaseTela, submitTelaImages } from "../services/h3Api";
 import { readDynamicPrompt, readNoise } from "../services/jobStorage";
 import {
-  expandWildcardsToDynamicSyntax,
-  listWildcards,
-} from "../services/promptTemplates";
+  recordRecentReferenceFiles,
+  type RecentReferenceItem,
+} from "../services/recentReferences";
 import type {
   CachedArtifactSummary,
   DynamicPromptMode,
@@ -59,6 +59,7 @@ import {
   type MentionMediaKind,
   type UploadedMentionSource,
 } from "./PromptMentionTextarea";
+import { RecentReferencesBar } from "./RecentReferencesBar";
 import { ResolutionControl } from "./ResolutionControl";
 import {
   type NoiseDraft,
@@ -96,6 +97,10 @@ interface Props extends TelaControls {
   draft: TelaImageDraft;
   onChange: (next: TelaImageDraft) => void;
   resolveAssetId: (file: File) => Promise<string>;
+  onPrepareRecentRef?: (
+    item: RecentReferenceItem,
+    file: File
+  ) => Promise<File>;
   enhanceAction?: ReactNode;
   ideogramUploadedMentions: UploadedMentionSource[];
   cachedImageMentions: CachedMentionSource[];
@@ -124,6 +129,7 @@ export function TelaImageTab({
   onUseResidentModel,
   submitEstimateHint,
   resolveAssetId,
+  onPrepareRecentRef,
   enhanceAction,
   ideogramUploadedMentions,
   cachedImageMentions,
@@ -284,6 +290,7 @@ export function TelaImageTab({
       (f) => !f.type || f.type.startsWith("image/")
     );
     if (picked.length === 0) return;
+    void recordRecentReferenceFiles(picked);
     updateRefFiles([...refFiles, ...picked].slice(0, 4));
     if (ideogramInputRef.current) {
       ideogramInputRef.current.value = "";
@@ -323,11 +330,8 @@ export function TelaImageTab({
       }
       const noise = noiseParams(draft, count);
       const useMatchRef = Boolean(isIdeogram && matchRefSize && refAssetIds.length > 0);
-      const submitPrompt = draft.dynamicPrompts
-        ? expandWildcardsToDynamicSyntax(prompt, listWildcards())
-        : prompt;
       const jobs = await submitTelaImages({
-        prompt: submitPrompt,
+        prompt,
         ...noise,
         count,
         width,
@@ -720,6 +724,23 @@ export function TelaImageTab({
                     </div>
                   )}
                 </div>
+
+                <RecentReferencesBar
+                  hint="点击追加为下一张 <Picture N>"
+                  onPick={async (item, rawFile) => {
+                    if (refFiles.length >= 4) {
+                      toast.warning("Ideogram 4.6 最多支持 4 张参考图");
+                      return;
+                    }
+                    const file = onPrepareRecentRef
+                      ? await onPrepareRecentRef(item, rawFile)
+                      : rawFile;
+                    updateRefFiles([...refFiles, file].slice(0, 4));
+                    toast.success(
+                      `已填入最近参考图作为 <Picture ${refFiles.length + 1}>`
+                    );
+                  }}
+                />
               </div>
 
               {hasRefs && (
@@ -832,12 +853,6 @@ export function TelaImageTab({
             mode={draft.dynamicPromptMode}
             batchCount={count}
             unitLabel="张"
-            category="image"
-            showTemplatesAlways
-            onApplyTemplate={(nextPrompt) =>
-              onChange({ ...draft, prompt: nextPrompt })
-            }
-            onInsertSnippet={insertPromptTag}
             onEnabledChange={(enabled) =>
               onChange({ ...draft, dynamicPrompts: enabled })
             }

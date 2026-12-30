@@ -616,3 +616,28 @@ export interface BatchMattingResponse {
   processed_count: number;
   message: string;
 }
+
+export interface BatchFl2vaRequest {
+  job_ids: string[];
+  prompt: string;
+  dynamic_prompts?: boolean;
+  dynamic_prompt_mode?: DynamicPromptMode;
+  loop_same_frame?: boolean;
+  resolution?: "480p" | "720p";
+  match_image_aspect?: boolean;
+  width?: number | null;
+  height?: number | null;
+  duration_sec?: number;
+  generate_audio?: boolean;
+  audio_mode?: VideoAudioMode;
+  seed?: number;
+  recipe?: VideoRecipe | null;
+  use_original_when_transparent?: boolean;
+}
+
+export interface BatchFl2vaResponse {
+  submitted: JobProgressSnapshot[];
+  skipped: BatchMattingSkippedItem[];
+  submitted_count: number;
+  message: string;
+}

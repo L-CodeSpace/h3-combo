@@ -1,32 +1,40 @@
-"""批量产物打包下载（ZIP）与批量 ONNX CPU 透明抠图路由。"""
+"""批量产物打包下载（ZIP）、批量 ONNX CPU 透明抠图与批量 FL2VA 图生视频路由。"""
 
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import tempfile
 import zipfile
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from h3_combo.benchmark_recipes import DEFAULT_TELA, SUPPORTED, VideoRecipe
+from h3_combo.catalog import FeatureId, QualityPreset
+from h3_combo.pipelines.dynamic_prompts import expand_dynamic_prompts, has_dynamic_syntax
 from h3_combo.scheduler import (
     ArtifactNotFoundError,
+    BenchmarkBusyError,
     JobNotFoundError,
     JobStatus,
 )
-from h3_combo.server.deps import ClientIdentityDep, ContainerDep
+from h3_combo.server.deps import ClientIdentityDep, ContainerDep, model_admission
+from h3_combo.server.schemas import JobProgressSnapshot
 from h3_combo.server.state import AppContainer
 
 router = APIRouter(tags=["产物获取"])
 
 _ZIP_SPOOL_MAX_BYTES = 16 * 1024 * 1024
 _ZIP_STREAM_CHUNK_BYTES = 64 * 1024
+_MAX_EXPANDED_PROMPT_CHARS = 4000
 _TRANSPARENT_SUFFIXES = ("_transparent_ben2", "_transparent_birefnet", "_transparent")
 
 
@@ -96,6 +104,105 @@ class BatchMattingResponse(BaseModel):
     message: str
 
 
+class BatchFl2vaRequest(BaseModel):
+    """批量将多个已完成图片任务零上传提交为 FL2VA 首尾帧图生视频（支持无缝循环）。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    job_ids: tuple[str, ...] = Field(
+        ...,
+        min_length=1,
+        max_length=10,
+        description="待批量转视频的已完成图片任务 ID 列表（1～10 条）。",
+    )
+    prompt: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=16000),
+        Field(
+            description=(
+                "统一动作与镜头描述，支持 Dynamic Prompts（{A|B|C}）；批内每张图独立展开。"
+            ),
+        ),
+    ]
+    dynamic_prompts: bool = Field(
+        default=True,
+        description="是否开启 Dynamic Prompts 动态提示词展开。",
+    )
+    dynamic_prompt_mode: Literal["random", "combinatorial"] = Field(
+        default="random",
+        description="动态提示词展开模式：random（批内去重随机）或 combinatorial（顺序笛卡尔）。",
+    )
+    loop_same_frame: bool = Field(
+        default=True,
+        description="为 true 时将同一张图片同时作为首帧与尾帧，生成无缝循环动效。",
+    )
+    resolution: Literal["480p", "720p"] = Field(
+        default="480p",
+        description="目标像素预算档位（480p ≈ 832×480；720p ≈ 1280×768），在未显式指定宽高时生效。",
+    )
+    match_image_aspect: bool = Field(
+        default=True,
+        description="为 true 且未指定 width/height 时，按每张原图纵横比自动对齐 32px 分辨率。",
+    )
+    width: int | None = Field(default=None, ge=256, le=1920, multiple_of=32, strict=True)
+    height: int | None = Field(default=None, ge=256, le=1920, multiple_of=32, strict=True)
+    duration_sec: float = Field(default=3.0, ge=3.0, le=15.0, description="视频时长（3～15 秒）。")
+    generate_audio: bool = Field(default=False, description="是否生成 32kHz 立体声音轨。")
+    audio_mode: Literal["auto", "generate", "forced", "none"] = Field(
+        default="none",
+        description="音轨策略：none（静音待机动画，默认）、generate 或 auto。",
+    )
+    seed: int = Field(default=42, ge=0, le=2**53 - 1, strict=True, description="起始随机种子。")
+    recipe: VideoRecipe | None = Field(
+        default=None,
+        description="可选标准 FL2VA 配方（不可为 DWD）；默认使用 π-H3 1.5 4 步 + Video VAE。",
+    )
+    use_original_when_transparent: bool = Field(
+        default=True,
+        description="当主图为透明抠图 PNG 且同目录保留原图时，自动回退原图避免透明背景压黑。",
+    )
+
+    @property
+    def resolved_recipe(self) -> VideoRecipe:
+        return self.recipe if self.recipe is not None else DEFAULT_TELA
+
+    @model_validator(mode="after")
+    def validate_batch_fl2va(self) -> BatchFl2vaRequest:
+        if (self.width is None) != (self.height is None):
+            raise ValueError("width 与 height 必须同时指定或同时省略")
+        if self.audio_mode == "forced":
+            raise ValueError("首尾帧图生模式不支持保留原声（forced）")
+        recipe = self.resolved_recipe
+        if recipe not in SUPPORTED:
+            raise ValueError("批量图生视频请使用标准 FL2VA 配方（π-H3 1.5 / AnyFlow 2.0）")
+        if recipe.decoder == "dwd":
+            raise ValueError("首尾帧图生模式不支持 DWD 免解码，请切换为 Video VAE（高质量档）")
+        if (
+            recipe.upscaler == "relayvsr-x2"
+            and self.width is not None
+            and self.height is not None
+            and (
+                self.width < 512
+                or self.height < 512
+                or self.width % 64 != 0
+                or self.height % 64 != 0
+            )
+        ):
+            raise ValueError("开启 RelayVSR ×2 时，宽高须为 64 的倍数且 ≥ 512 px")
+        return self
+
+
+class BatchFl2vaResponse(BaseModel):
+    """批量 FL2VA 图生视频提交结果汇总。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    submitted: list[JobProgressSnapshot]
+    skipped: list[BatchMattingSkippedItem]
+    submitted_count: int
+    message: str
+
+
 def _dedupe_job_ids(job_ids: tuple[str, ...]) -> list[str]:
     seen: set[str] = set()
     ordered: list[str] = []
@@ -127,6 +234,36 @@ def _resolve_double_matting_source(src_path: Path) -> tuple[Path, str]:
                 input_path = candidate
                 break
     return input_path, base_stem
+
+
+def _compute_aspect_aligned_size(
+    image_path: Path,
+    *,
+    resolution: Literal["480p", "720p"],
+    align: int = 32,
+    min_dim: int = 256,
+    max_dim: int = 1920,
+) -> tuple[int, int]:
+    """按原图纵横比与目标像素预算计算 align 像素对齐的 (width, height)。"""
+    default_size = (1280, 768) if resolution == "720p" else (832, 480)
+    try:
+        with Image.open(image_path) as img:
+            iw, ih = img.size
+    except (OSError, UnidentifiedImageError):
+        return default_size
+    if iw <= 0 or ih <= 0:
+        return default_size
+
+    target_area = default_size[0] * default_size[1]
+    aspect = iw / ih
+    raw_w = math.sqrt(target_area * aspect)
+    raw_h = math.sqrt(target_area / aspect)
+
+    def _snap(val: float) -> int:
+        snapped = round(val / align) * align
+        return max(min_dim, min(max_dim, snapped))
+
+    return _snap(raw_w), _snap(raw_h)
 
 
 def _build_zip_spooled(
@@ -359,4 +496,208 @@ async def batch_remove_background(
         matting_model=body.matting_model,
         owner_id=identity.user_id,
         is_admin=identity.is_admin,
+    )
+
+
+@router.post(
+    "/jobs/batch-fl2va",
+    response_model=BatchFl2vaResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    operation_id="batchSubmitFl2va",
+    summary="批量将多张已完成图片零上传提交为 FL2VA 图生视频（默认首尾同图无缝循环）",
+    tags=["任务提交"],
+)
+def batch_submit_fl2va(
+    body: BatchFl2vaRequest,
+    container: ContainerDep,
+    identity: ClientIdentityDep,
+) -> BatchFl2vaResponse:
+    """按所选已完成图片任务直接从磁盘零上传入队 FL2VA 视频任务，依托同主干亲和队列连续生成。"""
+    recipe = body.resolved_recipe
+    align = 64 if recipe.upscaler == "relayvsr-x2" else 32
+    min_dim = 512 if recipe.upscaler == "relayvsr-x2" else 256
+    fixed_size: tuple[int, int] | None = (
+        (body.width, body.height)
+        if body.width is not None and body.height is not None
+        else (
+            None
+            if body.match_image_aspect
+            else ((1280, 768) if body.resolution == "720p" else (832, 480))
+        )
+    )
+
+    eligible: list[tuple[str, Path, int, int]] = []
+    skipped: list[BatchMattingSkippedItem] = []
+
+    for jid in _dedupe_job_ids(body.job_ids):
+        try:
+            container.queue.assert_job_access(
+                jid,
+                owner_id=identity.user_id,
+                is_admin=identity.is_admin,
+            )
+            snap = container.queue.get_job_snapshot(jid)
+        except JobNotFoundError:
+            skipped.append(BatchMattingSkippedItem(job_id=jid, reason="任务不存在"))
+            continue
+        except PermissionError:
+            skipped.append(BatchMattingSkippedItem(job_id=jid, reason="无权操作其他用户的任务"))
+            continue
+
+        if snap.status != JobStatus.COMPLETED:
+            skipped.append(
+                BatchMattingSkippedItem(
+                    job_id=jid,
+                    reason=f"任务尚未完成（当前状态：{snap.status.value}）",
+                )
+            )
+            continue
+
+        non_thumb = [art for art in snap.artifacts if art.filename != "thumb.webp"]
+        image_arts = [art for art in non_thumb if art.content_type.startswith("image/")]
+        if not image_arts:
+            has_video = any(art.content_type.startswith("video/") for art in non_thumb)
+            reason = "视频任务不能作为图生视频输入" if has_video else "任务不包含可用图片产物"
+            skipped.append(BatchMattingSkippedItem(job_id=jid, reason=reason))
+            continue
+
+        primary = image_arts[0]
+        try:
+            src_path, _ = container.queue.resolve_artifact_path(jid, primary.filename)
+        except (JobNotFoundError, ArtifactNotFoundError):
+            skipped.append(BatchMattingSkippedItem(job_id=jid, reason="图片产物文件不存在"))
+            continue
+
+        input_path = (
+            _resolve_double_matting_source(src_path)[0]
+            if body.use_original_when_transparent
+            else src_path
+        )
+        if not input_path.is_file():
+            skipped.append(BatchMattingSkippedItem(job_id=jid, reason="图片产物文件不存在"))
+            continue
+
+        if fixed_size is not None:
+            w, h = fixed_size
+        else:
+            w, h = _compute_aspect_aligned_size(
+                input_path,
+                resolution=body.resolution,
+                align=align,
+                min_dim=min_dim,
+            )
+        eligible.append((jid, input_path, w, h))
+
+    if not eligible:
+        return BatchFl2vaResponse(
+            submitted=[],
+            skipped=skipped,
+            submitted_count=0,
+            message=f"未提交任何视频任务（跳过 {len(skipped)} 条）。",
+        )
+
+    use_dynamic = body.dynamic_prompts and has_dynamic_syntax(body.prompt)
+    dynamic_meta: dict[str, str] = {}
+    if not use_dynamic:
+        if len(body.prompt) > _MAX_EXPANDED_PROMPT_CHARS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="提示词长度不能超过 4000 字符（超过 4000 字符仅支持动态提示词模板）。",
+            )
+        expanded_prompts = [body.prompt] * len(eligible)
+    else:
+        per_item_seeds = [
+            ((body.seed + idx) ^ (idx * 2654435761)) & 0xFFFFFFFF for idx in range(len(eligible))
+        ]
+        raw_expanded = expand_dynamic_prompts(
+            body.prompt,
+            len(eligible),
+            seeds=per_item_seeds,
+            mode=body.dynamic_prompt_mode,
+        )
+        expanded_prompts = []
+        for item in raw_expanded:
+            cleaned = item.strip()
+            if not cleaned:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="动态提示词展开结果为空，请检查模板中的空分支。",
+                )
+            if len(cleaned) > _MAX_EXPANDED_PROMPT_CHARS:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="动态提示词展开后的单条提示词超过 4000 字符上限，请精简选项长度。",
+                )
+            expanded_prompts.append(cleaned)
+        dynamic_meta = {
+            "dynamic_prompt_template": body.prompt,
+            "dynamic_prompt_mode": body.dynamic_prompt_mode,
+        }
+
+    effective_generate_audio = body.audio_mode != "none" and (
+        body.audio_mode == "generate" or body.generate_audio
+    )
+    effective_audio_mode: Literal["auto", "generate", "forced", "none"] = (
+        body.audio_mode if effective_generate_audio else "none"
+    )
+
+    submitted: list[JobProgressSnapshot] = []
+    with model_admission(container, tela=True):
+        try:
+            for idx, (src_jid, input_path, w, h) in enumerate(eligible):
+                longest = max(w, h)
+                if longest >= 1600:
+                    preset = QualityPreset.P1080
+                elif longest >= 1024:
+                    preset = QualityPreset.P720
+                else:
+                    preset = QualityPreset.P480
+
+                item_seed = (body.seed + idx) % (2**53)
+                first_path = str(input_path)
+                last_path = first_path if body.loop_same_frame else None
+                snap = container.queue.submit_job(
+                    feature_id=FeatureId.VIDEO_TELA,
+                    owner_id=identity.user_id,
+                    quality_preset=preset,
+                    tela_recipe=recipe,
+                    payload={
+                        "prompt": expanded_prompts[idx],
+                        **dynamic_meta,
+                        "mode": "fl2va",
+                        "seed": item_seed,
+                        "variation_strength": 0,
+                        "variation_seed": None,
+                        "width": w,
+                        "height": h,
+                        "duration_sec": body.duration_sec,
+                        "steps": recipe.steps,
+                        "generate_audio": effective_generate_audio,
+                        "audio_mode": effective_audio_mode,
+                        "first_frame_path": first_path,
+                        "last_frame_path": last_path,
+                        "has_first_frame": True,
+                        "has_last_frame": last_path is not None,
+                        "reference_image_paths": [],
+                        "reference_video_paths": [],
+                        "reference_audio_paths": [],
+                        "ref_count": 0,
+                        "ref_video_count": 0,
+                        "ref_audio_count": 0,
+                        "source_image_job_id": src_jid,
+                    },
+                )
+                submitted.append(snap)
+        except BenchmarkBusyError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+
+    parts = [f"批量 FL2VA 已入队 {len(submitted)} 条视频任务"]
+    if skipped:
+        parts.append(f"跳过 {len(skipped)} 条")
+    message = "，".join(parts) + "。"
+    return BatchFl2vaResponse(
+        submitted=submitted,
+        skipped=skipped,
+        submitted_count=len(submitted),
+        message=message,
     )
