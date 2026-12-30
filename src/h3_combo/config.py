@@ -112,13 +112,6 @@ class AppSettings(BaseSettings):
         default=None,
         description="后端运行日志落盘文件路径（留空默认保存在 cache_dir/logs/h3_combo.log）。",
     )
-    prompt_skills_dir: Path | None = Field(
-        default=None,
-        description=(
-            "可选的外部 Prompt Skill 覆盖目录（留空默认使用 cache_dir/prompt_skills）；"
-            "放入同名 .md 可热覆盖内置官方 Skill，放入 custom_global.md 可追加全局规则。"
-        ),
-    )
     prompt_llm_base_url: str = Field(
         default="",
         description="可选的初始外接提示词润色模型 OpenAI 兼容 Base URL。",

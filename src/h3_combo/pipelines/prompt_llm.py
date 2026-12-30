@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -14,10 +16,210 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from h3_combo.catalog import FeatureId
 from h3_combo.config import AppSettings
-from h3_combo.prompts import PromptSceneContext, PromptSkillRegistry
 
 logger = logging.getLogger(__name__)
+
+# 纯 Tela 下 H3-Video (pi-H3 1.5 / AnyFlow 2.0)、H3-Image 与 Ideogram 4.6 均为免 CFG 蒸馏推理
+_DISTILLED_NO_NEGATIVE_FEATURES: frozenset[FeatureId] = frozenset(
+    {
+        FeatureId.VIDEO_TELA,
+        FeatureId.IMAGE_T2I,
+        FeatureId.IMAGE_IDEOGRAM,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PromptCallContext:
+    """单次提示词润色请求携带的目标模型与真实调用参数上下文。"""
+
+    mode: str
+    feature_id: FeatureId | None = None
+    target_model: str = ""
+    video_mode: str | None = None
+    width: int | None = None
+    height: int | None = None
+    duration_sec: int | None = None
+    steps: int | None = None
+    generate_audio: bool | None = None
+    audio_mode: str | None = None
+    has_first_frame: bool = False
+    has_last_frame: bool = False
+    ref_image_count: int = 0
+    ref_video_count: int = 0
+    ref_audio_count: int = 0
+    remove_background: bool = False
+    recipe: dict[str, Any] | None = None
+    visual_labels: tuple[str, ...] = ()
+
+
+def _format_aspect_ratio(width: int, height: int) -> str:
+    g = math.gcd(width, height)
+    rw, rh = width // g, height // g
+    if rw > 32 or rh > 32:
+        return f"~{width / height:.2f}:1"
+    return f"{rw}:{rh}"
+
+
+def _derive_target_model(ctx: PromptCallContext) -> str:
+    explicit = ctx.target_model.strip()
+    if explicit:
+        return explicit
+    if ctx.feature_id == FeatureId.IMAGE_IDEOGRAM or ctx.mode == "image_edit":
+        return "Ideogram 4.6 dev"
+    if ctx.feature_id == FeatureId.IMAGE_T2I or ctx.mode == "image_t2i":
+        return "MiniMax-H3-Image"
+    if (
+        ctx.video_mode == "ref2va"
+        or ctx.ref_video_count > 0
+        or ctx.ref_audio_count > 0
+        or (
+            ctx.video_mode != "fl2va"
+            and not ctx.has_first_frame
+            and (ctx.mode == "video_edit" or ctx.ref_image_count > 0)
+        )
+    ):
+        return "MiniMax-H3 Ref2VA"
+    return "MiniMax-H3 (pi-H3 1.5)"
+
+
+def _derive_scene_meta(ctx: PromptCallContext) -> tuple[str, str]:
+    fid = ctx.feature_id
+    dur_short = f"{ctx.duration_sec}s" if ctx.duration_sec else "5s"
+    audio_off = ctx.audio_mode == "none" or ctx.generate_audio is False
+    audio_tag = "无声" if audio_off else "含立体声"
+
+    if fid == FeatureId.IMAGE_IDEOGRAM or ctx.mode == "image_edit":
+        if ctx.ref_image_count > 0:
+            return ("ideogram_edit", f"Ideogram 4.6 修图 · {ctx.ref_image_count}张参考图")
+        suffix = (
+            f" · {ctx.width}x{ctx.height} ({_format_aspect_ratio(ctx.width, ctx.height)})"
+            if ctx.width and ctx.height and ctx.width > 0 and ctx.height > 0
+            else ""
+        )
+        return ("ideogram_t2i", f"Ideogram 4.6 生图{suffix}")
+
+    if fid == FeatureId.IMAGE_T2I or ctx.mode == "image_t2i":
+        suffix = (
+            f" · {ctx.width}x{ctx.height} ({_format_aspect_ratio(ctx.width, ctx.height)})"
+            if ctx.width and ctx.height and ctx.width > 0 and ctx.height > 0
+            else ""
+        )
+        return ("image_t2i", f"H3-Image 文生图{suffix}")
+
+    if ctx.video_mode == "fl2va" or ctx.has_first_frame:
+        return ("video_fl2va", f"Tela FL2VA 首尾帧 · {dur_short} · {audio_tag}")
+
+    if (
+        ctx.video_mode == "ref2va"
+        or ctx.mode == "video_edit"
+        or ctx.ref_image_count > 0
+        or ctx.ref_video_count > 0
+        or ctx.ref_audio_count > 0
+    ):
+        return ("video_ref2va", f"Tela Ref2VA 参考 · {dur_short} · {audio_tag}")
+
+    return ("video_t2va", f"Tela π-H3 1.5 视频 · {dur_short} · {audio_tag}")
+
+
+def _supports_negative_prompt(ctx: PromptCallContext) -> bool:
+    if ctx.feature_id is not None:
+        return ctx.feature_id not in _DISTILLED_NO_NEGATIVE_FEATURES
+    return False
+
+
+def _build_enhance_messages(
+    ctx: PromptCallContext,
+    prompt: str,
+    follow_input_language: bool,
+    language: str,
+) -> tuple[str, str]:
+    """构造极简系统指令与结构化 JSON 调用参数上下文（不注入硬编码 Skill 模板）。"""
+    if language == "en":
+        lang_rule = (
+            "Write the refined prompt in natural English, keeping any quoted dialogue or "
+            "on-screen text in its original language."
+        )
+    elif follow_input_language or language == "zh":
+        lang_rule = (
+            "Follow the user's input language for the refined prompt, keeping any quoted "
+            "dialogue or on-screen text verbatim."
+        )
+    else:
+        lang_rule = (
+            "Write the refined prompt in natural English suitable for the target model, "
+            "keeping any quoted dialogue or on-screen text in its original language."
+        )
+
+    system_prompt = "\n".join(
+        [
+            "You are an AI image and video prompt refinement assistant.",
+            (
+                "Refine the user's draft prompt into a single production-ready prompt adapted "
+                "to the target model and invocation parameters provided below."
+            ),
+            (
+                "If reference visuals are attached, ground subjects, composition, lighting, "
+                "and visible text directly in what you observe."
+            ),
+            lang_rule,
+            (
+                "Return ONLY one valid JSON object without markdown fences or extra text: "
+                '{"prompt": "<refined prompt>", "negative_prompt": ""}.'
+            ),
+            'Keep "negative_prompt" empty unless the target model uses negative prompts.',
+        ]
+    )
+
+    params: dict[str, Any] = {
+        "target_model": _derive_target_model(ctx),
+        "mode": ctx.mode,
+    }
+    if ctx.feature_id is not None:
+        params["feature_id"] = ctx.feature_id.value
+    if ctx.video_mode:
+        params["video_mode"] = ctx.video_mode
+    if ctx.width and ctx.height and ctx.width > 0 and ctx.height > 0:
+        params["resolution"] = {
+            "width": ctx.width,
+            "height": ctx.height,
+            "aspect_ratio": _format_aspect_ratio(ctx.width, ctx.height),
+        }
+    if ctx.duration_sec is not None:
+        params["duration_sec"] = ctx.duration_sec
+    if ctx.steps is not None:
+        params["steps"] = ctx.steps
+    if ctx.audio_mode is not None:
+        params["audio_mode"] = ctx.audio_mode
+    if ctx.generate_audio is not None:
+        params["generate_audio"] = ctx.generate_audio
+    if ctx.remove_background:
+        params["remove_background"] = True
+
+    references: dict[str, Any] = {}
+    if ctx.has_first_frame:
+        references["has_first_frame"] = True
+    if ctx.has_last_frame:
+        references["has_last_frame"] = True
+    if ctx.ref_image_count > 0:
+        references["ref_image_count"] = ctx.ref_image_count
+    if ctx.ref_video_count > 0:
+        references["ref_video_count"] = ctx.ref_video_count
+    if ctx.ref_audio_count > 0:
+        references["ref_audio_count"] = ctx.ref_audio_count
+    if ctx.visual_labels:
+        references["attached_visuals"] = list(ctx.visual_labels)
+    if references:
+        params["references"] = references
+
+    if ctx.recipe:
+        params["recipe"] = ctx.recipe
+
+    params_json = json.dumps(params, ensure_ascii=False, indent=2)
+    user_text = f"[Invocation Parameters]\n{params_json}\n\n[User Draft Prompt]\n{prompt.strip()}"
+    return system_prompt, user_text
 
 
 def _has_cjk(text: str) -> bool:
@@ -104,7 +306,6 @@ class PromptLlmConfigPublic(BaseModel):
     has_api_key: bool = Field(description="后端是否已保存 API Key。")
     api_key_masked: str = Field(description="脱敏后的 API Key 展示掩码。")
     timeout_s: float = Field(description="外接请求超时秒数。")
-    skills_override_dir: str = Field(description="本地自定义 Prompt Skill 覆盖目录路径。")
     updated_at: datetime | None = Field(description="最近保存时间（UTC）。")
 
 
@@ -119,7 +320,6 @@ class PromptEnhanceResult(BaseModel):
     model_name: str | None = None
     scene_id: str = ""
     scene_label: str = ""
-    skills_used: tuple[str, ...] = ()
     note: str = ""
 
 
@@ -285,14 +485,9 @@ class PromptLlmService:
         self._config_path = settings.prompt_llm_config_path or (
             settings.cache_dir / "prompt_llm_config.json"
         )
-        self._skills = PromptSkillRegistry(settings)
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(follow_redirects=True)
         self._record = self._load_initial_config(settings)
-
-    @property
-    def skills(self) -> PromptSkillRegistry:
-        return self._skills
 
     def close(self) -> None:
         """关闭内部复用的 httpx 连接池。"""
@@ -355,7 +550,6 @@ class PromptLlmService:
             has_api_key=has_key,
             api_key_masked=mask_api_key(rec.api_key),
             timeout_s=rec.timeout_s,
-            skills_override_dir=str(self._skills.override_dir),
             updated_at=rec.updated_at,
         )
 
@@ -595,10 +789,10 @@ class PromptLlmService:
         *,
         mode: str = "image_t2i",
         language: str = "auto",
-        scene_context: PromptSceneContext | None = None,
+        call_context: PromptCallContext | None = None,
         visual_inputs: tuple[tuple[str, str], ...] = (),
     ) -> PromptEnhanceResult:
-        """单次会话提示词润色：按场景加载官方 H3 Skill + 实时参数 + 多模态缩略图，返回正/负面词。"""
+        """单次会话提示词润色：透传目标模型与实时调用参数及多模态缩略图，返回正/负面词。"""
         cleaned = prompt.strip()
         if not cleaned:
             return PromptEnhanceResult(
@@ -609,15 +803,11 @@ class PromptLlmService:
                 note="输入提示词为空。",
             )
 
-        ctx = scene_context or PromptSceneContext(mode=mode)
+        ctx = call_context or PromptCallContext(mode=mode)
+        scene_id, scene_label = _derive_scene_meta(ctx)
+        supports_negative_prompt = _supports_negative_prompt(ctx)
         with self._lock:
             rec = self._record
-
-        bundle = self._skills.resolve(
-            ctx,
-            follow_input_language=rec.follow_input_language,
-            requested_language=language,
-        )
 
         if not rec.enabled or not rec.base_url.strip():
             return PromptEnhanceResult(
@@ -625,10 +815,9 @@ class PromptLlmService:
                 negative_prompt="",
                 used_model=False,
                 model_name=None,
-                scene_id=bundle.scene_id,
-                scene_label=bundle.scene_label,
-                skills_used=bundle.skill_names,
-                note="尚未配置外接润色模型，已使用内置 H3 规则完成润色。",
+                scene_id=scene_id,
+                scene_label=scene_label,
+                note="尚未配置外接润色模型，已使用内置规则完成润色。",
             )
 
         validated_visuals: list[tuple[str, str]] = []
@@ -641,7 +830,12 @@ class PromptLlmService:
                 )
             validated_visuals.append((label.strip() or "Reference Image", trimmed_url))
 
-        base_user_text = f"{bundle.user_context_block}\n\n[User Original Prompt]\n{cleaned}"
+        system_prompt, base_user_text = _build_enhance_messages(
+            ctx,
+            cleaned,
+            rec.follow_input_language,
+            language,
+        )
         user_content: str | list[dict[str, Any]]
         if validated_visuals:
             content_parts: list[dict[str, Any]] = [{"type": "text", "text": base_user_text}]
@@ -664,14 +858,14 @@ class PromptLlmService:
             api_key=rec.api_key,
             model=rec.model,
             timeout_s=rec.timeout_s,
-            system_prompt=bundle.system_prompt,
+            system_prompt=system_prompt,
             user_content=user_content,
             has_visual_inputs=bool(validated_visuals),
             max_tokens=1600,
         )
         enhanced, negative_prompt = _parse_enhance_json_output(
             raw_output,
-            supports_negative_prompt=bundle.supports_negative_prompt,
+            supports_negative_prompt=supports_negative_prompt,
         )
         if not enhanced:
             raise PromptLlmError("外接模型返回的有效提示词为空。", status_code=502)
@@ -682,8 +876,7 @@ class PromptLlmService:
             negative_prompt=negative_prompt,
             used_model=True,
             model_name=used_model_name,
-            scene_id=bundle.scene_id,
-            scene_label=bundle.scene_label,
-            skills_used=bundle.skill_names,
-            note=f"已按 {bundle.scene_label} 规范通过 {used_model_name} 完成润色{vision_note}。",
+            scene_id=scene_id,
+            scene_label=scene_label,
+            note=f"已按 {scene_label} 参数通过 {used_model_name} 完成润色{vision_note}。",
         )

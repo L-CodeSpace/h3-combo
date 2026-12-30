@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import secrets
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -574,11 +574,34 @@ class PromptEnhanceRequest(BaseModel):
     )
     language: Literal["auto", "zh", "en"] = Field(default="auto", description="输出语言偏好。")
     feature_id: FeatureId | None = Field(default=None, description="当前工作台选中的功能 ID。")
+    target_model: str = Field(
+        default="",
+        max_length=120,
+        description="目标生成模型名称（省略时按功能与创作模式自动推导）。",
+    )
+    video_mode: Literal["t2v", "fl2va", "ref2va"] | None = Field(
+        default=None,
+        description="视频创作子模式（t2v / fl2va / ref2va）。",
+    )
     width: int | None = Field(default=None, ge=64, le=8192, description="目标画幅宽度（像素）。")
     height: int | None = Field(default=None, ge=64, le=8192, description="目标画幅高度（像素）。")
     duration_sec: int | None = Field(default=None, ge=1, le=60, description="目标视频时长（秒）。")
+    steps: int | None = Field(default=None, ge=1, le=64, description="目标推理步数。")
     generate_audio: bool | None = Field(default=None, description="是否开启同步立体声音效。")
+    audio_mode: Literal["auto", "generate", "forced", "none"] | None = Field(
+        default=None,
+        description="音轨策略（auto / generate / forced / none）。",
+    )
+    has_first_frame: bool = Field(default=False, description="是否已上传首帧参考图。")
+    has_last_frame: bool = Field(default=False, description="是否已上传尾帧参考图。")
     ref_image_count: int = Field(default=0, ge=0, le=8, description="已上传的参考图片数量。")
+    ref_video_count: int = Field(default=0, ge=0, le=4, description="已上传的参考视频数量。")
+    ref_audio_count: int = Field(default=0, ge=0, le=4, description="已上传的参考音频数量。")
+    remove_background: bool = Field(default=False, description="是否开启透明通道自动抠图。")
+    recipe: dict[str, Any] | None = Field(
+        default=None,
+        description="当前选中的 Tela 模型配方字典。",
+    )
     existing_negative_prompt: str = Field(default="", max_length=2000)
     visual_inputs: tuple[PromptEnhanceVisualItem, ...] = Field(default=(), max_length=4)
 
@@ -593,7 +616,6 @@ class PromptEnhanceResponse(BaseModel):
     model_name: str | None = None
     scene_id: str = ""
     scene_label: str = ""
-    skills_used: tuple[str, ...] = ()
     note: str
 
 

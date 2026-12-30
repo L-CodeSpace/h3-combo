@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 
 from h3_combo.config import EngineMode
 from h3_combo.pipelines import PromptLlmError, extract_video_frame
-from h3_combo.prompts import PromptSceneContext
+from h3_combo.pipelines.prompt_llm import PromptCallContext
 from h3_combo.scheduler import ArtifactNotFoundError, JobNotFoundError
 from h3_combo.server.deps import ContainerDep
 from h3_combo.server.schemas import (
@@ -247,15 +247,24 @@ def enhance_prompt(
     body: PromptEnhanceRequest,
     container: ContainerDep,
 ) -> PromptEnhanceResponse:
-    scene_ctx = PromptSceneContext(
+    call_ctx = PromptCallContext(
         mode=body.mode,
         feature_id=body.feature_id,
+        target_model=body.target_model,
+        video_mode=body.video_mode,
         width=body.width,
         height=body.height,
         duration_sec=body.duration_sec,
+        steps=body.steps,
         generate_audio=body.generate_audio,
+        audio_mode=body.audio_mode,
+        has_first_frame=body.has_first_frame,
+        has_last_frame=body.has_last_frame,
         ref_image_count=body.ref_image_count,
-        existing_negative_prompt=body.existing_negative_prompt,
+        ref_video_count=body.ref_video_count,
+        ref_audio_count=body.ref_audio_count,
+        remove_background=body.remove_background,
+        recipe=body.recipe,
         visual_labels=tuple(item.label for item in body.visual_inputs),
     )
     visual_pairs = tuple((item.label, item.data_url) for item in body.visual_inputs)
@@ -264,7 +273,7 @@ def enhance_prompt(
             body.prompt,
             mode=body.mode,
             language=body.language,
-            scene_context=scene_ctx,
+            call_context=call_ctx,
             visual_inputs=visual_pairs,
         )
     except PromptLlmError as exc:
@@ -277,6 +286,5 @@ def enhance_prompt(
         model_name=res.model_name,
         scene_id=res.scene_id,
         scene_label=res.scene_label,
-        skills_used=res.skills_used,
         note=res.note,
     )
