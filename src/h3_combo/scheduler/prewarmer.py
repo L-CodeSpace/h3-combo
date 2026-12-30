@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 Recipe = ImageRecipe | VideoRecipe
 
-DEFAULT_MIN_FREE_RAM_BYTES: int = 15 * 2**30
+DEFAULT_MIN_FREE_RAM_BYTES: int = 12 * 2**30
 DEFAULT_CHUNK_BYTES: int = 8 * 1024 * 1024
 DEFAULT_CHUNK_SLEEP_S: float = 0.005
 DEFAULT_DEDUP_TTL_S: float = 120.0
@@ -74,7 +74,9 @@ def resolve_cached_weight_paths(recipe: Recipe) -> list[Path]:
 
 
 def _default_available_ram_bytes() -> int:
-    return int(psutil.virtual_memory().available)
+    """返回真正未占用（不含可回收 Page Cache）的空闲物理内存，避免预热驱逐当前任务缓存。"""
+    vm = psutil.virtual_memory()
+    return int(getattr(vm, "free", vm.available))
 
 
 class WeightPageCachePrewarmer:
@@ -250,6 +252,9 @@ class WeightPageCachePrewarmer:
             logger.debug("解析预热权重路径失败：%s", exc)
             return
 
+        t0 = self._clock()
+        warmed_files = 0
+        warmed_bytes = 0
         for raw_path in paths:
             with self._lock:
                 if self._is_superseded_or_stopped_locked(gen):
@@ -259,11 +264,26 @@ class WeightPageCachePrewarmer:
             if not self._has_ram_headroom():
                 with self._lock:
                     self._aborted_ram += 1
-                logger.debug("可用主机内存低于预热安全阈值，暂停 Page Cache 预热")
+                logger.info(
+                    "Page Cache 预热已跳过/停止（%s）：纯空闲内存低于 %.1f GiB 护栏",
+                    recipe.label,
+                    self._min_free_ram_bytes / 2**30,
+                )
                 return
+            before_bytes = self._bytes_read
             ok = self._warm_file(raw_path, gen)
+            warmed_bytes += max(0, self._bytes_read - before_bytes)
             if not ok:
                 return
+            warmed_files += 1
+        if warmed_bytes > 0:
+            logger.info(
+                "Page Cache 预热完成（%s）：%d 个文件，%.2f GiB，耗时 %.2fs",
+                recipe.label,
+                warmed_files,
+                warmed_bytes / 2**30,
+                max(0.0, self._clock() - t0),
+            )
 
     def _warm_file(self, raw_path: Path, gen: int) -> bool:
         try:

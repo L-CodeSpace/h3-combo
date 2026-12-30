@@ -103,6 +103,10 @@ def classify_transition(
     if prev.parked:
         return "park_resume"
     if prev.lora != nxt.lora:
+        # DWD 适配器直接折叠进 DiT 权重，切换 DWD 步数或 DWD↔VAE 需重读整份 DiT（~70s）；
+        # 非 DWD 的 :branch LoRA（如 π-H3 4步 VAE ↔ AnyFlow）才走 ~7s 轻切路径。
+        if prev.lora.endswith(":dwd") or nxt.lora.endswith(":dwd"):
+            return "backbone_switch"
         return "lora_switch"
     return "reuse"
 
