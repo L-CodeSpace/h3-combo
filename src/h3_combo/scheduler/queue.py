@@ -415,6 +415,7 @@ class VramPriorityJobQueue:
         missing_weights_fn: Callable[[VideoRecipe | ImageRecipe, dict[str, Any]], float]
         | None = None,
         prewarmer: WeightPageCachePrewarmer | None = None,
+        page_cache_hotness_fn: Callable[[VideoRecipe | ImageRecipe], float] | None = None,
     ) -> None:
         self._hardware = hardware
         self._output_root = output_root
@@ -436,6 +437,8 @@ class VramPriorityJobQueue:
         )
         self._last_queue_broadcast_ts = 0.0
         self._mock_last_affinity: AffinityState | None = None
+        self._backbone_last_used: dict[str, float] = {}
+        self._custom_hotness_fn = page_cache_hotness_fn
 
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -1363,6 +1366,7 @@ class VramPriorityJobQueue:
                 estimator=self._estimator,
                 jump_budget_s=self._jump_budget_s,
                 missing_gib_fn=self._missing_weights_fn,
+                hotness_fn=self._recipe_hotness,
             )
 
         first_est = estimates[hyp_ids[0]]
@@ -1426,6 +1430,23 @@ class VramPriorityJobQueue:
             return self._mock_last_affinity
         return None
 
+    def _recipe_hotness(self, recipe: VideoRecipe | ImageRecipe) -> float:
+        """返回配方在 Linux Page Cache 中的热度 (0~1)；非 Linux 或 Mock 回退最近使用时间衰减。"""
+        if self._custom_hotness_fn is not None:
+            return max(0.0, min(1.0, float(self._custom_hotness_fn(recipe))))
+        if self._hardware.effective_engine != EngineMode.MOCK:
+            sampled = self._prewarmer.get_hotness(recipe)
+            if sampled is not None:
+                return sampled
+        aff = recipe_affinity(recipe)
+        ts = self._backbone_last_used.get(aff.backbone)
+        if ts is None:
+            return 0.0
+        age_s = max(0.0, time.monotonic() - ts)
+        if age_s >= 600.0:
+            return 0.0
+        return round(0.85 * (1.0 - age_s / 600.0), 4)
+
     def _simulate_queue_locked(self) -> tuple[dict[str, JobEstimate], float]:
         running_rec = (
             self._jobs[self._running_job_id]
@@ -1461,6 +1482,7 @@ class VramPriorityJobQueue:
             estimator=self._estimator,
             jump_budget_s=self._jump_budget_s,
             missing_gib_fn=self._missing_weights_fn,
+            hotness_fn=self._recipe_hotness,
         )
 
     def _broadcast_queued_snapshots_locked(
@@ -1567,7 +1589,9 @@ class VramPriorityJobQueue:
             current_state,
             self._estimator,
             jump_budget_s=self._jump_budget_s,
+            hotness_fn=self._recipe_hotness,
         )
+        head_before_pick = self._jobs.get(self._pending_ids[0]) if self._pending_ids else None
         chosen_id = self._pending_ids.pop(pick_idx)
         rec = self._jobs[chosen_id]
         if rec.tela_recipe is not None:
@@ -1581,6 +1605,18 @@ class VramPriorityJobQueue:
             )
             rec.planned_transition = trans
             rec.planned_load_s = est_load
+            if (
+                pick_idx > 0
+                and head_before_pick is not None
+                and head_before_pick.tela_recipe is not None
+                and (current_state is None or next_aff.backbone != current_state.backbone)
+            ):
+                logger.info(
+                    "队列二阶 Page Cache 亲和：优先切向内存更热的 %s（热度 %.0f%% vs 队首 %.0f%%）",
+                    rec.display_name,
+                    self._recipe_hotness(rec.tela_recipe) * 100.0,
+                    self._recipe_hotness(head_before_pick.tela_recipe) * 100.0,
+                )
             if pick_idx > 0 and self._pending_ids:
                 head_rec = self._jobs.get(self._pending_ids[0])
                 if head_rec is not None:
@@ -1766,6 +1802,7 @@ class VramPriorityJobQueue:
             with self._lock:
                 rec.metrics = metrics
                 self._mock_last_affinity = recipe_affinity(recipe, parked=False)
+                self._backbone_last_used[self._mock_last_affinity.backbone] = time.monotonic()
             self._finish_single_job(rec, outputs)
             return
 
@@ -1836,6 +1873,8 @@ class VramPriorityJobQueue:
         )
         with self._lock:
             rec.metrics = metrics
+            self._backbone_last_used[recipe_affinity(recipe).backbone] = time.monotonic()
+            self._prewarmer.invalidate_hotness_cache()
             obs_load = float(metrics.get("load_s") or 0.0) + float(
                 metrics.get("reconfigure_s") or 0.0
             )

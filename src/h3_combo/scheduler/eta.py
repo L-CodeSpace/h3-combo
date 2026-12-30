@@ -27,8 +27,11 @@ TransitionKind = Literal[
     "cold_h3",
 ]
 
-# 默认防饿死时间预算（秒）：队首异模型任务最多允许被同主干任务累计插队 120 秒。
+# 默认防饿死时间预算（秒）：队首异模型任务最多允许被同主干或热缓存任务累计插队 120 秒。
 DEFAULT_AFFINITY_JUMP_BUDGET_S: float = 120.0
+# 二阶 Page Cache 热度亲和阈值：候选模型需 >=50% 权重在内存页缓存中，且比队首至少热 +25%。
+PAGE_CACHE_HOT_MIN_RATIO: float = 0.50
+PAGE_CACHE_HOT_MARGIN: float = 0.25
 
 # 基于 NVIDIA L4 实测的 5 档权重载入初始经验值（秒），随实跑 EMA 自动微调。
 _DEFAULT_LOAD_S: dict[TransitionKind, float] = {
@@ -352,45 +355,73 @@ def pick_next_index(
     estimator: QueueTimingEstimator,
     *,
     jump_budget_s: float = DEFAULT_AFFINITY_JUMP_BUDGET_S,
+    hotness_fn: Callable[[Recipe], float] | None = None,
 ) -> int:
-    """确定性 120s 时间预算同模型亲和选单：返回下一条应出队的下标。
+    """确定性 120s 时间预算双层亲和选单（一阶同主干 + 二阶 Page Cache 热度）：返回出队下标。
 
     规则：
-    1. 队列 ≤ 1 条、无当前驻留模型、或队首是非 Tela 任务（如对比测试）→ 直接选队首 0。
-    2. 队首已是同主干（零主干重载）→ 直接选队首 0。
-    3. 队首已被累计插队耗时达到 jump_budget_s → 强制选队首 0（防饿死）。
-    4. 否则向后查找最早一条与 current_state 同主干的任务；若其预估耗时加上队首已累计
-       插队耗时不超过 jump_budget_s（或队首尚未被插过队且该任务单条 ≤ jump_budget_s），
-       则优先挑选该同主干任务，免去昂贵模型重载。
+    1. 队列 ≤ 1 条、队首是非 Tela 任务（如对比测试）、或队首已耗尽 jump_budget_s → 直接选队首 0。
+    2. 一阶亲和（最高优先级）：若有当前驻留/热停泊模型，队首已是同主干则直接选 0；
+       否则向后查找最早一条同主干且不超防饿死预算的任务（0s 重载 / 3.6s 热恢复）。
+    3. 二阶 Page Cache 热度亲和：当队列中无一阶同主干任务且提供了 hotness_fn 时，
+       若后面存在权重在 Linux Page Cache 驻留率 >= 50% 且比队首热至少 +25% 的候选任务，
+       且不超防饿死预算，则优先切向内存里最热的模型，减少冷读盘。
     """
-    if len(pending) <= 1 or current_state is None:
+    if len(pending) <= 1:
         return 0
     head = pending[0]
     if head.recipe is None:
         return 0
-    head_aff = recipe_affinity(head.recipe)
-    if head_aff.process_group == current_state.process_group and (
-        head_aff.backbone == current_state.backbone
-    ):
-        return 0
     if head.skipped_budget_s >= jump_budget_s:
         return 0
 
-    for idx in range(1, len(pending)):
-        cand = pending[idx]
-        if cand.recipe is None:
-            continue
-        cand_aff = recipe_affinity(cand.recipe)
-        if (
-            cand_aff.process_group == current_state.process_group
-            and cand_aff.backbone == current_state.backbone
+    head_aff = recipe_affinity(head.recipe)
+    if current_state is not None:
+        if head_aff.process_group == current_state.process_group and (
+            head_aff.backbone == current_state.backbone
         ):
+            return 0
+
+        for idx in range(1, len(pending)):
+            cand = pending[idx]
+            if cand.recipe is None:
+                continue
+            cand_aff = recipe_affinity(cand.recipe)
+            if (
+                cand_aff.process_group == current_state.process_group
+                and cand_aff.backbone == current_state.backbone
+            ):
+                trans = classify_transition(current_state, cand_aff)
+                cand_cost = estimator.estimate_load_s(trans) + estimator.estimate_infer_s(
+                    cand.recipe, cand.payload, cold_encoder=False
+                )
+                if head.skipped_budget_s + cand_cost <= jump_budget_s:
+                    return idx
+
+    # 二阶亲和：无同主干驻留任务时，优先切向 Linux Page Cache 中仍热的模型
+    if hotness_fn is not None:
+        head_hot = max(0.0, min(1.0, float(hotness_fn(head.recipe))))
+        best_idx = 0
+        best_hot = head_hot
+        for idx in range(1, len(pending)):
+            cand = pending[idx]
+            if cand.recipe is None:
+                continue
+            cand_hot = max(0.0, min(1.0, float(hotness_fn(cand.recipe))))
+            if cand_hot < PAGE_CACHE_HOT_MIN_RATIO or cand_hot < head_hot + PAGE_CACHE_HOT_MARGIN:
+                continue
+            cand_aff = recipe_affinity(cand.recipe)
             trans = classify_transition(current_state, cand_aff)
+            cold_enc = trans in ("cold_ideogram", "cold_h3")
             cand_cost = estimator.estimate_load_s(trans) + estimator.estimate_infer_s(
-                cand.recipe, cand.payload, cold_encoder=False
+                cand.recipe, cand.payload, cold_encoder=cold_enc
             )
-            if head.skipped_budget_s + cand_cost <= jump_budget_s:
-                return idx
+            if head.skipped_budget_s + cand_cost <= jump_budget_s and cand_hot > best_hot:
+                best_hot = cand_hot
+                best_idx = idx
+        if best_idx > 0:
+            return best_idx
+
     return 0
 
 
@@ -409,6 +440,7 @@ def simulate_queue(
     estimator: QueueTimingEstimator,
     jump_budget_s: float = DEFAULT_AFFINITY_JUMP_BUDGET_S,
     missing_gib_fn: Callable[[Recipe, dict[str, Any]], float] | None = None,
+    hotness_fn: Callable[[Recipe], float] | None = None,
 ) -> tuple[dict[str, JobEstimate], float]:
     """按确定性亲和调度顺序模拟全队列，返回每个任务的预估快照与队列总剩余秒数。"""
     estimates: dict[str, JobEstimate] = {}
@@ -468,6 +500,7 @@ def simulate_queue(
             sim_state,
             estimator,
             jump_budget_s=jump_budget_s,
+            hotness_fn=hotness_fn,
         )
         chosen = sim_pending.pop(pick_idx)
         position += 1
