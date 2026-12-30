@@ -583,7 +583,7 @@ export function TelaTab({
             <div className="space-y-2.5 rounded-xl border bg-muted/20 p-3">
               <div className="grid gap-3 sm:grid-cols-2">
                 <FileDropZone
-                  label="参考图片（主体 / 服装 / 场景）"
+                  label="参考图片（主体 / 场景）"
                   hint="最多 4 张 · <Picture 1..4>"
                   accept="image/*"
                   multiple
@@ -596,7 +596,7 @@ export function TelaTab({
                   }
                 />
                 <FileDropZone
-                  label="参考视频（动作 / 运镜 / 原片编辑）"
+                  label="参考视频（动作 / 重拍）"
                   hint="最多 2 段 · <Video 1..2>"
                   accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm"
                   multiple
@@ -664,7 +664,7 @@ export function TelaTab({
               </div>
               <p className="text-[11px] text-muted-foreground">
                 {isRef2va
-                  ? "Ref2VA 与文生视频共享 32B W4A8 编码器与 VAE；在「权重缓存」弹窗中可提前预下载 Ref2VA 权重包。"
+                  ? "Ref2VA 与文生视频共享 32B W4A8 编码器与 VAE；在顶部「权重预下载」弹窗中可提前拉取 Ref2VA 权重包。"
                   : recipe.decoder === "dwd"
                     ? "DWD 免视频 VAE 直出速度极快，偶尔可能出现额外人声或背景配乐；追求最佳音画质量推荐「高质量 · VAE FP16」。"
                     : "同配方变更分辨率或时长无需重新装载权重，直接热复用驻留引擎。"}
