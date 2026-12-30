@@ -88,6 +88,7 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
           <WorkbenchCard
             system={consoleData.systemStatus}
             refresh={() => void consoleData.refreshAll(true)}
+            storedJobs={jobMonitor.storedJobs}
             promptLlmConfig={consoleData.promptLlmConfig}
             workbenchRef={workbenchRef}
             onOpenPromptLlmSettings={() => setLlmDialogOpen(true)}

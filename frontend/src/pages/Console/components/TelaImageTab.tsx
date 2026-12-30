@@ -1,5 +1,5 @@
 import { Eraser, Info, Sparkles, Wand2 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -16,9 +16,19 @@ import {
 } from "../constants";
 import { releaseTela, submitTelaImages } from "../services/h3Api";
 import { readNoise } from "../services/jobStorage";
-import type { ImageRecipe, MattingModelId } from "../types";
+import type {
+  CachedArtifactSummary,
+  ImageRecipe,
+  MattingModelId,
+} from "../types";
 import { FileDropZone } from "./FileDropZone";
 import { ParameterSlider } from "./ParameterSlider";
+import {
+  PromptMentionTextarea,
+  type CachedMentionSource,
+  type MentionMediaKind,
+  type UploadedMentionSource,
+} from "./PromptMentionTextarea";
 import { ResolutionControl } from "./ResolutionControl";
 import {
   type NoiseDraft,
@@ -55,6 +65,13 @@ interface Props extends TelaControls {
   onChange: (next: TelaImageDraft) => void;
   resolveAssetId: (file: File) => Promise<string>;
   enhanceAction?: ReactNode;
+  ideogramUploadedMentions: UploadedMentionSource[];
+  cachedImageMentions: CachedMentionSource[];
+  onSelectCachedForIdeogram: (
+    jobId: string,
+    artifact: CachedArtifactSummary,
+    kind: MentionMediaKind
+  ) => Promise<string | null>;
 }
 
 const H3_MODES = [
@@ -74,9 +91,13 @@ export function TelaImageTab({
   refresh,
   resolveAssetId,
   enhanceAction,
+  ideogramUploadedMentions,
+  cachedImageMentions,
+  onSelectCachedForIdeogram,
 }: Props) {
   const [busy, setBusy] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const promptRef = useRef<HTMLTextAreaElement>(null);
   const {
     modelFamily,
     width,
@@ -168,6 +189,29 @@ export function TelaImageTab({
       steps: null,
       strength: nextStrength,
     });
+  }
+
+  function insertPromptTag(tag: string) {
+    const el = promptRef.current;
+    const current = draft.prompt;
+    if (el && typeof el.selectionStart === "number") {
+      const start = el.selectionStart;
+      const end = el.selectionEnd ?? start;
+      const prefix = current.slice(0, start);
+      const suffix = current.slice(end);
+      const padLeft = prefix.length > 0 && !/\s$/.test(prefix) ? " " : "";
+      const padRight = suffix.length > 0 && !/^\s/.test(suffix) ? " " : " ";
+      const inserted = `${prefix}${padLeft}${tag}${padRight}${suffix}`;
+      onChange({ ...draft, prompt: inserted });
+      window.requestAnimationFrame(() => {
+        el.focus();
+        const pos = start + padLeft.length + tag.length + padRight.length;
+        el.setSelectionRange(pos, pos);
+      });
+      return;
+    }
+    const sep = current.trim().length > 0 ? " " : "";
+    onChange({ ...draft, prompt: `${current}${sep}${tag} ` });
   }
 
   async function submit() {
@@ -377,9 +421,12 @@ export function TelaImageTab({
             <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
               <FileDropZone
                 label="参考图片（可选 · 最多 4 张，上传后自动进入多图编辑/融合）"
+                hint="最多 4 张 · <Picture 1..4>"
                 accept="image/*"
                 multiple
                 maxFiles={4}
+                tagPrefix="Picture"
+                onInsertTag={insertPromptTag}
                 files={refFiles}
                 onChange={(nextFiles) =>
                   onChange({
@@ -441,31 +488,46 @@ export function TelaImageTab({
             </div>
           )}
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-muted-foreground">
-                {isIdeogram
-                  ? hasRefs
-                    ? "编辑指令（说明保留与修改内容，文字请用双引号括起）"
-                    : "画面与文字排版描述（希望出现的文字请用双引号括起）"
-                  : "画面描述提示词"}
-              </span>
-              {enhanceAction}
-            </div>
-            <Textarea
-              aria-label="Tela 生图提示词"
-              className="min-h-40 bg-background text-sm leading-6"
-              placeholder={
-                isIdeogram
-                  ? hasRefs
-                    ? '例如：将参考图中人物的外套改为焦糖色羊绒大衣，背景保持不变，右下角加上白色衬线字 "AUTUMN 2026"…'
-                    : '例如：极简咖啡馆复古海报，居中粗体无衬线文字 "MORNING ROAST"，暖木质感与自然窗光…'
-                  : "描述画面主体、构图比例、材质细节、光线氛围与摄影风格…"
+          {isIdeogram ? (
+            <PromptMentionTextarea
+              id="tela-image-prompt-ideogram"
+              label={
+                hasRefs
+                  ? "编辑指令（输入 @ 引用素材或历史图片，支持 <Picture 1..4>，文字请用双引号括起）"
+                  : "画面与文字排版描述（输入 @ 可引用历史图片进入修图，文字请用双引号括起）"
               }
               value={draft.prompt}
-              onChange={(e) => onChange({ ...draft, prompt: e.target.value })}
+              onChange={(next) => onChange({ ...draft, prompt: next })}
+              placeholder={
+                hasRefs
+                  ? '例如：将 <Picture 1> 中人物的外套改为焦糖色羊绒大衣，背景保持不变，右下角加上白色衬线字 "AUTUMN 2026"…'
+                  : '例如：极简咖啡馆复古海报，居中粗体无衬线文字 "MORNING ROAST"，暖木质感与自然窗光…（输入 @ 可引用历史图片）'
+              }
+              rows={6}
+              headerAction={enhanceAction}
+              textareaRef={promptRef}
+              uploadedItems={ideogramUploadedMentions}
+              cachedItems={cachedImageMentions}
+              onSelectCached={onSelectCachedForIdeogram}
+              enableTagHighlight
             />
-          </div>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-muted-foreground">
+                  画面描述提示词
+                </span>
+                {enhanceAction}
+              </div>
+              <Textarea
+                aria-label="Tela 生图提示词"
+                className="min-h-40 bg-background text-sm leading-6"
+                placeholder="描述画面主体、构图比例、材质细节、光线氛围与摄影风格…"
+                value={draft.prompt}
+                onChange={(e) => onChange({ ...draft, prompt: e.target.value })}
+              />
+            </div>
+          )}
         </div>
 
         {/* 右侧：完整灵活参数面板 */}

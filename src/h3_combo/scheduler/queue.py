@@ -811,9 +811,7 @@ class VramPriorityJobQueue:
             tela_active = self.tela_active
             resident = bool(self._tela.key) if tela_active else self._tela.ready
             parked = (not tela_active) and self._tela.parked
-            remaining = None
-            if resident and not tela_active:
-                remaining = max(0.0, self._tela.idle_s - (time.monotonic() - self._tela.last_used))
+            remaining = self._tela.idle_remaining_s if (resident and not tela_active) else None
             return QueueSummary(
                 tela_resident=resident,
                 tela_parked=parked,

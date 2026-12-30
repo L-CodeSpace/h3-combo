@@ -180,7 +180,7 @@ class NativeCase:
             "tela-w4a8": assets.INT4,
             "tela-ref2va-int8": assets.REF2VA_INT8,
         }[recipe.model]
-        is_piflow = recipe.sampler in ("piflow2", "piflow4", "piflow8")
+        is_piflow = recipe.sampler in ("piflow2", "piflow4")
         is_dwd = recipe.decoder == "dwd"
         if (first_frame_path or last_frame_path) and is_dwd:
             raise ValueError("首尾帧图生视频不支持 DWD 免解码，请切换为 Video VAE（高质量档）。")

@@ -1,7 +1,9 @@
 import { Film, Image as ImageIcon } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
   type RefObject,
@@ -12,6 +14,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   createAssetFromArtifact,
   enhancePrompt,
+  fetchAssetAsFile,
   getRecipeCatalog,
   uploadReferenceAsset,
 } from "../services/h3Api";
@@ -21,6 +24,7 @@ import {
 } from "../services/thumbnailCache";
 import type {
   ArtifactReuseTarget,
+  AssetRecord,
   CachedArtifactSummary,
   JobProgressSnapshot,
   PromptEnhanceMode,
@@ -32,6 +36,13 @@ import type {
   SystemStatusResponse,
   WorkbenchTab,
 } from "../types";
+import {
+  type CachedMentionSource,
+  type Fl2vaMentionHandlers,
+  type Fl2vaPickedSource,
+  type MentionMediaKind,
+  type UploadedMentionSource,
+} from "./PromptMentionTextarea";
 import { TelaImageTab, type TelaImageDraft } from "./TelaImageTab";
 import { noiseDraft } from "./TelaNoise";
 import { TelaTab, type TelaDraft } from "./TelaTab";
@@ -49,6 +60,7 @@ export interface WorkbenchHandle {
 interface WorkbenchCardProps {
   system: SystemStatusResponse | null;
   refresh: () => void;
+  storedJobs?: StoredJobEntry[];
   promptLlmConfig?: PromptLlmConfigPublic | null;
   workbenchRef?: RefObject<WorkbenchHandle | null>;
   onOpenPromptLlmSettings?: () => void;
@@ -62,6 +74,7 @@ interface WorkbenchCardProps {
 export function WorkbenchCard({
   system,
   refresh,
+  storedJobs = [],
   promptLlmConfig = null,
   workbenchRef,
   onOpenPromptLlmSettings,
@@ -112,6 +125,13 @@ export function WorkbenchCard({
     null
   );
 
+  const telaRef = useRef(tela);
+  telaRef.current = tela;
+  const telaImageRef = useRef(telaImage);
+  telaImageRef.current = telaImage;
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
+
   useEffect(() => {
     let live = true;
     setCatalogError("");
@@ -128,6 +148,288 @@ export function WorkbenchCard({
       live = false;
     };
   }, []);
+
+  const cachedAllMentions = useMemo<CachedMentionSource[]>(() => {
+    const list: CachedMentionSource[] = [];
+    for (const job of storedJobs) {
+      for (const art of job.artifacts ?? []) {
+        if (art.filename === "thumb.webp") continue;
+        const kind: MentionMediaKind | null = art.content_type.startsWith(
+          "image/"
+        )
+          ? "image"
+          : art.content_type.startsWith("video/")
+            ? "video"
+            : art.content_type.startsWith("audio/")
+              ? "audio"
+              : null;
+        if (!kind) continue;
+        list.push({
+          id: `${job.job_id}:${art.filename}`,
+          jobId: job.job_id,
+          artifact: art,
+          prompt: job.prompt,
+          kind,
+        });
+      }
+    }
+    return list;
+  }, [storedJobs]);
+
+  const cachedImageMentions = useMemo(
+    () => cachedAllMentions.filter((item) => item.kind === "image"),
+    [cachedAllMentions]
+  );
+
+  const ref2vaUploadedMentions = useMemo<UploadedMentionSource[]>(
+    () => [
+      ...tela.refImageFiles.map((file, idx) => ({
+        id: `ref2va-img-${idx}-${file.name}-${file.size}`,
+        tag: `<Picture ${idx + 1}>`,
+        filename: file.name,
+        kind: "image" as const,
+        file,
+      })),
+      ...tela.refVideoFiles.map((file, idx) => ({
+        id: `ref2va-vid-${idx}-${file.name}-${file.size}`,
+        tag: `<Video ${idx + 1}>`,
+        filename: file.name,
+        kind: "video" as const,
+        file,
+      })),
+      ...tela.refAudioFiles.map((file, idx) => ({
+        id: `ref2va-aud-${idx}-${file.name}-${file.size}`,
+        tag: `<Audio ${idx + 1}>`,
+        filename: file.name,
+        kind: "audio" as const,
+        file,
+      })),
+    ],
+    [tela.refImageFiles, tela.refVideoFiles, tela.refAudioFiles]
+  );
+
+  const fl2vaUploadedMentions = useMemo<UploadedMentionSource[]>(
+    () => [
+      ...tela.firstFrameFiles.map((file, idx) => ({
+        id: `fl2va-first-${idx}-${file.name}-${file.size}`,
+        tag: "首帧",
+        filename: file.name,
+        kind: "image" as const,
+        file,
+      })),
+      ...tela.lastFrameFiles.map((file, idx) => ({
+        id: `fl2va-last-${idx}-${file.name}-${file.size}`,
+        tag: "尾帧",
+        filename: file.name,
+        kind: "image" as const,
+        file,
+      })),
+    ],
+    [tela.firstFrameFiles, tela.lastFrameFiles]
+  );
+
+  const ideogramUploadedMentions = useMemo<UploadedMentionSource[]>(
+    () =>
+      telaImage.refFiles.map((file, idx) => ({
+        id: `ideogram-ref-${idx}-${file.name}-${file.size}`,
+        tag: `<Picture ${idx + 1}>`,
+        filename: file.name,
+        kind: "image" as const,
+        file,
+      })),
+    [telaImage.refFiles]
+  );
+
+  const resolveCachedArtifactZeroUpload = useCallback(
+    async (
+      jobId: string,
+      artifact: CachedArtifactSummary
+    ): Promise<File | null> => {
+      try {
+        let zeroUploadAssetId: string | null = null;
+        try {
+          const rec = await createAssetFromArtifact(
+            jobId,
+            artifact.filename,
+            "none"
+          );
+          zeroUploadAssetId = rec.asset_id;
+        } catch {
+          // 服务端已清理旧产物时回退本地缩略图上传
+        }
+        const { file, usedFallbackThumbnail } = await fetchArtifactAsFile(
+          artifact,
+          jobId
+        );
+        if (zeroUploadAssetId) {
+          serverAssetMapRef.current.set(file, zeroUploadAssetId);
+        } else if (usedFallbackThumbnail) {
+          toast.warning("原产物已不在服务端，已使用本地缓存缩略图加入参考");
+        }
+        return file;
+      } catch (err) {
+        toast.error("引用产物失败", {
+          description: err instanceof Error ? err.message : "请稍后重试",
+        });
+        return null;
+      }
+    },
+    []
+  );
+
+  const resolveFl2vaPickedFile = useCallback(
+    async (src: Fl2vaPickedSource): Promise<File | null> => {
+      if (src.group === "uploaded") {
+        return src.file;
+      }
+      return resolveCachedArtifactZeroUpload(src.jobId, src.artifact);
+    },
+    [resolveCachedArtifactZeroUpload]
+  );
+
+  const fl2vaMentionHandlers = useMemo<Fl2vaMentionHandlers>(
+    () => ({
+      async onSetFirstFrame(src) {
+        const file = await resolveFl2vaPickedFile(src);
+        if (!file) return;
+        setTela((prev) => ({
+          ...prev,
+          videoMode: "fl2va",
+          recipe:
+            prev.recipe?.decoder === "dwd" && catalogRef.current?.quality_tela
+              ? catalogRef.current.quality_tela
+              : prev.recipe,
+          firstFrameFiles: [file],
+          batch: false,
+        }));
+        toast.success("已设为首帧画面并切换到首尾帧图生模式");
+      },
+      async onSetLastFrame(src) {
+        const file = await resolveFl2vaPickedFile(src);
+        if (!file) return;
+        setTela((prev) => ({
+          ...prev,
+          videoMode: "fl2va",
+          recipe:
+            prev.recipe?.decoder === "dwd" && catalogRef.current?.quality_tela
+              ? catalogRef.current.quality_tela
+              : prev.recipe,
+          lastFrameFiles: [file],
+          batch: false,
+        }));
+        toast.success("已设为尾帧画面并切换到首尾帧图生模式");
+      },
+      async onSwitchToRef2va(src) {
+        const file = await resolveFl2vaPickedFile(src);
+        if (!file) return null;
+        const currentCount = telaRef.current.refImageFiles.length;
+        if (currentCount >= 8) {
+          toast.warning("Ref2VA 最多支持 8 张参考图片");
+          return null;
+        }
+        const nextIdx = currentCount + 1;
+        setTela((prev) => ({
+          ...prev,
+          videoMode: "ref2va",
+          refImageFiles: [...prev.refImageFiles, file].slice(0, 8),
+          batch: false,
+        }));
+        const tag = `<Picture ${nextIdx}>`;
+        toast.success(`已切换到 Ref2VA 多参考模式并插入 ${tag}`);
+        return tag;
+      },
+    }),
+    [resolveFl2vaPickedFile]
+  );
+
+  const handleSelectCachedForRef2va = useCallback(
+    async (
+      jobId: string,
+      artifact: CachedArtifactSummary,
+      kind: MentionMediaKind
+    ): Promise<string | null> => {
+      const current = telaRef.current;
+      if (kind === "image" && current.refImageFiles.length >= 8) {
+        toast.warning("Ref2VA 最多支持 8 张参考图片");
+        return null;
+      }
+      if (kind === "video" && current.refVideoFiles.length >= 4) {
+        toast.warning("Ref2VA 最多支持 4 段参考视频");
+        return null;
+      }
+      if (kind === "audio" && current.refAudioFiles.length >= 4) {
+        toast.warning("Ref2VA 最多支持 4 段参考音频");
+        return null;
+      }
+
+      const file = await resolveCachedArtifactZeroUpload(jobId, artifact);
+      if (!file) return null;
+
+      if (kind === "image") {
+        const nextIdx = telaRef.current.refImageFiles.length + 1;
+        if (nextIdx > 8) {
+          toast.warning("Ref2VA 最多支持 8 张参考图片");
+          return null;
+        }
+        setTela((prev) => ({
+          ...prev,
+          refImageFiles: [...prev.refImageFiles, file].slice(0, 8),
+        }));
+        return `<Picture ${nextIdx}>`;
+      }
+      if (kind === "video") {
+        const nextIdx = telaRef.current.refVideoFiles.length + 1;
+        if (nextIdx > 4) {
+          toast.warning("Ref2VA 最多支持 4 段参考视频");
+          return null;
+        }
+        setTela((prev) => ({
+          ...prev,
+          refVideoFiles: [...prev.refVideoFiles, file].slice(0, 4),
+        }));
+        return `<Video ${nextIdx}>`;
+      }
+      const nextIdx = telaRef.current.refAudioFiles.length + 1;
+      if (nextIdx > 4) {
+        toast.warning("Ref2VA 最多支持 4 段参考音频");
+        return null;
+      }
+      setTela((prev) => ({
+        ...prev,
+        refAudioFiles: [...prev.refAudioFiles, file].slice(0, 4),
+      }));
+      return `<Audio ${nextIdx}>`;
+    },
+    [resolveCachedArtifactZeroUpload]
+  );
+
+  const handleSelectCachedForIdeogram = useCallback(
+    async (
+      jobId: string,
+      artifact: CachedArtifactSummary,
+      kind: MentionMediaKind
+    ): Promise<string | null> => {
+      if (kind !== "image") return null;
+      if (telaImageRef.current.refFiles.length >= 4) {
+        toast.warning("Ideogram 4.6 最多支持 4 张参考图");
+        return null;
+      }
+      const file = await resolveCachedArtifactZeroUpload(jobId, artifact);
+      if (!file) return null;
+      const nextIdx = telaImageRef.current.refFiles.length + 1;
+      if (nextIdx > 4) {
+        toast.warning("Ideogram 4.6 最多支持 4 张参考图");
+        return null;
+      }
+      setTelaImage((prev) => ({
+        ...prev,
+        modelFamily: "ideogram-4.6",
+        refFiles: [...prev.refFiles, file].slice(0, 4),
+      }));
+      return `<Picture ${nextIdx}>`;
+    },
+    [resolveCachedArtifactZeroUpload]
+  );
 
   const scrollIntoViewSmooth = () => {
     cardRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -342,23 +644,50 @@ export function WorkbenchCard({
                 target === "video-last-frame" ||
                 target === "video-ref-image"));
           const extractFrame = needsLastFrame ? "last" : "none";
-          let zeroUploadAssetId: string | null = null;
-          try {
-            const rec = await createAssetFromArtifact(
-              jobId,
-              artifact.filename,
-              extractFrame
-            );
-            zeroUploadAssetId = rec.asset_id;
-          } catch {
-            // 服务端未命中时回退前端下载
-          }
+          let file: File;
 
-          const fetched = await fetchArtifactAsFile(artifact, jobId);
-          const file = fetched.file;
+          if (extractFrame !== "none") {
+            let rec: AssetRecord;
+            try {
+              rec = await createAssetFromArtifact(
+                jobId,
+                artifact.filename,
+                extractFrame
+              );
+            } catch {
+              toast.error("抽取视频尾帧失败，请稍后重试");
+              return;
+            }
+            try {
+              file = await fetchAssetAsFile(
+                rec.asset_id,
+                rec.filename,
+                rec.content_type
+              );
+            } catch {
+              toast.error("抽取视频尾帧失败，请稍后重试");
+              return;
+            }
+            serverAssetMapRef.current.set(file, rec.asset_id);
+          } else {
+            let zeroUploadAssetId: string | null = null;
+            try {
+              const rec = await createAssetFromArtifact(
+                jobId,
+                artifact.filename,
+                "none"
+              );
+              zeroUploadAssetId = rec.asset_id;
+            } catch {
+              // 服务端未命中时回退前端下载
+            }
 
-          if (zeroUploadAssetId) {
-            serverAssetMapRef.current.set(file, zeroUploadAssetId);
+            const fetched = await fetchArtifactAsFile(artifact, jobId);
+            file = fetched.file;
+
+            if (zeroUploadAssetId) {
+              serverAssetMapRef.current.set(file, zeroUploadAssetId);
+            }
           }
 
           if (target === "ideogram-ref" || target === "ideogram-ref-frame") {
@@ -388,7 +717,12 @@ export function WorkbenchCard({
             setTela((prev) => ({
               ...prev,
               videoMode: "fl2va",
+              recipe:
+                prev.recipe?.decoder === "dwd" && catalogRef.current?.quality_tela
+                  ? catalogRef.current.quality_tela
+                  : prev.recipe,
               firstFrameFiles: [file],
+              batch: false,
             }));
             toast.success(
               isVideoArtifact
@@ -399,7 +733,12 @@ export function WorkbenchCard({
             setTela((prev) => ({
               ...prev,
               videoMode: "fl2va",
+              recipe:
+                prev.recipe?.decoder === "dwd" && catalogRef.current?.quality_tela
+                  ? catalogRef.current.quality_tela
+                  : prev.recipe,
               lastFrameFiles: [file],
+              batch: false,
             }));
             toast.success("已零上传设为图生视频尾帧");
           } else if (target === "video-ref-image") {
@@ -474,6 +813,12 @@ export function WorkbenchCard({
             draft={tela}
             onChange={setTela}
             resolveAssetId={resolveAssetId}
+            ref2vaUploadedMentions={ref2vaUploadedMentions}
+            fl2vaUploadedMentions={fl2vaUploadedMentions}
+            cachedAllMentions={cachedAllMentions}
+            cachedImageMentions={cachedImageMentions}
+            fl2vaMentionHandlers={fl2vaMentionHandlers}
+            onSelectCachedForRef2va={handleSelectCachedForRef2va}
             enhanceAction={
               <EnhancePromptAction
                 mode={tela.videoMode === "t2v" ? "video_gen" : "video_edit"}
@@ -491,6 +836,9 @@ export function WorkbenchCard({
             draft={telaImage}
             onChange={setTelaImage}
             resolveAssetId={resolveAssetId}
+            ideogramUploadedMentions={ideogramUploadedMentions}
+            cachedImageMentions={cachedImageMentions}
+            onSelectCachedForIdeogram={handleSelectCachedForIdeogram}
             enhanceAction={
               <EnhancePromptAction
                 mode={

@@ -74,6 +74,7 @@ def _diagnose_timings(
     resumed_from_park: bool,
     reconfigure_s: float,
     load_s: float,
+    checkpoint_changed: bool = False,
 ) -> list[str]:
     """根据实测分段耗时与缓存状态生成诊断标签，便于发现配置漂移或慢盘回退。"""
     notes: list[str] = []
@@ -82,6 +83,10 @@ def _diagnose_timings(
     restore_s = float(stages.get("restore") or 0.0)
     if metrics.get("cache_hit"):
         notes.append("prompt_cache_hit")
+    elif 0.0 < encode_s < 0.2:
+        metrics["cache_hit"] = True
+        metrics["disk_cache_hit"] = True
+        notes.append("prompt_disk_cache_hit")
     elif encode_s >= 15.0:
         notes.append("cold_text_encoder_read")
     if resumed_from_park:
@@ -89,7 +94,9 @@ def _diagnose_timings(
     elif not engine_reused and load_s >= 25.0:
         notes.append("cold_disk_dit_load")
     if engine_reused and reconfigure_s >= 25.0:
-        notes.append("full_dit_reload_or_fold")
+        notes.append(
+            "checkpoint_switch_reload" if checkpoint_changed else "full_dit_reload_or_fold"
+        )
     elif engine_reused and 0.0 < reconfigure_s < 10.0:
         notes.append("fast_hot_reconfigure")
     return notes
@@ -177,90 +184,130 @@ def _worker(
                 runtime_prep_s = round(time.monotonic() - worker_t0, 3)
 
                 hf_token: str | None = init_params.get("hf_token")
-                init_first = init_params.get("first_frame_path")
-                init_last = init_params.get("last_frame_path")
-                init_audio_mode: ResolvedAudioMode | None = init_params.get("init_audio_mode")
-                init_case = _build_case(
-                    recipe,
-                    int(init_params.get("width", 1024)),
-                    int(init_params.get("height", 1024)),
-                    float(init_params.get("duration_sec", 5.0)),
-                    bool(init_params.get("generate_audio", not isinstance(recipe, ImageRecipe))),
-                    init_params.get("steps"),
-                    audio_mode=init_audio_mode,
-                    first_frame_path=str(init_first) if init_first else None,
-                    last_frame_path=str(init_last) if init_last else None,
-                )
+                del recipe
+
+                def _prepare_request(
+                    req: tuple[Any, ...],
+                ) -> tuple[
+                    Any,
+                    str,
+                    int,
+                    int | None,
+                    int,
+                    tuple[Path, ...],
+                    tuple[DecodedReferenceVideo, ...],
+                    tuple[DecodedReferenceAudio, ...],
+                ]:
+                    (
+                        req_recipe,
+                        prompt,
+                        seed,
+                        size,
+                        duration_sec,
+                        generate_audio,
+                        req_steps,
+                        variation_seed,
+                        variation_strength,
+                        ref_paths_raw,
+                        ref_video_paths_raw,
+                        ref_audio_paths_raw,
+                        first_frame_raw,
+                        last_frame_raw,
+                        req_audio_mode,
+                    ) = req
+                    req_w, req_h = size
+                    ref_video_paths = tuple(Path(p) for p in ref_video_paths_raw)
+                    ref_audio_paths = tuple(Path(p) for p in ref_audio_paths_raw)
+                    decoded_videos: tuple[DecodedReferenceVideo, ...] = ()
+                    if ref_video_paths:
+                        progress(f"正在解码 {len(ref_video_paths)} 段参考视频…")
+                        decoded_videos = tuple(
+                            decode_reference_video_for_tela(vp) for vp in ref_video_paths
+                        )
+                    decoded_audios: tuple[DecodedReferenceAudio, ...] = ()
+                    if ref_audio_paths:
+                        progress(f"正在解码 {len(ref_audio_paths)} 段参考音频…")
+                        decoded_audios = tuple(
+                            decode_reference_audio_for_tela(ap) for ap in ref_audio_paths
+                        )
+                    resolved_audio = _resolve_audio_mode(
+                        req_audio_mode,
+                        generate_audio=generate_audio,
+                        decoded_videos=decoded_videos,
+                        decoded_audios=decoded_audios,
+                    )
+                    case = _build_case(
+                        req_recipe,
+                        req_w,
+                        req_h,
+                        duration_sec,
+                        generate_audio,
+                        req_steps,
+                        audio_mode=resolved_audio,
+                        first_frame_path=first_frame_raw,
+                        last_frame_path=last_frame_raw,
+                    )
+                    return (
+                        case,
+                        prompt,
+                        seed,
+                        variation_seed,
+                        variation_strength,
+                        tuple(Path(p) for p in ref_paths_raw),
+                        decoded_videos,
+                        decoded_audios,
+                    )
+
+                first_prepared = None
+                while first_prepared is None:
+                    first_req = channel.recv()
+                    if first_req is None:
+                        return
+                    if isinstance(first_req, tuple) and first_req and first_req[0] == "park":
+                        channel.send(("parked", {"parked": False, "unload_s": 0.0}, None, None))
+                        continue
+                    first_prepared = _prepare_request(first_req)
+
+                first_case = first_prepared[0]
                 with native_session(
-                    binary, folder / "models", init_case, report, progress, hf_token=hf_token
+                    binary, folder / "models", first_case, report, progress, hf_token=hf_token
                 ) as engine:
                     current = engine
                     count = 0
                     parked = False
+                    last_checkpoint = first_case.checkpoint
+                    pending: Any = first_prepared
+                    first_prepared = None
                     while True:
-                        request = channel.recv()
-                        if request is None:
-                            return
-                        if isinstance(request, tuple) and request and request[0] == "park":
-                            ok, unload_s = current.park_vram()
-                            parked = ok
-                            channel.send(
-                                ("parked", {"parked": ok, "unload_s": unload_s}, None, None)
-                            )
-                            continue
+                        if pending is None:
+                            request = channel.recv()
+                            if request is None:
+                                return
+                            if isinstance(request, tuple) and request and request[0] == "park":
+                                ok, unload_s = current.park_vram()
+                                parked = ok
+                                channel.send(
+                                    ("parked", {"parked": ok, "unload_s": unload_s}, None, None)
+                                )
+                                continue
+                            pending = _prepare_request(request)
+                            del request
 
                         (
-                            req_recipe,
+                            next_case,
                             prompt,
                             seed,
-                            size,
-                            duration_sec,
-                            generate_audio,
-                            req_steps,
                             variation_seed,
                             variation_strength,
-                            ref_paths_raw,
-                            ref_video_paths_raw,
-                            ref_audio_paths_raw,
-                            first_frame_raw,
-                            last_frame_raw,
-                            req_audio_mode,
-                        ) = request
-                        req_w, req_h = size
-                        ref_video_paths = tuple(Path(p) for p in ref_video_paths_raw)
-                        ref_audio_paths = tuple(Path(p) for p in ref_audio_paths_raw)
-                        decoded_videos: tuple[DecodedReferenceVideo, ...] = ()
-                        if ref_video_paths:
-                            progress(f"正在解码 {len(ref_video_paths)} 段参考视频…")
-                            decoded_videos = tuple(
-                                decode_reference_video_for_tela(vp) for vp in ref_video_paths
-                            )
-                        decoded_audios: tuple[DecodedReferenceAudio, ...] = ()
-                        if ref_audio_paths:
-                            progress(f"正在解码 {len(ref_audio_paths)} 段参考音频…")
-                            decoded_audios = tuple(
-                                decode_reference_audio_for_tela(ap) for ap in ref_audio_paths
-                            )
-                        resolved_audio = _resolve_audio_mode(
-                            req_audio_mode,
-                            generate_audio=generate_audio,
-                            decoded_videos=decoded_videos,
-                            decoded_audios=decoded_audios,
-                        )
-                        next_case = _build_case(
-                            req_recipe,
-                            req_w,
-                            req_h,
-                            duration_sec,
-                            generate_audio,
-                            req_steps,
-                            audio_mode=resolved_audio,
-                            first_frame_path=first_frame_raw,
-                            last_frame_path=last_frame_raw,
-                        )
+                            ref_paths,
+                            decoded_videos,
+                            decoded_audios,
+                        ) = pending
+                        pending = None
                         reconf_fetch_s = 0.0
                         reconfigure_s = 0.0
                         active_opts = list(report["options"])
+                        checkpoint_changed = count > 0 and next_case.checkpoint != last_checkpoint
                         if (
                             count > 0
                             or tuple(current.build_options(next_case)) != current.active_options
@@ -268,10 +315,10 @@ def _worker(
                             current, active_opts, reconf_fetch_s, reconfigure_s = (
                                 current.reconfigure(next_case, progress, hf_token=hf_token)
                             )
+                        last_checkpoint = next_case.checkpoint
                         resumed_from_park = parked
                         parked = False
                         output = folder / ("output.png" if next_case.is_image else "output.mp4")
-                        ref_paths = tuple(Path(p) for p in ref_paths_raw)
                         metrics, media = current.generate(
                             prompt,
                             seed,
@@ -284,7 +331,11 @@ def _worker(
                             decoded_audios=decoded_audios,
                             step_progress=step_progress,
                         )
-                        eff_load_s = report["load_s"] if not count else reconfigure_s
+                        eff_load_s = (
+                            round(float(report["load_s"]) + reconfigure_s, 3)
+                            if not count
+                            else reconfigure_s
+                        )
                         metrics.update(
                             slerp_available=(
                                 "slerp_library" in report and not next_case.is_ideogram
@@ -306,10 +357,11 @@ def _worker(
                             resumed_from_park=resumed_from_park,
                             reconfigure_s=reconfigure_s,
                             load_s=eff_load_s,
+                            checkpoint_changed=checkpoint_changed,
                         )
                         channel.send(("done", metrics, None, None))
                         count += 1
-                        del prompt, request
+                        del prompt, decoded_videos, decoded_audios
         except (EOFError, BrokenPipeError):
             return
         except Exception as exc:
@@ -380,6 +432,13 @@ class TelaSession:
     @property
     def parked(self) -> bool:
         return self.ready and self._parked
+
+    @property
+    def idle_remaining_s(self) -> float | None:
+        if not self.ready:
+            return None
+        anchor = self._parked_at if self._parked else self.last_used
+        return max(0.0, self.idle_s - (time.monotonic() - anchor))
 
     def expire(self) -> None:
         if not self.key:
@@ -499,20 +558,7 @@ class TelaSession:
         # 同模型家族（H3 家族共用 libtela-slerp.so，Ideogram 4.6 独立 libtela.so）
         # 且同用户会话内复用子进程，通过 tela_set 原地热切换参数（未变权重零重载）。
         key: tuple[Any, ...] = (is_ideogram, relay_x2, owner_id)
-        init_audio_mode: ResolvedAudioMode = (
-            "none"
-            if image or audio_mode == "none" or (audio_mode == "auto" and not generate_audio)
-            else "generate"
-        )
         init_params: dict[str, Any] = {
-            "width": size[0],
-            "height": size[1],
-            "duration_sec": duration_sec,
-            "generate_audio": generate_audio,
-            "init_audio_mode": init_audio_mode,
-            "first_frame_path": str(first_frame_path) if first_frame_path else None,
-            "last_frame_path": str(last_frame_path) if last_frame_path else None,
-            "steps": eff_steps,
             "hf_token": self.hf_token,
             "tela_cache_dir": _owner_cache_dir(self.cache_dir, owner_id),
             "cached_runtime": self._runtime_cache,

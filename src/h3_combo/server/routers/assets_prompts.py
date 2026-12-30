@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from fastapi.responses import FileResponse
 
 from h3_combo.config import EngineMode
 from h3_combo.pipelines import PromptLlmError, extract_video_frame
@@ -25,6 +26,9 @@ from h3_combo.server.schemas import (
 )
 
 router = APIRouter()
+
+MAX_UPLOAD_BYTES = 256 * 1024 * 1024  # 256 MiB
+_UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 
 
 @router.post(
@@ -47,16 +51,51 @@ def upload_reference_asset(
         ),
     ],
 ) -> AssetRecord:
-    data = file.file.read()
-    if not data:
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while True:
+        chunk = file.file.read(_UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_UPLOAD_BYTES:
+            max_mib = MAX_UPLOAD_BYTES // (1024 * 1024)
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"上传文件超过单文件大小上限（最大 {max_mib} MiB）。",
+            )
+        chunks.append(chunk)
+    if total_bytes == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="上传文件内容为空。",
         )
+    data = b"".join(chunks)
     return container.assets.save_bytes(
         filename=file.filename or "upload.bin",
         content_type=file.content_type or "application/octet-stream",
         data=data,
+    )
+
+
+@router.get(
+    "/assets/{asset_id}",
+    operation_id="getReferenceAsset",
+    summary="获取已上传或由产物抽取的参考素材文件（如视频尾帧 PNG）",
+    tags=["素材上传"],
+)
+def get_reference_asset(
+    asset_id: str,
+    container: ContainerDep,
+) -> FileResponse:
+    try:
+        record, path = container.assets.resolve_record_and_path(asset_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return FileResponse(
+        path=path,
+        media_type=record.content_type,
+        filename=record.filename,
     )
 
 

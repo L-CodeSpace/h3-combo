@@ -505,12 +505,19 @@ async def remove_artifact_background(
         if base_stem.endswith(suffix):
             base_stem = base_stem[: -len(suffix)] or "output"
             break
+    input_path = src_path
+    if base_stem != src_path.stem:
+        for ext in (".png", ".jpg", ".jpeg", ".webp"):
+            candidate = src_path.parent / f"{base_stem}{ext}"
+            if candidate.is_file():
+                input_path = candidate
+                break
     out_path = src_path.parent / f"{base_stem}_transparent_{req.model}.png"
 
     try:
         result = await asyncio.to_thread(
             container.matting.remove_background,
-            src_path,
+            input_path,
             out_path,
             model=req.model,
         )

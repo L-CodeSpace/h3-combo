@@ -311,7 +311,7 @@ DWD = {
     )
     for steps in (2, 4)
 }
-# pi-H3 1.5 标准 Video VAE 适配器（2 / 4 / 8 步，480 MiB，规避 DWD 额外人声）
+# pi-H3 1.5 标准 Video VAE 适配器（2 / 4 步，480 MiB，规避 DWD 额外人声）
 PI_VAE = {
     steps: Weight(
         PI_H3_REPO,

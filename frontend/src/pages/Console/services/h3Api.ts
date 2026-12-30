@@ -294,6 +294,37 @@ export async function createAssetFromArtifact(
   return data;
 }
 
+export async function fetchAssetAsFile(
+  assetId: string,
+  filename: string,
+  contentType?: string
+): Promise<File> {
+  const headers = new Headers();
+  const userId = await getOrInitUserId();
+  if (userId) {
+    headers.set("X-H3-User-Id", userId);
+  }
+  const adminSecret = getAdminSecret();
+  if (adminSecret) {
+    headers.set("X-H3-Admin-Secret", adminSecret);
+  }
+  const resp = await fetch(`/assets/${encodeURIComponent(assetId)}`, {
+    headers,
+  });
+  if (!resp.ok) {
+    const raw = await resp.text();
+    throw new ApiError(sanitizeErrorText(resp.status, raw), resp.status);
+  }
+  const blob = await resp.blob();
+  const resolvedType =
+    contentType?.trim() ||
+    (blob.type && blob.type !== "application/octet-stream" ? blob.type : "") ||
+    "image/png";
+  return new File([blob], filename || `${assetId}.png`, {
+    type: resolvedType,
+  });
+}
+
 export async function getPromptLlmConfig(): Promise<PromptLlmConfigPublic> {
   const { data } = await apiRequest<PromptLlmConfigPublic>(
     "/prompts/llm-config"

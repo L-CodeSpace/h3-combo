@@ -83,7 +83,7 @@ class VideoRecipe(BaseModel):
 
     model: Literal["tela-int8", "tela-w4a8", "tela-ref2va-int8"]
     encoder: Literal["text-w4a8", "text-int8"]
-    sampler: Literal["piflow2", "piflow4", "piflow8", "anyflow4", "anyflow6", "turbo4", "pika6"]
+    sampler: Literal["piflow2", "piflow4", "anyflow4", "anyflow6", "turbo4", "pika6"]
     attention: TelaAttention
     spectral: Literal["off", "on"]
     decoder: Literal["vae-fp16", "vae-int8", "dwd"]
@@ -99,7 +99,6 @@ class VideoRecipe(BaseModel):
         return {
             "piflow2": 2,
             "piflow4": 4,
-            "piflow8": 8,
             "anyflow4": 4,
             "anyflow6": 6,
             "turbo4": 4,
@@ -122,7 +121,6 @@ LABELS: dict[str, str] = {
     "qwen3vl-8b-int8": "Qwen3-VL 8B INT8",
     "piflow2": "π-H3 1.5 · 2 步",
     "piflow4": "π-H3 1.5 · 4 步",
-    "piflow8": "π-H3 1.5 · 8 步",
     "anyflow4": "AnyFlow 2.0 · 4 步",
     "anyflow6": "AnyFlow 2.0 · 6 步",
     "turbo4": "Turbo 4 步",
@@ -154,13 +152,13 @@ def _supported() -> tuple[VideoRecipe, ...]:
     for model, encoder, sampler, attention, spectral, decoder, refiner in product(
         ("tela-int8", "tela-w4a8"),
         ("text-w4a8", "text-int8"),
-        ("piflow2", "piflow4", "piflow8", "anyflow4", "anyflow6", "turbo4"),
+        ("piflow2", "piflow4", "anyflow4", "anyflow6", "turbo4"),
         ("dense", "spark", "spark-full"),
         ("off", "on"),
         ("vae-fp16", "vae-int8", "dwd"),
         ("auto", "host"),
     ):
-        is_piflow = sampler in ("piflow2", "piflow4", "piflow8")
+        is_piflow = sampler in ("piflow2", "piflow4")
         # DWD 仅用于 pi-H3 1.5 的 2/4 步；非 pi-H3 采样器不能选 DWD。
         if decoder == "dwd" and sampler not in ("piflow2", "piflow4"):
             continue

@@ -11,11 +11,11 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { TabsContent } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
 import { inferVideoQualityPreset } from "../constants";
 import { releaseTela, submitTelaVideo } from "../services/h3Api";
 import { readNoise } from "../services/jobStorage";
 import type {
+  CachedArtifactSummary,
   JobProgressSnapshot,
   RecipeCatalog,
   StoredJobParams,
@@ -26,6 +26,13 @@ import type {
 } from "../types";
 import { FileDropZone } from "./FileDropZone";
 import { ParameterSlider } from "./ParameterSlider";
+import {
+  PromptMentionTextarea,
+  type CachedMentionSource,
+  type Fl2vaMentionHandlers,
+  type MentionMediaKind,
+  type UploadedMentionSource,
+} from "./PromptMentionTextarea";
 import { ResolutionControl } from "./ResolutionControl";
 import { matches, StageSelectors } from "./StageSelectors";
 import {
@@ -78,6 +85,16 @@ interface Props extends TelaControls {
   onChange: (next: TelaDraft) => void;
   resolveAssetId: (file: File) => Promise<string>;
   enhanceAction?: ReactNode;
+  ref2vaUploadedMentions: UploadedMentionSource[];
+  fl2vaUploadedMentions: UploadedMentionSource[];
+  cachedAllMentions: CachedMentionSource[];
+  cachedImageMentions: CachedMentionSource[];
+  fl2vaMentionHandlers: Fl2vaMentionHandlers;
+  onSelectCachedForRef2va: (
+    jobId: string,
+    artifact: CachedArtifactSummary,
+    kind: MentionMediaKind
+  ) => Promise<string | null>;
 }
 
 const VIDEO_MODES: ReadonlyArray<{
@@ -130,6 +147,12 @@ export function TelaTab({
   error,
   resolveAssetId,
   enhanceAction,
+  ref2vaUploadedMentions,
+  fl2vaUploadedMentions,
+  cachedAllMentions,
+  cachedImageMentions,
+  fl2vaMentionHandlers,
+  onSelectCachedForRef2va,
 }: Props) {
   const [busy, setBusy] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -254,11 +277,9 @@ export function TelaTab({
   const defaultSteps =
     recipe?.sampler === "piflow2"
       ? 2
-      : recipe?.sampler === "piflow8"
-        ? 8
-        : recipe?.sampler === "anyflow6" || recipe?.sampler === "pika6"
-          ? 6
-          : 4;
+      : recipe?.sampler === "anyflow6" || recipe?.sampler === "pika6"
+        ? 6
+        : 4;
   const totalJobs = effectiveBatch ? prompts.length * count : count;
 
   const effectiveAudioMode: VideoAudioMode = showAudioStrategy
@@ -703,34 +724,48 @@ export function TelaTab({
             </div>
           )}
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-muted-foreground">
-                {isRef2va
-                  ? "参考编排提示词（支持 <Picture 1..8>、<Video 1..4> 与 <Audio 1..4> 标签）"
-                  : isFl2va
-                    ? "画面动作、镜头演变与音效描述"
-                    : "画面、镜头与声音描述"}
-              </span>
-              {enhanceAction}
-            </div>
-            <Textarea
-              ref={promptRef}
-              aria-label="Tela 视频提示词"
-              className="min-h-36 bg-background text-sm leading-6"
+          {isRef2va ? (
+            <PromptMentionTextarea
+              id="tela-video-prompt-ref2va"
+              label="参考编排提示词（输入 @ 引用素材或历史作品，支持 <Picture 1..8>、<Video 1..4>、<Audio 1..4>）"
               value={prompt}
-              placeholder={
-                isRef2va
-                  ? "例如：将 <Video 1> 中的主角替换为 <Picture 1> 的人物，保持原本的运镜轨迹、光影与现场声…"
-                  : isFl2va
-                    ? "描述从首帧开始的动作发展、镜头推进与环境声（如有尾帧可描述自然过渡过程）…"
-                    : effectiveBatch
-                      ? "每行描述一个视频场景（最多 10 行），按顺序排队生成…"
-                      : "描述画面主体、动作节奏、运镜方式、光影氛围与立体声音效…"
-              }
-              onChange={(e) => onChange({ ...draft, prompt: e.target.value })}
+              onChange={(next) => onChange({ ...draft, prompt: next })}
+              placeholder="例如：将 <Video 1> 中的主角替换为 <Picture 1> 的人物，保持原本的运镜轨迹、光影与现场声…（输入 @ 可快速引用历史作品）"
+              rows={6}
+              headerAction={enhanceAction}
+              textareaRef={promptRef}
+              uploadedItems={ref2vaUploadedMentions}
+              cachedItems={cachedAllMentions}
+              onSelectCached={onSelectCachedForRef2va}
+              enableTagHighlight
             />
-          </div>
+          ) : (
+            <PromptMentionTextarea
+              id="tela-video-prompt"
+              label={
+                isFl2va
+                  ? "画面动作、镜头演变与音效描述（输入 @ 可引用历史图设为首尾帧或转多参考）"
+                  : "画面、镜头与声音描述（输入 @ 可引用历史图设为首尾帧或转多参考）"
+              }
+              value={prompt}
+              onChange={(next) => onChange({ ...draft, prompt: next })}
+              placeholder={
+                isFl2va
+                  ? "描述从首帧开始的动作发展、镜头推进与环境声（如有尾帧可描述自然过渡过程）…"
+                  : effectiveBatch
+                    ? "每行描述一个视频场景（最多 10 行），按顺序排队生成…"
+                    : "描述画面主体、动作节奏、运镜方式、光影氛围与立体声音效；输入 @ 可引用历史图…"
+              }
+              rows={6}
+              headerAction={enhanceAction}
+              textareaRef={promptRef}
+              uploadedItems={fl2vaUploadedMentions}
+              cachedItems={cachedImageMentions}
+              onSelectCached={async () => null}
+              enableTagHighlight={false}
+              fl2vaHandlers={fl2vaMentionHandlers}
+            />
+          )}
 
           {catalog && recipe && (
             <details className="rounded-xl border bg-muted/20 p-3 text-xs">

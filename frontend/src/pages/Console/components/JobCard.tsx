@@ -504,8 +504,8 @@ export function JobCard({
                   size="icon-xs"
                   variant="ghost"
                   onClick={() => onRemove(jobId)}
-                  aria-label="从本地历史移除"
-                  title="移除本地记录"
+                  aria-label="永久删除任务与产物"
+                  title="永久删除任务与服务端产物"
                   className="text-muted-foreground hover:text-destructive"
                 >
                   <Trash2 className="size-3" />
@@ -720,7 +720,8 @@ export function JobCard({
                   size="icon-xs"
                   variant="ghost"
                   onClick={() => onRemove(jobId)}
-                  aria-label="从本地历史移除"
+                  aria-label="永久删除任务与产物"
+                  title="永久删除任务与服务端产物"
                   className="text-muted-foreground hover:text-destructive"
                 >
                   <Trash2 className="size-3" />
