@@ -343,7 +343,8 @@ export function useJobMonitor(onJobTerminal: () => void) {
             watchJobStream(snap.job_id);
           } else if (
             snap.status === "completed" &&
-            resp.viewer_role === "user"
+            resp.viewer_role === "user" &&
+            snap.owner_id !== null
           ) {
             cacheArtifactsForJob(snap);
           }

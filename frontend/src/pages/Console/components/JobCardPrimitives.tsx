@@ -3,6 +3,7 @@ import {
   Clock,
   Eraser,
   Film,
+  Globe,
   Image as ImageIcon,
   Loader2,
   Maximize2,
@@ -175,19 +176,19 @@ export function OwnerBadge({
   effectiveOwnerId: string | null;
   viewerUserId: string | null;
 }) {
-  if (!showOwnerBadge) return null;
   if (!effectiveOwnerId) {
     return (
       <Badge
         variant="outline"
-        title="历史未标记用户的任务"
-        className="h-5 gap-1 border-border/80 bg-muted/60 text-[10px] font-normal text-muted-foreground"
+        title="未标记用户归属，所有访客均可直接查看、复用与删除"
+        className="h-5 gap-1 border-sky-500/35 bg-sky-500/10 text-[10px] font-medium text-sky-700 dark:text-sky-300"
       >
-        <User className="size-2.5" />
-        未标记
+        <Globe className="size-2.5" />
+        公开
       </Badge>
     );
   }
+  if (!showOwnerBadge) return null;
   const isSelf = Boolean(viewerUserId && effectiveOwnerId === viewerUserId);
   const shortId =
     effectiveOwnerId.length > 12

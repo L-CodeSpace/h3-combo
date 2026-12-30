@@ -97,6 +97,7 @@ interface JobsPanelProps {
 }
 
 type HistoryFilterKind = "all" | "image" | "video";
+type HistoryOwnerScope = "all" | "mine" | "public";
 
 export function JobsPanel({
   storedJobs,
@@ -143,9 +144,19 @@ export function JobsPanel({
   // 本地缓存历史搜索、类型筛选与排版布局（卡片 / 列表）
   const [historyQuery, setHistoryQuery] = useState("");
   const [historyKind, setHistoryKind] = useState<HistoryFilterKind>("all");
+  const [historyScope, setHistoryScope] = useState<HistoryOwnerScope>("all");
   const [layoutMode, setLayoutMode] = useState<JobCardLayout>(
     readInitialGalleryLayout
   );
+
+  const hasPublicJobs = useMemo(
+    () => viewerRole === "user" && storedJobs.some((item) => !item.owner_id),
+    [viewerRole, storedJobs]
+  );
+
+  const effectiveScope: HistoryOwnerScope = hasPublicJobs
+    ? historyScope
+    : "all";
 
   const handleLayoutChange = (next: JobCardLayout) => {
     setLayoutMode(next);
@@ -161,6 +172,12 @@ export function JobsPanel({
     return storedJobs
       .map((meta, originalIdx) => ({ meta, originalIdx }))
       .filter(({ meta }) => {
+        if (effectiveScope === "mine" && !meta.owner_id) {
+          return false;
+        }
+        if (effectiveScope === "public" && Boolean(meta.owner_id)) {
+          return false;
+        }
         if (historyKind === "image" && !meta.feature_id.startsWith("image")) {
           return false;
         }
@@ -171,7 +188,7 @@ export function JobsPanel({
         const matchPrompt = meta.prompt.toLowerCase().includes(q);
         const matchId = meta.job_id.toLowerCase().includes(q);
         const matchFeature = meta.feature_id.toLowerCase().includes(q);
-        const matchOwner = (meta.owner_id ?? "").toLowerCase().includes(q);
+        const matchOwner = (meta.owner_id ?? "公开").toLowerCase().includes(q);
         const matchFile = (meta.artifacts ?? []).some((a) =>
           a.filename.toLowerCase().includes(q)
         );
@@ -179,12 +196,15 @@ export function JobsPanel({
           matchPrompt || matchId || matchFeature || matchOwner || matchFile
         );
       });
-  }, [storedJobs, historyQuery, historyKind]);
+  }, [storedJobs, historyQuery, historyKind, effectiveScope]);
 
   const totalAvailable = Math.max(storedJobs.length, serverTotal);
   const fetchedCount = Math.min(storedJobs.length, fetchedWindowSize);
   const remaining = Math.max(0, totalAvailable - fetchedCount);
-  const hasFilter = historyQuery.trim().length > 0 || historyKind !== "all";
+  const hasFilter =
+    historyQuery.trim().length > 0 ||
+    historyKind !== "all" ||
+    effectiveScope !== "all";
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const visibleIds = useMemo(
     () => filteredEntries.map(({ meta }) => meta.job_id),
@@ -410,6 +430,31 @@ export function JobsPanel({
                       </select>
                     </label>
                   )}
+                {hasPublicJobs && (
+                  <div className="flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/5 p-0.5 text-xs">
+                    {(
+                      [
+                        { key: "all", label: "全部" },
+                        { key: "mine", label: "我的" },
+                        { key: "public", label: "公开" },
+                      ] as const
+                    ).map((item) => (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => setHistoryScope(item.key)}
+                        className={cn(
+                          "rounded-md px-2 py-0.5 text-xs font-medium transition-colors",
+                          effectiveScope === item.key
+                            ? "bg-background text-foreground shadow-2xs ring-1 ring-border/70"
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <div className="flex items-center gap-1 rounded-lg border border-border/70 bg-muted/50 p-0.5 text-xs">
                   {(
                     [
@@ -592,6 +637,7 @@ export function JobsPanel({
                   onClick={() => {
                     setHistoryQuery("");
                     setHistoryKind("all");
+                    setHistoryScope("all");
                   }}
                 >
                   清除筛选条件

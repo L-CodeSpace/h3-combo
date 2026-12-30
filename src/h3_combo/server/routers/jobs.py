@@ -258,7 +258,7 @@ def submit_tela_video(
     "/jobs",
     response_model=JobListResponse,
     operation_id="listJobs",
-    summary="按用户身份查询本人任务，或凭管理员密钥查看全部用户产物",
+    summary="按用户身份查询本人与公开任务，或凭管理员密钥查看全部用户产物",
     tags=["进度监控"],
 )
 def list_jobs(
@@ -283,7 +283,7 @@ def list_jobs(
             JobOwnerSummary(
                 owner_id=oid if oid is not None else "__legacy__",
                 label=(
-                    "历史未标记"
+                    "公开（未标记）"
                     if oid is None
                     else ("本人 (" + oid + ")" if oid == identity.user_id else oid)
                 ),

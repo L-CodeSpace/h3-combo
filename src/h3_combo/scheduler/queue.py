@@ -665,7 +665,9 @@ class VramPriorityJobQueue:
                     elif clean_target is not None and rec.owner_id != clean_target:
                         continue
                 else:
-                    if not clean_owner or rec.owner_id != clean_owner:
+                    if rec.owner_id is not None and (
+                        not clean_owner or rec.owner_id != clean_owner
+                    ):
                         continue
                 if rec.status in (JobStatus.QUEUED, JobStatus.RUNNING):
                     skipped_running.append(rec.job_id)
@@ -717,9 +719,14 @@ class VramPriorityJobQueue:
 
             if not include_all:
                 clean_owner = owner_id.strip() if owner_id else ""
-                if not clean_owner:
-                    return [], 0, []
-                filtered = [rec for rec in all_records if rec.owner_id == clean_owner]
+                if clean_owner:
+                    filtered = [
+                        rec
+                        for rec in all_records
+                        if rec.owner_id == clean_owner or rec.owner_id is None
+                    ]
+                else:
+                    filtered = [rec for rec in all_records if rec.owner_id is None]
             elif owner_id is not None and owner_id.strip():
                 target_owner = owner_id.strip()
                 if target_owner == "__legacy__":
