@@ -72,9 +72,10 @@ def _worker(
                 lock.flock(handle, lock.LOCK_EX | lock.LOCK_NB)
                 progress("准备 Tela 运行环境")
                 report: dict[str, Any] = {
-                    # 按 owner_id 隔离会话目录，安全启用文本编码缓存与主机常驻编解码器。
+                    # 按 owner_id 隔离会话目录，安全启用文本编码缓存（不开启 preload-codecs，
+                    # 避免 Colab 启动阶段预读 14 GiB 编解码器拖慢冷装载 2 倍以上）。
                     "prompt_mode": "cache",
-                    "preload_codecs": True,
+                    "preload_codecs": False,
                 }
                 binary = prepare_runtime(root, report, creation=True)
                 hf_token: str | None = init_params.get("hf_token")
