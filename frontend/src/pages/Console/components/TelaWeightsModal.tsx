@@ -143,7 +143,7 @@ export function TelaWeightsModal({
           </div>
         )}
 
-        <div className="space-y-2.5 max-h-[60vh] overflow-y-auto pr-0.5">
+        <div className="space-y-2 max-h-[72vh] overflow-y-auto pr-0.5">
           {status?.bundles.map((bundle) => {
             const isActive =
               status.downloading && status.active_bundle_id === bundle.bundle_id;
@@ -156,7 +156,7 @@ export function TelaWeightsModal({
             return (
               <div
                 key={bundle.bundle_id}
-                className="rounded-xl border border-border/80 bg-card/70 p-3.5 space-y-2"
+                className="rounded-xl border border-border/80 bg-card/70 p-2.5 space-y-1.5"
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="min-w-0 flex-1 space-y-0.5">

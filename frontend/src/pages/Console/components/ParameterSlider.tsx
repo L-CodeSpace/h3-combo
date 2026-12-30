@@ -166,7 +166,8 @@ export function ParameterSlider({
               onChange={(e) => handleInputChange(e.target.value)}
               onBlur={handleInputBlur}
               className={cn(
-                "h-6.5 w-[72px] bg-background px-2 text-right font-mono text-xs tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none",
+                "h-6.5 bg-background px-2 text-right font-mono text-xs tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none",
+                isAuto && autoLabel ? "w-[96px]" : "w-[78px]",
                 unit && "pr-5"
               )}
             />
