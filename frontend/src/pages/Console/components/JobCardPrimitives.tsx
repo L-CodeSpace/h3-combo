@@ -1,4 +1,5 @@
 import {
+  CalendarClock,
   Clapperboard,
   Clock,
   Eraser,
@@ -294,6 +295,78 @@ export function JobReferenceStrip({
         })}
       </div>
     </div>
+  );
+}
+
+export function formatLocalizedTimestamp(
+  unixSec?: number | null,
+  fallbackIso?: string | null
+): { short: string; full: string } | null {
+  let ms: number | null = null;
+  if (typeof unixSec === "number" && Number.isFinite(unixSec) && unixSec > 0) {
+    ms = unixSec >= 1e11 ? unixSec : unixSec * 1000;
+  } else if (fallbackIso) {
+    const parsed = Date.parse(fallbackIso);
+    if (Number.isFinite(parsed)) ms = parsed;
+  }
+  if (ms === null) return null;
+
+  const date = new Date(ms);
+  const now = new Date();
+  const sameYear = date.getFullYear() === now.getFullYear();
+  const sameDay =
+    sameYear &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+
+  const short = new Intl.DateTimeFormat(
+    undefined,
+    sameDay
+      ? { hour: "2-digit", minute: "2-digit", hour12: false }
+      : sameYear
+        ? {
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+          }
+        : {
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+          }
+  ).format(date);
+
+  const full = new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "medium",
+    timeZoneName: "short",
+  }).format(date);
+
+  return { short, full };
+}
+
+export function JobGeneratedTimeBadge({
+  startedAtTs,
+  fallbackIso,
+}: {
+  startedAtTs?: number | null;
+  fallbackIso?: string | null;
+}) {
+  const formatted = formatLocalizedTimestamp(startedAtTs, fallbackIso);
+  if (!formatted) return null;
+  return (
+    <span
+      title={`开始生成时间（本地时区）：${formatted.full}`}
+      className="inline-flex h-5 items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2 text-[10px] font-normal text-muted-foreground tabular-nums"
+    >
+      <CalendarClock className="size-2.5 shrink-0" />
+      <span>{formatted.short}</span>
+    </span>
   );
 }
 

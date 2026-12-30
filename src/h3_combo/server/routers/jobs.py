@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from functools import partial
 from typing import Annotated, Literal
 
@@ -26,6 +27,8 @@ from h3_combo.server.deps import (
     resolve_assets_or_404,
 )
 from h3_combo.server.schemas import (
+    ArtifactSearchItem,
+    ArtifactSearchResponse,
     BatchDeleteJobsRequest,
     BatchDeleteJobsResponse,
     BenchmarkRequest,
@@ -254,11 +257,57 @@ def submit_tela_video(
             raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
 
 
+def _parse_time_bound(raw: str | None, *, end_of_day: bool = False) -> float | None:
+    """解析时间筛选边界：支持 Unix 秒/毫秒时间戳、ISO-8601 与 YYYY-MM-DD。"""
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        numeric = float(text)
+    except ValueError:
+        pass
+    else:
+        if numeric >= 1e11:
+            numeric /= 1000.0
+        if numeric < 0:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"时间参数无效：{raw}",
+            )
+        return numeric
+
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        try:
+            dt = datetime.fromisoformat(text).replace(tzinfo=UTC)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"日期格式无效（期望 Unix 时间戳或 ISO-8601）：{raw}",
+            ) from exc
+        if end_of_day:
+            dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return dt.timestamp()
+
+    iso_text = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(iso_text)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"时间格式无效（期望 Unix 时间戳或 ISO-8601）：{raw}",
+        ) from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
 @router.get(
     "/jobs",
     response_model=JobListResponse,
     operation_id="listJobs",
-    summary="按用户身份查询本人与公开任务，或凭管理员密钥查看全部用户产物",
+    summary="按用户身份与 ID / 时间 / 媒体类型筛选任务与产物",
     tags=["进度监控"],
 )
 def list_jobs(
@@ -267,15 +316,37 @@ def list_jobs(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
     owner_id: Annotated[str | None, Query()] = None,
+    job_id: Annotated[str | None, Query(description="按任务 ID 精确或前缀模糊筛选。")] = None,
     modality: Annotated[Literal["all", "image", "video"], Query()] = "all",
+    media_type: Annotated[
+        Literal["all", "image", "video"] | None,
+        Query(description="媒体类型筛选（image / video，与 modality 等价）。"),
+    ] = None,
+    started_after: Annotated[
+        str | None,
+        Query(description="起始生成时间下界（Unix 秒/毫秒时间戳或 ISO-8601）。"),
+    ] = None,
+    started_before: Annotated[
+        str | None,
+        Query(description="起始生成时间上界（Unix 秒/毫秒时间戳或 ISO-8601）。"),
+    ] = None,
+    q: Annotated[str | None, Query(description="按 ID / 提示词 / 文件名关键词搜索。")] = None,
     job_status: Annotated[JobStatus | None, Query(alias="status")] = None,
 ) -> JobListResponse:
+    eff_modality = media_type if media_type is not None else modality
+    after_ts = _parse_time_bound(started_after, end_of_day=False)
+    before_ts = _parse_time_bound(started_before, end_of_day=True)
+
     if identity.is_admin:
         snapshots, total, owner_stats = container.queue.list_jobs(
             owner_id=owner_id,
             include_all=True,
-            modality=modality,
+            job_id=job_id,
+            modality=eff_modality,
             status_filter=job_status,
+            started_after_ts=after_ts,
+            started_before_ts=before_ts,
+            query=q,
             limit=limit,
             offset=offset,
         )
@@ -304,8 +375,12 @@ def list_jobs(
     snapshots, total, _ = container.queue.list_jobs(
         owner_id=identity.user_id,
         include_all=False,
-        modality=modality,
+        job_id=job_id,
+        modality=eff_modality,
         status_filter=job_status,
+        started_after_ts=after_ts,
+        started_before_ts=before_ts,
+        query=q,
         limit=limit,
         offset=offset,
     )
@@ -316,6 +391,55 @@ def list_jobs(
         total=total,
         jobs=tuple(snapshots),
         owners=(),
+    )
+
+
+@router.get(
+    "/artifacts",
+    response_model=ArtifactSearchResponse,
+    operation_id="searchArtifacts",
+    summary="按任务 ID、生成开始时间戳与媒体类型（图片/视频）筛选产物列表",
+    tags=["产物获取"],
+)
+def search_artifacts(
+    container: ContainerDep,
+    identity: ClientIdentityDep,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    job_id: Annotated[str | None, Query(description="按任务 ID 精确或前缀筛选。")] = None,
+    media_type: Annotated[
+        Literal["all", "image", "video"],
+        Query(description="媒体类型：all / image / video。"),
+    ] = "all",
+    started_after: Annotated[
+        str | None,
+        Query(description="生成开始时间下界（Unix 秒/毫秒时间戳或 ISO-8601）。"),
+    ] = None,
+    started_before: Annotated[
+        str | None,
+        Query(description="生成开始时间上界（Unix 秒/毫秒时间戳或 ISO-8601）。"),
+    ] = None,
+    owner_id: Annotated[str | None, Query(description="仅管理员生效：按归属用户筛选。")] = None,
+    q: Annotated[str | None, Query(description="按 ID / 提示词 / 文件名关键词搜索。")] = None,
+) -> ArtifactSearchResponse:
+    after_ts = _parse_time_bound(started_after, end_of_day=False)
+    before_ts = _parse_time_bound(started_before, end_of_day=True)
+    rows, total = container.queue.list_artifacts(
+        owner_id=owner_id if identity.is_admin else identity.user_id,
+        include_all=identity.is_admin,
+        job_id=job_id,
+        media_type=media_type,
+        started_after_ts=after_ts,
+        started_before_ts=before_ts,
+        query=q,
+        limit=limit,
+        offset=offset,
+    )
+    return ArtifactSearchResponse(
+        viewer_role="admin" if identity.is_admin else "user",
+        viewer_user_id=identity.user_id,
+        total=total,
+        items=tuple(ArtifactSearchItem.model_validate(row) for row in rows),
     )
 
 

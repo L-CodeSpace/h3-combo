@@ -38,6 +38,7 @@ import {
   JobActiveProgress,
   JobBackendDetails,
   JobElapsedBadge,
+  JobGeneratedTimeBadge,
   JobMediaBox,
   JobReferenceStrip,
   JobReuseActions,
@@ -355,6 +356,10 @@ export function JobCard({
               {statusLabel}
             </Badge>
             {!isActive && <JobElapsedBadge elapsedLabel={elapsedLabel} />}
+            <JobGeneratedTimeBadge
+              startedAtTs={primaryArtifact?.generated_at ?? snap.started_at_ts}
+              fallbackIso={snap.started_at ?? snap.created_at}
+            />
             <OwnerBadge
               showOwnerBadge={showOwnerBadge}
               effectiveOwnerId={effectiveOwnerId}
@@ -647,6 +652,12 @@ export function JobCard({
                 {statusLabel}
               </Badge>
               {!isActive && <JobElapsedBadge elapsedLabel={elapsedLabel} />}
+              <JobGeneratedTimeBadge
+                startedAtTs={
+                  primaryArtifact?.generated_at ?? snap.started_at_ts
+                }
+                fallbackIso={snap.started_at ?? snap.created_at}
+              />
               <OwnerBadge
                 showOwnerBadge={showOwnerBadge}
                 effectiveOwnerId={effectiveOwnerId}

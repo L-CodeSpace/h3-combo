@@ -16,6 +16,7 @@ import {
   peekCachedMediaUrl,
 } from "../services/mediaCache";
 import type { LightboxMediaItem } from "../types";
+import { formatLocalizedTimestamp } from "./JobCardPrimitives";
 
 interface ArtifactLightboxProps {
   artifact: LightboxMediaItem | null;
@@ -63,6 +64,9 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
   const imgSrc = artifact
     ? buildVersionedMediaUrl(artifact.download_url, artifact.sha256)
     : "";
+  const generatedLabel = artifact
+    ? formatLocalizedTimestamp(artifact.generated_at)
+    : null;
 
   return (
     <Dialog
@@ -84,6 +88,14 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
                 <span>{artifact.content_type}</span>
                 <span>·</span>
                 <span>{formatBytes(artifact.size_bytes)}</span>
+                {generatedLabel && (
+                  <>
+                    <span>·</span>
+                    <span title={generatedLabel.full}>
+                      生成于 {generatedLabel.full}
+                    </span>
+                  </>
+                )}
                 {artifact.sha256 && (
                   <>
                     <span>·</span>

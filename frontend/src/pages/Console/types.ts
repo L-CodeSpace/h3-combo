@@ -136,6 +136,7 @@ export interface ArtifactMeta {
   size_bytes: number;
   sha256: string;
   download_url: string;
+  generated_at?: number | null;
 }
 
 export type ReferenceRole =
@@ -163,6 +164,7 @@ export interface LightboxMediaItem {
   download_url: string;
   sha256?: string;
   title_label?: string;
+  generated_at?: number | null;
 }
 
 export type RecipeField =
@@ -283,6 +285,7 @@ export interface JobProgressSnapshot {
   queue_position: number | null;
   created_at: string;
   started_at: string | null;
+  started_at_ts?: number | null;
   finished_at: string | null;
   step_duration_s?: number | null;
   eta_seconds?: number | null;
@@ -332,7 +335,39 @@ export interface CachedArtifactSummary {
   content_type: string;
   size_bytes: number;
   download_url: string;
+  generated_at?: number | null;
   thumbnail_data_url?: string;
+}
+
+export interface ServerJobFilterParams {
+  q?: string;
+  job_id?: string;
+  modality?: "all" | "image" | "video";
+  started_after?: number | null;
+  started_before?: number | null;
+}
+
+export interface ArtifactSearchItem {
+  job_id: string;
+  owner_id: string | null;
+  feature_id: FeatureId;
+  media_type: "image" | "video";
+  prompt_preview: string;
+  generated_at: number;
+  finished_at: number | null;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  sha256: string;
+  download_url: string;
+  thumbnail_url: string | null;
+}
+
+export interface ArtifactSearchResponse {
+  viewer_role: "user" | "admin";
+  viewer_user_id: string | null;
+  total: number;
+  items: ArtifactSearchItem[];
 }
 
 export interface JobOwnerSummary {

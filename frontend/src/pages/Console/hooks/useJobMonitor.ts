@@ -37,6 +37,7 @@ import type {
   JobOwnerSummary,
   JobProgressSnapshot,
   QualityPreset,
+  ServerJobFilterParams,
   StoredJobEntry,
   StoredJobParams,
 } from "../types";
@@ -193,6 +194,7 @@ export function useJobMonitor(onJobTerminal: () => void) {
   const warnedInvalidSecretRef = useRef<string | null>(null);
   const adminOwnerFilterRef = useRef<string>("__all__");
   adminOwnerFilterRef.current = adminOwnerFilter;
+  const serverFilterRef = useRef<ServerJobFilterParams>({});
   const onJobTerminalRef = useRef(onJobTerminal);
   onJobTerminalRef.current = onJobTerminal;
 
@@ -298,8 +300,12 @@ export function useJobMonitor(onJobTerminal: () => void) {
   );
 
   const syncServerJobs = useCallback(
-    async (ownerFilterOverride?: string) => {
+    async (
+      ownerFilterOverride?: string,
+      filterOverride?: ServerJobFilterParams
+    ) => {
       const activeFilter = ownerFilterOverride ?? adminOwnerFilterRef.current;
+      const activeQuery = filterOverride ?? serverFilterRef.current;
       setIsSyncingServerJobs(true);
       try {
         const [nativeFp, uid] = await Promise.all([
@@ -313,6 +319,11 @@ export function useJobMonitor(onJobTerminal: () => void) {
           limit: SERVER_PAGE_SIZE,
           offset: 0,
           owner_id: activeFilter !== "__all__" ? activeFilter : null,
+          job_id: activeQuery.job_id ?? null,
+          modality: activeQuery.modality ?? "all",
+          started_after: activeQuery.started_after ?? null,
+          started_before: activeQuery.started_before ?? null,
+          q: activeQuery.q ?? null,
         });
         setViewerRole(resp.viewer_role);
         setViewerUserId(resp.viewer_user_id ?? uid);
@@ -368,6 +379,14 @@ export function useJobMonitor(onJobTerminal: () => void) {
       setAdminOwnerFilterState(nextFilter);
       adminOwnerFilterRef.current = nextFilter;
       void syncServerJobs(nextFilter);
+    },
+    [syncServerJobs]
+  );
+
+  const applyServerFilters = useCallback(
+    (nextFilters: ServerJobFilterParams) => {
+      serverFilterRef.current = nextFilters;
+      void syncServerJobs(undefined, nextFilters);
     },
     [syncServerJobs]
   );
@@ -720,10 +739,16 @@ export function useJobMonitor(onJobTerminal: () => void) {
     if (nextWindow > serverJobs.length && serverJobs.length < serverTotal) {
       try {
         const activeFilter = adminOwnerFilterRef.current;
+        const activeQuery = serverFilterRef.current;
         const resp = await listServerJobs({
           limit: SERVER_PAGE_SIZE,
           offset: serverJobs.length,
           owner_id: activeFilter !== "__all__" ? activeFilter : null,
+          job_id: activeQuery.job_id ?? null,
+          modality: activeQuery.modality ?? "all",
+          started_after: activeQuery.started_after ?? null,
+          started_before: activeQuery.started_before ?? null,
+          q: activeQuery.q ?? null,
         });
         setServerTotal(resp.total);
         const mapped = resp.jobs.map(snapshotToStoredEntry);
@@ -802,6 +827,7 @@ export function useJobMonitor(onJobTerminal: () => void) {
     adminOwnerFilter,
     isSyncingServerJobs,
     setAdminOwnerFilter,
+    applyServerFilters,
     syncServerJobs,
     switchUserId,
     resetUserId,

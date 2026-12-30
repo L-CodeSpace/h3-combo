@@ -545,6 +545,35 @@ class JobArtifactsResponse(BaseModel):
     artifacts: tuple[ArtifactMeta, ...]
 
 
+class ArtifactSearchItem(BaseModel):
+    """扁平产物筛选条目（直接包含生成开始 Unix 秒级时间戳、任务 ID 与媒体类型）。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    job_id: str
+    owner_id: str | None = None
+    feature_id: FeatureId
+    media_type: Literal["image", "video"]
+    prompt_preview: str = ""
+    generated_at: float = Field(description="产物生成开始时间的 Unix 秒级时间戳。")
+    finished_at: float | None = Field(default=None, description="任务结束 Unix 秒级时间戳。")
+    filename: str
+    content_type: str
+    size_bytes: int
+    sha256: str
+    download_url: str
+    thumbnail_url: str | None = None
+
+
+class ArtifactSearchResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    viewer_role: Literal["user", "admin"]
+    viewer_user_id: str | None = None
+    total: int = Field(ge=0)
+    items: tuple[ArtifactSearchItem, ...] = ()
+
+
 class JobOwnerSummary(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 

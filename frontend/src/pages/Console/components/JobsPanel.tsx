@@ -1,4 +1,5 @@
 import {
+  CalendarClock,
   CheckSquare,
   ChevronDown,
   Filter,
@@ -16,7 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -43,6 +44,7 @@ import type {
   JobCacheEntry,
   JobOwnerSummary,
   LightboxMediaItem,
+  ServerJobFilterParams,
   StoredJobEntry,
 } from "../types";
 import { ArtifactLightbox } from "./ArtifactLightbox";
@@ -76,6 +78,7 @@ interface JobsPanelProps {
   adminOwnerFilter?: string;
   isSyncingServerJobs?: boolean;
   onAdminOwnerFilterChange?: (ownerId: string) => void;
+  onServerFiltersChange?: (filters: ServerJobFilterParams) => void;
   onSyncServerJobs?: () => Promise<void>;
   onSwitchUserId?: (nextId: string) => Promise<boolean>;
   onResetUserId?: () => Promise<void>;
@@ -98,6 +101,42 @@ interface JobsPanelProps {
 
 type HistoryFilterKind = "all" | "image" | "video";
 type HistoryOwnerScope = "all" | "mine" | "public";
+type HistoryTimePreset = "all" | "1h" | "today" | "7d" | "custom";
+
+function computeTimeBounds(
+  preset: HistoryTimePreset,
+  customStart: string,
+  customEnd: string
+): { started_after: number | null; started_before: number | null } {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (preset === "1h") {
+    return { started_after: nowSec - 3600, started_before: null };
+  }
+  if (preset === "today") {
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    return {
+      started_after: Math.floor(start.getTime() / 1000),
+      started_before: null,
+    };
+  }
+  if (preset === "7d") {
+    return { started_after: nowSec - 7 * 86400, started_before: null };
+  }
+  if (preset === "custom") {
+    const afterMs = customStart ? Date.parse(customStart) : Number.NaN;
+    const beforeMs = customEnd ? Date.parse(customEnd) : Number.NaN;
+    return {
+      started_after: Number.isFinite(afterMs)
+        ? Math.floor(afterMs / 1000)
+        : null,
+      started_before: Number.isFinite(beforeMs)
+        ? Math.floor(beforeMs / 1000)
+        : null,
+    };
+  }
+  return { started_after: null, started_before: null };
+}
 
 export function JobsPanel({
   storedJobs,
@@ -114,6 +153,7 @@ export function JobsPanel({
   adminOwnerFilter = "__all__",
   isSyncingServerJobs = false,
   onAdminOwnerFilterChange,
+  onServerFiltersChange,
   onSyncServerJobs,
   onSwitchUserId,
   onResetUserId,
@@ -140,13 +180,45 @@ export function JobsPanel({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [identityDialogOpen, setIdentityDialogOpen] = useState(false);
 
-  // 本地缓存历史搜索、类型筛选与排版布局（卡片 / 列表）
+  // 本地与服务端联动筛选（关键词/ID、媒体类型、归属范围、生成时间区间与布局）
   const [historyQuery, setHistoryQuery] = useState("");
   const [historyKind, setHistoryKind] = useState<HistoryFilterKind>("all");
   const [historyScope, setHistoryScope] = useState<HistoryOwnerScope>("all");
+  const [timePreset, setTimePreset] = useState<HistoryTimePreset>("all");
+  const [customStart, setCustomStart] = useState("");
+  const [customEnd, setCustomEnd] = useState("");
   const [layoutMode, setLayoutMode] = useState<JobCardLayout>(
     readInitialGalleryLayout
   );
+  const filterMountedRef = useRef(false);
+
+  const timeBounds = useMemo(
+    () => computeTimeBounds(timePreset, customStart, customEnd),
+    [timePreset, customStart, customEnd]
+  );
+
+  useEffect(() => {
+    if (!onServerFiltersChange) return;
+    if (!filterMountedRef.current) {
+      filterMountedRef.current = true;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      onServerFiltersChange({
+        q: historyQuery.trim() || undefined,
+        modality: historyKind,
+        started_after: timeBounds.started_after,
+        started_before: timeBounds.started_before,
+      });
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [
+    historyQuery,
+    historyKind,
+    timeBounds.started_after,
+    timeBounds.started_before,
+    onServerFiltersChange,
+  ]);
 
   const hasPublicJobs = useMemo(
     () => viewerRole === "user" && storedJobs.some((item) => !item.owner_id),
@@ -167,7 +239,7 @@ export function JobsPanel({
   };
 
   const filteredEntries = useMemo(() => {
-    const q = historyQuery.trim().toLowerCase();
+    const q = historyQuery.trim().replace(/^#/, "").toLowerCase();
     return storedJobs
       .map((meta, originalIdx) => ({ meta, originalIdx }))
       .filter(({ meta }) => {
@@ -183,6 +255,34 @@ export function JobsPanel({
         if (historyKind === "video" && !meta.feature_id.startsWith("video")) {
           return false;
         }
+        if (
+          timeBounds.started_after !== null ||
+          timeBounds.started_before !== null
+        ) {
+          const cached = jobCache[meta.job_id];
+          const snap = cached?.kind === "snapshot" ? cached.snapshot : null;
+          const entryTs =
+            snap?.started_at_ts ??
+            (snap?.started_at
+              ? Date.parse(snap.started_at) / 1000
+              : meta.saved_at
+                ? Date.parse(meta.saved_at) / 1000
+                : Number.NaN);
+          if (Number.isFinite(entryTs)) {
+            if (
+              timeBounds.started_after !== null &&
+              entryTs < timeBounds.started_after
+            ) {
+              return false;
+            }
+            if (
+              timeBounds.started_before !== null &&
+              entryTs > timeBounds.started_before
+            ) {
+              return false;
+            }
+          }
+        }
         if (!q) return true;
         const matchPrompt = meta.prompt.toLowerCase().includes(q);
         const matchId = meta.job_id.toLowerCase().includes(q);
@@ -195,7 +295,15 @@ export function JobsPanel({
           matchPrompt || matchId || matchFeature || matchOwner || matchFile
         );
       });
-  }, [storedJobs, historyQuery, historyKind, effectiveScope]);
+  }, [
+    storedJobs,
+    jobCache,
+    historyQuery,
+    historyKind,
+    effectiveScope,
+    timeBounds.started_after,
+    timeBounds.started_before,
+  ]);
 
   const totalAvailable = Math.max(storedJobs.length, serverTotal);
   const fetchedCount = Math.min(storedJobs.length, fetchedWindowSize);
@@ -203,7 +311,8 @@ export function JobsPanel({
   const hasFilter =
     historyQuery.trim().length > 0 ||
     historyKind !== "all" ||
-    effectiveScope !== "all";
+    effectiveScope !== "all" ||
+    timePreset !== "all";
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const visibleIds = useMemo(
     () => filteredEntries.map(({ meta }) => meta.job_id),
@@ -371,8 +480,9 @@ export function JobsPanel({
             </Button>
           </form>
 
-          {/* Local Cache & Admin Owner Filter Bar */}
-          {(storedJobs.length > 0 || viewerRole === "admin") && (
+          {/* Server-Backed Multi-Condition Filter Bar */}
+          {(storedJobs.length > 0 || viewerRole === "admin" || hasFilter) && (
+            <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="relative w-full sm:max-w-xs sm:flex-1">
                 <Filter className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -454,6 +564,34 @@ export function JobsPanel({
                     ))}
                   </div>
                 )}
+                <label className="inline-flex items-center gap-1 rounded-lg border border-border/70 bg-muted/50 px-2 py-0.5 text-xs text-muted-foreground">
+                  <CalendarClock className="size-3.5 shrink-0" />
+                  <select
+                    aria-label="按生成时间筛选"
+                    value={timePreset}
+                    onChange={(e) =>
+                      setTimePreset(e.target.value as HistoryTimePreset)
+                    }
+                    className="h-6 bg-transparent pr-1 text-xs font-medium text-foreground outline-none"
+                  >
+                    <option value="all" className="bg-background text-foreground">
+                      全部时间
+                    </option>
+                    <option value="1h" className="bg-background text-foreground">
+                      近 1 小时
+                    </option>
+                    <option value="today" className="bg-background text-foreground">
+                      今天
+                    </option>
+                    <option value="7d" className="bg-background text-foreground">
+                      近 7 天
+                    </option>
+                    <option value="custom" className="bg-background text-foreground">
+                      自定义时间
+                    </option>
+                  </select>
+                </label>
+
                 <div className="flex items-center gap-1 rounded-lg border border-border/70 bg-muted/50 p-0.5 text-xs">
                   {(
                     [
@@ -529,6 +667,41 @@ export function JobsPanel({
                   </Button>
                 )}
               </div>
+            </div>
+            {timePreset === "custom" && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs">
+                <span className="text-muted-foreground">开始时间范围：</span>
+                <input
+                  type="datetime-local"
+                  aria-label="起始时间"
+                  value={customStart}
+                  onChange={(e) => setCustomStart(e.target.value)}
+                  className="h-7 rounded-md border border-border bg-background px-2 font-mono text-[11px] text-foreground"
+                />
+                <span className="text-muted-foreground">至</span>
+                <input
+                  type="datetime-local"
+                  aria-label="结束时间"
+                  value={customEnd}
+                  onChange={(e) => setCustomEnd(e.target.value)}
+                  className="h-7 rounded-md border border-border bg-background px-2 font-mono text-[11px] text-foreground"
+                />
+                {(customStart || customEnd) && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => {
+                      setCustomStart("");
+                      setCustomEnd("");
+                    }}
+                    className="h-6.5 px-2 text-[11px]"
+                  >
+                    清空区间
+                  </Button>
+                )}
+              </div>
+            )}
             </div>
           )}
 
@@ -637,6 +810,9 @@ export function JobsPanel({
                     setHistoryQuery("");
                     setHistoryKind("all");
                     setHistoryScope("all");
+                    setTimePreset("all");
+                    setCustomStart("");
+                    setCustomEnd("");
                   }}
                 >
                   清除筛选条件

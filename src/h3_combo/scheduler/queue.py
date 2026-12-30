@@ -86,6 +86,10 @@ class ArtifactMeta(BaseModel):
     size_bytes: int = Field(description="文件字节大小。")
     sha256: str = Field(description="文件 SHA-256 校验摘要。")
     download_url: str = Field(description="按 job_id 隔离的下载路径。")
+    generated_at: float | None = Field(
+        default=None,
+        description="产物生成开始时间的 Unix 秒级时间戳（任务 started_at，缺失回退 created_at）。",
+    )
 
 
 ReferenceRole = Literal["first_frame", "last_frame", "image", "video", "audio"]
@@ -135,6 +139,10 @@ class JobProgressSnapshot(BaseModel):
     queue_position: int | None = Field(description="排队中的实际执行顺位（运行或完成后为 null）。")
     created_at: datetime = Field(description="入队时间（UTC）。")
     started_at: datetime | None = Field(description="开始执行时间（UTC）。")
+    started_at_ts: float | None = Field(
+        default=None,
+        description="任务开始生成的 Unix 秒级时间戳（未开始时回退 created_at）。",
+    )
     finished_at: datetime | None = Field(description="结束时间（UTC）。")
     step_duration_s: float | None = Field(default=None, description="平均每步耗时（秒/步）。")
     eta_seconds: float | None = Field(default=None, description="预计剩余完成时间（秒）。")
@@ -728,12 +736,14 @@ class VramPriorityJobQueue:
         if not resolved.is_file():
             return
         fname = resolved.name
+        gen_ts = round((rec.started_at or rec.created_at).timestamp(), 3)
         meta = ArtifactMeta(
             filename=fname,
             content_type=guess_mime(fname),
             size_bytes=resolved.stat().st_size,
             sha256=hash_file_sha256(resolved),
             download_url=f"/jobs/{rec.job_id}/artifacts/{fname}",
+            generated_at=gen_ts,
         )
         rec.artifacts = [a for a in rec.artifacts if a.filename != fname]
         if prepend:
@@ -856,70 +866,201 @@ class VramPriorityJobQueue:
                 raise JobNotFoundError(job_id)
             return self._build_snapshot_locked(rec)
 
+    def _filter_records_locked(
+        self,
+        *,
+        owner_id: str | None = None,
+        include_all: bool = False,
+        job_id: str | None = None,
+        modality: str = "all",
+        status_filter: JobStatus | None = None,
+        started_after_ts: float | None = None,
+        started_before_ts: float | None = None,
+        query: str | None = None,
+    ) -> tuple[list[_JobRecord], list[tuple[str | None, int, datetime]]]:
+        all_records = sorted(
+            self._jobs.values(),
+            key=lambda r: (r.started_at or r.created_at).timestamp(),
+            reverse=True,
+        )
+
+        owner_stats: list[tuple[str | None, int, datetime]] = []
+        if include_all:
+            agg: dict[str | None, tuple[int, datetime]] = {}
+            for rec in all_records:
+                prev = agg.get(rec.owner_id)
+                if prev is None:
+                    agg[rec.owner_id] = (1, rec.created_at)
+                else:
+                    agg[rec.owner_id] = (prev[0] + 1, max(prev[1], rec.created_at))
+            owner_stats = sorted(
+                ((oid, cnt, latest) for oid, (cnt, latest) in agg.items()),
+                key=lambda item: item[2],
+                reverse=True,
+            )
+
+        if not include_all:
+            clean_owner = owner_id.strip() if owner_id else ""
+            if clean_owner:
+                filtered = [
+                    rec
+                    for rec in all_records
+                    if rec.owner_id == clean_owner or rec.owner_id is None
+                ]
+            else:
+                filtered = [rec for rec in all_records if rec.owner_id is None]
+        elif owner_id is not None and owner_id.strip():
+            target_owner = owner_id.strip()
+            if target_owner == "__legacy__":
+                filtered = [rec for rec in all_records if rec.owner_id is None]
+            else:
+                filtered = [rec for rec in all_records if rec.owner_id == target_owner]
+        else:
+            filtered = all_records
+
+        if job_id is not None and job_id.strip():
+            needle = job_id.strip().lstrip("#").lower()
+            filtered = [rec for rec in filtered if needle in rec.job_id.lower()]
+
+        if modality == "image":
+            filtered = [rec for rec in filtered if rec.feature_id.value.startswith("image")]
+        elif modality == "video":
+            filtered = [rec for rec in filtered if rec.feature_id.value.startswith("video")]
+
+        if status_filter is not None:
+            filtered = [rec for rec in filtered if rec.status == status_filter]
+
+        if started_after_ts is not None:
+            filtered = [
+                rec
+                for rec in filtered
+                if (rec.started_at or rec.created_at).timestamp() >= started_after_ts
+            ]
+        if started_before_ts is not None:
+            filtered = [
+                rec
+                for rec in filtered
+                if (rec.started_at or rec.created_at).timestamp() <= started_before_ts
+            ]
+
+        if query is not None and query.strip():
+            q = query.strip().lstrip("#").lower()
+            filtered = [
+                rec
+                for rec in filtered
+                if (
+                    q in rec.job_id.lower()
+                    or q in rec.prompt_preview.lower()
+                    or q in rec.feature_id.value.lower()
+                    or (rec.owner_id is not None and q in rec.owner_id.lower())
+                    or any(q in a.filename.lower() for a in rec.artifacts)
+                )
+            ]
+
+        return filtered, owner_stats
+
     def list_jobs(
         self,
         *,
         owner_id: str | None = None,
         include_all: bool = False,
+        job_id: str | None = None,
         modality: str = "all",
         status_filter: JobStatus | None = None,
+        started_after_ts: float | None = None,
+        started_before_ts: float | None = None,
+        query: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[JobProgressSnapshot], int, list[tuple[str | None, int, datetime]]]:
-        """按归属用户或管理员全员视角分页查询任务列表（按创建时间倒序）。"""
+        """按归属用户/管理员视角与 ID、时间、媒体类型条件分页查询任务列表（按开始时间倒序）。"""
         with self._lock:
-            all_records = sorted(
-                self._jobs.values(),
-                key=lambda r: r.created_at,
-                reverse=True,
+            filtered, owner_stats = self._filter_records_locked(
+                owner_id=owner_id,
+                include_all=include_all,
+                job_id=job_id,
+                modality=modality,
+                status_filter=status_filter,
+                started_after_ts=started_after_ts,
+                started_before_ts=started_before_ts,
+                query=query,
             )
-
-            owner_stats: list[tuple[str | None, int, datetime]] = []
-            if include_all:
-                agg: dict[str | None, tuple[int, datetime]] = {}
-                for rec in all_records:
-                    prev = agg.get(rec.owner_id)
-                    if prev is None:
-                        agg[rec.owner_id] = (1, rec.created_at)
-                    else:
-                        agg[rec.owner_id] = (prev[0] + 1, max(prev[1], rec.created_at))
-                owner_stats = sorted(
-                    ((oid, cnt, latest) for oid, (cnt, latest) in agg.items()),
-                    key=lambda item: item[2],
-                    reverse=True,
-                )
-
-            if not include_all:
-                clean_owner = owner_id.strip() if owner_id else ""
-                if clean_owner:
-                    filtered = [
-                        rec
-                        for rec in all_records
-                        if rec.owner_id == clean_owner or rec.owner_id is None
-                    ]
-                else:
-                    filtered = [rec for rec in all_records if rec.owner_id is None]
-            elif owner_id is not None and owner_id.strip():
-                target_owner = owner_id.strip()
-                if target_owner == "__legacy__":
-                    filtered = [rec for rec in all_records if rec.owner_id is None]
-                else:
-                    filtered = [rec for rec in all_records if rec.owner_id == target_owner]
-            else:
-                filtered = all_records
-
-            if modality == "image":
-                filtered = [rec for rec in filtered if rec.feature_id.value.startswith("image")]
-            elif modality == "video":
-                filtered = [rec for rec in filtered if rec.feature_id.value.startswith("video")]
-
-            if status_filter is not None:
-                filtered = [rec for rec in filtered if rec.status == status_filter]
-
             total = len(filtered)
             page = filtered[offset : offset + limit]
             snapshots = [self._build_snapshot_locked(rec) for rec in page]
             return snapshots, total, owner_stats
+
+    def list_artifacts(
+        self,
+        *,
+        owner_id: str | None = None,
+        include_all: bool = False,
+        job_id: str | None = None,
+        media_type: Literal["all", "image", "video"] = "all",
+        started_after_ts: float | None = None,
+        started_before_ts: float | None = None,
+        query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """按 ID、生成开始时间戳与媒体类型（图片/视频）分页筛选扁平产物清单。"""
+        with self._lock:
+            records, _ = self._filter_records_locked(
+                owner_id=owner_id,
+                include_all=include_all,
+                job_id=job_id,
+                modality="all",
+                started_after_ts=None,
+                started_before_ts=None,
+                query=query,
+            )
+            rows: list[dict[str, Any]] = []
+            for rec in records:
+                fallback_ts = round((rec.started_at or rec.created_at).timestamp(), 3)
+                finished_ts = (
+                    round(rec.finished_at.timestamp(), 3) if rec.finished_at is not None else None
+                )
+                thumb_url = (
+                    f"/jobs/{rec.job_id}/artifacts/thumb.webp"
+                    if "thumb.webp" in rec.artifact_paths
+                    else None
+                )
+                for art in rec.artifacts:
+                    if art.filename == "thumb.webp":
+                        continue
+                    if art.content_type.startswith("image/"):
+                        kind: Literal["image", "video"] = "image"
+                    elif art.content_type.startswith("video/"):
+                        kind = "video"
+                    else:
+                        continue
+                    if media_type != "all" and kind != media_type:
+                        continue
+                    gen_ts = art.generated_at if art.generated_at is not None else fallback_ts
+                    if started_after_ts is not None and gen_ts < started_after_ts:
+                        continue
+                    if started_before_ts is not None and gen_ts > started_before_ts:
+                        continue
+                    rows.append(
+                        {
+                            "job_id": rec.job_id,
+                            "owner_id": rec.owner_id,
+                            "feature_id": rec.feature_id,
+                            "media_type": kind,
+                            "prompt_preview": rec.prompt_preview,
+                            "generated_at": gen_ts,
+                            "finished_at": finished_ts,
+                            "filename": art.filename,
+                            "content_type": art.content_type,
+                            "size_bytes": art.size_bytes,
+                            "sha256": art.sha256,
+                            "download_url": art.download_url,
+                            "thumbnail_url": thumb_url if kind == "video" else None,
+                        }
+                    )
+            rows.sort(key=lambda item: float(item["generated_at"]), reverse=True)
+            total = len(rows)
+            return rows[offset : offset + limit], total
 
     def get_job_artifacts(self, job_id: str) -> tuple[ArtifactMeta, ...]:
         with self._lock:
@@ -1079,6 +1220,7 @@ class VramPriorityJobQueue:
             queue_position=queue_pos,
             created_at=rec.created_at,
             started_at=rec.started_at,
+            started_at_ts=round((rec.started_at or rec.created_at).timestamp(), 3),
             finished_at=rec.finished_at,
             step_duration_s=(
                 round(rec.step_duration_s, 3) if rec.step_duration_s is not None else None

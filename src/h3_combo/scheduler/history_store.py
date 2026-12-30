@@ -101,12 +101,15 @@ def load_snapshot_from_disk(
         logger.debug("忽略损坏或不兼容的任务元数据 %s：%s", meta_file, exc)
         return None
 
+    fallback_ts = round((snap.started_at or snap.created_at).timestamp(), 3)
     artifact_paths: dict[str, Path] = {}
     valid_artifacts: list[Any] = []
     for art in snap.artifacts:
         fpath = job_dir / Path(art.filename).name
         if fpath.is_file():
             artifact_paths[art.filename] = fpath.resolve()
+            if getattr(art, "generated_at", None) is None:
+                art = art.model_copy(update={"generated_at": fallback_ts})
             valid_artifacts.append(art)
 
     refs_dir = job_dir / "refs"

@@ -120,6 +120,7 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
             adminOwnerFilter={jobMonitor.adminOwnerFilter}
             isSyncingServerJobs={jobMonitor.isSyncingServerJobs}
             onAdminOwnerFilterChange={jobMonitor.setAdminOwnerFilter}
+            onServerFiltersChange={jobMonitor.applyServerFilters}
             onSyncServerJobs={() => jobMonitor.syncServerJobs()}
             onSwitchUserId={jobMonitor.switchUserId}
             onResetUserId={jobMonitor.resetUserId}
