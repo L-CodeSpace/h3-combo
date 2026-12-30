@@ -91,7 +91,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             level="INFO",
             logger_name="h3_combo.server",
             message=(
-                f"H3-Combo v0.5.10 服务已启动（引擎={container.hardware.effective_engine.value}，"
+                f"H3-Combo v0.5.11 服务已启动（引擎={container.hardware.effective_engine.value}，"
                 f"设备={container.hardware.device_name}，日志={container.log_store.log_file}）"
             ),
         )
@@ -105,7 +105,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：纯 Tela 原生视频与图像创作引擎",
-        version="0.5.10",
+        version="0.5.11",
         description=(
             "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务（项目仓库："
             "https://github.com/L-CodeSpace/h3-combo/ ）。\n\n"
@@ -133,8 +133,12 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             " `job_id`、`started_after`/`started_before`（Unix 秒/毫秒或 ISO-8601）、"
             "`media_type`（`image`/`video`）与 `q` 组合检索；`POST /assets/from-artifact` 支持"
             "复用产物或归档参考素材。\n"
-            "- **显存驻留感知与热停泊**：`GET /system/status` 返回 `queue.resident_model`"
-            "（同家族直出免重载）；`POST /system/tela/release` 支持热停泊归还显存"
+            "- **显存驻留感知、120s 亲和排队与等待预估**：`GET /system/status` 返回 "
+            "`queue.resident_model`（同家族直出免重载）与 "
+            "`queue.estimated_queue_remaining_seconds`；单卡队列采用 120s "
+            "时间预算同主干亲和防饿死调度，并在 `JobProgressSnapshot` 与 SSE 流实时推送 "
+            "`queue_position`、`queue_wait_seconds`、`estimated_load_seconds`、`eta_seconds` "
+            "及缺失权重提示 `missing_weights_gib`；`POST /system/tela/release` 支持热停泊归还显存"
             "（`mode=vram`）或彻底释放（`mode=full`）。\n\n"
             "### 身份隔离与请求头\n"
             "- **普通调用免登录**：不传 `X-H3-Owner-Id` 提交的任务归为公开产物"

@@ -561,11 +561,11 @@ class TelaSession:
         relay_x2 = isinstance(recipe, VideoRecipe) and recipe.upscaler == "relayvsr-x2"
         eff_steps = steps if steps is not None else recipe.steps
         # 同模型家族（H3 家族共用 libtela-slerp.so，Ideogram 4.6 独立 libtela.so）
-        # 且同用户会话内复用子进程，通过 tela_set 原地热切换参数（未变权重零重载）。
-        key: tuple[Any, ...] = (is_ideogram, relay_x2, owner_id)
+        # 跨用户共享常驻 CUDA 子进程与持久化文本编码缓存，避免多用户排队时重复 65s 冷重载。
+        key: tuple[Any, ...] = (is_ideogram, relay_x2)
         init_params: dict[str, Any] = {
             "hf_token": self.hf_token,
-            "tela_cache_dir": _owner_cache_dir(self.cache_dir, owner_id),
+            "tela_cache_dir": _owner_cache_dir(self.cache_dir, None),
             "cached_runtime": self._runtime_cache,
         }
         prev_unload_s = 0.0

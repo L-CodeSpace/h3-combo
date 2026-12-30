@@ -769,21 +769,96 @@ export function JobReuseActions({
   );
 }
 
+export function formatEtaBrief(seconds: number | null | undefined): string | null {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) {
+    return null;
+  }
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 1) return null;
+  if (s < 60) return `约 ${s} 秒`;
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  if (mins < 60) {
+    return rem >= 5 ? `约 ${mins} 分 ${rem} 秒` : `约 ${mins} 分钟`;
+  }
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `约 ${hrs} 小时 ${remMins} 分` : `约 ${hrs} 小时`;
+}
+
 export function JobActiveProgress({
   snap,
 }: {
   snap: JobProgressSnapshot;
 }) {
-  return (
-    <div className="space-y-1.5">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
-        <span>
-          {snap.message ||
-            (snap.status === "queued" && snap.queue_position !== null
-              ? `前面还有 ${Math.max(snap.queue_position - 1, 0)} 个作品排队中...`
-              : JOB_STAGE_LABELS[snap.stage])}
-        </span>
+  if (snap.status === "queued") {
+    const pos = snap.queue_position;
+    const waitLabel = formatEtaBrief(snap.queue_wait_seconds);
+    const totalLabel = formatEtaBrief(snap.eta_seconds);
+    const loadS =
+      typeof snap.estimated_load_seconds === "number" &&
+      Number.isFinite(snap.estimated_load_seconds)
+        ? Math.round(snap.estimated_load_seconds)
+        : null;
+    const loadHint =
+      loadS === null
+        ? null
+        : loadS <= 0
+          ? "免换模"
+          : `含约 ${loadS}s 载入`;
+    const missingGib =
+      typeof snap.missing_weights_gib === "number" &&
+      snap.missing_weights_gib > 0.01
+        ? snap.missing_weights_gib
+        : null;
+
+    return (
+      <div className="space-y-1 text-[11px] text-muted-foreground tabular-nums">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+          <span>
+            {pos !== null
+              ? `排队第 ${pos} 位${waitLabel ? ` · 预计等待 ${waitLabel}` : ""}`
+              : snap.message || "等待调度中..."}
+          </span>
+          {(loadHint || totalLabel) && (
+            <span className="text-[10.5px] text-muted-foreground/90">
+              {loadHint ? `${loadHint}` : ""}
+              {loadHint && totalLabel ? " · " : ""}
+              {totalLabel ? `总完成${totalLabel}` : ""}
+            </span>
+          )}
+        </div>
+        {missingGib !== null && (
+          <div className="text-[10.5px] text-amber-600 dark:text-amber-400">
+            需首次下载约 {missingGib.toFixed(1)} GiB 权重（预估不含网速耗时）
+          </div>
+        )}
       </div>
+    );
+  }
+
+  const remLabel = formatEtaBrief(snap.eta_seconds);
+  const missingGib =
+    typeof snap.missing_weights_gib === "number" &&
+    snap.missing_weights_gib > 0.01
+      ? snap.missing_weights_gib
+      : null;
+
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
+        <span>{snap.message || JOB_STAGE_LABELS[snap.stage]}</span>
+        {remLabel && (
+          <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground/90">
+            预计剩余 {remLabel}
+          </span>
+        )}
+      </div>
+      {missingGib !== null && (
+        <div className="text-[10.5px] text-amber-600 dark:text-amber-400 tabular-nums">
+          含首次下载约 {missingGib.toFixed(1)} GiB 权重（不含网速耗时）
+        </div>
+      )}
     </div>
   );
 }

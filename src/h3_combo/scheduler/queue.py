@@ -43,6 +43,18 @@ from h3_combo.scheduler.errors import (
     BenchmarkBusyError,
     JobNotFoundError,
 )
+from h3_combo.scheduler.eta import (
+    DEFAULT_AFFINITY_JUMP_BUDGET_S,
+    AffinityState,
+    JobEstimate,
+    QueuedJobSpec,
+    QueueTimingEstimator,
+    TransitionKind,
+    classify_transition,
+    pick_next_index,
+    recipe_affinity,
+    simulate_queue,
+)
 from h3_combo.scheduler.history_store import (
     cleanup_output_dirs,
     guess_mime,
@@ -146,6 +158,18 @@ class JobProgressSnapshot(BaseModel):
     finished_at: datetime | None = Field(description="结束时间（UTC）。")
     step_duration_s: float | None = Field(default=None, description="平均每步耗时（秒/步）。")
     eta_seconds: float | None = Field(default=None, description="预计剩余完成时间（秒）。")
+    queue_wait_seconds: float | None = Field(
+        default=None,
+        description="排队中距离开始执行的预计等待秒数（含前序任务与模型切换载入）。",
+    )
+    estimated_load_seconds: float | None = Field(
+        default=None,
+        description="本任务预计的模型切换/权重载入秒数（0 表示免重载热复用）。",
+    )
+    missing_weights_gib: float | None = Field(
+        default=None,
+        description="所需权重尚未缓存到本地时的缺失体积（GiB，不含首次下载网速耗时）。",
+    )
     thumbnail_url: str | None = Field(
         default=None, description="轻量缩略图下载路径（如视频封面 thumb.webp）。"
     )
@@ -226,6 +250,10 @@ class QueueSummary(BaseModel):
     total_queued: int = Field(description="当前总排队任务数。")
     running_feature: FeatureId | None = Field(description="当前正在 GPU 上运行的功能 ID。")
     queued_by_feature: dict[FeatureId, int] = Field(description="按功能统计的排队任务数。")
+    estimated_queue_remaining_seconds: float | None = Field(
+        default=None,
+        description="当前运行任务与全部排队任务的预计总剩余完成秒数（空闲时为 null）。",
+    )
 
 
 ProgressReporter = Callable[[JobStage, int, int, str], None]
@@ -275,6 +303,9 @@ class _JobRecord:
     tela_recipe: VideoRecipe | ImageRecipe | None = None
     benchmark: BenchmarkRunner | None = None
     stage_progress: float | None = None
+    skipped_budget_s: float = 0.0
+    planned_load_s: float = 0.0
+    planned_transition: TransitionKind = "reuse"
 
     @property
     def display_name(self) -> str:
@@ -379,6 +410,9 @@ class VramPriorityJobQueue:
         output_ttl_hours: float = 0.0,
         output_max_gb: float = 0.0,
         activity: ServerActivityTracker | None = None,
+        jump_budget_s: float = DEFAULT_AFFINITY_JUMP_BUDGET_S,
+        missing_weights_fn: Callable[[VideoRecipe | ImageRecipe, dict[str, Any]], float]
+        | None = None,
     ) -> None:
         self._hardware = hardware
         self._output_root = output_root
@@ -391,6 +425,11 @@ class VramPriorityJobQueue:
         self._output_ttl_hours = output_ttl_hours
         self._output_max_gb = output_max_gb
         self._activity = activity
+        self._jump_budget_s = max(0.0, float(jump_budget_s))
+        self._missing_weights_fn = missing_weights_fn
+        self._estimator = QueueTimingEstimator()
+        self._last_queue_broadcast_ts = 0.0
+        self._mock_last_affinity: AffinityState | None = None
 
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -645,8 +684,10 @@ class VramPriorityJobQueue:
             self._archive_references_locked(rec, payload)
             self._jobs[job_id] = rec
             self._pending_ids.append(job_id)
+            estimates, _ = self._simulate_queue_locked()
             self._persist_job_meta_locked(rec)
-            snapshot = self._build_snapshot_locked(rec)
+            snapshot = self._build_snapshot_locked(rec, estimates=estimates)
+            self._broadcast_queued_snapshots_locked(force=True, exclude_id=job_id)
             self._cond.notify_all()
             return snapshot
 
@@ -773,6 +814,7 @@ class VramPriorityJobQueue:
                 self._persist_job_meta_locked(rec)
                 snap = self._build_snapshot_locked(rec)
                 self._publish_locked(snap)
+                self._broadcast_queued_snapshots_locked(force=True)
                 return snap
 
             if rec.status == JobStatus.RUNNING:
@@ -991,7 +1033,9 @@ class VramPriorityJobQueue:
             )
             total = len(filtered)
             page = filtered[offset : offset + limit]
-            snapshots = [self._build_snapshot_locked(rec) for rec in page]
+            has_active = any(r.status in (JobStatus.QUEUED, JobStatus.RUNNING) for r in page)
+            estimates = self._simulate_queue_locked()[0] if has_active else None
+            snapshots = [self._build_snapshot_locked(rec, estimates=estimates) for rec in page]
             return snapshots, total, owner_stats
 
     def list_artifacts(
@@ -1162,6 +1206,9 @@ class VramPriorityJobQueue:
                     self._tela.active_recipe,
                     self._tela.active_video_mode,
                 )
+            est_total_rem: float | None = None
+            if running_rec is not None or self._pending_ids:
+                _, est_total_rem = self._simulate_queue_locked()
             return QueueSummary(
                 tela_resident=resident,
                 tela_parked=parked,
@@ -1171,6 +1218,7 @@ class VramPriorityJobQueue:
                 total_queued=len(self._pending_ids),
                 running_feature=running_feature,
                 queued_by_feature=by_feat,
+                estimated_queue_remaining_seconds=est_total_rem,
             )
 
     async def subscribe(self, job_id: str) -> AsyncIterator[JobProgressSnapshot]:
@@ -1200,10 +1248,94 @@ class VramPriorityJobQueue:
                     if not self._subscribers[job_id]:
                         del self._subscribers[job_id]
 
-    def _build_snapshot_locked(self, rec: _JobRecord) -> JobProgressSnapshot:
+    def _current_resident_affinity_locked(self) -> AffinityState | None:
+        if self._tela.ready and self._tela.active_recipe is not None:
+            return recipe_affinity(self._tela.active_recipe, parked=self._tela.parked)
+        if self._hardware.effective_engine == EngineMode.MOCK:
+            return self._mock_last_affinity
+        return None
+
+    def _simulate_queue_locked(self) -> tuple[dict[str, JobEstimate], float]:
+        running_rec = (
+            self._jobs[self._running_job_id]
+            if self._running_job_id and self._running_job_id in self._jobs
+            else None
+        )
+        running_elapsed = 0.0
+        if running_rec is not None and running_rec.started_at is not None:
+            running_elapsed = max(0.0, (datetime.now(UTC) - running_rec.started_at).total_seconds())
+        pending_specs = [
+            QueuedJobSpec(
+                job_id=jid,
+                recipe=self._jobs[jid].tela_recipe,
+                payload=self._jobs[jid].payload,
+                skipped_budget_s=self._jobs[jid].skipped_budget_s,
+            )
+            for jid in self._pending_ids
+            if jid in self._jobs
+        ]
+        return simulate_queue(
+            running_job_id=running_rec.job_id if running_rec is not None else None,
+            running_recipe=running_rec.tela_recipe if running_rec is not None else None,
+            running_payload=running_rec.payload if running_rec is not None else None,
+            running_elapsed_s=running_elapsed,
+            running_step=running_rec.step if running_rec is not None else 0,
+            running_total_steps=running_rec.total_steps if running_rec is not None else 0,
+            running_step_duration_s=(
+                running_rec.step_duration_s if running_rec is not None else None
+            ),
+            running_load_s=running_rec.planned_load_s if running_rec is not None else 0.0,
+            resident_state=self._current_resident_affinity_locked(),
+            pending=pending_specs,
+            estimator=self._estimator,
+            jump_budget_s=self._jump_budget_s,
+            missing_gib_fn=self._missing_weights_fn,
+        )
+
+    def _broadcast_queued_snapshots_locked(
+        self, *, force: bool = False, exclude_id: str | None = None
+    ) -> None:
+        if not self._pending_ids:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_queue_broadcast_ts) < 3.0:
+            return
+        targets = [
+            jid
+            for jid in self._pending_ids
+            if jid != exclude_id and jid in self._jobs and self._subscribers.get(jid)
+        ]
+        if not targets:
+            return
+        self._last_queue_broadcast_ts = now
+        estimates, _ = self._simulate_queue_locked()
+        for jid in targets:
+            self._publish_locked(self._build_snapshot_locked(self._jobs[jid], estimates=estimates))
+
+    def _build_snapshot_locked(
+        self,
+        rec: _JobRecord,
+        *,
+        estimates: dict[str, JobEstimate] | None = None,
+    ) -> JobProgressSnapshot:
         queue_pos: int | None = None
-        if rec.status == JobStatus.QUEUED and rec.job_id in self._pending_ids:
-            queue_pos = self._pending_ids.index(rec.job_id) + 1
+        queue_wait: float | None = None
+        est_load: float | None = None
+        eta_val: float | None = round(rec.eta_seconds, 1) if rec.eta_seconds is not None else None
+        missing_gib: float | None = None
+
+        if rec.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+            eff_est = estimates if estimates is not None else self._simulate_queue_locked()[0]
+            est = eff_est.get(rec.job_id)
+            if est is not None:
+                queue_pos = est.queue_position
+                queue_wait = est.queue_wait_seconds if rec.status == JobStatus.QUEUED else 0.0
+                est_load = est.estimated_load_seconds
+                eta_val = est.eta_seconds
+                missing_gib = est.missing_weights_gib
+            elif rec.status == JobStatus.QUEUED and rec.job_id in self._pending_ids:
+                queue_pos = self._pending_ids.index(rec.job_id) + 1
+
         thumb_url = next(
             (art.download_url for art in rec.artifacts if art.filename == "thumb.webp"),
             None,
@@ -1229,7 +1361,10 @@ class VramPriorityJobQueue:
             step_duration_s=(
                 round(rec.step_duration_s, 3) if rec.step_duration_s is not None else None
             ),
-            eta_seconds=round(rec.eta_seconds, 1) if rec.eta_seconds is not None else None,
+            eta_seconds=eta_val,
+            queue_wait_seconds=queue_wait,
+            estimated_load_seconds=est_load,
+            missing_weights_gib=missing_gib,
             thumbnail_url=thumb_url,
             artifacts=tuple(rec.artifacts),
             references=tuple(rec.references),
@@ -1245,9 +1380,45 @@ class VramPriorityJobQueue:
     def _pick_next_job_locked(self) -> _JobRecord | None:
         if not self._pending_ids:
             return None
-        chosen_id = self._pending_ids.pop(0)
+        current_state = self._current_resident_affinity_locked()
+        pending_specs = [
+            QueuedJobSpec(
+                job_id=jid,
+                recipe=self._jobs[jid].tela_recipe,
+                payload=self._jobs[jid].payload,
+                skipped_budget_s=self._jobs[jid].skipped_budget_s,
+            )
+            for jid in self._pending_ids
+            if jid in self._jobs
+        ]
+        pick_idx = pick_next_index(
+            pending_specs,
+            current_state,
+            self._estimator,
+            jump_budget_s=self._jump_budget_s,
+        )
+        chosen_id = self._pending_ids.pop(pick_idx)
+        rec = self._jobs[chosen_id]
+        if rec.tela_recipe is not None:
+            next_aff = recipe_affinity(rec.tela_recipe, parked=False)
+            trans = classify_transition(current_state, next_aff)
+            est_load = self._estimator.estimate_load_s(trans)
+            est_infer = self._estimator.estimate_infer_s(
+                rec.tela_recipe,
+                rec.payload,
+                cold_encoder=trans in ("cold_ideogram", "cold_h3"),
+            )
+            rec.planned_transition = trans
+            rec.planned_load_s = est_load
+            if pick_idx > 0 and self._pending_ids:
+                head_rec = self._jobs.get(self._pending_ids[0])
+                if head_rec is not None:
+                    head_rec.skipped_budget_s += est_load + est_infer
+        else:
+            rec.planned_transition = "reuse"
+            rec.planned_load_s = 0.0
         self._running_job_id = chosen_id
-        return self._jobs[chosen_id]
+        return rec
 
     def _publish_inference_activity(self, rec: _JobRecord) -> None:
         if self._activity is None:
@@ -1287,6 +1458,7 @@ class VramPriorityJobQueue:
                 rec.message = message
                 self._publish_locked(self._build_snapshot_locked(rec))
                 self._publish_inference_activity(rec)
+                self._broadcast_queued_snapshots_locked(force=False)
 
         return _report
 
@@ -1338,12 +1510,25 @@ class VramPriorityJobQueue:
 
     def _run_tela(self, rec: _JobRecord, recipe: VideoRecipe | ImageRecipe) -> None:
         report = self._make_progress_reporter(rec)
+        denoise_start_t: float | None = None
+        last_step_seen = 0
 
         def notify(message: str, fraction: float | None, step_num: int | None = None) -> None:
+            nonlocal denoise_start_t, last_step_seen
             logger.info("Tela [%s] %s", rec.job_id[:8], message)
+            now_t = time.monotonic()
             with self._lock:
                 rec.stage_progress = fraction
                 step_val = rec.step if step_num is None else max(0, min(rec.total_steps, step_num))
+                if step_num is not None:
+                    if step_val == 0 and "开始去噪" in message:
+                        denoise_start_t = now_t
+                    elif step_val > last_step_seen:
+                        if denoise_start_t is None:
+                            denoise_start_t = now_t
+                        elif now_t > denoise_start_t:
+                            rec.step_duration_s = (now_t - denoise_start_t) / step_val
+                        last_step_seen = step_val
                 report(JobStage.TELA, step_val, rec.total_steps, message)
 
         def mock_notify(message: str, fraction: float | None) -> None:
@@ -1390,6 +1575,7 @@ class VramPriorityJobQueue:
                 return
             with self._lock:
                 rec.metrics = metrics
+                self._mock_last_affinity = recipe_affinity(recipe, parked=False)
             self._finish_single_job(rec, outputs)
             return
 
@@ -1460,6 +1646,19 @@ class VramPriorityJobQueue:
         )
         with self._lock:
             rec.metrics = metrics
+            obs_load = float(metrics.get("load_s") or 0.0) + float(
+                metrics.get("reconfigure_s") or 0.0
+            )
+            obs_elapsed = float(metrics.get("elapsed_s") or 0.0) + float(
+                metrics.get("matting_s") or 0.0
+            )
+            self._estimator.record_observation(
+                transition=rec.planned_transition,
+                recipe=recipe,
+                payload=rec.payload,
+                load_s=obs_load,
+                elapsed_s=obs_elapsed,
+            )
         self._finish_single_job(rec, final_outputs)
 
     def _run_benchmark(self, rec: _JobRecord, run: BenchmarkRunner) -> None:
@@ -1494,7 +1693,9 @@ class VramPriorityJobQueue:
                 if rec.started_at is None:
                     rec.started_at = datetime.now(UTC)
                 rec.message = "正在准备对比测试..." if rec.benchmark else "准备 Tela 生成"
-                self._publish_locked(self._build_snapshot_locked(rec))
+                estimates, _ = self._simulate_queue_locked()
+                self._publish_locked(self._build_snapshot_locked(rec, estimates=estimates))
+                self._broadcast_queued_snapshots_locked(force=True)
                 self._publish_inference_activity(rec)
                 if self._activity is not None:
                     self._activity.record_event(

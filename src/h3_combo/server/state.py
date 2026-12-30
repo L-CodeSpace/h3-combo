@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
+from typing import Any
 
+from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
 from h3_combo.config import AppSettings, HardwareProfile, probe_hardware
 from h3_combo.pipelines import AssetStore, OnnxMattingService, PromptLlmService
 from h3_combo.scheduler import ServerActivityTracker, VramPriorityJobQueue
+from h3_combo.scheduler.eta import recipe_bundle_ids
 from h3_combo.server.log_store import InMemoryFileLogStore
 from h3_combo.tela_assets import TelaWeightPrefetcher
 
@@ -49,6 +53,35 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         mock=hardware.effective_engine.value == "mock",
         hf_token=hf_token,
     )
+    prefetcher = TelaWeightPrefetcher(hf_token=hf_token)
+
+    cache_lock = threading.Lock()
+    bundle_missing_cache: dict[str, float] = {}
+    bundle_cache_ts = 0.0
+
+    def _missing_weights_gib(recipe: VideoRecipe | ImageRecipe, payload: dict[str, Any]) -> float:
+        nonlocal bundle_cache_ts
+        if hardware.effective_engine.value == "mock":
+            return 0.0
+        now = time.monotonic()
+        with cache_lock:
+            if not bundle_missing_cache or (now - bundle_cache_ts) >= 15.0:
+                try:
+                    snap = prefetcher.snapshot()
+                    bundles = snap.get("bundles") or []
+                    bundle_missing_cache.clear()
+                    for b in bundles:
+                        bid = str(b.get("bundle_id", ""))
+                        if bid:
+                            bundle_missing_cache[bid] = float(b.get("missing_gib") or 0.0)
+                    bundle_cache_ts = now
+                except Exception:
+                    return 0.0
+            total = 0.0
+            for bid in recipe_bundle_ids(recipe, payload):
+                total += bundle_missing_cache.get(bid, 0.0)
+            return round(total, 2)
+
     queue = VramPriorityJobQueue(
         hardware=hardware,
         output_root=cfg.output_dir,
@@ -59,8 +92,8 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         output_ttl_hours=cfg.output_ttl_hours,
         output_max_gb=cfg.output_max_gb,
         activity=activity,
+        missing_weights_fn=_missing_weights_gib,
     )
-    prefetcher = TelaWeightPrefetcher(hf_token=hf_token)
     return AppContainer(
         settings=cfg,
         hardware=hardware,

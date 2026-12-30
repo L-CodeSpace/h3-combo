@@ -34,7 +34,7 @@
    - Upload new file: `POST /assets/upload` (multipart `file`, returns `asset_id`).
    - Zero-upload reuse from an existing job artifact or archived reference: `POST /assets/from-artifact` (`{"job_id", "filename", "source": "artifact" | "reference", "extract_frame": "none" | "first" | "last"}`).
 3. **Submit job(s)**: `POST /jobs/image/tela` or `POST /jobs/video/tela` -> returns `202 Accepted` with `list[JobProgressSnapshot]`.
-4. **Track progress**: poll `GET /jobs/{job_id}` or subscribe to SSE `GET /jobs/{job_id}/events` until `status` is `"completed" | "failed" | "cancelled"`.
+4. **Track progress & queue ETA**: poll `GET /jobs/{job_id}` or subscribe to SSE `GET /jobs/{job_id}/events` until `status` is `"completed" | "failed" | "cancelled"`. The queue uses 120s time-budget same-backbone affinity scheduling (anti-starvation) and streams live `queue_position`, `queue_wait_seconds`, `estimated_load_seconds`, `eta_seconds`, and `missing_weights_gib` (if weights are not cached locally).
 5. **Download outputs & references**:
    - Artifacts: `GET /jobs/{job_id}/artifacts/{filename}`
    - Archived inputs: `GET /jobs/{job_id}/references/{filename}`

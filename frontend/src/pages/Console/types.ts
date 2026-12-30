@@ -114,6 +114,7 @@ export interface QueueSummary {
   total_queued: number;
   running_feature: FeatureId | null;
   queued_by_feature: Partial<Record<FeatureId, number>>;
+  estimated_queue_remaining_seconds?: number | null;
 }
 
 export interface SystemStatusResponse {
@@ -289,6 +290,9 @@ export interface JobProgressSnapshot {
   finished_at: string | null;
   step_duration_s?: number | null;
   eta_seconds?: number | null;
+  queue_wait_seconds?: number | null;
+  estimated_load_seconds?: number | null;
+  missing_weights_gib?: number | null;
   thumbnail_url?: string | null;
   artifacts: ArtifactMeta[];
   references?: ReferenceInputMeta[];

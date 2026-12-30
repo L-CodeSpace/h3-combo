@@ -1,0 +1,418 @@
+"""轻量权重载入与推理耗时估算器 + 120s 时间预算同模型亲和调度模拟。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
+
+Recipe = ImageRecipe | VideoRecipe
+TransitionKind = Literal[
+    "reuse",
+    "park_resume",
+    "lora_switch",
+    "backbone_switch",
+    "cold_ideogram",
+    "cold_h3",
+]
+
+# 默认防饿死时间预算（秒）：队首异模型任务最多允许被同主干任务累计插队 120 秒。
+DEFAULT_AFFINITY_JUMP_BUDGET_S: float = 120.0
+
+# 基于 NVIDIA L4 实测的 5 档权重载入初始经验值（秒），随实跑 EMA 自动微调。
+_DEFAULT_LOAD_S: dict[TransitionKind, float] = {
+    "reuse": 0.0,
+    "park_resume": 5.0,
+    "lora_switch": 7.0,
+    "cold_ideogram": 34.0,
+    "cold_h3": 68.0,
+    "backbone_switch": 70.0,
+}
+
+# 初始推理耗时基线（秒，不含权重载入）
+_DEFAULT_INFER_S: dict[str, float] = {
+    "h3_image_1mp": 4.8,
+    "h3_image_4mp": 18.0,
+    "ideogram_1mp_12": 10.5,
+    "video_dwd_480_3s": 25.0,
+    "video_vae_480_5s": 58.0,
+    "video_ref2va_480_3s": 68.0,
+}
+
+_MATTING_S: dict[str, float] = {
+    "ben2": 9.5,
+    "birefnet": 21.0,
+}
+
+
+@dataclass(frozen=True)
+class AffinityState:
+    """Tela 驻留会话的模型亲和指纹，用于判断切换代价与同模型优先调度。"""
+
+    process_group: Literal["ideogram", "h3", "h3_relay"]
+    backbone: str
+    lora: str
+    parked: bool = False
+
+
+def recipe_affinity(recipe: Recipe, *, parked: bool = False) -> AffinityState:
+    """将图像/视频配方归一化为模型亲和状态。"""
+    if isinstance(recipe, ImageRecipe):
+        if recipe.model == "ideogram-4.6":
+            return AffinityState(
+                process_group="ideogram",
+                backbone="ideogram-4.6",
+                lora="",
+                parked=parked,
+            )
+        return AffinityState(
+            process_group="h3",
+            backbone="tela-image",
+            lora="",
+            parked=parked,
+        )
+    proc_group: Literal["h3", "h3_relay"] = "h3_relay" if recipe.upscaler == "relayvsr-x2" else "h3"
+    return AffinityState(
+        process_group=proc_group,
+        backbone=recipe.model,
+        lora=f"{recipe.sampler}:{recipe.decoder}",
+        parked=parked,
+    )
+
+
+def classify_transition(
+    prev: AffinityState | None,
+    nxt: AffinityState,
+) -> TransitionKind:
+    """根据前后两个模型亲和状态判定权重载入/切换档位。"""
+    if prev is None or prev.process_group != nxt.process_group:
+        return "cold_ideogram" if nxt.backbone == "ideogram-4.6" else "cold_h3"
+    if prev.backbone != nxt.backbone:
+        return "backbone_switch"
+    if prev.parked:
+        return "park_resume"
+    if prev.lora != nxt.lora:
+        return "lora_switch"
+    return "reuse"
+
+
+def recipe_bundle_ids(recipe: Recipe, payload: dict[str, Any]) -> tuple[str, ...]:
+    """返回该配方运行时依赖的本地权重包 ID（用于标注缺失权重体积）。"""
+    bundles: list[str] = []
+    if isinstance(recipe, ImageRecipe):
+        bundles.append("ideogram_46" if recipe.model == "ideogram-4.6" else "h3_image")
+        if payload.get("remove_background"):
+            m = str(payload.get("matting_model") or "ben2")
+            bundles.append("matting_birefnet" if m == "birefnet" else "matting_ben2")
+    else:
+        if recipe.model == "tela-ref2va-int8":
+            bundles.append("ref2va")
+        elif recipe.decoder == "dwd":
+            bundles.append("pih3_dwd")
+        else:
+            bundles.append("pih3_vae")
+    return tuple(bundles)
+
+
+@dataclass(frozen=True)
+class QueuedJobSpec:
+    """用于纯函数队列模拟与亲和选单的只读任务视图。"""
+
+    job_id: str
+    recipe: Recipe | None
+    payload: dict[str, Any]
+    skipped_budget_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class JobEstimate:
+    """单个排队或运行中任务的预估耗时快照。"""
+
+    queue_position: int | None
+    queue_wait_seconds: float
+    estimated_load_seconds: float
+    estimated_infer_seconds: float
+    eta_seconds: float
+    missing_weights_gib: float | None = None
+
+
+class QueueTimingEstimator:
+    """轻量权重载入 + 推理耗时估算器（实测基准 + 指数滑动平均 EMA 自校准）。"""
+
+    def __init__(self, *, alpha: float = 0.3) -> None:
+        self._alpha = alpha
+        self._load_ema: dict[TransitionKind, float] = dict(_DEFAULT_LOAD_S)
+        self._infer_ema: dict[str, float] = dict(_DEFAULT_INFER_S)
+
+    def estimate_load_s(self, transition: TransitionKind) -> float:
+        return round(max(0.0, self._load_ema.get(transition, 30.0)), 1)
+
+    def _infer_bucket(self, recipe: Recipe) -> str:
+        if isinstance(recipe, ImageRecipe):
+            if recipe.model == "ideogram-4.6":
+                return "ideogram_1mp_12"
+            return "h3_image_4mp" if recipe.canvas == "min-4mp" else "h3_image_1mp"
+        if recipe.model == "tela-ref2va-int8":
+            return "video_ref2va_480_3s"
+        if recipe.decoder == "dwd":
+            return "video_dwd_480_3s"
+        return "video_vae_480_5s"
+
+    def estimate_infer_s(
+        self,
+        recipe: Recipe | None,
+        payload: dict[str, Any],
+        *,
+        cold_encoder: bool = False,
+    ) -> float:
+        """按模型、分辨率、步数、视频时长与抠图开关估算单条推理耗时（秒）。"""
+        if recipe is None:
+            return 120.0
+
+        width = int(payload.get("width") or (1024 if isinstance(recipe, ImageRecipe) else 1280))
+        height = int(payload.get("height") or (1024 if isinstance(recipe, ImageRecipe) else 768))
+        if width <= 0 or height <= 0:
+            width, height = 1024, 1024
+        pixels = max(width * height, 256 * 256)
+
+        if isinstance(recipe, ImageRecipe):
+            bucket = self._infer_bucket(recipe)
+            base = self._infer_ema[bucket]
+            if recipe.model == "ideogram-4.6":
+                steps = int(payload.get("steps") or recipe.steps)
+                scale = (pixels / (1024 * 1024)) ** 0.7 * (steps / 12.0)
+                est = max(4.0, base * max(0.45, scale))
+                if cold_encoder:
+                    est += 18.0
+            else:
+                if recipe.canvas == "min-4mp":
+                    eff_pixels = max(pixels, 4_000_000)
+                    scale = (eff_pixels / 4_000_000) ** 0.75
+                else:
+                    scale = (pixels / (1024 * 1024)) ** 0.75
+                est = max(3.0, base * max(0.55, scale))
+                if cold_encoder:
+                    est += 11.0
+            if payload.get("remove_background"):
+                m = str(payload.get("matting_model") or "ben2")
+                est += _MATTING_S.get(m, 9.5)
+            return round(est, 1)
+
+        # VideoRecipe
+        bucket = self._infer_bucket(recipe)
+        base = self._infer_ema[bucket]
+        dur = float(payload.get("duration_sec") or 5.0)
+        steps = int(payload.get("steps") or recipe.steps)
+        base_pixels = 832 * 480
+        pix_scale = (pixels / base_pixels) ** 0.85
+        if bucket == "video_dwd_480_3s":
+            dur_scale = dur / 3.0
+            step_scale = steps / 2.0
+        elif bucket == "video_ref2va_480_3s":
+            dur_scale = dur / 3.0
+            step_scale = steps / 4.0
+        else:
+            dur_scale = dur / 5.0
+            step_scale = steps / 4.0
+        est = max(12.0, base * max(0.5, pix_scale) * max(0.5, dur_scale) * max(0.5, step_scale))
+        if recipe.upscaler == "relayvsr-x2":
+            est *= 1.35
+        if cold_encoder:
+            est += 12.0
+        return round(est, 1)
+
+    def record_observation(
+        self,
+        *,
+        transition: TransitionKind,
+        recipe: Recipe,
+        payload: dict[str, Any],
+        load_s: float,
+        elapsed_s: float,
+    ) -> None:
+        """基于真实 CUDA 完成指标对载入与推理基准做轻量 EMA 平滑校准。"""
+        a = self._alpha
+        if transition != "reuse" and 0.2 <= load_s <= 300.0:
+            old_load = self._load_ema.get(transition, load_s)
+            self._load_ema[transition] = round((1.0 - a) * old_load + a * load_s, 2)
+
+        if 1.0 <= elapsed_s <= 900.0:
+            # 反推基准尺寸/步数下的归一化耗时再更新 EMA，避免不同分辨率互相污染
+            cold_enc = transition in ("cold_ideogram", "cold_h3")
+            est_now = self.estimate_infer_s(recipe, payload, cold_encoder=cold_enc)
+            bucket = self._infer_bucket(recipe)
+            old_base = self._infer_ema[bucket]
+            if est_now > 0.5:
+                ratio = min(max(elapsed_s / est_now, 0.4), 2.5)
+                target_base = old_base * ratio
+                self._infer_ema[bucket] = round((1.0 - a) * old_base + a * target_base, 2)
+
+
+def pick_next_index(
+    pending: Sequence[QueuedJobSpec],
+    current_state: AffinityState | None,
+    estimator: QueueTimingEstimator,
+    *,
+    jump_budget_s: float = DEFAULT_AFFINITY_JUMP_BUDGET_S,
+) -> int:
+    """确定性 120s 时间预算同模型亲和选单：返回下一条应出队的下标。
+
+    规则：
+    1. 队列 ≤ 1 条、无当前驻留模型、或队首是非 Tela 任务（如对比测试）→ 直接选队首 0。
+    2. 队首已是同主干（零主干重载）→ 直接选队首 0。
+    3. 队首已被累计插队耗时达到 jump_budget_s → 强制选队首 0（防饿死）。
+    4. 否则向后查找最早一条与 current_state 同主干的任务；若其预估耗时加上队首已累计
+       插队耗时不超过 jump_budget_s（或队首尚未被插过队且该任务单条 ≤ jump_budget_s），
+       则优先挑选该同主干任务，免去昂贵模型重载。
+    """
+    if len(pending) <= 1 or current_state is None:
+        return 0
+    head = pending[0]
+    if head.recipe is None:
+        return 0
+    head_aff = recipe_affinity(head.recipe)
+    if head_aff.process_group == current_state.process_group and (
+        head_aff.backbone == current_state.backbone
+    ):
+        return 0
+    if head.skipped_budget_s >= jump_budget_s:
+        return 0
+
+    for idx in range(1, len(pending)):
+        cand = pending[idx]
+        if cand.recipe is None:
+            continue
+        cand_aff = recipe_affinity(cand.recipe)
+        if (
+            cand_aff.process_group == current_state.process_group
+            and cand_aff.backbone == current_state.backbone
+        ):
+            trans = classify_transition(current_state, cand_aff)
+            cand_cost = estimator.estimate_load_s(trans) + estimator.estimate_infer_s(
+                cand.recipe, cand.payload, cold_encoder=False
+            )
+            if head.skipped_budget_s + cand_cost <= jump_budget_s:
+                return idx
+    return 0
+
+
+def simulate_queue(
+    *,
+    running_job_id: str | None,
+    running_recipe: Recipe | None,
+    running_payload: dict[str, Any] | None,
+    running_elapsed_s: float,
+    running_step: int,
+    running_total_steps: int,
+    running_step_duration_s: float | None,
+    running_load_s: float,
+    resident_state: AffinityState | None,
+    pending: Sequence[QueuedJobSpec],
+    estimator: QueueTimingEstimator,
+    jump_budget_s: float = DEFAULT_AFFINITY_JUMP_BUDGET_S,
+    missing_gib_fn: Callable[[Recipe, dict[str, Any]], float] | None = None,
+) -> tuple[dict[str, JobEstimate], float]:
+    """按确定性亲和调度顺序模拟全队列，返回每个任务的预估快照与队列总剩余秒数。"""
+    estimates: dict[str, JobEstimate] = {}
+    cursor_s = 0.0
+    sim_state = resident_state
+
+    # 1. 估算当前正在运行任务的剩余秒数
+    if running_job_id is not None:
+        r_infer = estimator.estimate_infer_s(
+            running_recipe,
+            running_payload or {},
+            cold_encoder=running_load_s >= 25.0,
+        )
+        if (
+            running_step > 0
+            and running_total_steps > 0
+            and running_step_duration_s is not None
+            and running_step_duration_s > 0.0
+        ):
+            steps_left = max(0, running_total_steps - running_step)
+            tail_s = 2.0 if isinstance(running_recipe, ImageRecipe) else 4.0
+            if (
+                isinstance(running_recipe, ImageRecipe)
+                and running_payload
+                and running_payload.get("remove_background")
+            ):
+                m = str(running_payload.get("matting_model") or "ben2")
+                tail_s += _MATTING_S.get(m, 9.5)
+            rem_s = max(1.0, steps_left * running_step_duration_s + tail_s)
+        else:
+            est_total = running_load_s + r_infer
+            rem_s = max(2.0, est_total - max(0.0, running_elapsed_s))
+        rem_s = round(rem_s, 1)
+        miss_r = (
+            missing_gib_fn(running_recipe, running_payload or {})
+            if (missing_gib_fn and running_recipe is not None)
+            else 0.0
+        )
+        estimates[running_job_id] = JobEstimate(
+            queue_position=None,
+            queue_wait_seconds=0.0,
+            estimated_load_seconds=round(running_load_s, 1),
+            estimated_infer_seconds=round(r_infer, 1),
+            eta_seconds=rem_s,
+            missing_weights_gib=round(miss_r, 2) if miss_r > 0.01 else None,
+        )
+        cursor_s = rem_s
+        if running_recipe is not None:
+            sim_state = recipe_affinity(running_recipe, parked=False)
+
+    # 2. 按同一亲和规则依次模拟剩余排队任务的真实执行顺序与耗时
+    sim_pending = list(pending)
+    position = 0
+    while sim_pending:
+        pick_idx = pick_next_index(
+            sim_pending,
+            sim_state,
+            estimator,
+            jump_budget_s=jump_budget_s,
+        )
+        chosen = sim_pending.pop(pick_idx)
+        position += 1
+
+        if chosen.recipe is not None:
+            next_aff = recipe_affinity(chosen.recipe, parked=False)
+            trans = classify_transition(sim_state, next_aff)
+            load_s = estimator.estimate_load_s(trans)
+            cold_enc = trans in ("cold_ideogram", "cold_h3")
+            infer_s = estimator.estimate_infer_s(
+                chosen.recipe, chosen.payload, cold_encoder=cold_enc
+            )
+            miss_gib = (
+                missing_gib_fn(chosen.recipe, chosen.payload) if missing_gib_fn is not None else 0.0
+            )
+            sim_state = next_aff
+        else:
+            load_s = 0.0
+            infer_s = 120.0
+            miss_gib = 0.0
+
+        # 如果发生了插队（pick_idx > 0），同步累减队首（模拟前序）的防饿死预算
+        if pick_idx > 0 and sim_pending:
+            head = sim_pending[0]
+            sim_pending[0] = QueuedJobSpec(
+                job_id=head.job_id,
+                recipe=head.recipe,
+                payload=head.payload,
+                skipped_budget_s=head.skipped_budget_s + load_s + infer_s,
+            )
+
+        wait_s = round(cursor_s, 1)
+        eta_s = round(cursor_s + load_s + infer_s, 1)
+        estimates[chosen.job_id] = JobEstimate(
+            queue_position=position,
+            queue_wait_seconds=wait_s,
+            estimated_load_seconds=round(load_s, 1),
+            estimated_infer_seconds=round(infer_s, 1),
+            eta_seconds=eta_s,
+            missing_weights_gib=round(miss_gib, 2) if miss_gib > 0.01 else None,
+        )
+        cursor_s = eta_s
+
+    return estimates, round(cursor_s, 1)

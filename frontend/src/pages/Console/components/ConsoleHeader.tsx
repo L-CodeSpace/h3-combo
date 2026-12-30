@@ -211,8 +211,23 @@ export function ConsoleHeader({
               <Badge
                 variant="outline"
                 className="h-6 gap-1.5 border-primary/40 bg-card/80 px-2.5 font-normal text-foreground tabular-nums"
+                title={
+                  queue.estimated_queue_remaining_seconds
+                    ? `全队列预计总剩余约 ${Math.round(queue.estimated_queue_remaining_seconds)} 秒（含模型切换载入）`
+                    : undefined
+                }
               >
-                <span>排队中 {queue.total_queued}</span>
+                <span>
+                  排队中 {queue.total_queued}
+                  {queue.estimated_queue_remaining_seconds &&
+                  queue.estimated_queue_remaining_seconds >= 1
+                    ? ` · 约 ${
+                        queue.estimated_queue_remaining_seconds < 60
+                          ? `${Math.round(queue.estimated_queue_remaining_seconds)} 秒`
+                          : `${Math.floor(queue.estimated_queue_remaining_seconds / 60)} 分 ${Math.round(queue.estimated_queue_remaining_seconds % 60)} 秒`
+                      }`
+                    : ""}
+                </span>
               </Badge>
             )}
           </div>

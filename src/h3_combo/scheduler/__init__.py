@@ -12,6 +12,10 @@ from h3_combo.scheduler.errors import (
     JobNotFoundError,
     SchedulerError,
 )
+from h3_combo.scheduler.eta import (
+    DEFAULT_AFFINITY_JUMP_BUDGET_S,
+    QueueTimingEstimator,
+)
 from h3_combo.scheduler.queue import (
     ArtifactMeta,
     BenchmarkResult,
@@ -24,6 +28,7 @@ from h3_combo.scheduler.queue import (
 )
 
 __all__ = [
+    "DEFAULT_AFFINITY_JUMP_BUDGET_S",
     "ActivityEvent",
     "ActivityEventLevel",
     "ActivityPhase",
@@ -38,6 +43,7 @@ __all__ = [
     "JobStage",
     "JobStatus",
     "QueueSummary",
+    "QueueTimingEstimator",
     "SchedulerError",
     "ServerActivitySnapshot",
     "ServerActivityTracker",
