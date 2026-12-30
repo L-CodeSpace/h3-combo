@@ -17,7 +17,7 @@ export interface TelaImageDraft extends NoiseDraft {
   width: number;
   height: number;
   count: number;
-  mode: "fast" | "quality" | "custom";
+  mode: "fast" | "balanced" | "quality" | "custom";
   custom?: ImageRecipe;
 }
 
@@ -26,7 +26,7 @@ interface Props extends TelaControls {
   onChange: (next: TelaImageDraft) => void;
 }
 
-const modes = [["fast", "极速"], ["quality", "高质量"], ["custom", "自定义"]] as const;
+const modes = [["quality", "高质量"], ["balanced", "均衡"], ["fast", "极速"], ["custom", "自定义"]] as const;
 
 export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit, refresh }: Props) {
   const [busy, setBusy] = useState(false);
@@ -37,6 +37,7 @@ export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit
   const fast = catalog && pixels >= catalog.image_fast_large_pixels ? catalog.image_fast_large : catalog?.image_fast;
   let recipe = fast;
   if (mode === "quality") recipe = catalog?.image_quality;
+  if (mode === "balanced") recipe = catalog?.image_balanced;
   if (mode === "custom") recipe = draft.custom ?? fast;
   const prompt = draft.prompt.trim();
   let problem = "";
@@ -111,7 +112,7 @@ export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit
               {modes.map(([id, label]) => (
                 <Button key={id} size="sm" aria-pressed={mode === id}
                   variant={mode === id ? "default" : "outline"}
-                  onClick={() => onChange({ ...draft, mode: id, custom: draft.custom ?? recipe })}>
+                  onClick={() => onChange({ ...draft, mode: id, custom: id === "custom" ? draft.custom ?? recipe : draft.custom })}>
                   {label}
                 </Button>
               ))}
@@ -122,12 +123,15 @@ export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit
                 {options("attention", "注意力", ["dense", "spark"])}
                 {options("spectral", "空间调度", ["off", "on"])}
                 {options("decoder", "图像解码", ["ostris", "h3-image-fp16"])}
+                {options("canvas", "生成尺寸", ["native", "min-4mp"])}
+                {options("cleanup", "图像降噪", ["raw", "flat"])}
                 {!canSpark && <p className="text-xs text-muted-foreground">当前图片不足 17 个稀疏块，建议使用 Dense。</p>}
               </>
             ) : recipe && catalog && (
               <p className="text-xs text-muted-foreground">
                 {[recipe.encoder, recipe.attention, recipe.spectral].map(k => catalog.labels[k]).join(" · ")}
-                {mode === "fast" ? " · 按尺寸选用加速组合" : " · 全程原分辨率去噪"}
+                {mode === "fast" ? " · 按尺寸选用加速组合" : " · " + catalog.labels[recipe.canvas]}
+                {recipe.cleanup === "flat" && " · 平坦区降噪"}
               </p>
             )}
           </div>

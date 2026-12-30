@@ -488,6 +488,8 @@ export type VideoRecipe = Record<RecipeField, string>;
 export interface ImageRecipe {
   model: "tela-image";
   decoder: "ostris" | "h3-image-fp16";
+  canvas: "native" | "min-4mp";
+  cleanup: "raw" | "flat";
   encoder: "text-w4a8" | "text-int8";
   attention: "dense" | "spark";
   spectral: "off" | "on";
@@ -496,11 +498,13 @@ export interface RecipeCatalog {
   image_fast: ImageRecipe;
   image_fast_large: ImageRecipe;
   image_quality: ImageRecipe;
+  image_balanced: ImageRecipe;
   image_spark_min_pixels: number;
   image_fast_large_pixels: number;
   default_tela: VideoRecipe;
   fast_tela: VideoRecipe;
   quality_tela: VideoRecipe;
+  balanced_tela: VideoRecipe;
   choices: VideoRecipe[];
   labels: Record<string, string>;
   max_groups: number;

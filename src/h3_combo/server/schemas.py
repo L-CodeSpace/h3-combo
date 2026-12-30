@@ -13,9 +13,7 @@ from h3_combo.acceleration import (
 from h3_combo.benchmark import COMPARISONS, default_runs
 from h3_combo.benchmark_recipes import (
     DEFAULT_TELA,
-    IMAGE_FAST,
-    IMAGE_FAST_LARGE,
-    IMAGE_FAST_LARGE_PIXELS,
+    IMAGE_QUALITY,
     IMAGE_SPARK_MIN_PIXELS,
     MAX_RECIPES,
     SUPPORTED,
@@ -105,11 +103,7 @@ class TelaImageRequest(TelaNoise):
 
     @property
     def resolved_recipe(self) -> ImageRecipe:
-        if self.recipe is not None:
-            return self.recipe
-        return (
-            IMAGE_FAST_LARGE if self.width * self.height >= IMAGE_FAST_LARGE_PIXELS else IMAGE_FAST
-        )
+        return self.recipe or IMAGE_QUALITY
 
     @model_validator(mode="after")
     def validate_image(self) -> TelaImageRequest:

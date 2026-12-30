@@ -106,7 +106,15 @@ Cell 3 的 `PRELOAD_FEATURES`、`COMPONENT_REPO_OVERRIDES` 也可通过同名 Se
 
 主干为 H3-Image Pruned INT8，Euler 6 步，CFG 1。沿用权重内的 PDD 时间表，避免显式传入 `steps=6` 时被 Tela 的通用时间表覆盖。解码可选 Ostris FP16 或 H3-Image 原版 FP16。自定义组合可切换 32B W4A8 / INT8 文本编码器、Dense / Spark 注意力和原分辨率 / Spectral。Spark 至少需要 17 个 64-token 视觉块，1024×1024 只有 16 个，界面会禁用该选项。大图使用 `spark-min-rows=0` 放开默认行数门槛，实际稀疏路径仍由原生内核按步判定。两种技术的原理及参数参见 [Tela 0.6.1](https://github.com/sfumato-ai/tela/blob/v0.6.1/docs/cli.md)。
 
-**极速** 使用 W4A8 文本编码器和 Spectral。达到 `image_fast_large_pixels`（12,582,912 像素）再叠加 Spark。切换阈值参考 Tela 的 12,288 行默认值，按目标图像估算，未对所有长宽比逐一测速。**高质量** 使用同一编码器和 Dense，全程原分辨率去噪。Spectral 可能改变构图，适合先快速选图。
+三个档位均使用 W4A8 文本编码器和 H3-Image 原版 FP16 解码器。旧的自定义配方省略新增字段时仍用 Ostris、原尺寸和未降噪输出。切换到任一新预设即可使用新参数。
+
+| 档位 | 空间与注意力 | 输出处理 |
+| --- | --- | --- |
+| **高质量（默认）** | Dense，关闭 Spectral。参考 [H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) 的最小生成面积，小图等比放大至约 419 万像素，向上对齐 32，最长边限制 4736。极端比例可能达不到该面积。 | 需要缩小时用 Lanczos 恢复请求尺寸，再按局部 RGB 对比度抑制平坦区颗粒。低反差细纹也可能减弱。 |
+| **均衡** | Dense，关闭 Spectral，直接按输出尺寸生成 | 保留原始纹理 |
+| **极速** | 按输出尺寸启用 Spectral，达到 `image_fast_large_pixels`（12,582,912 像素）再叠加 Spark | 保留原始纹理，空间调度可能改变构图 |
+
+自定义组合可独立选择 `decoder`（`h3-image-fp16` / `ostris`）、`canvas`（`min-4mp` / `native`）、`cleanup`（`flat` / `raw`）。`metrics.generation_size` 记录实际生成宽高，`flat_denoise` 标明是否执行平坦区处理，其时间包含在 `stage_wall_s.save` 里。视频不套用图片降噪。
 
 L4 单图抽样，种子 1729，均未命中文本缓存。下面的秒数为 DiT / 生成，生成包含当次文本编码、解码和 PNG 保存，不含权重准备与装载。
 
@@ -120,14 +128,13 @@ L4 单图抽样，种子 1729，均未命中文本缓存。下面的秒数为 Di
 
 图片和视频共用单卡队列。同一用户的相同图片组合可跨尺寸复用引擎及会话内的文本缓存。切换组合、切换图视频、空闲到期或主动释放时回收引擎和临时缓存。切换用户时图片会话也会重建。主动释放使用 `POST /models/tela/unload`。
 
-`POST /jobs/image/tela` 返回按种子排列的任务数组。宽高为 256～4736 的 32 倍数，总像素不超过 3552×4736。省略 `recipe` 自动选择极速档。可从 `GET /benchmarks/options` 获取 `image_fast`、`image_fast_large`、`image_quality` 和 `image_spark_min_pixels`。示例请求如下。
+`POST /jobs/image/tela` 返回按种子排列的任务数组。宽高为 256～4736 的 32 倍数，总像素不超过 3552×4736。省略 `recipe` 使用高质量档。可从 `GET /benchmarks/options` 获取 `image_quality`、`image_balanced`、`image_fast`、`image_fast_large` 和 `image_spark_min_pixels`。示例请求如下。
 
 ```json
 {
   "prompt": "A red panda on a mossy branch after rain, natural wildlife photograph",
   "width": 2048, "height": 2048, "seed": 1729, "count": 2,
-  "variation_strength": 25, "variation_seed": 8961,
-  "recipe": {"model":"tela-image","encoder":"text-w4a8","attention":"spark","spectral":"on"}
+  "variation_strength": 25, "variation_seed": 8961
 }
 ```
 
@@ -135,18 +142,19 @@ L4 单图抽样，种子 1729，均未命中文本缓存。下面的秒数为 Di
 
 ### Tela 连续视频创作
 
-Linux x86_64 CUDA 创作台默认打开 **Tela 视频**。两个档位均使用 H3 Pruned INT8、Qwen3-VL 32B W4A8、Spark 和自动精炼器驻留。默认 720p（1280×768），可切换 480p（832×480）。每条约 5 秒，124 帧、24 fps、32 kHz 立体声。图生视频、长视频、HyperFlow 和 Wan 等功能仍在 **更多视频**，原有 `/jobs/video/generate` 的参数和默认模型保持兼容。
+Linux x86_64 CUDA 创作台默认打开 **Tela 视频**。三个档位均使用 H3 Pruned INT8、Qwen3-VL 32B W4A8 和自动精炼器驻留。默认 720p（1280×768），可切换 480p（832×480）。每条约 5 秒，124 帧、24 fps、32 kHz 立体声。图生视频、长视频、HyperFlow 和 Wan 等功能仍在 **更多视频**，原有 `/jobs/video/generate` 的参数和默认模型保持兼容。
 
 | 档位 | 技术组合 | 使用建议 |
 | --- | --- | --- |
-| **极速（默认）** | π-H3 1.5 两步，Spark 全程稀疏 + Spectral，DWD 直出 | 优先缩短连续生成时间。输出可能包含额外的人声或配乐。 |
-| **高质量** | AnyFlow 2.0 四步，Spectral，INT8 VAE | 对动作、构图和声音要求高时优先对照此档。仍需检查音轨。 |
+| **高质量（默认）** | AnyFlow 2.0 四步，Dense，关闭 Spectral，FP16 VAE | 优先背景稳定性与运动。解码和首次生成较慢。 |
+| **均衡** | π-H3 四步，Dense，关闭 Spectral，DWD 直出 | 保留四步推理，省去视频 VAE 解码。 |
+| **极速** | π-H3 1.5 两步，Spark 全程稀疏 + Spectral，DWD 直出 | 快速选构图。DWD 组合可能出现额外人声或配乐。 |
 
 **可选超分**　在极速档的「自定义技术组合 → 视频超分」选择 **RelayVSR ×2**，或在视频组合测试中点「原生对比 RelayVSR ×2」。只支持 720p。API 使用 `/benchmarks/options` 的 `fast_tela` 配方，把 `upscaler` 从默认的 `none` 改成 `relayvsr-x2`，用于 `/jobs/video/tela` 的 `recipe` 或 `/jobs/benchmark` 的 `combinations`。其余配方和 480p 请求启用超分会返回 422。
 
 启用后先用 640×384 生成，设 `spark-min-rows=0`，再把 RGB 帧直接传给独立的 [RelayVSR INT8 和 Flash VAE](https://huggingface.co/Comfy-Org/RelayVSR/tree/202c35eb0a5bb64b7017d5a09ea9acea87b7a081)，输出 1280×768，沿用 H3 的音轨，最后统一封装一次。首次需多下载约 4.93 GiB。H3 与超分引擎分别设 16 GiB 和 3 GiB 显存预算，同一会话复用两个引擎。低分辨率生成会改变构图，细纹理和运动细节需看成片。
 
-L4 抽样使用雨夜电车、抛接面团、雪豹跃岩三条不同英文提示词，种子 1729，720p。各组后两条复用引擎，均未命中文本缓存。下表取这两条的平均秒数，生成包含编码、推理和封装。普通 Spark 与高质量档沿用同卡同参数的历史样本。
+L4 抽样使用雨夜电车、抛接面团、雪豹跃岩三条不同英文提示词，种子 1729，720p。各组后两条复用引擎，均未命中文本缓存。下表取这两条的平均秒数，生成包含编码、推理和封装。普通 Spark 沿用同卡同参数的历史样本。
 
 | 两步注意力配置 | 首步 | 次步 | DiT 总计 | 生成 |
 | --- | ---: | ---: | ---: | ---: |
@@ -154,7 +162,7 @@ L4 抽样使用雨夜电车、抛接面团、雪豹跃岩三条不同英文提�
 | 全程 Spark，原分辨率 | 18.66 | 17.72 | 39.65 | 46.81 |
 | 全程 Spark + Spectral | 7.64 | 18.82 | 29.82 | 37.51 |
 
-DiT 总计含步间开销。三组 Tela 峰值均为 19.38 GiB，极速档整卡采样最高 21,822 MiB。极速档首条总计 157.13 秒，其中装载 75.46 秒、文本编码 42.18 秒。高质量档历史热跑平均生成 81.55 秒，Tela 峰值 21.32 GiB。以上仅供同规格对照。开启 Spectral 后，电车转弯不明显。可在自定义组合中选择原分辨率，或同时切回普通 Spark 还原旧极速配置。
+DiT 总计含步间开销。三组 Tela 峰值均为 19.38 GiB，极速档整卡采样最高 21,822 MiB。极速档首条总计 157.13 秒，其中装载 75.46 秒、文本编码 42.18 秒。以上仅供同规格对照。开启 Spectral 后，电车转弯不明显。可在自定义组合中选择原分辨率，或同时切回普通 Spark 还原旧极速配置。
 
 1. 保持模型池空闲，使用 Tela 时将 Cell 3 的 `PRELOAD_FEATURES` 留空，并确认未通过同名 Secret 启用预加载。首次提交时自动准备权重和引擎。模型池已有模型时请先卸载，正在加载、预下载或对比时请等待完成。
 2. 输入提示词后点击 **生成视频**。下一条可直接排队，也可在第一条完成后再提交。勾选 **每行生成一条视频** 可按非空行依次提交最多 10 条，使用相同组合和分辨率，种子遵循上述锁定设置。每条有独立任务 ID、进度、日志、取消操作和 MP4。提交中途报错会停止继续提交，请先核对作品库。
@@ -171,7 +179,7 @@ DiT 总计含步间开销。三组 Tela 峰值均为 19.38 GiB，极速档整卡
 {"prompt":"晨光照进厨房，面包师将面团抛起再接住，面粉在光线中飘散。","seed":43}
 ```
 
-可选字段 `resolution` 为 `720p` 或 `480p`。可选的 `recipe` 取自 `GET /benchmarks/options` 的 `choices` 中模型为 `tela-int8` 或 `tela-w4a8` 的一项，省略时采用 `default_tela`（极速）。`fast_tela` 和 `quality_tela` 分别提供两个档位的完整组合。用 `GET /jobs/{job_id}` 核对 `params_summary.tela_recipe` 和 `metrics`。第二条相同配置的任务应显示 `engine_reused=true`、`session_run=2`（从空闲未装载开始）、`load_s=0`、`cache_hit=false`。检查两条成片是否分别符合各自提示词。原生推理返回后才有 `step_s` 和 `stage_wall_s`。字段 `elapsed_s` 含推理与封装，`total_s` 包括本次装载、校验和成片落盘，不含排队。引擎报告的 `tela_peak_gib` 与组合测试采样的整卡峰值口径不同。
+可选字段 `resolution` 为 `720p` 或 `480p`。可选的 `recipe` 取自 `GET /benchmarks/options` 的 `choices` 中模型为 `tela-int8` 或 `tela-w4a8` 的一项，省略时采用 `default_tela`（高质量）。`quality_tela`、`balanced_tela` 和 `fast_tela` 分别提供三个档位的完整组合。用 `GET /jobs/{job_id}` 核对 `params_summary.tela_recipe` 和 `metrics`。第二条相同配置的任务应显示 `engine_reused=true`、`session_run=2`（从空闲未装载开始）、`load_s=0`、`cache_hit=false`。检查两条成片是否分别符合各自提示词。原生推理返回后才有 `step_s` 和 `stage_wall_s`。字段 `elapsed_s` 含推理与封装，`total_s` 包括本次装载、校验和成片落盘，不含排队。引擎报告的 `tela_peak_gib` 与组合测试采样的整卡峰值口径不同。
 
 `GET /system/status` 的 `queue.tela_resident` 表示引擎是否驻留，`tela_idle_remaining_s` 表示空闲回收剩余秒数。手动释放使用 `POST /models/tela/unload`。该引擎独立于 Diffusers 模型池，运行时及权重要求见[视频组合测试](#视频组合测试)。
 

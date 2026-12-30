@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageFilter
 
 from h3_combo import tela_assets as assets
 from h3_combo.benchmark import _inspect
@@ -37,6 +37,17 @@ class NativeCase:
     host_refiner: bool = False
     relay_x2: bool = False
     image_decoder: assets.Weight = assets.OSTRIS
+    large_canvas: bool = False
+    clean_flat: bool = False
+
+    def generation_size(self) -> tuple[int, int]:
+        if self.relay_x2:
+            return self.width // 2, self.height // 2
+        if not self.large_canvas or self.width * self.height >= 2048**2:
+            return self.width, self.height
+        # 先等比放大再对齐视觉 token。极宽/长图仍遵守项目的单边上限。
+        scale = min(2048 / math.sqrt(self.width * self.height), 4736 / max(self.width, self.height))
+        return math.ceil(self.width * scale / 32) * 32, math.ceil(self.height * scale / 32) * 32
 
     @classmethod
     def from_image(cls, recipe: ImageRecipe, width: int, height: int) -> NativeCase:
@@ -48,6 +59,8 @@ class NativeCase:
             None,
             attention=recipe.attention,
             image_decoder=assets.IMAGE_VAE if recipe.decoder == "h3-image-fp16" else assets.OSTRIS,
+            large_canvas=recipe.canvas == "min-4mp",
+            clean_flat=recipe.cleanup == "flat",
             spectral=recipe.spectral == "on",
             text_encoder=assets.TEXT_INT4 if recipe.encoder == "text-w4a8" else assets.TEXT,
         )
@@ -191,7 +204,30 @@ def _check_rgb(out: Outputs, inputs: Inputs, scale: int) -> None:
         raise ValueError("Tela RGB 输出为空或规格与请求不符")
 
 
-def _write_media(out: Outputs, inputs: Inputs, path: Path, *, scale: int = 1) -> None:
+def _clean_flat_areas(image: Image.Image) -> Image.Image:
+    """仅在低对比区域抑制解码颗粒。以 RGB 最大偏差保护彩色细线和边缘。"""
+    delta = ImageChops.difference(image, image.filter(ImageFilter.BoxBlur(4)))
+    red, green, blue = delta.split()
+    peak = ImageChops.lighter(red, ImageChops.lighter(green, blue))
+    # 8 位 L4 样本中，纯色墙面局部偏差通常为 2～3，叶脉等细节超过 6。
+    contrast = peak.filter(ImageFilter.BoxBlur(2))
+    mask = contrast.point([max(0, min(192, (6 - x) * 64)) for x in range(256)])
+    mask = mask.filter(ImageFilter.BoxBlur(1))
+    mask = ImageChops.darker(
+        mask, peak.point([max(0, min(192, (12 - x) * 48)) for x in range(256)])
+    )
+    return Image.composite(image.filter(ImageFilter.GaussianBlur(1.35)), image, mask)
+
+
+def _write_media(
+    out: Outputs,
+    inputs: Inputs,
+    path: Path,
+    *,
+    scale: int = 1,
+    image_size: tuple[int, int] | None = None,
+    clean_flat: bool = False,
+) -> None:
     _check_rgb(out, inputs, scale)
     size = (out.width, out.height)
     stride = out.width * out.height * 3
@@ -200,7 +236,12 @@ def _write_media(out: Outputs, inputs: Inputs, path: Path, *, scale: int = 1) ->
         for i in range(out.frames)
     ]
     if out.frames == 1:
-        frames[0].save(path, "PNG")
+        image = frames[0]
+        if image_size and image_size != size:
+            image = image.resize(image_size, Image.Resampling.LANCZOS)
+        if clean_flat:
+            image = _clean_flat_areas(image)
+        image.save(path, "PNG")
         return
     if not out.audio or out.rate != 32000 or abs(out.samples / out.rate - out.frames / 24) > 0.2:
         raise ValueError(f"Tela 音频采样异常 {out.samples} / {out.rate} Hz")
@@ -234,10 +275,11 @@ class NativeEngine:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         case = self.case
         scale = 2 if case.relay_x2 else 1
+        width, height = case.generation_size()
         inputs = Inputs(
             prompt=prompt.encode("utf-8"),
-            width=case.width // scale,
-            height=case.height // scale,
+            width=width,
+            height=height,
             frames=self.frames,
             cfg=1.0,
             seed=variation_seed if variation_strength == 100 else seed,
@@ -245,6 +287,8 @@ class NativeEngine:
         size = f"{inputs.width}×{inputs.height}"
         if case.relay_x2:
             size += f" → RelayVSR ×2 · {case.width}×{case.height}"
+        elif (width, height) != (case.width, case.height):
+            size += f" → 缩小至 {case.width}×{case.height}"
         progress(f"原生推理 · {case.steps} 步 · {size}", None)
         if 0 < variation_strength < 100 and variation_seed is None:
             raise ValueError("缺少变化种子")
@@ -284,10 +328,17 @@ class NativeEngine:
             out = scaled
             rendered = relay_end
         progress("正在封装成片", None)
-        _write_media(out, inputs, path, scale=scale)
+        image_size = (case.width, case.height) if self.frames == 1 else None
+        _write_media(
+            out, inputs, path, scale=scale, image_size=image_size, clean_flat=case.clean_flat
+        )
         end = time.monotonic()
         metrics.update(elapsed_s=round(end - start, 4), render_s=round(rendered - start, 4))
         image = self.frames == 1
+        if image:
+            metrics.update(
+                generation_size=[width, height], schedule="pdd", flat_denoise=case.clean_flat
+            )
         metrics["stage_wall_s"]["save" if image else "mux"] = round(end - rendered, 4)
         progress("正在校验成片", None)
         media = _inspect(path.read_bytes(), case.width, case.height, 0 if image else 24)

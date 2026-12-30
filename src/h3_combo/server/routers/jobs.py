@@ -202,7 +202,7 @@ def _check_tela_variation(container: ContainerDep, strength: int) -> None:
 def submit_tela_images(
     body: TelaImageRequest, container: ContainerDep, identity: ClientIdentityDep
 ) -> list[JobProgressSnapshot]:
-    """按同一组合提交 1～10 张独立 PNG，省略组合时使用对应尺寸的极速档。"""
+    """按同一组合提交 1～10 张独立 PNG，省略组合时使用高质量档。"""
     if container.hardware.effective_engine != EngineMode.CUDA:
         raise HTTPException(409, "Tela 生图需要真实 CUDA 环境。")
     _check_tela_variation(container, body.variation_strength)

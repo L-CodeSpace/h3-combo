@@ -148,7 +148,7 @@ export function WorkbenchCard({
   const mock = system?.hardware.effective_engine === "mock";
   const cuda = system?.hardware.effective_engine === "cuda";
   const [telaImage, setTelaImage] = useState<TelaImageDraft>({
-    prompt: "", ...noiseDraft(), width: 1024, height: 1024, mode: "fast", count: 1,
+    prompt: "", ...noiseDraft(), width: 1024, height: 1024, mode: "quality", count: 1,
   });
   const [catalog, setCatalog] = useState<RecipeCatalog>();
   const [catalogError, setCatalogError] = useState("");

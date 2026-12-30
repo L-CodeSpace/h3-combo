@@ -38,8 +38,9 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit, catalog, e
 
   const recipe = draft.recipe ?? catalog?.default_tela;
   const presets = catalog?.fast_tela && catalog.quality_tela ? [
-    { name: "极速", value: catalog.fast_tela },
     { name: "高质量", value: catalog.quality_tela },
+    { name: "均衡", value: catalog.balanced_tela },
+    { name: "极速", value: catalog.fast_tela },
   ] : [];
   const custom = recipe && !presets.some(({ value }) => matches(value, recipe))
     ? recipe : draft.customRecipe;

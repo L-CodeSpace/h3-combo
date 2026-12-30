@@ -24,15 +24,18 @@ class ImageRecipe(BaseModel):
     attention: Literal["dense", "spark"] = "dense"
     spectral: Literal["off", "on"] = "off"
     decoder: Literal["ostris", "h3-image-fp16"] = "ostris"
+    canvas: Literal["native", "min-4mp"] = "native"
+    cleanup: Literal["raw", "flat"] = "raw"
 
     @property
     def label(self) -> str:
         return " · ".join(LABELS[v] for v in self.model_dump().values())
 
 
-IMAGE_QUALITY = ImageRecipe()
-IMAGE_FAST = ImageRecipe(spectral="on")
-IMAGE_FAST_LARGE = ImageRecipe(attention="spark", spectral="on")
+IMAGE_QUALITY = ImageRecipe(decoder="h3-image-fp16", canvas="min-4mp", cleanup="flat")
+IMAGE_BALANCED = ImageRecipe(decoder="h3-image-fp16")
+IMAGE_FAST = ImageRecipe(decoder="h3-image-fp16", spectral="on")
+IMAGE_FAST_LARGE = ImageRecipe(decoder="h3-image-fp16", attention="spark", spectral="on")
 
 
 class VideoRecipe(BaseModel):
@@ -86,6 +89,10 @@ LABELS = {
     "piflow4": "π-Flow 4 步",
     "ostris": "Ostris FP16",
     "h3-image-fp16": "H3 原版 FP16",
+    "native": "按输出尺寸生成",
+    "flat": "平坦区降噪",
+    "raw": "关闭降噪",
+    "min-4mp": "小图按 4 MP 生成后缩小",
     "auto": "自动",
     "host": "主机内存",
     "spark": "Spark",
@@ -160,9 +167,9 @@ QUALITY_TELA = VideoRecipe(
     model="tela-int8",
     encoder="text-w4a8",
     sampler="anyflow4",
-    attention="spark",
-    spectral="on",
-    decoder="vae-int8",
+    attention="dense",
+    spectral="off",
+    decoder="vae-fp16",
 )
 
 FAST_TELA = VideoRecipe(
@@ -174,7 +181,15 @@ FAST_TELA = VideoRecipe(
     decoder="dwd",
 )
 
-DEFAULT_TELA = FAST_TELA
+BALANCED_TELA = VideoRecipe(
+    model="tela-int8",
+    encoder="text-w4a8",
+    sampler="piflow4",
+    attention="dense",
+    spectral="off",
+    decoder="dwd",
+)
+DEFAULT_TELA = QUALITY_TELA
 SUPPORTED = (*_supported(), FAST_TELA.model_copy(update={"upscaler": "relayvsr-x2"}))
 
 
@@ -182,11 +197,13 @@ class RecipeCatalog(BaseModel):
     image_fast: ImageRecipe = IMAGE_FAST
     image_fast_large: ImageRecipe = IMAGE_FAST_LARGE
     image_quality: ImageRecipe = IMAGE_QUALITY
+    image_balanced: ImageRecipe = IMAGE_BALANCED
     image_spark_min_pixels: int = IMAGE_SPARK_MIN_PIXELS
     image_fast_large_pixels: int = IMAGE_FAST_LARGE_PIXELS
     default_tela: VideoRecipe = DEFAULT_TELA
     fast_tela: VideoRecipe = FAST_TELA
     quality_tela: VideoRecipe = QUALITY_TELA
+    balanced_tela: VideoRecipe = BALANCED_TELA
     choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: SUPPORTED)
     labels: dict[str, str] = LABELS
     max_groups: int = MAX_RECIPES
