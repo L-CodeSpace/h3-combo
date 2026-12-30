@@ -128,6 +128,33 @@ export interface ArtifactMeta {
   download_url: string;
 }
 
+export type ReferenceRole =
+  | "first_frame"
+  | "last_frame"
+  | "image"
+  | "video"
+  | "audio";
+
+export interface ReferenceInputMeta {
+  role: ReferenceRole;
+  label: string;
+  filename: string;
+  original_filename?: string;
+  content_type: string;
+  size_bytes: number;
+  download_url: string;
+  thumbnail_url?: string | null;
+}
+
+export interface LightboxMediaItem {
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  download_url: string;
+  sha256?: string;
+  title_label?: string;
+}
+
 export type RecipeField =
   | "model"
   | "encoder"
@@ -251,6 +278,7 @@ export interface JobProgressSnapshot {
   eta_seconds?: number | null;
   thumbnail_url?: string | null;
   artifacts: ArtifactMeta[];
+  references?: ReferenceInputMeta[];
   error: string | null;
 }
 
@@ -322,6 +350,7 @@ export interface StoredJobEntry {
   saved_at: string;
   params?: StoredJobParams;
   artifacts?: CachedArtifactSummary[];
+  references?: ReferenceInputMeta[];
 }
 
 export type JobCacheEntry =

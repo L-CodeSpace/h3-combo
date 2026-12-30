@@ -2,6 +2,8 @@ import {
   Clapperboard,
   Clock,
   Eraser,
+  FileAudio,
+  FileVideo,
   Film,
   Globe,
   Image as ImageIcon,
@@ -22,7 +24,9 @@ import type {
   InferenceMetrics,
   JobProgressSnapshot,
   JobStatus,
+  LightboxMediaItem,
   MattingModelId,
+  ReferenceInputMeta,
   StoredJobParams,
 } from "../types";
 
@@ -163,6 +167,125 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
           {label}
         </span>
       ))}
+    </div>
+  );
+}
+
+function shortRefBadgeLabel(ref: ReferenceInputMeta): string {
+  if (ref.role === "first_frame") return "首帧";
+  if (ref.role === "last_frame") return "尾帧";
+  const m = /^<(Picture|Video|Audio)\s+(\d+)>$/.exec(ref.label);
+  if (m) {
+    const idx = m[2];
+    if (m[1] === "Picture") return `图${idx}`;
+    if (m[1] === "Video") return `视频${idx}`;
+    return `音频${idx}`;
+  }
+  return ref.label;
+}
+
+export function JobReferenceStrip({
+  references,
+  onPreview,
+}: {
+  references?: ReferenceInputMeta[];
+  onPreview: (item: LightboxMediaItem) => void;
+}) {
+  if (!references || references.length === 0) return null;
+
+  const openRef = (ref: ReferenceInputMeta) => {
+    onPreview({
+      filename: ref.original_filename?.trim() || ref.filename,
+      content_type: ref.content_type,
+      size_bytes: ref.size_bytes,
+      download_url: ref.download_url,
+      title_label: ref.label,
+    });
+  };
+
+  return (
+    <div className="space-y-1 rounded-lg border border-border/60 bg-background/60 p-1.5">
+      <div className="flex items-center justify-between px-0.5 text-[10px] font-medium text-muted-foreground">
+        <span>参考素材 ({references.length})</span>
+        <span className="text-[9px] font-normal opacity-80">点击预览原件</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {references.map((ref) => {
+          const badge = shortRefBadgeLabel(ref);
+          const isImage = ref.content_type.startsWith("image/");
+          const isVideo = ref.content_type.startsWith("video/");
+          const displayName = ref.original_filename?.trim() || ref.filename;
+          const tip = `${ref.label} · ${displayName} (${formatBytes(ref.size_bytes)})`;
+
+          if (isImage) {
+            return (
+              <button
+                key={`${ref.role}-${ref.filename}`}
+                type="button"
+                onClick={() => openRef(ref)}
+                title={tip}
+                className="group relative h-9 w-9 shrink-0 overflow-hidden rounded-md border border-border/80 bg-muted transition-all hover:border-primary hover:ring-1 hover:ring-primary/40"
+                style={CHECKERBOARD_STYLE}
+              >
+                <img
+                  src={ref.download_url}
+                  alt={tip}
+                  loading="lazy"
+                  className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
+                />
+                <span className="absolute right-0 bottom-0 left-0 bg-black/68 px-0.5 py-[1px] text-center text-[9px] leading-tight font-medium text-white">
+                  {badge}
+                </span>
+              </button>
+            );
+          }
+
+          if (isVideo) {
+            return (
+              <button
+                key={`${ref.role}-${ref.filename}`}
+                type="button"
+                onClick={() => openRef(ref)}
+                title={tip}
+                className="group relative flex h-9 w-12 shrink-0 items-center justify-center overflow-hidden rounded-md border border-border/80 bg-black/85 transition-all hover:border-primary hover:ring-1 hover:ring-primary/40"
+              >
+                {ref.thumbnail_url ? (
+                  <img
+                    src={ref.thumbnail_url}
+                    alt={tip}
+                    loading="lazy"
+                    className="h-full w-full object-cover opacity-85 transition-transform duration-150 group-hover:scale-105"
+                  />
+                ) : (
+                  <FileVideo className="size-4 text-primary/80" />
+                )}
+                <span className="absolute top-0.5 right-0.5 flex size-3.5 items-center justify-center rounded-full bg-black/75 text-white">
+                  <Play className="ml-[1px] size-2 fill-current" />
+                </span>
+                <span className="absolute right-0 bottom-0 left-0 bg-black/70 px-0.5 py-[1px] text-center text-[9px] leading-tight font-medium text-white">
+                  {badge}
+                </span>
+              </button>
+            );
+          }
+
+          return (
+            <button
+              key={`${ref.role}-${ref.filename}`}
+              type="button"
+              onClick={() => openRef(ref)}
+              title={tip}
+              className="inline-flex h-7 max-w-[140px] items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 text-[10px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+            >
+              <FileAudio className="size-3 shrink-0" />
+              <span className="shrink-0">{badge}</span>
+              <span className="truncate font-normal opacity-80">
+                {displayName}
+              </span>
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }

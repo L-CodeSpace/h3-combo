@@ -26,10 +26,10 @@ import {
 } from "../constants";
 import { removeArtifactBackground } from "../services/h3Api";
 import type {
-  ArtifactMeta,
   ArtifactReuseTarget,
   CachedArtifactSummary,
   JobCacheEntry,
+  LightboxMediaItem,
   MattingModelId,
   StoredJobEntry,
 } from "../types";
@@ -39,6 +39,7 @@ import {
   JobBackendDetails,
   JobElapsedBadge,
   JobMediaBox,
+  JobReferenceStrip,
   JobReuseActions,
   OwnerBadge,
   ParameterChips,
@@ -60,7 +61,7 @@ interface JobCardProps {
   onRefresh: (jobId: string) => Promise<void>;
   onCancel: (jobId: string) => Promise<void>;
   onRemove?: (jobId: string) => void;
-  onPreviewArtifact: (artifact: ArtifactMeta) => void;
+  onPreviewArtifact: (artifact: LightboxMediaItem) => void;
   onReuseJob?: (entry: StoredJobEntry) => void;
   onRerollJob?: (entry: StoredJobEntry) => void;
   onAddArtifactRef?: (
@@ -273,6 +274,19 @@ export function JobCard({
       }
     : null;
 
+  const effectiveReferences =
+    snap.references && snap.references.length > 0
+      ? snap.references
+      : (meta?.references ?? []);
+
+  const reuseEntry: StoredJobEntry | undefined = meta
+    ? {
+        ...meta,
+        references:
+          effectiveReferences.length > 0 ? effectiveReferences : meta.references,
+      }
+    : undefined;
+
   const creator = FEATURE_CREATOR_LABELS[snap.feature_id] ?? snap.feature_id;
   const statusLabel = JOB_STATUS_LABELS[snap.status];
 
@@ -366,6 +380,10 @@ export function JobCard({
           )}
 
           <ParameterChips params={meta?.params} />
+          <JobReferenceStrip
+            references={effectiveReferences}
+            onPreview={onPreviewArtifact}
+          />
           <JobBackendDetails metrics={snap.metrics} />
 
           {snap.error && (
@@ -391,14 +409,18 @@ export function JobCard({
 
           <div className="mt-auto flex flex-wrap items-center justify-between gap-1.5 border-t border-border/60 pt-2">
             <div className="flex items-center gap-1">
-              {canReuseParams && meta && (
+              {canReuseParams && reuseEntry && (
                 <>
                   <Button
                     type="button"
                     size="xs"
                     variant="outline"
-                    onClick={() => onReuseJob?.(meta)}
-                    title="填入同款参数与提示词"
+                    onClick={() => onReuseJob?.(reuseEntry)}
+                    title={
+                      effectiveReferences.length > 0
+                        ? "填入同款参数、提示词并自动回填参考素材"
+                        : "填入同款参数与提示词"
+                    }
                     className="h-6.5 gap-1 px-2 text-[11px]"
                   >
                     <CornerUpLeft className="size-3" />
@@ -409,8 +431,12 @@ export function JobCard({
                       type="button"
                       size="xs"
                       variant="outline"
-                      onClick={() => onRerollJob(meta)}
-                      title="保留同样设置，换个随机种子再拍一条"
+                      onClick={() => onRerollJob(reuseEntry)}
+                      title={
+                        effectiveReferences.length > 0
+                          ? "保留同样设置与参考素材，换个随机种子再拍一条"
+                          : "保留同样设置，换个随机种子再拍一条"
+                      }
                       className="h-6.5 gap-1 px-2 text-[11px]"
                     >
                       <Dices className="size-3" />
@@ -635,13 +661,18 @@ export function JobCard({
             </div>
 
             <div className="flex flex-wrap items-center gap-1">
-              {canReuseParams && meta && (
+              {canReuseParams && reuseEntry && (
                 <>
                   <Button
                     type="button"
                     size="xs"
                     variant="outline"
-                    onClick={() => onReuseJob?.(meta)}
+                    onClick={() => onReuseJob?.(reuseEntry)}
+                    title={
+                      effectiveReferences.length > 0
+                        ? "填入同款参数、提示词并自动回填参考素材"
+                        : "填入同款参数与提示词"
+                    }
                     className="h-6.5 gap-1 px-2 text-[11px]"
                   >
                     <CornerUpLeft className="size-3" />
@@ -652,7 +683,12 @@ export function JobCard({
                       type="button"
                       size="xs"
                       variant="outline"
-                      onClick={() => onRerollJob(meta)}
+                      onClick={() => onRerollJob(reuseEntry)}
+                      title={
+                        effectiveReferences.length > 0
+                          ? "保留同样设置与参考素材，换个随机种子再拍一条"
+                          : "保留同样设置，换个随机种子再拍一条"
+                      }
                       className="h-6.5 gap-1 px-2 text-[11px]"
                     >
                       <Dices className="size-3" />
@@ -739,6 +775,10 @@ export function JobCard({
           )}
 
           <ParameterChips params={meta?.params} />
+          <JobReferenceStrip
+            references={effectiveReferences}
+            onPreview={onPreviewArtifact}
+          />
           <JobBackendDetails metrics={snap.metrics} />
 
           {snap.error && (

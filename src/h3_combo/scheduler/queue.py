@@ -4,7 +4,9 @@ import asyncio
 import contextlib
 import gc
 import logging
+import os
 import shutil
+import tempfile
 import threading
 import time
 import traceback
@@ -25,6 +27,7 @@ from h3_combo.catalog import FEATURES, FeatureId, QualityPreset
 from h3_combo.config import EngineMode, HardwareProfile
 from h3_combo.pipelines.media_io import (
     build_artifact_metadata,
+    extract_video_frame,
     mux_video_and_audio_mp4,
     save_png_with_metadata,
     save_thumbnail_webp,
@@ -85,6 +88,30 @@ class ArtifactMeta(BaseModel):
     download_url: str = Field(description="按 job_id 隔离的下载路径。")
 
 
+ReferenceRole = Literal["first_frame", "last_frame", "image", "video", "audio"]
+
+
+class ReferenceInputMeta(BaseModel):
+    """任务生成时所参考的输入素材元信息（归档在 outputs/<job_id>/refs/ 下）。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    role: ReferenceRole = Field(
+        description="参考角色：first_frame / last_frame / image / video / audio。"
+    )
+    label: str = Field(description="展示标签，如 首帧、尾帧、<Picture 1>、<Video 1>、<Audio 1>。")
+    filename: str = Field(description="归档文件名（位于 outputs/<job_id>/refs/ 下）。")
+    original_filename: str = Field(default="", description="原始上传文件名。")
+    content_type: str = Field(description="MIME 媒体类型。")
+    size_bytes: int = Field(description="文件字节大小。")
+    download_url: str = Field(
+        description="按 job_id 隔离的参考素材读取路径 /jobs/{job_id}/references/{filename}。"
+    )
+    thumbnail_url: str | None = Field(
+        default=None, description="可选轻量封面路径（用于参考视频缩略图）。"
+    )
+
+
 class JobProgressSnapshot(BaseModel):
     """单个 job_id 的不可变实时进度、队列顺位与产物快照。"""
 
@@ -115,6 +142,10 @@ class JobProgressSnapshot(BaseModel):
         default=None, description="轻量缩略图下载路径（如视频封面 thumb.webp）。"
     )
     artifacts: tuple[ArtifactMeta, ...] = Field(description="该任务生成的产物清单。")
+    references: tuple[ReferenceInputMeta, ...] = Field(
+        default=(),
+        description="该任务生成时所参考的输入素材清单（首尾帧、参考图、参考视频、参考音频）。",
+    )
     error: str | None = Field(description="失败时的错误详情（成功时为 null）。")
 
 
@@ -172,6 +203,8 @@ class _JobRecord:
     eta_seconds: float | None = None
     artifacts: list[ArtifactMeta] = field(default_factory=list)
     artifact_paths: dict[str, Path] = field(default_factory=dict)
+    references: list[ReferenceInputMeta] = field(default_factory=list)
+    reference_paths: dict[str, Path] = field(default_factory=dict)
     error: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     tela_recipe: VideoRecipe | ImageRecipe | None = None
@@ -316,7 +349,7 @@ class VramPriorityJobQueue:
         loaded = load_snapshot_from_disk(self._output_root, job_id, JobProgressSnapshot)
         if loaded is None:
             return None
-        snap, valid_artifacts, artifact_paths = loaded
+        snap, valid_artifacts, artifact_paths, valid_references, reference_paths = loaded
         job_dir = self._output_root / job_id
 
         rec = _JobRecord(
@@ -342,6 +375,8 @@ class VramPriorityJobQueue:
             eta_seconds=snap.eta_seconds,
             artifacts=valid_artifacts,
             artifact_paths=artifact_paths,
+            references=valid_references,
+            reference_paths=reference_paths,
             error=snap.error,
         )
         if rec.status in (JobStatus.QUEUED, JobStatus.RUNNING):
@@ -538,12 +573,92 @@ class VramPriorityJobQueue:
                 total_steps=max(total_steps, 1),
                 message="等待调度中...",
             )
+            self._archive_references_locked(rec, payload)
             self._jobs[job_id] = rec
             self._pending_ids.append(job_id)
             self._persist_job_meta_locked(rec)
             snapshot = self._build_snapshot_locked(rec)
             self._cond.notify_all()
             return snapshot
+
+    def _archive_references_locked(self, rec: _JobRecord, payload: dict[str, Any]) -> None:
+        """将任务提交时的参考素材归档至 outputs/<job_id>/refs/（硬链接优先，零额外磁盘占用）。"""
+        entries: list[tuple[ReferenceRole, str, str, Path]] = []
+        first_frame = payload.get("first_frame_path")
+        if isinstance(first_frame, (str, Path)) and str(first_frame).strip():
+            entries.append(("first_frame", "首帧", "first_frame", Path(first_frame)))
+        last_frame = payload.get("last_frame_path")
+        if isinstance(last_frame, (str, Path)) and str(last_frame).strip():
+            entries.append(("last_frame", "尾帧", "last_frame", Path(last_frame)))
+        for idx, raw in enumerate(payload.get("reference_image_paths") or (), start=1):
+            if isinstance(raw, (str, Path)) and str(raw).strip():
+                entries.append(("image", f"<Picture {idx}>", f"picture_{idx}", Path(raw)))
+        for idx, raw in enumerate(payload.get("reference_video_paths") or (), start=1):
+            if isinstance(raw, (str, Path)) and str(raw).strip():
+                entries.append(("video", f"<Video {idx}>", f"video_{idx}", Path(raw)))
+        for idx, raw in enumerate(payload.get("reference_audio_paths") or (), start=1):
+            if isinstance(raw, (str, Path)) and str(raw).strip():
+                entries.append(("audio", f"<Audio {idx}>", f"audio_{idx}", Path(raw)))
+
+        if not entries:
+            return
+
+        refs_dir = rec.output_dir / "refs"
+        allow_mock = self._hardware.effective_engine == EngineMode.MOCK
+        for role, label, prefix, src in entries:
+            if not src.is_file():
+                continue
+            refs_dir.mkdir(parents=True, exist_ok=True)
+            suffix = src.suffix.lower() or ".bin"
+            dst_name = f"{prefix}{suffix}"
+            dst_path = refs_dir / dst_name
+            try:
+                if dst_path.exists():
+                    dst_path.unlink()
+                try:
+                    os.link(src, dst_path)
+                except OSError:
+                    shutil.copy2(src, dst_path)
+            except OSError as exc:
+                logger.warning("归档参考素材失败（job=%s, src=%s）：%s", rec.job_id, src, exc)
+                continue
+
+            resolved = dst_path.resolve()
+            ctype = guess_mime(resolved.name)
+            thumb_url: str | None = None
+            if role == "video":
+                thumb_name = f"{prefix}.thumb.webp"
+                thumb_path = refs_dir / thumb_name
+                try:
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        frame_png = Path(tmp_dir) / f"{prefix}.png"
+                        extract_video_frame(
+                            resolved,
+                            frame_png,
+                            position="first",
+                            allow_mock=allow_mock,
+                        )
+                        with Image.open(frame_png) as frame_img:
+                            save_thumbnail_webp(frame_img.convert("RGB"), thumb_path)
+                    if thumb_path.is_file():
+                        rec.reference_paths[thumb_name] = thumb_path.resolve()
+                        thumb_url = f"/jobs/{rec.job_id}/references/{thumb_name}"
+                except Exception as exc:
+                    logger.debug("生成参考视频封面失败（%s）：%s", resolved.name, exc)
+
+            rec.reference_paths[dst_name] = resolved
+            rec.references.append(
+                ReferenceInputMeta(
+                    role=role,
+                    label=label,
+                    filename=dst_name,
+                    original_filename=src.name,
+                    content_type=ctype,
+                    size_bytes=resolved.stat().st_size,
+                    download_url=f"/jobs/{rec.job_id}/references/{dst_name}",
+                    thumbnail_url=thumb_url,
+                )
+            )
 
     def _register_artifact_locked(
         self,
@@ -766,6 +881,19 @@ class VramPriorityJobQueue:
                 raise ArtifactNotFoundError(job_id, filename)
             return path, guess_mime(path.name)
 
+    def resolve_reference_path(self, job_id: str, filename: str) -> tuple[Path, str]:
+        """解析任务归档的参考输入素材（或视频封面）路径，严格拦截路径穿越。"""
+        if not filename or Path(filename).name != filename or filename in (".", ".."):
+            raise ArtifactNotFoundError(job_id, filename)
+        with self._lock:
+            rec = self._jobs.get(job_id) or self._load_job_from_disk_locked(job_id)
+            if rec is None:
+                raise JobNotFoundError(job_id)
+            path = rec.reference_paths.get(filename)
+            if path is None or not path.is_file():
+                raise ArtifactNotFoundError(job_id, filename)
+            return path, guess_mime(path.name)
+
     def assert_job_access(
         self,
         job_id: str,
@@ -887,6 +1015,7 @@ class VramPriorityJobQueue:
             eta_seconds=round(rec.eta_seconds, 1) if rec.eta_seconds is not None else None,
             thumbnail_url=thumb_url,
             artifacts=tuple(rec.artifacts),
+            references=tuple(rec.references),
             error=rec.error,
         )
 

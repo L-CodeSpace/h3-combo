@@ -432,17 +432,21 @@ class BenchmarkRequest(BaseModel):
 
 
 class ArtifactToAssetRequest(BaseModel):
-    """将已有任务的产物零上传登记为输入参考素材（支持从视频抽取首帧或尾帧）。"""
+    """将已有任务的产物或参考素材零上传登记为输入参考素材（支持从视频抽取首帧或尾帧）。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    job_id: str = Field(..., min_length=1, description="源产物所属任务 ID。")
+    job_id: str = Field(..., min_length=1, description="源产物或参考素材所属任务 ID。")
     filename: str = Field(
-        ..., min_length=1, description="源产物文件名（如 output.png 或 output.mp4）。"
+        ..., min_length=1, description="源文件名（如 output.png、output.mp4 或 first_frame.png）。"
+    )
+    source: Literal["artifact", "reference"] = Field(
+        default="artifact",
+        description="文件来源：artifact（任务输出产物）或 reference（任务归档的参考输入素材）。",
     )
     extract_frame: Literal["none", "first", "last"] = Field(
         default="none",
-        description="若源产物是视频，可设为 first 或 last 自动抽帧为 PNG。",
+        description="若源文件是视频，可设为 first 或 last 自动抽帧为 PNG。",
     )
 
 

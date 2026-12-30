@@ -38,11 +38,11 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { RECENT_FETCH_LIMIT } from "../services/jobStorage";
 import type {
-  ArtifactMeta,
   ArtifactReuseTarget,
   CachedArtifactSummary,
   JobCacheEntry,
   JobOwnerSummary,
+  LightboxMediaItem,
   StoredJobEntry,
 } from "../types";
 import { ArtifactLightbox } from "./ArtifactLightbox";
@@ -131,9 +131,8 @@ export function JobsPanel({
 }: JobsPanelProps) {
   const [lookupInput, setLookupInput] = useState("");
   const [saveLocal, setSaveLocal] = useState(true);
-  const [previewArtifact, setPreviewArtifact] = useState<ArtifactMeta | null>(
-    null
-  );
+  const [previewArtifact, setPreviewArtifact] =
+    useState<LightboxMediaItem | null>(null);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [confirmBatchOpen, setConfirmBatchOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);

@@ -467,6 +467,31 @@ def download_job_artifact(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
+@router.get(
+    "/jobs/{job_id}/references/{filename}",
+    operation_id="downloadJobReference",
+    summary="获取或下载任务生成时所参考的输入素材（图片 / 视频 / 音频 / 视频封面）",
+    tags=["产物获取"],
+)
+def download_job_reference(
+    job_id: str,
+    filename: str,
+    container: ContainerDep,
+    download: bool = Query(default=False),
+) -> FileResponse:
+    try:
+        path, content_type = container.queue.resolve_reference_path(job_id, filename)
+        disposition = "attachment" if download else "inline"
+        return FileResponse(
+            path=path,
+            media_type=content_type,
+            filename=path.name,
+            content_disposition_type=disposition,
+        )
+    except (JobNotFoundError, ArtifactNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
 @router.post(
     "/jobs/{job_id}/artifacts/{filename}/remove-background",
     response_model=JobProgressSnapshot,

@@ -83,7 +83,7 @@ def load_snapshot_from_disk(
     output_root: Path,
     job_id: str,
     snapshot_cls: type[Any],
-) -> tuple[Any, list[Any], dict[str, Path]] | None:
+) -> tuple[Any, list[Any], dict[str, Path], list[Any], dict[str, Path]] | None:
     """从 `outputs/<job_id>/meta.json` 反序列化历史任务快照，兼容旧版功能 ID 与旧字段。"""
     job_dir = output_root / job_id
     meta_file = meta_path(job_dir)
@@ -108,7 +108,27 @@ def load_snapshot_from_disk(
         if fpath.is_file():
             artifact_paths[art.filename] = fpath.resolve()
             valid_artifacts.append(art)
-    return snap, valid_artifacts, artifact_paths
+
+    refs_dir = job_dir / "refs"
+    reference_paths: dict[str, Path] = {}
+    valid_references: list[Any] = []
+    for ref in getattr(snap, "references", ()):
+        safe_name = Path(ref.filename).name
+        rpath = refs_dir / safe_name
+        if not rpath.is_file():
+            continue
+        reference_paths[ref.filename] = rpath.resolve()
+        thumb_url = getattr(ref, "thumbnail_url", None)
+        if isinstance(thumb_url, str) and thumb_url:
+            thumb_name = Path(thumb_url).name
+            tpath = refs_dir / thumb_name
+            if tpath.is_file():
+                reference_paths[thumb_name] = tpath.resolve()
+            else:
+                ref = ref.model_copy(update={"thumbnail_url": None})
+        valid_references.append(ref)
+
+    return snap, valid_artifacts, artifact_paths, valid_references, reference_paths
 
 
 def cleanup_output_dirs(

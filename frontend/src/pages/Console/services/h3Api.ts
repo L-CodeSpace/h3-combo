@@ -14,6 +14,7 @@ import type {
   PromptLlmModelsResponse,
   PromptLlmTestResponse,
   RecipeCatalog,
+  ReferenceInputMeta,
   ServerActivitySnapshot,
   SystemStatusResponse,
   TelaWeightBundleId,
@@ -280,7 +281,8 @@ export async function uploadReferenceAsset(file: File): Promise<AssetRecord> {
 export async function createAssetFromArtifact(
   jobId: string,
   filename: string,
-  extractFrame: "none" | "first" | "last" = "none"
+  extractFrame: "none" | "first" | "last" = "none",
+  source: "artifact" | "reference" = "artifact"
 ): Promise<AssetRecord> {
   const { data } = await apiRequest<AssetRecord>("/assets/from-artifact", {
     method: "POST",
@@ -288,10 +290,37 @@ export async function createAssetFromArtifact(
     body: JSON.stringify({
       job_id: jobId,
       filename,
+      source,
       extract_frame: extractFrame,
     }),
   });
   return data;
+}
+
+export async function fetchJobReferenceAsFile(
+  ref: ReferenceInputMeta
+): Promise<File> {
+  const headers = new Headers();
+  const userId = await getOrInitUserId();
+  if (userId) {
+    headers.set("X-H3-User-Id", userId);
+  }
+  const adminSecret = getAdminSecret();
+  if (adminSecret) {
+    headers.set("X-H3-Admin-Secret", adminSecret);
+  }
+  const resp = await fetch(ref.download_url, { headers });
+  if (!resp.ok) {
+    throw new Error(`获取参考素材失败 (${resp.status})`);
+  }
+  const blob = await resp.blob();
+  const displayName = ref.original_filename?.trim() || ref.filename;
+  const mime =
+    ref.content_type ||
+    blob.type ||
+    resp.headers.get("content-type") ||
+    "application/octet-stream";
+  return new File([blob], displayName, { type: mime });
 }
 
 export async function fetchAssetAsFile(

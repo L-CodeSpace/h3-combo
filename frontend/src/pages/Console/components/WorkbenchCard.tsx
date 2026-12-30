@@ -15,6 +15,7 @@ import {
   createAssetFromArtifact,
   enhancePrompt,
   fetchAssetAsFile,
+  fetchJobReferenceAsFile,
   getRecipeCatalog,
   uploadReferenceAsset,
 } from "../services/h3Api";
@@ -564,8 +565,42 @@ export function WorkbenchCard({
     () => ({
       applyReuseJob(entry: StoredJobEntry, randomizeSeed = false) {
         const p = entry.params;
+        const refs = entry.references ?? [];
         const isImg =
           entry.feature_id.startsWith("image") || p?.tab === "image_tela";
+
+        const loadRefsZeroUpload = async () => {
+          const loaded = await Promise.all(
+            refs.map(async (ref) => {
+              try {
+                let zeroUploadAssetId: string | null = null;
+                try {
+                  const rec = await createAssetFromArtifact(
+                    entry.job_id,
+                    ref.filename,
+                    "none",
+                    "reference"
+                  );
+                  zeroUploadAssetId = rec.asset_id;
+                } catch {
+                  // 服务端不可零上传时回退前端上传
+                }
+                const file = await fetchJobReferenceAsFile(ref);
+                if (zeroUploadAssetId) {
+                  serverAssetMapRef.current.set(file, zeroUploadAssetId);
+                }
+                return { ref, file };
+              } catch {
+                return null;
+              }
+            })
+          );
+          return loaded.filter(
+            (item): item is { ref: (typeof refs)[number]; file: File } =>
+              item !== null
+          );
+        };
+
         if (isImg) {
           const isIdeogram =
             entry.feature_id === "image_ideogram" ||
@@ -586,18 +621,49 @@ export function WorkbenchCard({
             matchRefSize: Boolean(p?.match_ref_size),
             removeBackground: Boolean(p?.remove_background),
             mattingModel: p?.matting_model ?? prev.mattingModel,
+            refFiles: isIdeogram ? [] : prev.refFiles,
           }));
-          toast.success(
-            randomizeSeed ? "已填入同款设置并换随机种子" : "已填入同款图片设置"
-          );
           scrollIntoViewSmooth();
+          if (isIdeogram && refs.length > 0) {
+            void loadRefsZeroUpload().then((items) => {
+              const refFiles = items
+                .filter((it) => it.ref.role === "image")
+                .map((it) => it.file)
+                .slice(0, 4);
+              if (refFiles.length > 0) {
+                setTelaImage((prev) => ({ ...prev, refFiles }));
+                toast.success(
+                  randomizeSeed
+                    ? `已填入同款设置并回填 ${refFiles.length} 张参考图（已换种子）`
+                    : `已填入同款设置并回填 ${refFiles.length} 张参考图`
+                );
+              } else {
+                toast.warning("已填入同款设置，但参考图回填失败");
+              }
+            });
+          } else {
+            toast.success(
+              randomizeSeed ? "已填入同款设置并换随机种子" : "已填入同款图片设置"
+            );
+          }
           return;
         }
 
         setActiveTab("tela");
         const isRef2vaRecipe = p?.tela_recipe?.model === "tela-ref2va-int8";
+        const hasFl2vaRefs = refs.some(
+          (r) => r.role === "first_frame" || r.role === "last_frame"
+        );
+        const hasRef2vaRefs = refs.some(
+          (r) => r.role === "image" || r.role === "video" || r.role === "audio"
+        );
         const nextVideoMode =
-          p?.video_mode ?? (isRef2vaRecipe ? "ref2va" : "t2v");
+          p?.video_mode ??
+          (isRef2vaRecipe || hasRef2vaRefs
+            ? "ref2va"
+            : hasFl2vaRefs
+              ? "fl2va"
+              : "t2v");
         setTela((prev) => ({
           ...prev,
           videoMode: nextVideoMode,
@@ -622,12 +688,70 @@ export function WorkbenchCard({
             isRef2vaRecipe && p?.tela_recipe
               ? p.tela_recipe
               : prev.ref2vaRecipe,
+          firstFrameFiles: nextVideoMode === "fl2va" ? [] : prev.firstFrameFiles,
+          lastFrameFiles: nextVideoMode === "fl2va" ? [] : prev.lastFrameFiles,
+          refImageFiles: nextVideoMode === "ref2va" ? [] : prev.refImageFiles,
+          refVideoFiles: nextVideoMode === "ref2va" ? [] : prev.refVideoFiles,
+          refAudioFiles: nextVideoMode === "ref2va" ? [] : prev.refAudioFiles,
           batch: false,
         }));
-        toast.success(
-          randomizeSeed ? "已填入同款设置并换随机种子" : "已填入同款视频设置"
-        );
         scrollIntoViewSmooth();
+        if (refs.length > 0) {
+          void loadRefsZeroUpload().then((items) => {
+            const firstFrame = items
+              .filter((it) => it.ref.role === "first_frame")
+              .map((it) => it.file)
+              .slice(0, 1);
+            const lastFrame = items
+              .filter((it) => it.ref.role === "last_frame")
+              .map((it) => it.file)
+              .slice(0, 1);
+            const refImages = items
+              .filter((it) => it.ref.role === "image")
+              .map((it) => it.file)
+              .slice(0, 8);
+            const refVideos = items
+              .filter((it) => it.ref.role === "video")
+              .map((it) => it.file)
+              .slice(0, 4);
+            const refAudios = items
+              .filter((it) => it.ref.role === "audio")
+              .map((it) => it.file)
+              .slice(0, 4);
+            const restoredCount =
+              firstFrame.length +
+              lastFrame.length +
+              refImages.length +
+              refVideos.length +
+              refAudios.length;
+            if (restoredCount > 0) {
+              setTela((prev) => ({
+                ...prev,
+                firstFrameFiles:
+                  firstFrame.length > 0 ? firstFrame : prev.firstFrameFiles,
+                lastFrameFiles:
+                  lastFrame.length > 0 ? lastFrame : prev.lastFrameFiles,
+                refImageFiles:
+                  refImages.length > 0 ? refImages : prev.refImageFiles,
+                refVideoFiles:
+                  refVideos.length > 0 ? refVideos : prev.refVideoFiles,
+                refAudioFiles:
+                  refAudios.length > 0 ? refAudios : prev.refAudioFiles,
+              }));
+              toast.success(
+                randomizeSeed
+                  ? `已填入同款设置并回填 ${restoredCount} 份参考素材（已换种子）`
+                  : `已填入同款设置并回填 ${restoredCount} 份参考素材`
+              );
+            } else {
+              toast.warning("已填入同款设置，但参考素材回填失败");
+            }
+          });
+        } else {
+          toast.success(
+            randomizeSeed ? "已填入同款设置并换随机种子" : "已填入同款视频设置"
+          );
+        }
       },
 
       async addArtifactToReference(

@@ -112,10 +112,16 @@ def create_asset_from_artifact(
     container: ContainerDep,
 ) -> AssetRecord:
     try:
-        src_path, content_type = container.queue.resolve_artifact_path(
-            body.job_id,
-            body.filename,
-        )
+        if body.source == "reference":
+            src_path, content_type = container.queue.resolve_reference_path(
+                body.job_id,
+                body.filename,
+            )
+        else:
+            src_path, content_type = container.queue.resolve_artifact_path(
+                body.job_id,
+                body.filename,
+            )
     except (JobNotFoundError, ArtifactNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 

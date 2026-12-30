@@ -155,6 +155,10 @@ function snapshotToStoredEntry(snap: JobProgressSnapshot): StoredJobEntry {
     saved_at: snap.created_at,
     params: snapshotToStoredParams(snap),
     artifacts: artifacts.length > 0 ? artifacts : undefined,
+    references:
+      snap.references && snap.references.length > 0
+        ? snap.references
+        : undefined,
   };
 }
 
@@ -447,6 +451,7 @@ export function useJobMonitor(onJobTerminal: () => void) {
           prompt: srv.prompt || local.prompt,
           params: local.params ?? srv.params,
           artifacts: local.artifacts ?? srv.artifacts,
+          references: srv.references ?? local.references,
         };
       });
     }
@@ -463,6 +468,7 @@ export function useJobMonitor(onJobTerminal: () => void) {
           prompt: local.prompt || srv.prompt,
           params: local.params ?? srv.params,
           artifacts: local.artifacts ?? srv.artifacts,
+          references: srv.references ?? local.references,
         });
       } else {
         merged.push(srv);

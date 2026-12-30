@@ -1,4 +1,4 @@
-import { Download, ExternalLink } from "lucide-react";
+import { Download, ExternalLink, FileAudio } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -9,16 +9,17 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { buildArtifactDownloadUrl, formatBytes } from "../constants";
-import type { ArtifactMeta } from "../types";
+import type { LightboxMediaItem } from "../types";
 
 interface ArtifactLightboxProps {
-  artifact: ArtifactMeta | null;
+  artifact: LightboxMediaItem | null;
   onClose: () => void;
 }
 
 export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
   const isImage = Boolean(artifact?.content_type.startsWith("image/"));
   const isVideo = Boolean(artifact?.content_type.startsWith("video/"));
+  const isAudio = Boolean(artifact?.content_type.startsWith("audio/"));
 
   return (
     <Dialog
@@ -32,16 +33,22 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
           <>
             <DialogHeader>
               <DialogTitle className="font-mono text-sm">
-                {artifact.filename}
+                {artifact.title_label
+                  ? `${artifact.title_label} · ${artifact.filename}`
+                  : artifact.filename}
               </DialogTitle>
               <DialogDescription className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums">
                 <span>{artifact.content_type}</span>
                 <span>·</span>
                 <span>{formatBytes(artifact.size_bytes)}</span>
-                <span>·</span>
-                <span title={artifact.sha256}>
-                  SHA-256: {artifact.sha256.slice(0, 16)}…
-                </span>
+                {artifact.sha256 && (
+                  <>
+                    <span>·</span>
+                    <span title={artifact.sha256}>
+                      SHA-256: {artifact.sha256.slice(0, 16)}…
+                    </span>
+                  </>
+                )}
               </DialogDescription>
             </DialogHeader>
 
@@ -71,6 +78,18 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
                   src={artifact.download_url}
                   className="max-h-[68vh] w-full object-contain"
                 />
+              ) : isAudio ? (
+                <div className="flex w-full flex-col items-center justify-center gap-3 bg-muted/30 p-8">
+                  <div className="flex size-12 items-center justify-center rounded-full bg-amber-500/15 text-amber-500">
+                    <FileAudio className="size-6" />
+                  </div>
+                  <audio
+                    controls
+                    autoPlay
+                    src={artifact.download_url}
+                    className="w-full max-w-md"
+                  />
+                </div>
               ) : (
                 <div className="p-8 text-xs text-muted-foreground">
                   暂不支持该媒体类型在线预览，请直接下载查看。
