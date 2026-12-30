@@ -620,6 +620,8 @@ export interface StoredJobParams {
   creativity?: number;
   generate_audio?: boolean;
   seed?: number;
+  variation_strength?: number;
+  variation_seed?: number;
   quality_preset?: QualityPreset;
 }
 

@@ -477,6 +477,8 @@ class VramPriorityJobQueue:
             "guidance_scale",
             "creativity",
             "seed",
+            "variation_seed",
+            "variation_strength",
             "generate_audio",
             "negative_prompt",
         ):
@@ -1238,6 +1240,8 @@ class VramPriorityJobQueue:
                 rec.cancel_event,
                 notify,
                 owner_id=rec.owner_id,
+                variation_seed=rec.payload.get("variation_seed"),
+                variation_strength=rec.payload.get("variation_strength", 0),
             )
         except InterruptedError:
             if not rec.cancel_event.is_set():

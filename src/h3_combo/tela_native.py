@@ -88,8 +88,25 @@ def open_engine(lib: ct.CDLL, options: list[str]) -> Iterator[int]:
         lib.tela_close(engine)
 
 
-def render(lib: ct.CDLL, engine: int, inputs: Inputs) -> Outputs:
+def render(
+    lib: ct.CDLL,
+    engine: int,
+    inputs: Inputs,
+    variation_seed: int | None = None,
+    variation_strength: int = 0,
+) -> Outputs:
     result = Outputs()
-    if lib.tela_render(engine, ct.byref(inputs), ct.byref(result)):
+    if variation_seed is None:
+        error = lib.tela_render(engine, ct.byref(inputs), ct.byref(result))
+    else:
+        if not hasattr(lib, "tela_render_slerp"):
+            raise RuntimeError("当前 Tela 运行库不支持中间随机程度，请使用 0% 或 100%")
+        slerp = lib.tela_render_slerp
+        slerp.argtypes = [*lib.tela_render.argtypes, ct.c_uint64, ct.c_uint]
+        slerp.restype = ct.c_int
+        error = slerp(
+            engine, ct.byref(inputs), ct.byref(result), variation_seed, variation_strength
+        )
+    if error:
         raise RuntimeError(lib.tela_error(engine).decode(errors="replace"))
     return result

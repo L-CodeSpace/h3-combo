@@ -5,15 +5,15 @@ import { TabsContent } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { inferImageQualityPreset } from "../constants";
 import { releaseTela, submitTelaImages } from "../services/h3Api";
+import { readNoise } from "../services/jobStorage";
 import type { ImageRecipe } from "../types";
-import { SeedField } from "./ParameterSlider";
+import { type NoiseDraft, noiseParams, noiseProblem, TelaNoise } from "./TelaNoise";
 import { ResolutionControl } from "./ResolutionControl";
 import type { TelaControls } from "./TelaTab";
 import { BatchCountPicker } from "./WorkbenchPrimitives";
 
-export interface TelaImageDraft {
+export interface TelaImageDraft extends NoiseDraft {
   prompt: string;
-  seed: string;
   width: number;
   height: number;
   count: number;
@@ -38,25 +38,25 @@ export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit
   let recipe = fast;
   if (mode === "quality") recipe = catalog?.image_quality;
   if (mode === "custom") recipe = draft.custom ?? fast;
-  const seed = Number(draft.seed);
   const prompt = draft.prompt.trim();
   let problem = "";
   if (system?.hardware.effective_engine !== "cuda") problem = "请连接 Linux CUDA 实例";
   else if (!recipe || !catalog) problem = error || "正在获取生图组合…";
   else if (pixels > 3552 * 4736) problem = "图片超出 16.82 MP，请缩小尺寸";
   else if (recipe.attention === "spark" && !canSpark) problem = "当前尺寸不满足 Spark 最低块数，请选择 Dense 或增大尺寸";
-  else if (!draft.seed.trim() || seed < 0 || !Number.isSafeInteger(seed) || seed > Number.MAX_SAFE_INTEGER - count + 1)
-    problem = "请检查起始种子和批量范围";
   else if (prompt.length > 4000 || prompt.includes("\0")) problem = "提示词最多 4000 字，不支持空字符";
+  else problem = noiseProblem(draft, system.hardware, count);
 
   async function submit() {
     if (busy || !recipe || !prompt || problem) return;
     setBusy(true);
     try {
-      const jobs = await submitTelaImages({ prompt, seed, count, width, height, recipe });
-      jobs.forEach((job, i) => onSubmit(job, prompt, {
+      const noise = noiseParams(draft, count);
+      const jobs = await submitTelaImages({ prompt, ...noise, count, width, height, recipe });
+      jobs.forEach(job => onSubmit(job, prompt, {
         tab: "image_tela", image_recipe: recipe, model_variant: "image_t2i",
-        width, height, seed: seed + i, steps: 6, guidance_scale: 1,
+        width, height, steps: 6, guidance_scale: 1,
+        ...readNoise(job.params_summary),
         quality_preset: inferImageQualityPreset(width, height),
       }));
       toast.success(`已提交 ${jobs.length} 张图片，可继续输入新提示词`);
@@ -139,8 +139,7 @@ export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit
           <ResolutionControl mode="image" width={width} height={height}
             onChange={(w,h) => onChange({ ...draft, width: w, height: h })} />
           <BatchCountPicker unit="张" value={count} onChange={n => onChange({ ...draft, count: n })} />
-          <SeedField value={draft.seed} onChange={value => onChange({ ...draft, seed: value })} />
-          {count > 1 && !problem && <p className="text-xs text-muted-foreground">种子 {seed} – {seed + count - 1} · 每张独立排队</p>}
+          <TelaNoise value={draft} count={count} onChange={patch => onChange({ ...draft, ...patch })} />
           {problem && <p role="alert" className="text-xs text-destructive">{problem}</p>}
           <Button className="w-full" disabled={busy || !!problem || !prompt} onClick={() => void submit()}>
             生成 {count} 张图片

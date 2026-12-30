@@ -45,7 +45,7 @@ def _worker(channel: Connection, folder: Path, recipe: Recipe, resolution: Resol
                 lock.flock(handle, lock.LOCK_EX | lock.LOCK_NB)
                 progress("准备 Tela 运行环境")
                 report: dict[str, Any] = {}
-                binary = prepare_runtime(root, report)
+                binary = prepare_runtime(root, report, creation=True)
                 if isinstance(recipe, ImageRecipe):
                     assert isinstance(resolution, tuple)
                     case = NativeCase.from_image(recipe, *resolution)
@@ -61,15 +61,18 @@ def _worker(channel: Connection, folder: Path, recipe: Recipe, resolution: Resol
                         request = channel.recv()
                         if request is None:
                             return
-                        prompt, seed, size = request
+                        prompt, seed, size, variation_seed, variation_strength = request
                         # 图像宽高通过 tela_render 的输入传递，不需要重新打开权重。
                         current = engine
                         if isinstance(size, tuple):
                             current = replace(
                                 engine, case=replace(case, width=size[0], height=size[1])
                             )
-                        metrics, media = current.generate(prompt, seed, output, progress)
+                        metrics, media = current.generate(
+                            prompt, seed, output, progress, variation_seed, variation_strength
+                        )
                         metrics.update(
+                            slerp_available="slerp_library" in report,
                             media=media,
                             options=report["options"],
                             engine_reused=count > 0,
@@ -177,6 +180,8 @@ class TelaSession:
         cancel: threading.Event,
         notify: Callable[[str, float | None], None],
         owner_id: str | None = None,
+        variation_seed: int | None = None,
+        variation_strength: int = 0,
     ) -> dict[str, Any]:
         start = time.monotonic()
         # 图片文本缓存只在同一用户的临时会话内复用，随引擎释放。
@@ -191,7 +196,7 @@ class TelaSession:
                 notify("复用已装载的 Tela 引擎", None)
             channel = self._channel
             assert channel and self._scratch
-            channel.send((prompt, seed, resolution))
+            channel.send((prompt, seed, resolution, variation_seed, variation_strength))
             result = _receive(channel, cancel, start, notify)
             filename = "output.png" if image else "output.mp4"
             shutil.move(Path(self._scratch.name) / filename, output)

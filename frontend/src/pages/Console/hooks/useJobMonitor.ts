@@ -20,6 +20,7 @@ import {
   RECENT_FETCH_LIMIT,
   mergeStoredJobArtifacts,
   readStoredJobs,
+  readNoise,
   readTelaRecipe,
   readImageRecipe,
   upsertStoredJob,
@@ -53,6 +54,7 @@ function snapshotToStoredParams(
   const tab = snap.feature_id.startsWith("image") ? "image" : "video";
   const params: StoredJobParams = {
     tab,
+    ...readNoise(raw),
     model_variant: snap.feature_id,
   };
   const recipe = readTelaRecipe(raw.tela_recipe);
@@ -98,9 +100,6 @@ function snapshotToStoredParams(
   }
   if (typeof raw.generate_audio === "boolean") {
     params.generate_audio = raw.generate_audio;
-  }
-  if (typeof raw.seed === "number" && Number.isFinite(raw.seed)) {
-    params.seed = raw.seed;
   }
   if (
     typeof raw.quality_preset === "string" &&

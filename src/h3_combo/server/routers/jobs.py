@@ -188,6 +188,14 @@ def submit_image_edit_job(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
+def _check_tela_variation(container: ContainerDep, strength: int) -> None:
+    if 0 < strength < 100 and (
+        container.hardware.sm_major,
+        container.hardware.sm_minor,
+    ) != (8, 9):
+        raise HTTPException(409, "中间随机程度需要 SM 8.9 显卡（如 L4），当前支持 0% 或 100%")
+
+
 @router.post(
     "/jobs/image/tela", status_code=202, operation_id="submitTelaImages", tags=["任务提交"]
 )
@@ -197,6 +205,7 @@ def submit_tela_images(
     """按同一组合提交 1～10 张独立 PNG，省略组合时使用对应尺寸的极速档。"""
     if container.hardware.effective_engine != EngineMode.CUDA:
         raise HTTPException(409, "Tela 生图需要真实 CUDA 环境。")
+    _check_tela_variation(container, body.variation_strength)
     pixels, longest = body.width * body.height, max(body.width, body.height)
     preset = QualityPreset.IMG_1K
     if pixels >= 9_000_000 or longest >= 3072:
@@ -217,14 +226,14 @@ def submit_tela_images(
                     tela_recipe=body.resolved_recipe,
                     payload={
                         "prompt": body.prompt,
-                        "seed": body.seed + i,
+                        **noise,
                         "width": body.width,
                         "height": body.height,
                         "steps": 6,
                         "guidance_scale": 1.0,
                     },
                 )
-                for i in range(body.count)
+                for noise in body.noise_batch(body.count)
             ]
         except BenchmarkBusyError as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -242,6 +251,7 @@ def submit_tela_video(
 ) -> JobProgressSnapshot:
     if container.hardware.effective_engine != EngineMode.CUDA:
         raise HTTPException(409, "Tela 视频需要真实 CUDA 环境。")
+    _check_tela_variation(container, body.variation_strength)
     width, height = (1280, 768) if body.resolution == "720p" else (832, 480)
     with model_admission(container, tela=True):
         prefetch = container.prefetcher.get_status()
@@ -255,7 +265,7 @@ def submit_tela_video(
                 tela_recipe=body.recipe,
                 payload={
                     "prompt": body.prompt,
-                    "seed": body.seed,
+                    **body.noise_batch(1)[0],
                     "width": width,
                     "height": height,
                     "duration_sec": 5,

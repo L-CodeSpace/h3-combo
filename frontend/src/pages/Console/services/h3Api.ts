@@ -159,6 +159,8 @@ export async function getRecipeCatalog(): Promise<RecipeCatalog> {
 
 export async function submitTelaImages(payload: {
   prompt: string;
+  variation_seed?: number;
+  variation_strength?: number;
   width: number;
   height: number;
   seed: number;
@@ -174,6 +176,8 @@ export async function submitTelaImages(payload: {
 
 export async function submitTelaVideo(payload: {
   prompt: string;
+  variation_seed?: number;
+  variation_strength?: number;
   seed: number;
   recipe: VideoRecipe;
   resolution: ComparisonPayload["resolution"];

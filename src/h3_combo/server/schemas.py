@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import secrets
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -60,14 +61,45 @@ class SystemStatusResponse(BaseModel):
     )
 
 
-class TelaImageRequest(BaseModel):
-    """Tela 文生图。每张返回独立任务，按顺序递增种子。"""
+class TelaNoise(BaseModel):
+    """0% 使用主种子，100% 使用变化种子，中间值做球面插值。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
+    seed: int = Field(default=42, ge=0, le=2**53 - 1, strict=True)
+    variation_strength: int = Field(default=0, ge=0, le=100, strict=True)
+    variation_seed: int | None = Field(default=None, ge=0, le=2**53 - 1, strict=True)
+
+    def validate_seeds(self, count: int) -> None:
+        start = self.variation_seed if self.variation_strength else self.seed
+        if start is None:
+            return
+        if start + count > 2**53:
+            raise ValueError("批量种子超出安全整数范围")
+        if self.variation_strength and start <= self.seed < start + count:
+            raise ValueError("变化种子范围不能包含主种子")
+
+    def noise_batch(self, count: int) -> list[dict[str, int]]:
+        if not self.variation_strength:
+            return [{"seed": self.seed + i} for i in range(count)]
+        start = self.variation_seed
+        if start is None:
+            start = secrets.randbelow(2**53 - count + 1)
+            while start <= self.seed < start + count:
+                start = secrets.randbelow(2**53 - count + 1)
+        return [
+            dict(
+                seed=self.seed, variation_seed=start + i, variation_strength=self.variation_strength
+            )
+            for i in range(count)
+        ]
+
+
+class TelaImageRequest(TelaNoise):
+    """Tela 文生图。批量时递增主种子，启用变体时只递增变化种子。"""
+
     prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
     width: int = Field(default=1024, ge=256, le=4736, multiple_of=32, strict=True)
     height: int = Field(default=1024, ge=256, le=4736, multiple_of=32, strict=True)
-    seed: int = Field(default=42, ge=0, le=2**53 - 1, strict=True)
     count: int = Field(default=1, ge=1, le=10, strict=True)
     recipe: ImageRecipe | None = None
 
@@ -83,8 +115,7 @@ class TelaImageRequest(BaseModel):
     def validate_image(self) -> TelaImageRequest:
         if "\x00" in self.prompt:
             raise ValueError("提示词不支持空字符")
-        if self.seed + self.count > 2**53:
-            raise ValueError("批量种子超出安全整数范围")
+        self.validate_seeds(self.count)
         pixels = self.width * self.height
         if pixels > 3552 * 4736:
             raise ValueError("Tela 图片最大支持 16.82 MP")
@@ -93,17 +124,16 @@ class TelaImageRequest(BaseModel):
         return self
 
 
-class TelaVideoRequest(BaseModel):
+class TelaVideoRequest(TelaNoise):
     """独立文生视频，按完整组合和分辨率复用单卡会话。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
     prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
     recipe: VideoRecipe = DEFAULT_TELA
     resolution: Literal["480p", "720p"] = "720p"
-    seed: int = Field(default=42, ge=0, le=2**53 - 1, strict=True)
 
     @model_validator(mode="after")
     def validate_tela(self) -> TelaVideoRequest:
+        self.validate_seeds(1)
         if self.recipe.model == "hyperflow" or self.recipe not in SUPPORTED:
             raise ValueError("仅支持兼容的 Tela 组合")
         if "\x00" in self.prompt:

@@ -207,7 +207,13 @@ class NativeEngine:
     frames: int
 
     def generate(
-        self, prompt: str, seed: int, path: Path, progress: Progress
+        self,
+        prompt: str,
+        seed: int,
+        path: Path,
+        progress: Progress,
+        variation_seed: int | None = None,
+        variation_strength: int = 0,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         case = self.case
         inputs = Inputs(
@@ -216,11 +222,16 @@ class NativeEngine:
             height=case.height,
             frames=self.frames,
             cfg=1.0,
-            seed=seed,
+            seed=variation_seed if variation_strength == 100 else seed,
         )
         progress(f"原生推理 · {case.steps} 步 · {case.width}×{case.height}", None)
         start = time.monotonic()
-        out = render(self.lib, self.handle, inputs)
+        if 0 < variation_strength < 100:
+            if variation_seed is None:
+                raise ValueError("缺少变化种子")
+            out = render(self.lib, self.handle, inputs, variation_seed, variation_strength)
+        else:
+            out = render(self.lib, self.handle, inputs)
         rendered = time.monotonic()
         metrics = _metrics(out, case.steps)
         progress("正在封装成片", None)
@@ -260,7 +271,7 @@ def native_session(
     cache = models.parent / "tela-cache" if cache_test else binary.parents[2] / "cache"
     os.environ.update(TELA_OFFLINE="1", TELA_CACHE=str(cache))
     release = binary.parents[1]
-    lib = load_library(release / "lib/libtela.so")
+    lib = load_library(report.get("slerp_library", release / "lib/libtela.so"))
     opts = [f"models={models}", f"tokenizer={release / 'assets/qwen2-tokenizer'}", *options]
     start = time.monotonic()
 

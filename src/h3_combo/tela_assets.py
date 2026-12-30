@@ -22,6 +22,8 @@ import httpx
 from h3_combo.pipelines.hf_progress import make_byte_progress_class
 
 VERSION = "0.6.1"
+SLERP_RELEASE = "tela-slerp-v0.6.1-1"
+SLERP_SHA256 = "df11f775ceaac9791013b79fa930b7e832bdb04cc0b07fab7bc9c9d2044ef148"
 ARCHIVES = {
     "cu128": "265fb60569fff1948731a032e005fd6744498f740cf517f0d237d2cab4b0be03",
     "cu134": "f98abb5fc3c8865473b71198e2b5e3337b21c600a2b50ee260498bc363d81b42",
@@ -71,19 +73,63 @@ def install(root: Path, build: str, check_cancel: Callable[[], None] | None = No
     return binary
 
 
+def install_slerp(directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"libtela-slerp-{SLERP_SHA256[:12]}.so"
+    if target.is_file():
+        with target.open("rb") as cached:
+            if hashlib.file_digest(cached, "sha256").hexdigest() == SLERP_SHA256:
+                return target
+    url = (
+        "https://github.com/L-CodeSpace/h3-combo/releases/download/"
+        f"{SLERP_RELEASE}/libtela-slerp.so"
+    )
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        library = Path(tmp) / "libtela-slerp.so"
+        digest = hashlib.sha256()
+        with httpx.stream("GET", url, follow_redirects=True, timeout=120) as response:
+            response.raise_for_status()
+            with library.open("wb") as out:
+                for chunk in response.iter_bytes(1024 * 1024):
+                    digest.update(chunk)
+                    out.write(chunk)
+        if digest.hexdigest() != SLERP_SHA256:
+            raise ValueError("Tela SLERP 库 SHA256 不匹配，拒绝加载")
+        library.replace(target)
+    return target
+
+
 def prepare_runtime(
-    root: Path, report: dict[str, Any], *, check_cancel: Callable[[], None] | None = None
+    root: Path,
+    report: dict[str, Any],
+    *,
+    check_cancel: Callable[[], None] | None = None,
+    creation: bool = False,
 ) -> Path:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError("Tela 仅支持 Linux x86_64 CUDA 环境")
     if not shutil.which("nvidia-smi"):
         raise RuntimeError("缺少 nvidia-smi，请使用带 GPU 的 Colab 运行时")
-    driver = subprocess.check_output(
-        ["nvidia-smi", "-i", "0", "--query-gpu=driver_version", "--format=csv,noheader"],
-        text=True,
-        timeout=15,
-    ).strip()
+    driver, capability = (
+        subprocess.check_output(
+            [
+                "nvidia-smi",
+                "-i",
+                "0",
+                "--query-gpu=driver_version,compute_cap",
+                "--format=csv,noheader",
+            ],
+            text=True,
+            timeout=15,
+        )
+        .strip()
+        .split(",", 1)
+    )
     build = cuda_build(driver)
+    # 扩展与官方 cu128 包同目录加载，复用其 CUDA 运行库。对比测试仍使用原版。
+    use_slerp = creation and capability.strip() == "8.9"
+    if use_slerp:
+        build = "cu128"
     info: dict[str, Any] = {
         "version": VERSION,
         "driver": driver,
@@ -112,6 +158,8 @@ def prepare_runtime(
     # 空缓存时 doctor 也可能报告缺失权重，具体权重按测试组准备。
     if not gpu["ok"] or not gpu["kernel_image_ok"] or gpu["cc"] not in (86, 89, 120, 121):
         raise RuntimeError(f"Tela 预编译内核与当前 GPU 不兼容 {gpu}")
+    if use_slerp:
+        report["slerp_library"] = install_slerp(binary.parents[1] / "lib")
     return binary
 
 

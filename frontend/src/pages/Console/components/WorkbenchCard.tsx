@@ -71,6 +71,7 @@ import {
   type UploadedMentionSource,
 } from "./PromptMentionTextarea";
 import { TelaTab, type TelaDraft } from "./TelaTab";
+import { noiseDraft } from "./TelaNoise";
 import { TelaImageTab, type TelaImageDraft } from "./TelaImageTab";
 import { VideoWorkbenchTab } from "./VideoWorkbenchTab";
 import { EnhancePromptAction, TabReadinessPill } from "./WorkbenchPrimitives";
@@ -142,12 +143,12 @@ export function WorkbenchCard({
 
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("tela");
   const [tela, setTela] = useState<TelaDraft>({
-    prompt: "", seed: "42", resolution: "720p", batch: false,
+    prompt: "", ...noiseDraft(), resolution: "720p", batch: false,
   });
   const mock = system?.hardware.effective_engine === "mock";
   const cuda = system?.hardware.effective_engine === "cuda";
   const [telaImage, setTelaImage] = useState<TelaImageDraft>({
-    prompt: "", seed: "42", width: 1024, height: 1024, mode: "fast", count: 1,
+    prompt: "", ...noiseDraft(), width: 1024, height: 1024, mode: "fast", count: 1,
   });
   const [catalog, setCatalog] = useState<RecipeCatalog>();
   const [catalogError, setCatalogError] = useState("");
@@ -797,14 +798,14 @@ export function WorkbenchCard({
         if (p?.tab === "image_tela") {
           setActiveTab("image_tela");
           setTelaImage({
-            prompt: entry.prompt ?? "", seed: nextSeed ?? "42", count: 1,
+            prompt: entry.prompt ?? "", ...noiseDraft(p, randomizeSeed), count: 1,
             width: p.width ?? 1024, height: p.height ?? 1024,
             mode: "custom", custom: p.image_recipe,
           });
         } else if (p?.tab === "tela") {
           setActiveTab("tela");
           setTela({
-            prompt: entry.prompt ?? "", seed: nextSeed ?? "42", recipe: p.tela_recipe,
+            prompt: entry.prompt ?? "", ...noiseDraft(p, randomizeSeed), recipe: p.tela_recipe,
             resolution: p.quality_preset === "480p" ? "480p" : "720p", batch: false,
           });
         } else if (isImg) {
@@ -873,7 +874,7 @@ export function WorkbenchCard({
         scrollIntoViewSmooth();
         toast.success(
           randomizeSeed
-            ? `已带入同款设置并换新灵感种子 (${nextSeed})`
+            ? "已带入同款设置并更换随机种子"
             : "已带入同款设置到创作台"
         );
       },

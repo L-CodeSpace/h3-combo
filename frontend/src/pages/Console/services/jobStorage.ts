@@ -43,13 +43,26 @@ const VALID_PRESETS = new Set<QualityPreset>([
   "4k",
 ]);
 
+export function readNoise(r: Record<string, unknown> | undefined) {
+  const params: Pick<StoredJobParams, "seed" | "variation_strength" | "variation_seed"> = {};
+  if (!r) return params;
+  if (typeof r.seed === "number" && Number.isFinite(r.seed)) params.seed = r.seed;
+  const { variation_seed: other, variation_strength: strength } = r;
+  if (typeof strength === "number" && Number.isInteger(strength) && strength > 0 && strength <= 100 &&
+      typeof other === "number" && Number.isSafeInteger(other) && other >= 0) {
+    params.variation_strength = strength;
+    params.variation_seed = other;
+  }
+  return params;
+}
+
 function parseParams(value: unknown): StoredJobParams | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const r = value as Record<string, unknown>;
   if (typeof r.tab !== "string" || !VALID_TABS.has(r.tab as WorkbenchTab)) {
     return undefined;
   }
-  const params: StoredJobParams = { tab: r.tab as WorkbenchTab };
+  const params: StoredJobParams = { tab: r.tab as WorkbenchTab, ...readNoise(r) };
   if (params.tab === "tela") params.tela_recipe = readTelaRecipe(r.tela_recipe);
   if (params.tab === "image_tela") params.image_recipe = readImageRecipe(r.image_recipe);
   if (typeof r.model_variant === "string") params.model_variant = r.model_variant;
@@ -73,7 +86,6 @@ function parseParams(value: unknown): StoredJobParams | undefined {
     params.creativity = Math.min(1, Math.max(0, r.creativity));
   }
   if (typeof r.generate_audio === "boolean") params.generate_audio = r.generate_audio;
-  if (typeof r.seed === "number" && Number.isFinite(r.seed)) params.seed = r.seed;
   if (
     typeof r.quality_preset === "string" &&
     VALID_PRESETS.has(r.quality_preset as QualityPreset)

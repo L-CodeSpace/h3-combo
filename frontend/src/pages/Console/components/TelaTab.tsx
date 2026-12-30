@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { type NoiseDraft, noiseParams, noiseProblem, TelaNoise } from "./TelaNoise";
 import { TabsContent } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { releaseTela, submitTelaVideo } from "../services/h3Api";
@@ -10,9 +10,8 @@ import type {
 } from "../types";
 import { matches, StageSelectors } from "./StageSelectors";
 
-export interface TelaDraft {
+export interface TelaDraft extends NoiseDraft {
   prompt: string;
-  seed: string;
   resolution: "480p" | "720p";
   recipe?: VideoRecipe;
   customRecipe?: VideoRecipe;
@@ -45,7 +44,6 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit, catalog, e
   const custom = recipe && !presets.some(({ value }) => matches(value, recipe))
     ? recipe : draft.customRecipe;
   const { prompt, resolution, batch } = draft;
-  const seed = Number(draft.seed);
   const prompts = (batch ? prompt.split("\n") : [prompt]).map((s) => s.trim()).filter(Boolean);
   let problem = "";
   if (!cuda) problem = "请连接 Linux CUDA 实例";
@@ -53,8 +51,7 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit, catalog, e
   else if (!catalog.choices.some((r) => matches(r, recipe))) problem = "组合不可用，请恢复默认";
   else if (prompts.length > 10 || prompts.some((s) => s.length > 4000 || s.includes("\0")))
     problem = "每批最多 10 条，每条最多 4000 字，不支持空字符";
-  else if (!draft.seed.trim() || !Number.isSafeInteger(seed) || seed < 0)
-    problem = "请填写有效的非负整数种子";
+  else problem = noiseProblem(draft, system?.hardware);
 
   async function submit() {
     if (!recipe || busy || problem || !prompts.length) return;
@@ -62,10 +59,11 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit, catalog, e
     let submitted = 0;
     try {
       for (const text of prompts) {
-        const job = await submitTelaVideo({ prompt: text, seed, recipe, resolution });
+        const noise = noiseParams(draft);
+        const job = await submitTelaVideo({ prompt: text, ...noise, recipe, resolution });
         submitted++;
         onSubmit(job, text, {
-          tab: "tela", tela_recipe: recipe, seed, quality_preset: resolution,
+          tab: "tela", tela_recipe: recipe, ...noise, quality_preset: resolution,
           width: resolution === "720p" ? 1280 : 832, height: resolution === "720p" ? 768 : 480,
           duration_sec: 5, steps: job.total_steps, generate_audio: true,
         });
@@ -136,6 +134,9 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit, catalog, e
           placeholder={batch ? "每行一个场景，最多 10 条，按顺序生成" : "描述画面、动作、镜头与声音…"}
           onChange={e => onChange({ ...draft, prompt: e.target.value })}
         />
+        <div className="rounded-xl border bg-muted/20 p-3">
+          <TelaNoise value={draft} onChange={patch => onChange({ ...draft, ...patch })} />
+        </div>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <div className="flex gap-1">
@@ -144,11 +145,6 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit, catalog, e
                   aria-pressed={resolution === r} onClick={() => onChange({ ...draft, resolution: r })}>{r}</Button>
               ))}
             </div>
-            <label className="flex items-center gap-2">
-              种子
-              <Input type="number" min={0} value={draft.seed} className="h-8 w-28 text-xs"
-                onChange={e => onChange({ ...draft, seed: e.target.value })} />
-            </label>
           </div>
           <Button disabled={busy || !!problem || !prompts.length} onClick={() => void submit()}>
             {batch ? "提交 " + prompts.length + " 条视频" : "生成视频"}

@@ -194,6 +194,9 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
   if (typeof params.seed === "number") {
     chips.push(`Seed ${params.seed}`);
   }
+  if (params.variation_strength && params.variation_seed != null) {
+    chips.push(`随机 ${params.variation_strength}% · 变化种子 ${params.variation_seed}`);
+  }
   if (chips.length === 0) return null;
 
   return (
