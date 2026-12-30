@@ -3,6 +3,7 @@ import type {
   AssetRecord,
   BatchDeleteJobsResponse,
   ComparisonPayload,
+  DynamicPromptMode,
   ImageRecipe,
   JobListResponse,
   JobProgressSnapshot,
@@ -138,6 +139,8 @@ export async function submitTelaImages(payload: {
   seed: number;
   variation_seed?: number;
   variation_strength?: number;
+  dynamic_prompts?: boolean;
+  dynamic_prompt_mode?: DynamicPromptMode;
   recipe: ImageRecipe;
 }): Promise<JobProgressSnapshot[]> {
   return (
@@ -168,6 +171,8 @@ export async function submitTelaVideo(payload: {
   seed: number;
   variation_seed?: number;
   variation_strength?: number;
+  dynamic_prompts?: boolean;
+  dynamic_prompt_mode?: DynamicPromptMode;
 }): Promise<JobProgressSnapshot[]> {
   return (
     await apiRequest<JobProgressSnapshot[]>("/jobs/video/tela", {

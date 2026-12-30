@@ -153,7 +153,15 @@ class TelaNoise(BaseModel):
 class TelaImageRequest(TelaNoise):
     """Tela 文生图与 Ideogram 4.6 多图参考编辑（支持灵活尺寸、步数与 1～10 张批量生成）。"""
 
-    prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+    prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
+    dynamic_prompts: bool = Field(
+        default=True,
+        description="是否解析并展开 {A|B|C} 动态提示词语法（批内每条独立展开）。",
+    )
+    dynamic_prompt_mode: Literal["random", "combinatorial"] = Field(
+        default="random",
+        description="动态提示词展开模式：random（随机去重）或 combinatorial（顺序穷举）。",
+    )
     width: int = Field(default=1024, ge=256, le=4736, strict=True)
     height: int = Field(default=1024, ge=256, le=4736, strict=True)
     count: int = Field(default=1, ge=1, le=10, strict=True)
@@ -228,7 +236,15 @@ class TelaImageRequest(TelaNoise):
 class TelaVideoRequest(TelaNoise):
     """Tela 视频生成：支持文生视频（t2v）、首尾帧图生（fl2va）与多图/视频参考（ref2va）。"""
 
-    prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+    prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
+    dynamic_prompts: bool = Field(
+        default=True,
+        description="是否解析并展开 {A|B|C} 动态提示词语法（批内每条独立展开）。",
+    )
+    dynamic_prompt_mode: Literal["random", "combinatorial"] = Field(
+        default="random",
+        description="动态提示词展开模式：random（随机去重）或 combinatorial（顺序穷举）。",
+    )
     mode: Literal["t2v", "fl2va", "ref2va"] = Field(
         default="t2v",
         description="视频创作模式：t2v（文生视频）、fl2va（首尾帧图生）、ref2va（多图与视频参考）。",

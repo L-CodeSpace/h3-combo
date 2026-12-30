@@ -163,6 +163,9 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
       `随机 ${params.variation_strength}% · 变化种子 ${params.variation_seed}`
     );
   }
+  if (params.dynamic_prompt_template) {
+    chips.push("动态提示词");
+  }
   if (chips.length === 0) return null;
 
   return (

@@ -22,6 +22,7 @@ import {
 import {
   RECENT_FETCH_LIMIT,
   mergeStoredJobArtifacts,
+  readDynamicPrompt,
   readStoredJobs,
   readNoise,
   readTelaRecipe,
@@ -60,6 +61,7 @@ function snapshotToStoredParams(
   const params: StoredJobParams = {
     tab,
     ...readNoise(raw),
+    ...readDynamicPrompt(raw),
   };
   const recipe = readTelaRecipe(raw.tela_recipe);
   const imageRecipe = readImageRecipe(raw.tela_recipe);

@@ -15,9 +15,10 @@ import {
   snapToStep,
 } from "../constants";
 import { releaseTela, submitTelaImages } from "../services/h3Api";
-import { readNoise } from "../services/jobStorage";
+import { readDynamicPrompt, readNoise } from "../services/jobStorage";
 import type {
   CachedArtifactSummary,
+  DynamicPromptMode,
   ImageRecipe,
   MattingModelId,
 } from "../types";
@@ -25,6 +26,7 @@ import {
   BackboneSwitchNotice,
   imageRecipeToSwitchTarget,
 } from "./BackboneSwitchNotice";
+import { DynamicPromptBar } from "./DynamicPromptBar";
 import { FileDropZone } from "./FileDropZone";
 import { ParameterSlider } from "./ParameterSlider";
 import {
@@ -51,6 +53,8 @@ export type ImageModelFamily = "tela-image" | "ideogram-4.6";
 export interface TelaImageDraft extends NoiseDraft {
   modelFamily: ImageModelFamily;
   prompt: string;
+  dynamicPrompts: boolean;
+  dynamicPromptMode: DynamicPromptMode;
   width: number;
   height: number;
   count: number;
@@ -147,8 +151,8 @@ export function TelaImageTab({
   let problem = "";
   if (!recipe || !catalog) {
     problem = error || "正在获取生图配方…";
-  } else if (prompt.length > 4000 || prompt.includes("\0")) {
-    problem = "提示词最多 4000 字，不支持空字符";
+  } else if (prompt.length > 16000 || prompt.includes("\0")) {
+    problem = "提示词最多 16000 字，不支持空字符";
   } else if (isIdeogram) {
     if (!(matchRefSize && hasRefs)) {
       if (width > IDEOGRAM_DIM_MAX || height > IDEOGRAM_DIM_MAX) {
@@ -242,10 +246,12 @@ export function TelaImageTab({
         match_ref_size: useMatchRef,
         remove_background: removeBackground,
         matting_model: mattingModel,
+        dynamic_prompts: draft.dynamicPrompts,
+        dynamic_prompt_mode: draft.dynamicPromptMode,
         recipe,
       });
       jobs.forEach((job) =>
-        onSubmit(job, prompt, {
+        onSubmit(job, job.prompt_preview || prompt, {
           tab: "image_tela",
           image_recipe: recipe,
           width: useMatchRef ? 0 : width,
@@ -256,6 +262,7 @@ export function TelaImageTab({
           matting_model: removeBackground ? mattingModel : undefined,
           ref_count: refAssetIds.length,
           ...readNoise(job.params_summary),
+          ...readDynamicPrompt(job.params_summary),
           quality_preset: inferImageQualityPreset(width, height),
         })
       );
@@ -533,6 +540,20 @@ export function TelaImageTab({
               />
             </div>
           )}
+
+          <DynamicPromptBar
+            prompt={draft.prompt}
+            enabled={draft.dynamicPrompts}
+            mode={draft.dynamicPromptMode}
+            batchCount={count}
+            unitLabel="张"
+            onEnabledChange={(enabled) =>
+              onChange({ ...draft, dynamicPrompts: enabled })
+            }
+            onModeChange={(nextMode) =>
+              onChange({ ...draft, dynamicPromptMode: nextMode })
+            }
+          />
         </div>
 
         {/* 右侧：完整灵活参数面板 */}

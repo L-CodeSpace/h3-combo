@@ -536,10 +536,14 @@ class VramPriorityJobQueue:
             "has_last_frame",
             "remove_background",
             "matting_model",
+            "dynamic_prompt_mode",
         ):
             val = payload.get(key)
             if val is not None and isinstance(val, (int, float, bool, str)):
                 summary[key] = val
+        tpl = payload.get("dynamic_prompt_template")
+        if isinstance(tpl, str) and tpl:
+            summary["dynamic_prompt_template"] = tpl[:16000]
         return prompt_preview, summary
 
     @property

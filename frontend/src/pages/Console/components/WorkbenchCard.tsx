@@ -94,6 +94,8 @@ export function WorkbenchCard({
   const [tela, setTela] = useState<TelaDraft>({
     videoMode: "t2v",
     prompt: "",
+    dynamicPrompts: true,
+    dynamicPromptMode: "random",
     ...noiseDraft(),
     width: 1280,
     height: 768,
@@ -113,6 +115,8 @@ export function WorkbenchCard({
   const [telaImage, setTelaImage] = useState<TelaImageDraft>({
     modelFamily: "tela-image",
     prompt: "",
+    dynamicPrompts: true,
+    dynamicPromptMode: "random",
     ...noiseDraft(),
     width: 1024,
     height: 1024,
@@ -622,6 +626,11 @@ export function WorkbenchCard({
         const refs = entry.references ?? [];
         const isImg =
           entry.feature_id.startsWith("image") || p?.tab === "image_tela";
+        const dynamicTemplate = p?.dynamic_prompt_template?.trim() ?? "";
+        const reuseDynamicTemplate = Boolean(randomizeSeed && dynamicTemplate);
+        const nextPrompt = reuseDynamicTemplate
+          ? p!.dynamic_prompt_template!
+          : entry.prompt;
 
         const loadRefsZeroUpload = async () => {
           const loaded = await Promise.all(
@@ -663,7 +672,11 @@ export function WorkbenchCard({
           setTelaImage((prev) => ({
             ...prev,
             modelFamily: isIdeogram ? "ideogram-4.6" : "tela-image",
-            prompt: entry.prompt || prev.prompt,
+            prompt: nextPrompt || prev.prompt,
+            dynamicPrompts: reuseDynamicTemplate ? true : prev.dynamicPrompts,
+            dynamicPromptMode: reuseDynamicTemplate
+              ? (p?.dynamic_prompt_mode ?? "random")
+              : prev.dynamicPromptMode,
             ...noiseDraft(p, randomizeSeed),
             width: p?.width && p.width >= 256 ? p.width : prev.width,
             height: p?.height && p.height >= 256 ? p.height : prev.height,
@@ -686,18 +699,28 @@ export function WorkbenchCard({
                 .slice(0, 4);
               if (refFiles.length > 0) {
                 setTelaImage((prev) => ({ ...prev, refFiles }));
-                toast.success(
-                  randomizeSeed
-                    ? `已填入同款设置并回填 ${refFiles.length} 张参考图（已换种子）`
-                    : `已填入同款设置并回填 ${refFiles.length} 张参考图`
-                );
+                if (reuseDynamicTemplate) {
+                  toast.success("已按原动态模板换种子抽卡", {
+                    description: `已回填 ${refFiles.length} 张参考图`,
+                  });
+                } else {
+                  toast.success(
+                    randomizeSeed
+                      ? `已填入同款设置并回填 ${refFiles.length} 张参考图（已换种子）`
+                      : `已填入同款设置并回填 ${refFiles.length} 张参考图`
+                  );
+                }
               } else {
                 toast.warning("已填入同款设置，但参考图回填失败");
               }
             });
           } else {
             toast.success(
-              randomizeSeed ? "已填入同款设置并换随机种子" : "已填入同款图片设置"
+              reuseDynamicTemplate
+                ? "已按原动态模板换种子抽卡"
+                : randomizeSeed
+                  ? "已填入同款设置并换随机种子"
+                  : "已填入同款图片设置"
             );
           }
           return;
@@ -721,7 +744,11 @@ export function WorkbenchCard({
         setTela((prev) => ({
           ...prev,
           videoMode: nextVideoMode,
-          prompt: entry.prompt || prev.prompt,
+          prompt: nextPrompt || prev.prompt,
+          dynamicPrompts: reuseDynamicTemplate ? true : prev.dynamicPrompts,
+          dynamicPromptMode: reuseDynamicTemplate
+            ? (p?.dynamic_prompt_mode ?? "random")
+            : prev.dynamicPromptMode,
           ...noiseDraft(p, randomizeSeed),
           width: p?.width && p.width >= 256 ? p.width : prev.width,
           height: p?.height && p.height >= 256 ? p.height : prev.height,
@@ -792,18 +819,28 @@ export function WorkbenchCard({
                 refAudioFiles:
                   refAudios.length > 0 ? refAudios : prev.refAudioFiles,
               }));
-              toast.success(
-                randomizeSeed
-                  ? `已填入同款设置并回填 ${restoredCount} 份参考素材（已换种子）`
-                  : `已填入同款设置并回填 ${restoredCount} 份参考素材`
-              );
+              if (reuseDynamicTemplate) {
+                toast.success("已按原动态模板换种子抽卡", {
+                  description: `已回填 ${restoredCount} 份参考素材`,
+                });
+              } else {
+                toast.success(
+                  randomizeSeed
+                    ? `已填入同款设置并回填 ${restoredCount} 份参考素材（已换种子）`
+                    : `已填入同款设置并回填 ${restoredCount} 份参考素材`
+                );
+              }
             } else {
               toast.warning("已填入同款设置，但参考素材回填失败");
             }
           });
         } else {
           toast.success(
-            randomizeSeed ? "已填入同款设置并换随机种子" : "已填入同款视频设置"
+            reuseDynamicTemplate
+              ? "已按原动态模板换种子抽卡"
+              : randomizeSeed
+                ? "已填入同款设置并换随机种子"
+                : "已填入同款视频设置"
           );
         }
       },

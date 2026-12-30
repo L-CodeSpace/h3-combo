@@ -14,6 +14,7 @@ from h3_combo.benchmark import COMPARISONS
 from h3_combo.benchmark_recipes import RecipeCatalog
 from h3_combo.catalog import FeatureId, QualityPreset
 from h3_combo.config import EngineMode
+from h3_combo.pipelines.dynamic_prompts import expand_dynamic_prompts, has_dynamic_syntax
 from h3_combo.scheduler import (
     ArtifactNotFoundError,
     BenchmarkBusyError,
@@ -116,6 +117,57 @@ def _check_tela_variation(
         raise HTTPException(409, "中间随机程度需要 SM 8.9 显卡（如 L4），当前支持 0% 或 100%")
 
 
+_MAX_EXPANDED_PROMPT_CHARS = 4000
+
+
+def _resolve_batch_prompts(
+    body: TelaImageRequest | TelaVideoRequest,
+    noise_list: list[dict[str, int]],
+) -> tuple[list[str], dict[str, str]]:
+    """展开或校验批次提示词，返回每条任务的最终提示词与动态模板元信息。"""
+    use_dynamic = body.dynamic_prompts and has_dynamic_syntax(body.prompt)
+    if not use_dynamic:
+        if len(body.prompt) > _MAX_EXPANDED_PROMPT_CHARS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="提示词长度不能超过 4000 字符（超过 4000 字符仅支持动态提示词模板）。",
+            )
+        return [body.prompt] * len(noise_list), {}
+
+    per_item_seeds = [
+        (
+            int(n["variation_seed"] if n.get("variation_seed") is not None else n["seed"])
+            ^ (idx * 2654435761)
+        )
+        & 0xFFFFFFFF
+        for idx, n in enumerate(noise_list)
+    ]
+    raw_expanded = expand_dynamic_prompts(
+        body.prompt,
+        len(noise_list),
+        seeds=per_item_seeds,
+        mode=body.dynamic_prompt_mode,
+    )
+    expanded: list[str] = []
+    for item in raw_expanded:
+        cleaned = item.strip()
+        if not cleaned:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="动态提示词展开结果为空，请检查模板中的空分支。",
+            )
+        if len(cleaned) > _MAX_EXPANDED_PROMPT_CHARS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="动态提示词展开后的单条提示词超过 4000 字符上限，请精简选项长度。",
+            )
+        expanded.append(cleaned)
+    return expanded, {
+        "dynamic_prompt_template": body.prompt,
+        "dynamic_prompt_mode": body.dynamic_prompt_mode,
+    }
+
+
 @router.post(
     "/jobs/image/tela",
     response_model=list[JobProgressSnapshot],
@@ -147,6 +199,9 @@ def submit_tela_images(
     elif pixels >= 2_500_000 or longest >= 1600:
         preset = QualityPreset.IMG_2K
 
+    noise_list = body.noise_batch(body.count)
+    expanded_prompts, dynamic_meta = _resolve_batch_prompts(body, noise_list)
+
     feature_id = FeatureId.IMAGE_IDEOGRAM if is_ideogram else FeatureId.IMAGE_T2I
     with model_admission(container, tela=True):
         try:
@@ -157,7 +212,8 @@ def submit_tela_images(
                     quality_preset=preset,
                     tela_recipe=recipe,
                     payload={
-                        "prompt": body.prompt,
+                        "prompt": expanded_prompts[idx],
+                        **dynamic_meta,
                         **noise,
                         "width": eff_width,
                         "height": eff_height,
@@ -169,7 +225,7 @@ def submit_tela_images(
                         "matting_model": body.matting_model,
                     },
                 )
-                for noise in body.noise_batch(body.count)
+                for idx, noise in enumerate(noise_list)
             ]
         except BenchmarkBusyError as exc:
             raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
@@ -221,6 +277,9 @@ def submit_tela_video(
         else []
     )
 
+    noise_list = body.noise_batch(body.count)
+    expanded_prompts, dynamic_meta = _resolve_batch_prompts(body, noise_list)
+
     with model_admission(container, tela=True):
         try:
             return [
@@ -230,7 +289,8 @@ def submit_tela_video(
                     quality_preset=preset,
                     tela_recipe=recipe,
                     payload={
-                        "prompt": body.prompt,
+                        "prompt": expanded_prompts[idx],
+                        **dynamic_meta,
                         "mode": body.mode,
                         **noise,
                         "width": width,
@@ -251,7 +311,7 @@ def submit_tela_video(
                         "ref_audio_count": len(ref_audio_paths),
                     },
                 )
-                for noise in body.noise_batch(body.count)
+                for idx, noise in enumerate(noise_list)
             ]
         except BenchmarkBusyError as exc:
             raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc

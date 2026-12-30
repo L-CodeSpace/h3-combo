@@ -305,6 +305,8 @@ export type ArtifactReuseTarget =
   | "video-ref-image"
   | "video-ref-video";
 
+export type DynamicPromptMode = "random" | "combinatorial";
+
 export interface StoredJobParams {
   tab: WorkbenchTab;
   video_mode?: VideoCreationMode;
@@ -328,6 +330,9 @@ export interface StoredJobParams {
   variation_strength?: number;
   variation_seed?: number;
   quality_preset?: QualityPreset;
+  dynamic_prompts?: boolean;
+  dynamic_prompt_mode?: DynamicPromptMode;
+  dynamic_prompt_template?: string;
 }
 
 export interface CachedArtifactSummary {

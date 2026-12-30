@@ -1,4 +1,11 @@
 from h3_combo.pipelines.assets import AssetRecord, AssetStore
+from h3_combo.pipelines.dynamic_prompts import (
+    DynamicPromptInfo,
+    DynamicPromptMode,
+    expand_dynamic_prompts,
+    has_dynamic_syntax,
+    inspect_dynamic_prompt,
+)
 from h3_combo.pipelines.media_io import (
     align_dimension,
     align_h3_num_frames,
@@ -23,6 +30,8 @@ from h3_combo.pipelines.prompt_llm import (
 __all__ = [
     "AssetRecord",
     "AssetStore",
+    "DynamicPromptInfo",
+    "DynamicPromptMode",
     "MattingModelId",
     "MattingResult",
     "OnnxMattingService",
@@ -32,7 +41,10 @@ __all__ = [
     "align_dimension",
     "align_h3_num_frames",
     "build_artifact_metadata",
+    "expand_dynamic_prompts",
     "extract_video_frame",
+    "has_dynamic_syntax",
+    "inspect_dynamic_prompt",
     "load_rgb_image",
     "mux_video_and_audio_mp4",
     "save_png_with_metadata",

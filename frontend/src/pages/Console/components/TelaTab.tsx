@@ -13,9 +13,10 @@ import { Switch } from "@/components/ui/switch";
 import { TabsContent } from "@/components/ui/tabs";
 import { inferVideoQualityPreset } from "../constants";
 import { releaseTela, submitTelaVideo } from "../services/h3Api";
-import { readNoise } from "../services/jobStorage";
+import { readDynamicPrompt, readNoise } from "../services/jobStorage";
 import type {
   CachedArtifactSummary,
+  DynamicPromptMode,
   JobProgressSnapshot,
   RecipeCatalog,
   ResidentModelInfo,
@@ -29,6 +30,7 @@ import {
   BackboneSwitchNotice,
   videoRecipeToSwitchTarget,
 } from "./BackboneSwitchNotice";
+import { DynamicPromptBar } from "./DynamicPromptBar";
 import { FileDropZone } from "./FileDropZone";
 import { ParameterSlider } from "./ParameterSlider";
 import {
@@ -54,6 +56,8 @@ import {
 export interface TelaDraft extends NoiseDraft {
   videoMode: VideoCreationMode;
   prompt: string;
+  dynamicPrompts: boolean;
+  dynamicPromptMode: DynamicPromptMode;
   width: number;
   height: number;
   durationSec: number;
@@ -317,9 +321,9 @@ export function TelaTab({
     problem = "RelayVSR ×2 需要宽高均为 64 的倍数且不小于 512 px";
   } else if (
     prompts.length > 10 ||
-    prompts.some((s) => s.length > 4000 || s.includes("\0"))
+    prompts.some((s) => s.length > 16000 || s.includes("\0"))
   ) {
-    problem = "每批最多 10 行提示词，每条最多 4000 字，不支持空字符";
+    problem = "每批最多 10 行提示词，每条最多 16000 字，不支持空字符";
   } else {
     problem = noiseProblem(draft, system?.hardware, count, true);
   }
@@ -437,11 +441,13 @@ export function TelaTab({
           reference_audio_asset_ids: refAudioAssetIds,
           steps,
           count,
+          dynamic_prompts: draft.dynamicPrompts,
+          dynamic_prompt_mode: draft.dynamicPromptMode,
           ...noise,
         });
         for (const job of jobs) {
           submitted++;
-          onSubmit(job, text, {
+          onSubmit(job, job.prompt_preview || text, {
             tab: "tela",
             video_mode: videoMode,
             audio_mode: effectiveAudioMode,
@@ -457,6 +463,7 @@ export function TelaTab({
             has_first_frame: firstFrameAssetId !== null,
             has_last_frame: lastFrameAssetId !== null,
             ...readNoise(job.params_summary),
+            ...readDynamicPrompt(job.params_summary),
             quality_preset: inferVideoQualityPreset(width, height),
           });
         }
@@ -773,6 +780,20 @@ export function TelaTab({
               fl2vaHandlers={fl2vaMentionHandlers}
             />
           )}
+
+          <DynamicPromptBar
+            prompt={draft.prompt}
+            enabled={draft.dynamicPrompts}
+            mode={draft.dynamicPromptMode}
+            batchCount={totalJobs}
+            unitLabel="条"
+            onEnabledChange={(enabled) =>
+              onChange({ ...draft, dynamicPrompts: enabled })
+            }
+            onModeChange={(nextMode) =>
+              onChange({ ...draft, dynamicPromptMode: nextMode })
+            }
+          />
 
           {catalog && recipe && (
             <details className="rounded-xl border bg-muted/20 p-3 text-xs">

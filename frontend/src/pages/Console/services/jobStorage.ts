@@ -122,6 +122,30 @@ export function readNoise(r: Record<string, unknown> | undefined) {
   return params;
 }
 
+export function readDynamicPrompt(r: Record<string, unknown> | undefined) {
+  const params: Pick<
+    StoredJobParams,
+    "dynamic_prompts" | "dynamic_prompt_mode" | "dynamic_prompt_template"
+  > = {};
+  if (!r) return params;
+  if (typeof r.dynamic_prompts === "boolean") {
+    params.dynamic_prompts = r.dynamic_prompts;
+  }
+  if (
+    r.dynamic_prompt_mode === "random" ||
+    r.dynamic_prompt_mode === "combinatorial"
+  ) {
+    params.dynamic_prompt_mode = r.dynamic_prompt_mode;
+  }
+  if (
+    typeof r.dynamic_prompt_template === "string" &&
+    r.dynamic_prompt_template.length > 0
+  ) {
+    params.dynamic_prompt_template = r.dynamic_prompt_template;
+  }
+  return params;
+}
+
 function coerceTab(raw: unknown): WorkbenchTab | undefined {
   if (raw === "tela" || raw === "video") return "tela";
   if (raw === "image_tela" || raw === "image") return "image_tela";
@@ -133,7 +157,11 @@ function parseParams(value: unknown): StoredJobParams | undefined {
   const r = value as Record<string, unknown>;
   const tab = coerceTab(r.tab);
   if (!tab) return undefined;
-  const params: StoredJobParams = { tab, ...readNoise(r) };
+  const params: StoredJobParams = {
+    tab,
+    ...readNoise(r),
+    ...readDynamicPrompt(r),
+  };
   if (tab === "tela") params.tela_recipe = readTelaRecipe(r.tela_recipe);
   if (tab === "image_tela") {
     params.image_recipe = readImageRecipe(r.image_recipe ?? r.tela_recipe);
