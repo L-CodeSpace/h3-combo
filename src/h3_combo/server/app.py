@@ -94,7 +94,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             level="INFO",
             logger_name="h3_combo.server",
             message=(
-                f"H3-Combo v0.6.2 服务已启动（引擎={container.hardware.effective_engine.value}，"
+                f"H3-Combo v0.6.3 服务已启动（引擎={container.hardware.effective_engine.value}，"
                 f"设备={container.hardware.device_name}，日志={container.log_store.log_file}）"
             ),
         )
@@ -108,12 +108,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：纯 Tela 原生视频与图像创作引擎",
-        version="0.6.2",
+        version="0.6.3",
         description=(
             "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务（项目仓库："
             "https://github.com/L-CodeSpace/h3-combo/ ）。\n\n"
             "> **AI Agent 快速接入**：直接读取 [`GET /llms.txt`](/llms.txt) 获取精简 Markdown"
-            " 调用指南，读取 [`/openapi.json`](/openapi.json) 获取完整 Schema，"
+            " 调用指南，读取 [`GET /tips.md`](/tips.md) 获取实测使用技巧与底层原因，"
+            "读取 [`/openapi.json`](/openapi.json) 获取完整 Schema，"
             "或直接通过零额外依赖标准 MCP 服务 `h3-combo-mcp`（stdio JSON-RPC 2.0）接入。\n\n"
             "### 核心能力\n"
             "- **Tela 视频生成**（`POST /jobs/video/tela`，1～4 条批量）：支持文生视频 `t2v`"

@@ -4,7 +4,8 @@
 
 面向 **Google Colab CUDA 环境** 的 **零 PyTorch / 零 Diffusers 纯 Tela 原生引擎视频与图像创作套件**（FastAPI + OpenAPI + 单文件 Vite/React 创作台，普通创作免登录，服务管理需管理员密钥）。
 
-- **在线 AI Agent 接入指南**：服务启动后可直接访问 `GET /llms.txt`（精简 Markdown 接入说明）、`GET /openapi.json`（完整 Schema），或运行零额外依赖标准 MCP 服务 `h3-combo-mcp`（stdio JSON-RPC 2.0）。
+- **在线 AI Agent 接入指南**：服务启动后可直接访问 `GET /llms.txt`（精简 Markdown 接入说明）、`GET /tips.md`（使用技巧与底层原理指南）、`GET /openapi.json`（完整 Schema），或运行零额外依赖标准 MCP 服务 `h3-combo-mcp`（stdio JSON-RPC 2.0）。
+- **实战使用技巧与底层原因**：参见 [tips.md](src/h3_combo/server/tips.md)（与在线 `GET /tips.md` 同源，并被 `/llms.txt` 直接引用）。
 - **仓库 Coding Agent 指南**：参见 [AGENTS.md](AGENTS.md)。
 
 ## 核心特性

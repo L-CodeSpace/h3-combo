@@ -3,6 +3,7 @@
 > Zero-PyTorch native C++/CUDA Tela image & video generation service (FastAPI + OpenAPI + stdio MCP).
 > Repository: https://github.com/L-CodeSpace/h3-combo/
 > Full machine-readable schema: `/openapi.json` | Swagger UI: `/docs` | ReDoc: `/redoc` | MCP Server: `h3-combo-mcp`
+> **Usage Tips & Engineering Rationale (Read before batch/multi-model scheduling)**: [`GET /tips.md`](/tips.md) ([GitHub](https://github.com/L-CodeSpace/h3-combo/blob/main/src/h3_combo/server/tips.md))
 
 ## Live Runtime
 - Engine: `__ENGINE__` | Device: `__DEVICE__`
@@ -44,7 +45,7 @@
    - Upload new file: `POST /assets/upload` (multipart `file`, returns `asset_id`).
    - Zero-upload reuse from an existing job artifact or archived reference: `POST /assets/from-artifact` (`{"job_id", "filename", "source": "artifact" | "reference", "extract_frame": "none" | "first" | "last"}`).
 3. **Submit job(s)**: `POST /jobs/image/tela` or `POST /jobs/video/tela` -> returns `202 Accepted` with `list[JobProgressSnapshot]`.
-4. **Track progress & queue ETA**: poll `GET /jobs/{job_id}` or subscribe to SSE `GET /jobs/{job_id}/events` until `status` is `"completed" | "failed" | "cancelled"`. The queue uses 120s time-budget same-backbone affinity scheduling (anti-starvation), background Linux Page Cache prewarming (>= 15 GiB free RAM headroom) for the next planned backbone, persistent EMA calibration (`timing_ema.json`), and streams live `queue_position`, `queue_wait_seconds`, `estimated_load_seconds`, `eta_seconds`, and `missing_weights_gib`.
+4. **Track progress & queue ETA**: poll `GET /jobs/{job_id}` or subscribe to SSE `GET /jobs/{job_id}/events` until `status` is `"completed" | "failed" | "cancelled"`. The queue uses 120s time-budget Tier-1 same-backbone + Tier-2 Linux `mincore(2)` Page Cache hotness affinity scheduling (anti-starvation), denoiser-deferred Page Cache prewarming (>= 12 GiB truly free RAM guard), persistent EMA calibration (`timing_ema.json`), and streams live `queue_position`, `queue_wait_seconds`, `estimated_load_seconds`, `eta_seconds`, and `missing_weights_gib`.
 5. **Download outputs, batch ZIP & cutout**:
    - Artifacts: `GET /jobs/{job_id}/artifacts/{filename}`
    - Archived inputs: `GET /jobs/{job_id}/references/{filename}`
@@ -75,7 +76,15 @@ POST /jobs/image/tela
 }
 ```
 
+## Key Usage Tips & Why (Full Guide at `GET /tips.md`)
+- **Batch by resident model**: check `GET /system/status` (`queue.resident_model`) & `POST /system/queue/estimate`. Same-backbone reuse has `0s` load (`~4.2s`/image on L4), whereas switching backbones reloads `19.5 GiB` (`~68–73s`) or `18 GiB` Ideogram (`~27–36s`).
+- **True `:branch` LoRA (~6.4s) vs folded `dwd-adapter` (~72s)**: swapping `piflow4` VAE ↔ `anyflow4` VAE or `Ref2VA` AnyFlow ↔ Pika Flex takes `~6.4s`; switching `piflow2 DWD` ↔ `piflow4 DWD` or `DWD` ↔ `VAE` folds into DiT and triggers a full `~72s` reload.
+- **Hot-park VRAM (`{"mode": "vram"}`) over full exit**: `tela_free_vram` frees VRAM to `0.21 GB` and resumes in **`3.58s`** (20× faster than cold load).
+- **Right model for the job**: `H3-Image` for fast batching / 4K / SLERP / Dynamic Prompts (`canvas="native"` fast vs `"min-4mp"` high-detail small images); `Ideogram 4.6` for crisp quoted typography & 1–4 ref editing (`--snapback`); `fl2va` with `first_frame_asset_id == last_frame_asset_id` for seamless loops; `ref2va` with `<Picture 1..8>`, `<Video 1..4>`, `<Audio 1..4>`.
+- **Full guide & benchmarks**: fetch `GET /tips.md` (or read `src/h3_combo/server/tips.md`).
+
 ## Operational Endpoints
+- `GET /tips.md` — full Markdown usage tips, L4 benchmarks, and underlying engineering rationale.
 - `GET /system/queue` — inspect live affinity-ordered running & queued tasks (with privacy redaction and `can_cancel`).
 - `POST /system/queue/estimate` — side-effect-free pre-submit model switch, wait, and ETA estimate.
 - `GET /benchmarks/options` — list all supported video/image presets and valid `recipe` combinations.

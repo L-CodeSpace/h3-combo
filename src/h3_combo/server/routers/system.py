@@ -38,6 +38,7 @@ from h3_combo.server.schemas import (
 
 WEB_DIR = Path(__file__).resolve().parent.parent.parent / "web"
 LLMS_MD_PATH = Path(__file__).resolve().parent.parent / "llms.md"
+TIPS_MD_PATH = Path(__file__).resolve().parent.parent / "tips.md"
 REDOC_V3_JS_URL = "https://cdn.redoc.ly/redoc/v3.x/bundles/redoc.standalone.js"
 
 router = APIRouter()
@@ -390,6 +391,21 @@ def get_llms_txt(request: Request, container: ContainerDep) -> PlainTextResponse
         .replace("__QUEUED__", str(summary.total_queued))
     )
     return PlainTextResponse(content=content, media_type="text/markdown; charset=utf-8")
+
+
+@router.get(
+    "/tips.md",
+    response_class=PlainTextResponse,
+    operation_id="getUsageTips",
+    summary="获取 H3-Combo 实战使用技巧、实测耗时数据与底层原因指南（Markdown）",
+    tags=["系统状态"],
+)
+def get_usage_tips() -> PlainTextResponse:
+    """返回面向人类创作者与 AI Agent 的《使用技巧与底层原理指南》（被 /llms.txt 直接引用）。"""
+    return PlainTextResponse(
+        content=TIPS_MD_PATH.read_text(encoding="utf-8"),
+        media_type="text/markdown; charset=utf-8",
+    )
 
 
 @router.get("/redoc", include_in_schema=False)
