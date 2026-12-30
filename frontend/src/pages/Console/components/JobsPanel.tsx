@@ -2,6 +2,8 @@ import {
   CalendarClock,
   CheckSquare,
   ChevronDown,
+  Download,
+  Eraser,
   Filter,
   Fingerprint,
   History,
@@ -10,6 +12,7 @@ import {
   List,
   Loader2,
   RefreshCw,
+  Scissors,
   Search,
   ShieldCheck,
   Trash2,
@@ -18,6 +21,7 @@ import {
 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -37,6 +41,10 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import {
+  batchRemoveBackground,
+  downloadBatchZip,
+} from "../services/h3Api";
 import { RECENT_FETCH_LIMIT } from "../services/jobStorage";
 import type {
   ArtifactReuseTarget,
@@ -44,6 +52,7 @@ import type {
   JobCacheEntry,
   JobOwnerSummary,
   LightboxMediaItem,
+  MattingModelId,
   ServerJobFilterParams,
   StoredJobEntry,
 } from "../types";
@@ -176,9 +185,13 @@ export function JobsPanel({
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [confirmBatchOpen, setConfirmBatchOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isZipping, setIsZipping] = useState(false);
+  const [batchMattingModel, setBatchMattingModel] =
+    useState<MattingModelId | null>(null);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [identityDialogOpen, setIdentityDialogOpen] = useState(false);
+  const isBatchBusy = isDeleting || isZipping || batchMattingModel !== null;
 
   // 本地与服务端联动筛选（关键词/ID、媒体类型、归属范围、生成时间区间与布局）
   const [historyQuery, setHistoryQuery] = useState("");
@@ -342,6 +355,60 @@ export function JobsPanel({
       setConfirmBatchOpen(false);
     } finally {
       setIsDeleting(false);
+    }
+  };
+
+  const handleBatchDownloadZip = async () => {
+    if (selectedIds.length === 0 || isBatchBusy) return;
+    setIsZipping(true);
+    try {
+      const res = await downloadBatchZip(selectedIds);
+      toast.success(`已开始打包下载 ${selectedIds.length} 条任务产物`, {
+        description: res.filename,
+      });
+    } catch (err) {
+      toast.error("打包下载 ZIP 失败", {
+        description: err instanceof Error ? err.message : "请稍后重试",
+      });
+    } finally {
+      setIsZipping(false);
+    }
+  };
+
+  const handleBatchMatting = async (model: MattingModelId) => {
+    if (selectedIds.length === 0 || isBatchBusy) return;
+    setBatchMattingModel(model);
+    const label = model === "birefnet" ? "BiRefNet 精抠" : "BEN2 抠图";
+    try {
+      const res = await batchRemoveBackground(selectedIds, model);
+      if (res.processed_count > 0) {
+        toast.success(`批量${label}完成`, {
+          description:
+            res.skipped.length > 0
+              ? `成功 ${res.processed_count} 条，跳过 ${res.skipped.length} 条`
+              : res.message || `已为 ${res.processed_count} 条产物生成透明 PNG`,
+        });
+      } else {
+        toast.warning(`批量${label}未处理新产物`, {
+          description:
+            res.message ||
+            `已跳过 ${res.skipped.length} 条（仅支持已完成图像任务）`,
+        });
+      }
+      if (res.processed.length > 0) {
+        await Promise.allSettled(
+          res.processed.map((item) => onRefreshJob(item.job_id))
+        );
+      }
+      if (onSyncServerJobs) {
+        await onSyncServerJobs();
+      }
+    } catch (err) {
+      toast.error(`批量${label}失败`, {
+        description: err instanceof Error ? err.message : "请稍后重试",
+      });
+    } finally {
+      setBatchMattingModel(null);
     }
   };
 
@@ -663,7 +730,7 @@ export function JobsPanel({
                     className="h-7 gap-1 px-2 text-xs"
                   >
                     <CheckSquare className="size-3.5" />
-                    <span>{selectMode ? "退出批量" : "批量删除"}</span>
+                    <span>{selectMode ? "退出批量" : "批量操作"}</span>
                   </Button>
                 )}
               </div>
@@ -716,7 +783,7 @@ export function JobsPanel({
                   size="xs"
                   variant="outline"
                   onClick={() => setSelectedIds(visibleIds)}
-                  disabled={visibleIds.length === 0}
+                  disabled={visibleIds.length === 0 || isBatchBusy}
                 >
                   全选当前 ({visibleIds.length})
                 </Button>
@@ -725,23 +792,71 @@ export function JobsPanel({
                     type="button"
                     size="xs"
                     variant="ghost"
+                    disabled={isBatchBusy}
                     onClick={() => setSelectedIds([])}
                   >
                     取消全选
                   </Button>
                 )}
               </div>
-              <Button
-                type="button"
-                size="xs"
-                variant="destructive"
-                disabled={selectedIds.length === 0 || isDeleting}
-                onClick={() => setConfirmBatchOpen(true)}
-                className="gap-1"
-              >
-                <Trash2 className="size-3.5" />
-                永久删除所选 ({selectedIds.length})
-              </Button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={selectedIds.length === 0 || isBatchBusy}
+                  onClick={() => void handleBatchDownloadZip()}
+                  className="gap-1 whitespace-nowrap bg-background/80"
+                >
+                  {isZipping ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Download className="size-3.5" />
+                  )}
+                  打包下载 ZIP
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={selectedIds.length === 0 || isBatchBusy}
+                  onClick={() => void handleBatchMatting("ben2")}
+                  className="gap-1 whitespace-nowrap bg-background/80"
+                >
+                  {batchMattingModel === "ben2" ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Eraser className="size-3.5" />
+                  )}
+                  批量抠图 (BEN2)
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={selectedIds.length === 0 || isBatchBusy}
+                  onClick={() => void handleBatchMatting("birefnet")}
+                  className="gap-1 whitespace-nowrap bg-background/80"
+                >
+                  {batchMattingModel === "birefnet" ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Scissors className="size-3.5" />
+                  )}
+                  批量精抠 (BiRefNet)
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="destructive"
+                  disabled={selectedIds.length === 0 || isBatchBusy}
+                  onClick={() => setConfirmBatchOpen(true)}
+                  className="gap-1 whitespace-nowrap"
+                >
+                  <Trash2 className="size-3.5" />
+                  永久删除所选 ({selectedIds.length})
+                </Button>
+              </div>
             </div>
           )}
 

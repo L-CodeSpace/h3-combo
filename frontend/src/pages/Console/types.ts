@@ -426,7 +426,6 @@ export interface PromptLlmConfigPublic {
   has_api_key: boolean;
   api_key_masked: string;
   timeout_s: number;
-  skills_override_dir: string;
   updated_at: string | null;
 }
 
@@ -461,11 +460,21 @@ export interface PromptEnhancePayload {
   mode: PromptEnhanceMode;
   language?: "auto" | "zh" | "en";
   feature_id?: FeatureId | null;
+  target_model?: string | null;
+  video_mode?: VideoCreationMode | null;
   width?: number | null;
   height?: number | null;
   duration_sec?: number | null;
+  steps?: number | null;
   generate_audio?: boolean | null;
+  audio_mode?: VideoAudioMode | null;
+  has_first_frame?: boolean | null;
+  has_last_frame?: boolean | null;
   ref_image_count?: number;
+  ref_video_count?: number;
+  ref_audio_count?: number;
+  remove_background?: boolean;
+  recipe?: Record<string, unknown> | null;
   existing_negative_prompt?: string;
   visual_inputs?: PromptEnhanceVisualItem[];
 }
@@ -478,7 +487,6 @@ export interface PromptEnhanceResponse {
   model_name: string | null;
   scene_id: string;
   scene_label: string;
-  skills_used: string[];
   note: string;
 }
 
@@ -539,5 +547,72 @@ export interface BatchDeleteJobsResponse {
   skipped_running_ids: string[];
   denied_or_missing_ids: string[];
   deleted_count: number;
+  message: string;
+}
+
+export interface LiveQueueItem {
+  job_id: string;
+  feature_id: FeatureId;
+  display_name: string;
+  prompt_preview: string;
+  status: JobStatus;
+  queue_position: number | null;
+  queue_wait_seconds: number | null;
+  estimated_load_seconds: number | null;
+  eta_seconds: number | null;
+  missing_weights_gib: number | null;
+  owner_id: string | null;
+  is_mine: boolean;
+  can_cancel: boolean;
+}
+
+export interface LiveQueueResponse {
+  estimated_queue_remaining_seconds: number | null;
+  running: LiveQueueItem | null;
+  queued: LiveQueueItem[];
+}
+
+export interface QueueEstimateRequest {
+  tab: WorkbenchTab;
+  recipe?: Record<string, unknown> | null;
+  video_mode?: VideoCreationMode | null;
+  width: number;
+  height: number;
+  duration_sec?: number;
+  steps?: number | null;
+  count?: number;
+  remove_background?: boolean;
+  matting_model?: MattingModelId;
+}
+
+export interface QueueEstimateResponse {
+  will_switch_model: boolean;
+  transition: string;
+  queue_position: number;
+  queue_wait_seconds: number;
+  estimated_load_seconds: number;
+  estimated_infer_seconds: number;
+  eta_seconds: number;
+  missing_weights_gib: number | null;
+  summary: string;
+}
+
+export interface BatchMattingProcessedItem {
+  job_id: string;
+  source_filename: string;
+  transparent_filename: string;
+  download_url: string;
+  elapsed_s: number;
+}
+
+export interface BatchMattingSkippedItem {
+  job_id: string;
+  reason: string;
+}
+
+export interface BatchMattingResponse {
+  processed: BatchMattingProcessedItem[];
+  skipped: BatchMattingSkippedItem[];
+  processed_count: number;
   message: string;
 }

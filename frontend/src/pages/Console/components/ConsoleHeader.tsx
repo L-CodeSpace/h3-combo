@@ -2,6 +2,7 @@ import {
   CloudDownload,
   Cpu,
   FlaskConical,
+  ListOrdered,
   Monitor,
   Moon,
   RefreshCw,
@@ -12,6 +13,7 @@ import {
   Zap,
 } from "lucide-react";
 import { motion } from "motion/react";
+import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -26,6 +28,10 @@ import type {
   ResidentModelInfo,
   SystemStatusResponse,
 } from "../types";
+import {
+  formatQueueSeconds,
+  QueueDrawerModal,
+} from "./QueueDrawerModal";
 
 export type ConsoleViewMode = "studio" | "logs" | "lab";
 
@@ -66,11 +72,15 @@ export function ConsoleHeader({
   theme,
   onThemeChange,
 }: ConsoleHeaderProps) {
+  const [queueModalOpen, setQueueModalOpen] = useState(false);
   const queue = systemStatus?.queue;
   const hw = systemStatus?.hardware;
   const mem = systemStatus?.memory;
   const llmReady = Boolean(
     promptLlmConfig?.configured && promptLlmConfig.enabled
+  );
+  const hasActiveQueue = Boolean(
+    queue && (queue.total_queued > 0 || queue.running_feature !== null)
   );
 
   return (
@@ -207,28 +217,41 @@ export function ConsoleHeader({
               {activeView === "lab" ? "返回创作台" : "组合测试"}
             </Button>
 
-            {queue && queue.total_queued > 0 && (
-              <Badge
-                variant="outline"
-                className="h-6 gap-1.5 border-primary/40 bg-card/80 px-2.5 font-normal text-foreground tabular-nums"
-                title={
-                  queue.estimated_queue_remaining_seconds
-                    ? `全队列预计总剩余约 ${Math.round(queue.estimated_queue_remaining_seconds)} 秒（含模型切换载入）`
-                    : undefined
-                }
-              >
-                <span>
-                  排队中 {queue.total_queued}
-                  {queue.estimated_queue_remaining_seconds &&
-                  queue.estimated_queue_remaining_seconds >= 1
-                    ? ` · 约 ${
-                        queue.estimated_queue_remaining_seconds < 60
-                          ? `${Math.round(queue.estimated_queue_remaining_seconds)} 秒`
-                          : `${Math.floor(queue.estimated_queue_remaining_seconds / 60)} 分 ${Math.round(queue.estimated_queue_remaining_seconds % 60)} 秒`
-                      }`
-                    : ""}
-                </span>
-              </Badge>
+            {queue && hasActiveQueue && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      onClick={() => setQueueModalOpen(true)}
+                      className={cn(
+                        "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium tabular-nums transition-all hover:shadow-2xs focus-visible:outline-2 focus-visible:outline-ring",
+                        queue.total_queued > 0
+                          ? "border-primary/45 bg-primary/10 text-primary hover:bg-primary/18"
+                          : "border-emerald-500/45 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/18 dark:text-emerald-300"
+                      )}
+                    />
+                  }
+                >
+                  {queue.total_queued > 0 ? (
+                    <ListOrdered className="size-3.5 shrink-0" />
+                  ) : (
+                    <span className="size-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
+                  )}
+                  <span className="whitespace-nowrap">
+                    {queue.total_queued > 0
+                      ? `排队中 ${queue.total_queued}`
+                      : "运行中"}
+                    {queue.estimated_queue_remaining_seconds &&
+                    queue.estimated_queue_remaining_seconds >= 1
+                      ? ` · 约 ${formatQueueSeconds(queue.estimated_queue_remaining_seconds)}`
+                      : ""}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  点击查看实时队列详情、模型亲和顺序与取消排队
+                </TooltipContent>
+              </Tooltip>
             )}
           </div>
         </div>
@@ -297,6 +320,11 @@ export function ConsoleHeader({
           </Button>
         </div>
       </div>
+      <QueueDrawerModal
+        open={queueModalOpen}
+        onOpenChange={setQueueModalOpen}
+        onQueueMutated={onRefresh}
+      />
     </header>
   );
 }

@@ -2,11 +2,13 @@ import type {
   ArtifactSearchResponse,
   AssetRecord,
   BatchDeleteJobsResponse,
+  BatchMattingResponse,
   ComparisonPayload,
   DynamicPromptMode,
   ImageRecipe,
   JobListResponse,
   JobProgressSnapshot,
+  LiveQueueResponse,
   LogQueryResponse,
   MattingModelId,
   PromptEnhancePayload,
@@ -15,6 +17,8 @@ import type {
   PromptLlmConfigUpdatePayload,
   PromptLlmModelsResponse,
   PromptLlmTestResponse,
+  QueueEstimateRequest,
+  QueueEstimateResponse,
   RecipeCatalog,
   ReferenceInputMeta,
   ServerActivitySnapshot,
@@ -220,6 +224,25 @@ export async function submitComparison(
 
 export async function getSystemStatus(): Promise<SystemStatusResponse> {
   const { data } = await apiRequest<SystemStatusResponse>("/system/status");
+  return data;
+}
+
+export async function fetchLiveQueue(): Promise<LiveQueueResponse> {
+  const { data } = await apiRequest<LiveQueueResponse>("/system/queue");
+  return data;
+}
+
+export async function estimateSubmission(
+  payload: QueueEstimateRequest
+): Promise<QueueEstimateResponse> {
+  const { data } = await apiRequest<QueueEstimateResponse>(
+    "/system/queue/estimate",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
   return data;
 }
 
@@ -569,6 +592,97 @@ export async function removeArtifactBackground(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model }),
+    }
+  );
+  return data;
+}
+
+function parseContentDispositionFilename(
+  header: string | null
+): string | null {
+  if (!header) return null;
+  const utf8Match = header.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      // fall through
+    }
+  }
+  const plainMatch = header.match(/filename="?([^";]+)"?/i);
+  return plainMatch?.[1]?.trim() || null;
+}
+
+export async function downloadBatchZip(
+  jobIds: string[],
+  includeTransparentOnly = false
+): Promise<{ filename: string; sizeBytes: number }> {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  const userId = await getOrInitUserId();
+  if (userId) {
+    headers.set("X-H3-User-Id", userId);
+  }
+  const adminSecret = getAdminSecret();
+  if (adminSecret) {
+    headers.set("X-H3-Admin-Secret", adminSecret);
+  }
+
+  const resp = await fetch("/jobs/batch-zip", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      job_ids: jobIds,
+      include_transparent_only: includeTransparentOnly,
+    }),
+  });
+
+  if (!resp.ok) {
+    const raw = await resp.text();
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = { detail: raw };
+    }
+    const detail = isRecord(parsed) ? parsed.detail : undefined;
+    throw new ApiError(extractDetail(detail, resp.status), resp.status);
+  }
+
+  const blob = await resp.blob();
+  const fallbackName = `h3-batch-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.zip`;
+  const filename =
+    parseContentDispositionFilename(resp.headers.get("content-disposition")) ??
+    fallbackName;
+
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+  }
+
+  return { filename, sizeBytes: blob.size };
+}
+
+export async function batchRemoveBackground(
+  jobIds: string[],
+  mattingModel: MattingModelId = "ben2"
+): Promise<BatchMattingResponse> {
+  const { data } = await apiRequest<BatchMattingResponse>(
+    "/jobs/batch-remove-background",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        job_ids: jobIds,
+        matting_model: mattingModel,
+      }),
     }
   );
   return data;

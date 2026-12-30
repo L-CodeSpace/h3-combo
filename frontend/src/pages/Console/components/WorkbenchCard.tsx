@@ -1,4 +1,10 @@
-import { Film, Image as ImageIcon } from "lucide-react";
+import {
+  AlertTriangle,
+  Clock,
+  Film,
+  Image as ImageIcon,
+  Zap,
+} from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -9,11 +15,13 @@ import {
   type RefObject,
 } from "react";
 import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   createAssetFromArtifact,
   enhancePrompt,
+  estimateSubmission,
   fetchAssetAsFile,
   fetchJobReferenceAsFile,
   getRecipeCatalog,
@@ -35,6 +43,7 @@ import type {
   PromptEnhanceMode,
   PromptEnhanceVisualItem,
   PromptLlmConfigPublic,
+  QueueEstimateResponse,
   RecipeCatalog,
   ResidentModelInfo,
   StoredJobEntry,
@@ -135,6 +144,9 @@ export function WorkbenchCard({
   const [enhancingMode, setEnhancingMode] = useState<PromptEnhanceMode | null>(
     null
   );
+  const [submitEstimate, setSubmitEstimate] =
+    useState<QueueEstimateResponse | null>(null);
+  const estimateSeqRef = useRef(0);
 
   const telaRef = useRef(tela);
   telaRef.current = tela;
@@ -454,6 +466,129 @@ export function WorkbenchCard({
     return uploaded.asset_id;
   };
 
+  const effectiveVideoRecipe = useMemo(() => {
+    const isRef2va = tela.videoMode === "ref2va";
+    const isFl2va = tela.videoMode === "fl2va";
+    const raw = isRef2va
+      ? (tela.ref2vaRecipe ?? catalog?.ref2va_default)
+      : (tela.recipe ?? catalog?.default_tela);
+    if (raw && isFl2va && raw.decoder === "dwd") {
+      return catalog?.quality_tela ?? raw;
+    }
+    return raw;
+  }, [tela.videoMode, tela.ref2vaRecipe, tela.recipe, catalog]);
+
+  const effectiveImageRecipe = useMemo(() => {
+    const isIdeogram = telaImage.modelFamily === "ideogram-4.6";
+    if (isIdeogram) {
+      return catalog?.image_ideogram
+        ? {
+            ...catalog.image_ideogram,
+            snapback: (telaImage.snapback ? "on" : "off") as "on" | "off",
+          }
+        : undefined;
+    }
+    const pixels = telaImage.width * telaImage.height;
+    const fast =
+      catalog && pixels >= catalog.image_fast_large_pixels
+        ? catalog.image_fast_large
+        : catalog?.image_fast;
+    if (telaImage.mode === "quality") return catalog?.image_quality ?? fast;
+    if (telaImage.mode === "balanced") return catalog?.image_balanced ?? fast;
+    if (telaImage.mode === "custom") return telaImage.custom ?? fast;
+    return fast;
+  }, [
+    telaImage.modelFamily,
+    telaImage.snapback,
+    telaImage.width,
+    telaImage.height,
+    telaImage.mode,
+    telaImage.custom,
+    catalog,
+  ]);
+
+  const queueTotalQueued = system?.queue.total_queued ?? 0;
+  const queueRunningFeature = system?.queue.running_feature ?? null;
+  const queueResidentModelId = system?.queue.resident_model?.model_id ?? null;
+  const queueParked = Boolean(system?.queue.tela_parked);
+
+  useEffect(() => {
+    if (!catalog) return;
+    const activeRecipe =
+      activeTab === "image_tela" ? effectiveImageRecipe : effectiveVideoRecipe;
+    if (!activeRecipe) return;
+
+    const seq = ++estimateSeqRef.current;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      const payload =
+        activeTab === "image_tela"
+          ? {
+              tab: "image_tela" as const,
+              recipe: { ...activeRecipe },
+              width: telaImage.width,
+              height: telaImage.height,
+              steps:
+                telaImage.modelFamily === "ideogram-4.6"
+                  ? (telaImage.steps ?? 12)
+                  : 6,
+              count: telaImage.count,
+              remove_background: telaImage.removeBackground,
+              matting_model: telaImage.mattingModel,
+            }
+          : {
+              tab: "tela" as const,
+              recipe: { ...activeRecipe },
+              video_mode: tela.videoMode,
+              width: tela.width,
+              height: tela.height,
+              duration_sec: tela.durationSec,
+              steps: tela.steps,
+              count: tela.count,
+            };
+      void estimateSubmission(payload)
+        .then((res) => {
+          if (!cancelled && seq === estimateSeqRef.current) {
+            setSubmitEstimate(res);
+          }
+        })
+        .catch(() => {
+          if (!cancelled && seq === estimateSeqRef.current) {
+            setSubmitEstimate(null);
+          }
+        });
+    }, 400);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    catalog,
+    activeTab,
+    effectiveImageRecipe,
+    effectiveVideoRecipe,
+    tela.videoMode,
+    tela.width,
+    tela.height,
+    tela.durationSec,
+    tela.steps,
+    tela.count,
+    telaImage.modelFamily,
+    telaImage.width,
+    telaImage.height,
+    telaImage.steps,
+    telaImage.count,
+    telaImage.removeBackground,
+    telaImage.mattingModel,
+    queueTotalQueued,
+    queueRunningFeature,
+    queueResidentModelId,
+    queueParked,
+  ]);
+
+  const submitEstimateHint = submitEstimate?.summary?.trim() ?? "";
+
   const isExternalLlmReady = Boolean(
     promptLlmConfig?.configured && promptLlmConfig.enabled
   );
@@ -491,16 +626,32 @@ export function WorkbenchCard({
           }
         }
       }
+      const targetModel =
+        effectiveVideoRecipe?.model ??
+        (tela.videoMode === "ref2va" ? "tela-ref2va-int8" : "tela-pih3");
       const resp = await enhancePrompt({
         prompt: trimmed,
         mode,
         language: "auto",
         feature_id: "video_tela",
+        target_model: targetModel,
+        video_mode: tela.videoMode,
         width: tela.width,
         height: tela.height,
         duration_sec: tela.durationSec,
+        steps: tela.steps,
         generate_audio: tela.generateAudio,
+        audio_mode: tela.audioMode,
+        has_first_frame:
+          tela.videoMode === "fl2va" && tela.firstFrameFiles.length > 0,
+        has_last_frame:
+          tela.videoMode === "fl2va" && tela.lastFrameFiles.length > 0,
         ref_image_count: refImages.length,
+        ref_video_count:
+          tela.videoMode === "ref2va" ? tela.refVideoFiles.length : 0,
+        ref_audio_count:
+          tela.videoMode === "ref2va" ? tela.refAudioFiles.length : 0,
+        recipe: effectiveVideoRecipe ? { ...effectiveVideoRecipe } : null,
         visual_inputs: visualInputs,
       });
       setTela((prev) => ({ ...prev, prompt: resp.enhanced_prompt }));
@@ -549,9 +700,13 @@ export function WorkbenchCard({
         mode,
         language: "auto",
         feature_id: isIdeogram ? "image_ideogram" : "image_t2i",
+        target_model: telaImage.modelFamily,
         width: telaImage.width,
         height: telaImage.height,
+        steps: isIdeogram ? (telaImage.steps ?? 12) : 6,
         ref_image_count: isIdeogram ? telaImage.refFiles.length : 0,
+        remove_background: telaImage.removeBackground,
+        recipe: effectiveImageRecipe ? { ...effectiveImageRecipe } : null,
         visual_inputs: visualInputs,
       });
       setTelaImage((prev) => ({ ...prev, prompt: resp.enhanced_prompt }));
@@ -1073,6 +1228,40 @@ export function WorkbenchCard({
             }
           />
         </Tabs>
+
+        {submitEstimate && submitEstimateHint && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/30 px-3 py-1.5 text-[11px] text-muted-foreground tabular-nums">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <Clock className="size-3.5 shrink-0 text-primary" />
+              <span className="text-foreground/90">{submitEstimateHint}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {submitEstimate.will_switch_model ? (
+                <Badge
+                  variant="outline"
+                  className="h-5 border-amber-500/45 bg-amber-500/10 px-1.5 text-[10px] font-normal text-amber-700 dark:text-amber-300"
+                >
+                  含约 {Math.round(submitEstimate.estimated_load_seconds)}s 切模
+                </Badge>
+              ) : (
+                <Badge
+                  variant="outline"
+                  className="h-5 gap-1 border-emerald-500/45 bg-emerald-500/10 px-1.5 text-[10px] font-normal text-emerald-700 dark:text-emerald-300"
+                >
+                  <Zap className="size-2.5 fill-current" />
+                  免换模
+                </Badge>
+              )}
+              {submitEstimate.missing_weights_gib !== null &&
+                submitEstimate.missing_weights_gib > 0 && (
+                  <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
+                    <AlertTriangle className="size-3 shrink-0" />
+                    缺 {submitEstimate.missing_weights_gib.toFixed(2)} GiB 权重
+                  </span>
+                )}
+            </div>
+          </div>
+        )}
       </CardContent>
     </Card>
   );

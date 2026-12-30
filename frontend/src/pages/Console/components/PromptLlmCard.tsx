@@ -325,7 +325,7 @@ export function PromptLlmCard({ config, onSave }: PromptLlmCardProps) {
                   跟随输入语言
                 </span>
                 <p className="text-[11px] text-muted-foreground">
-                  关闭时默认遵循 MiniMax 官方英文分镜/视觉规范，对白与画面文字保留原语言
+                  关闭时由润色模型按目标模型原生习惯决定输出语言，对白与画面文字保留原语言
                 </p>
               </div>
               <Switch
