@@ -1,68 +1,212 @@
-import { useState } from "react";
+import { Info, Sparkles, Wand2 } from "lucide-react";
+import { useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { TabsContent } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { inferImageQualityPreset } from "../constants";
+import {
+  DIMENSION_STEP,
+  IDEOGRAM_DIMENSION_STEP,
+  IDEOGRAM_DIM_MAX,
+  IDEOGRAM_RESOLUTION_OPTIONS,
+  IMAGE_DIM_MAX,
+  inferImageQualityPreset,
+  snapToStep,
+} from "../constants";
 import { releaseTela, submitTelaImages } from "../services/h3Api";
 import { readNoise } from "../services/jobStorage";
 import type { ImageRecipe } from "../types";
-import { type NoiseDraft, noiseParams, noiseProblem, TelaNoise } from "./TelaNoise";
+import { FileDropZone } from "./FileDropZone";
+import { ParameterSlider } from "./ParameterSlider";
 import { ResolutionControl } from "./ResolutionControl";
+import {
+  type NoiseDraft,
+  noiseParams,
+  noiseProblem,
+  TelaNoise,
+} from "./TelaNoise";
 import type { TelaControls } from "./TelaTab";
-import { BatchCountPicker } from "./WorkbenchPrimitives";
+import {
+  AdvancedParamsCollapsible,
+  BatchCountPicker,
+} from "./WorkbenchPrimitives";
+
+export type ImageModelFamily = "tela-image" | "ideogram-4.6";
 
 export interface TelaImageDraft extends NoiseDraft {
+  modelFamily: ImageModelFamily;
   prompt: string;
   width: number;
   height: number;
   count: number;
+  steps: number | null;
   mode: "fast" | "balanced" | "quality" | "custom";
   custom?: ImageRecipe;
+  snapback: boolean;
+  matchRefSize: boolean;
+  refFiles: File[];
 }
 
 interface Props extends TelaControls {
   draft: TelaImageDraft;
   onChange: (next: TelaImageDraft) => void;
+  resolveAssetId: (file: File) => Promise<string>;
+  enhanceAction?: ReactNode;
 }
 
-const modes = [["quality", "高质量"], ["balanced", "均衡"], ["fast", "极速"], ["custom", "自定义"]] as const;
+const H3_MODES = [
+  ["quality", "高质量"],
+  ["balanced", "均衡"],
+  ["fast", "极速"],
+  ["custom", "自定义"],
+] as const;
 
-export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit, refresh }: Props) {
+export function TelaImageTab({
+  draft,
+  onChange,
+  catalog,
+  error,
+  system,
+  onSubmit,
+  refresh,
+  resolveAssetId,
+  enhanceAction,
+}: Props) {
   const [busy, setBusy] = useState(false);
-  const { width, height, count, mode } = draft;
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const {
+    modelFamily,
+    width,
+    height,
+    count,
+    steps,
+    mode,
+    snapback,
+    matchRefSize,
+    refFiles,
+  } = draft;
+  const isIdeogram = modelFamily === "ideogram-4.6";
   const queue = system?.queue;
   const pixels = width * height;
-  const canSpark = catalog && pixels >= catalog.image_spark_min_pixels;
-  const fast = catalog && pixels >= catalog.image_fast_large_pixels ? catalog.image_fast_large : catalog?.image_fast;
-  let recipe = fast;
-  if (mode === "quality") recipe = catalog?.image_quality;
-  if (mode === "balanced") recipe = catalog?.image_balanced;
-  if (mode === "custom") recipe = draft.custom ?? fast;
+  const canSpark = Boolean(catalog && pixels >= catalog.image_spark_min_pixels);
+  const fast =
+    catalog && pixels >= catalog.image_fast_large_pixels
+      ? catalog.image_fast_large
+      : catalog?.image_fast;
+
+  let recipe: ImageRecipe | undefined;
+  if (isIdeogram) {
+    recipe = catalog?.image_ideogram
+      ? {
+          ...catalog.image_ideogram,
+          snapback: snapback ? "on" : "off",
+        }
+      : undefined;
+  } else {
+    recipe = fast;
+    if (mode === "quality") recipe = catalog?.image_quality;
+    if (mode === "balanced") recipe = catalog?.image_balanced;
+    if (mode === "custom") recipe = draft.custom ?? fast;
+  }
+
   const prompt = draft.prompt.trim();
+  const hasRefs = isIdeogram && refFiles.length > 0;
+  const effectiveSteps = isIdeogram ? (steps ?? 12) : 6;
+
   let problem = "";
-  if (system?.hardware.effective_engine !== "cuda") problem = "请连接 Linux CUDA 实例";
-  else if (!recipe || !catalog) problem = error || "正在获取生图组合…";
-  else if (pixels > 3552 * 4736) problem = "图片超出 16.82 MP，请缩小尺寸";
-  else if (recipe.attention === "spark" && !canSpark) problem = "当前尺寸不满足 Spark 最低块数，请选择 Dense 或增大尺寸";
-  else if (prompt.length > 4000 || prompt.includes("\0")) problem = "提示词最多 4000 字，不支持空字符";
-  else problem = noiseProblem(draft, system.hardware, count);
+  if (!recipe || !catalog) {
+    problem = error || "正在获取生图配方…";
+  } else if (prompt.length > 4000 || prompt.includes("\0")) {
+    problem = "提示词最多 4000 字，不支持空字符";
+  } else if (isIdeogram) {
+    if (!(matchRefSize && hasRefs)) {
+      if (width > IDEOGRAM_DIM_MAX || height > IDEOGRAM_DIM_MAX) {
+        problem = "Ideogram 4.6 单边尺寸上限为 4096 px";
+      } else if (width % 16 !== 0 || height % 16 !== 0) {
+        problem = "Ideogram 4.6 宽高必须为 16 的倍数";
+      } else if (Math.max(width, height) / Math.min(width, height) > 6.0) {
+        problem = "Ideogram 4.6 长宽比不能超过 6:1";
+      }
+    }
+    if (!problem) {
+      problem = noiseProblem(draft, system?.hardware, count, false);
+    }
+  } else {
+    if (pixels > 3552 * 4736) {
+      problem = "MiniMax H3-Image 最大支持 16.82 MP，请缩小尺寸";
+    } else if (width % 32 !== 0 || height % 32 !== 0) {
+      problem = "MiniMax H3-Image 宽高必须为 32 的倍数";
+    } else if (recipe.attention === "spark" && !canSpark) {
+      problem = "当前尺寸不满足 Spark 最低块数，请选择 Dense 或增大尺寸";
+    } else {
+      problem = noiseProblem(draft, system?.hardware, count, true);
+    }
+  }
+
+  function switchFamily(nextFamily: ImageModelFamily) {
+    if (nextFamily === modelFamily) return;
+    const nextStep =
+      nextFamily === "ideogram-4.6" ? IDEOGRAM_DIMENSION_STEP : DIMENSION_STEP;
+    const nextMax =
+      nextFamily === "ideogram-4.6" ? IDEOGRAM_DIM_MAX : IMAGE_DIM_MAX;
+    const nextW = snapToStep(width, nextStep, 256, nextMax);
+    const nextH = snapToStep(height, nextStep, 256, nextMax);
+    const nextStrength =
+      nextFamily === "ideogram-4.6" && draft.strength > 0 && draft.strength < 100
+        ? 0
+        : draft.strength;
+    onChange({
+      ...draft,
+      modelFamily: nextFamily,
+      width: nextW,
+      height: nextH,
+      steps: null,
+      strength: nextStrength,
+    });
+  }
 
   async function submit() {
     if (busy || !recipe || !prompt || problem) return;
     setBusy(true);
     try {
+      const refAssetIds: string[] = [];
+      if (isIdeogram && refFiles.length > 0) {
+        for (const f of refFiles.slice(0, 4)) {
+          refAssetIds.push(await resolveAssetId(f));
+        }
+      }
       const noise = noiseParams(draft, count);
-      const jobs = await submitTelaImages({ prompt, ...noise, count, width, height, recipe });
-      jobs.forEach(job => onSubmit(job, prompt, {
-        tab: "image_tela", image_recipe: recipe, model_variant: "image_t2i",
-        width, height, steps: 6, guidance_scale: 1,
-        ...readNoise(job.params_summary),
-        quality_preset: inferImageQualityPreset(width, height),
-      }));
-      toast.success(`已提交 ${jobs.length} 张图片，可继续输入新提示词`);
+      const useMatchRef = Boolean(isIdeogram && matchRefSize && refAssetIds.length > 0);
+      const jobs = await submitTelaImages({
+        prompt,
+        ...noise,
+        count,
+        width,
+        height,
+        steps: isIdeogram ? steps : null,
+        reference_asset_ids: refAssetIds,
+        match_ref_size: useMatchRef,
+        recipe,
+      });
+      jobs.forEach((job) =>
+        onSubmit(job, prompt, {
+          tab: "image_tela",
+          image_recipe: recipe,
+          width: useMatchRef ? 0 : width,
+          height: useMatchRef ? 0 : height,
+          steps: effectiveSteps,
+          match_ref_size: useMatchRef,
+          ref_count: refAssetIds.length,
+          ...readNoise(job.params_summary),
+          quality_preset: inferImageQualityPreset(width, height),
+        })
+      );
+      toast.success(`已提交 ${jobs.length} 张图片任务，可继续输入新提示词`);
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "请先核对任务列表，再尝试提交");
+      toast.error(
+        e instanceof Error ? e.message : "提交图片失败，请核对任务列表"
+      );
     } finally {
       setBusy(false);
     }
@@ -71,8 +215,8 @@ export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit
   async function unload() {
     setBusy(true);
     try {
-      await releaseTela();
-      toast.success("Tela 引擎已释放");
+      const res = await releaseTela();
+      toast.success(res.message);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "释放失败");
     } finally {
@@ -81,18 +225,30 @@ export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit
     }
   }
 
-  function options<K extends keyof Omit<ImageRecipe, "model">>(
-    key: K, title: string, values: ImageRecipe[K][],
-  ) {
-    if (!recipe || !catalog) return null;
+  function h3OptionRow<
+    K extends "encoder" | "attention" | "spectral" | "decoder" | "canvas" | "cleanup",
+  >(key: K, title: string, values: ReadonlyArray<ImageRecipe[K]>) {
+    if (!recipe || !catalog || recipe.model !== "tela-image") return null;
+    const currentRecipe = recipe;
     return (
       <div className="flex flex-wrap items-center gap-2">
         <span className="w-16 text-xs text-muted-foreground">{title}</span>
         {values.map((value) => (
-          <Button key={value} size="xs" variant={recipe[key] === value ? "default" : "outline"}
-            aria-pressed={recipe[key] === value} disabled={value === "spark" && !canSpark}
-            onClick={() => onChange({ ...draft, custom: { ...recipe, [key]: value } })}>
-            {catalog.labels[value]}
+          <Button
+            key={String(value)}
+            type="button"
+            size="xs"
+            variant={currentRecipe[key] === value ? "default" : "outline"}
+            aria-pressed={currentRecipe[key] === value}
+            disabled={value === "spark" && !canSpark}
+            onClick={() =>
+              onChange({
+                ...draft,
+                custom: { ...currentRecipe, [key]: value },
+              })
+            }
+          >
+            {catalog.labels[String(value)] ?? String(value)}
           </Button>
         ))}
       </div>
@@ -101,59 +257,297 @@ export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit
 
   return (
     <TabsContent value="image_tela">
-      <fieldset disabled={busy} className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1.22fr)_minmax(310px,0.78fr)]">
+      <fieldset
+        disabled={busy}
+        className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1.22fr)_minmax(320px,0.78fr)]"
+      >
+        {/* 左侧：模型切换 + 配方 / 多图参考区 + 提示词 */}
         <div className="min-w-0 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold">H3-Image · INT8</h3>
-            <span className="text-xs text-muted-foreground">PDD 6 步 · CFG 1 · {recipe && catalog?.labels[recipe.decoder]} · PNG</span>
+          <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="图像模型选择">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={!isIdeogram}
+              onClick={() => switchFamily("tela-image")}
+              className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
+                !isIdeogram
+                  ? "border-primary bg-primary/8 ring-1 ring-primary/30"
+                  : "border-border bg-muted/20 hover:bg-muted/40"
+              }`}
+            >
+              <div className="flex w-full items-center justify-between gap-2">
+                <span className="text-sm font-semibold">MiniMax H3-Image</span>
+                <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                  6 步 · 4K
+                </span>
+              </div>
+              <span className="text-[11px] text-muted-foreground">
+                PDD 6 步极速文生图 · 原生最高 16.82 MP · 支持 SLERP 变体
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={isIdeogram}
+              onClick={() => switchFamily("ideogram-4.6")}
+              className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
+                isIdeogram
+                  ? "border-primary bg-primary/8 ring-1 ring-primary/30"
+                  : "border-border bg-muted/20 hover:bg-muted/40"
+              }`}
+            >
+              <div className="flex w-full items-center justify-between gap-2">
+                <span className="text-sm font-semibold">Ideogram 4.6 dev</span>
+                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                  排版 + 修图
+                </span>
+              </div>
+              <span className="text-[11px] text-muted-foreground">
+                9.3B INT8 · 精准海报文字 + 1–4 张参考图 --snapback 锁背景编辑
+              </span>
+            </button>
           </div>
-          <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
-            <div className="flex flex-wrap items-center gap-2">
-              {modes.map(([id, label]) => (
-                <Button key={id} size="sm" aria-pressed={mode === id}
-                  variant={mode === id ? "default" : "outline"}
-                  onClick={() => onChange({ ...draft, mode: id, custom: id === "custom" ? draft.custom ?? recipe : draft.custom })}>
-                  {label}
-                </Button>
-              ))}
+
+          {!isIdeogram ? (
+            <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                {H3_MODES.map(([id, label]) => (
+                  <Button
+                    key={id}
+                    type="button"
+                    size="sm"
+                    aria-pressed={mode === id}
+                    variant={mode === id ? "default" : "outline"}
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        mode: id,
+                        custom:
+                          id === "custom" ? (draft.custom ?? recipe) : draft.custom,
+                      })
+                    }
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </div>
+              {mode === "custom" ? (
+                <div className="space-y-2">
+                  {h3OptionRow("encoder", "文本编码", ["text-w4a8", "text-int8"])}
+                  {h3OptionRow("attention", "注意力", ["dense", "spark"])}
+                  {h3OptionRow("spectral", "空间调度", ["off", "on"])}
+                  {h3OptionRow("decoder", "图像解码", ["ostris", "h3-image-fp16"])}
+                  {h3OptionRow("canvas", "生成尺寸", ["native", "min-4mp"])}
+                  {h3OptionRow("cleanup", "图像降噪", ["raw", "flat"])}
+                  {!canSpark && (
+                    <p className="text-xs text-muted-foreground">
+                      当前尺寸不足 17 个稀疏块，建议使用 Dense。
+                    </p>
+                  )}
+                </div>
+              ) : (
+                recipe &&
+                catalog && (
+                  <p className="text-xs text-muted-foreground">
+                    {[recipe.encoder, recipe.attention, recipe.spectral]
+                      .map((k) => catalog.labels[k])
+                      .join(" · ")}
+                    {mode === "fast"
+                      ? " · 按尺寸选用加速组合"
+                      : " · " + catalog.labels[recipe.canvas]}
+                    {recipe.cleanup === "flat" && " · 平坦区降噪"}
+                  </p>
+                )
+              )}
             </div>
-            {mode === "custom" ? (
-              <>
-                {options("encoder", "文本编码", ["text-w4a8", "text-int8"])}
-                {options("attention", "注意力", ["dense", "spark"])}
-                {options("spectral", "空间调度", ["off", "on"])}
-                {options("decoder", "图像解码", ["ostris", "h3-image-fp16"])}
-                {options("canvas", "生成尺寸", ["native", "min-4mp"])}
-                {options("cleanup", "图像降噪", ["raw", "flat"])}
-                {!canSpark && <p className="text-xs text-muted-foreground">当前图片不足 17 个稀疏块，建议使用 Dense。</p>}
-              </>
-            ) : recipe && catalog && (
-              <p className="text-xs text-muted-foreground">
-                {[recipe.encoder, recipe.attention, recipe.spectral].map(k => catalog.labels[k]).join(" · ")}
-                {mode === "fast" ? " · 按尺寸选用加速组合" : " · " + catalog.labels[recipe.canvas]}
-                {recipe.cleanup === "flat" && " · 平坦区降噪"}
-              </p>
-            )}
+          ) : (
+            <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
+              <FileDropZone
+                label="参考图片（可选 · 最多 4 张，上传后自动进入多图编辑/融合）"
+                accept="image/*"
+                multiple
+                maxFiles={4}
+                files={refFiles}
+                onChange={(nextFiles) =>
+                  onChange({
+                    ...draft,
+                    refFiles: nextFiles,
+                    matchRefSize: nextFiles.length > 0 ? matchRefSize : false,
+                  })
+                }
+              />
+
+              {hasRefs && (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-2.5 py-2">
+                    <div className="min-w-0">
+                      <span className="flex items-center gap-1 text-xs font-medium">
+                        <Wand2 className="size-3 text-primary" />
+                        锁背景 (--snapback)
+                      </span>
+                      <p className="text-[10px] text-muted-foreground">
+                        精确保留未修改区域与背景
+                      </p>
+                    </div>
+                    <Switch
+                      size="sm"
+                      aria-label="锁定原图背景"
+                      checked={snapback}
+                      onCheckedChange={(checked) =>
+                        onChange({ ...draft, snapback: checked })
+                      }
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-2.5 py-2">
+                    <div className="min-w-0">
+                      <span className="text-xs font-medium">跟随首图尺寸</span>
+                      <p className="text-[10px] text-muted-foreground">
+                        输出分辨率与第 1 张图一致
+                      </p>
+                    </div>
+                    <Switch
+                      size="sm"
+                      aria-label="跟随首图尺寸"
+                      checked={matchRefSize}
+                      onCheckedChange={(checked) =>
+                        onChange({ ...draft, matchRefSize: checked })
+                      }
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-start gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/[0.06] px-2.5 py-1.5 text-[11px] text-sky-800 dark:text-sky-300">
+                <Info className="mt-0.5 size-3.5 shrink-0" />
+                <span>
+                  Ideogram 4.6 dev 为门控权重，首次使用需先在 Hugging Face 同意协议并在
+                  Colab Cell 1 配置 <code className="font-mono">HF_TOKEN</code>。
+                </span>
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted-foreground">
+                {isIdeogram
+                  ? hasRefs
+                    ? "编辑指令（说明保留与修改内容，文字请用双引号括起）"
+                    : "画面与文字排版描述（希望出现的文字请用双引号括起）"
+                  : "画面描述提示词"}
+              </span>
+              {enhanceAction}
+            </div>
+            <Textarea
+              aria-label="Tela 生图提示词"
+              className="min-h-40 bg-background text-sm leading-6"
+              placeholder={
+                isIdeogram
+                  ? hasRefs
+                    ? '例如：将参考图中人物的外套改为焦糖色羊绒大衣，背景保持不变，右下角加上白色衬线字 "AUTUMN 2026"…'
+                    : '例如：极简咖啡馆复古海报，居中粗体无衬线文字 "MORNING ROAST"，暖木质感与自然窗光…'
+                  : "描述画面主体、构图比例、材质细节、光线氛围与摄影风格…"
+              }
+              value={draft.prompt}
+              onChange={(e) => onChange({ ...draft, prompt: e.target.value })}
+            />
           </div>
-          <Textarea aria-label="Tela 生图提示词" className="min-h-40 text-sm leading-6"
-            placeholder="描述主体、构图、光线和风格…" value={draft.prompt}
-            onChange={e => onChange({ ...draft, prompt: e.target.value })} />
-          <p className="text-xs text-muted-foreground">参考图编辑、局部重绘和 LoRA 请使用「更多图片」。</p>
         </div>
-        <div className="min-w-0 space-y-3 rounded-xl border bg-muted/20 p-3">
-          <ResolutionControl mode="image" width={width} height={height}
-            onChange={(w,h) => onChange({ ...draft, width: w, height: h })} />
-          <BatchCountPicker unit="张" value={count} onChange={n => onChange({ ...draft, count: n })} />
-          <TelaNoise value={draft} count={count} onChange={patch => onChange({ ...draft, ...patch })} />
-          {problem && <p role="alert" className="text-xs text-destructive">{problem}</p>}
-          <Button className="w-full" disabled={busy || !!problem || !prompt} onClick={() => void submit()}>
-            生成 {count} 张图片
+
+        {/* 右侧：完整灵活参数面板 */}
+        <div className="min-w-0 space-y-3 rounded-xl border bg-muted/20 p-3.5">
+          <ResolutionControl
+            mode="image"
+            width={width}
+            height={height}
+            step={isIdeogram ? IDEOGRAM_DIMENSION_STEP : DIMENSION_STEP}
+            maxDimOverride={isIdeogram ? IDEOGRAM_DIM_MAX : IMAGE_DIM_MAX}
+            presetsOverride={
+              isIdeogram ? IDEOGRAM_RESOLUTION_OPTIONS : undefined
+            }
+            disabled={isIdeogram && matchRefSize && hasRefs}
+            disabledHint="已开启「跟随首图尺寸」，将自动匹配第 1 张参考图的分辨率输出。"
+            onChange={(w, h) => onChange({ ...draft, width: w, height: h })}
+          />
+
+          <BatchCountPicker
+            unit="张"
+            max={10}
+            value={count}
+            onChange={(n) => onChange({ ...draft, count: n })}
+          />
+
+          <AdvancedParamsCollapsible
+            open={advancedOpen}
+            onOpenChange={setAdvancedOpen}
+          >
+            {isIdeogram && (
+              <ParameterSlider
+                label="画面精细度（步数）"
+                value={steps}
+                autoValue={12}
+                autoLabel="自动 (12)"
+                min={4}
+                max={24}
+                step={1}
+                snapStep
+                onChange={(nextSteps) =>
+                  onChange({ ...draft, steps: Math.round(nextSteps) })
+                }
+                onResetAuto={() => onChange({ ...draft, steps: null })}
+              />
+            )}
+
+            <TelaNoise
+              value={draft}
+              count={count}
+              slerpSupported={!isIdeogram}
+              onChange={(patch) => onChange({ ...draft, ...patch })}
+            />
+          </AdvancedParamsCollapsible>
+
+          {problem && (
+            <p role="alert" className="text-xs text-destructive">
+              {problem}
+            </p>
+          )}
+
+          <Button
+            type="button"
+            className="w-full gap-1.5"
+            disabled={busy || !!problem || !prompt}
+            onClick={() => void submit()}
+          >
+            <Sparkles className="size-4" />
+            <span>
+              {isIdeogram && hasRefs
+                ? `生成 ${count} 张编辑图`
+                : `生成 ${count} 张图片`}
+            </span>
           </Button>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            {queue?.tela_resident && <Button size="xs" variant="outline" disabled={queue.tela_idle_remaining_s == null}
-              onClick={() => void unload()}>释放驻留引擎</Button>}
-            {queue?.tela_idle_s ? `相同组合复用引擎，空闲 ${queue.tela_idle_s} 秒后释放。` : "队列空闲时释放引擎。"}
-          </div>
+
+          {queue && (
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+              {queue.tela_resident && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={queue.tela_idle_remaining_s == null}
+                  onClick={() => void unload()}
+                >
+                  释放驻留引擎
+                </Button>
+              )}
+              <span>
+                {queue.tela_idle_s
+                  ? `同组合热复用引擎，空闲 ${queue.tela_idle_s}s 后自动释放显存。`
+                  : "队列空闲时自动释放显存。"}
+              </span>
+            </div>
+          )}
         </div>
       </fieldset>
     </TabsContent>

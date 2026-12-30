@@ -28,68 +28,15 @@ def align_dimension(value: int, multiple: int = 32) -> int:
 
 
 def align_h3_num_frames(duration_sec: float, fps: int = 24) -> int:
-    """将目标视频时长对齐到 MiniMax-H3 的帧数结构（17 * n + 5，24fps，钳位至 [124, 345]）。
+    """将目标视频时长对齐到 MiniMax-H3 的帧数结构（17 * n + 5，24fps，钳位至 [73, 345]）。
 
-    上游 MiniMax-H3 要求视频时长在 5.0s ~ 15.0s 之间且对齐后的帧数落在 [120, 360] 区间；
-    对应 17 * n + 5 的合法整数范围恰好为 n ∈ [7, 20]（即 124 ~ 345 帧）。
+    标准 5.0s ~ 15.0s 对应 n ∈ [7, 20]（124 ~ 345 帧）；同时兼容 3.0s ~ 4.0s 短片预览
+    （n ∈ [4, 6]，即 73 ~ 107 帧）。
     """
     target = round(duration_sec * fps)
     n = round((target - 5) / 17.0)
-    n = max(7, min(20, n))
+    n = max(4, min(20, n))
     return 17 * n + 5
-
-
-def align_wan_num_frames(duration_sec: float, fps: int = 16) -> int:
-    """将目标时长对齐到 Wan 2.2 的 3D VAE 帧数网格（4 * k + 1，16fps，钳位至 [17, 81]）。
-
-    Wan 2.2 A14B 原生最高支持 81 帧（16fps ≈ 5.0s）：
-    2s -> 33 帧，3s -> 49 帧，4s -> 65 帧，5s -> 81 帧。
-    """
-    target = round(duration_sec * fps)
-    k = round((target - 1) / 4.0)
-    k = max(4, min(20, k))
-    return 4 * k + 1
-
-
-def plan_long_video_segments(
-    total_duration_sec: float,
-    *,
-    chunk_sec: float = 15.0,
-    min_segment_sec: float = 5.0,
-) -> tuple[float, ...]:
-    """按模型原生最长单次能力（chunk_sec）切分超长视频；未超出原生上限时不切段。
-
-    示例（MiniMax-H3 原生 5s~15s，chunk_sec=15.0, min_segment_sec=5.0）：
-    - 8s  -> (8.0,)
-    - 15s -> (15.0,)（原生能力范围，不分段）
-    - 16s -> (11.0, 5.0)
-    - 20s -> (15.0, 5.0)
-    - 30s -> (15.0, 15.0)
-    - 60s -> (15.0, 15.0, 15.0, 15.0)
-
-    示例（Wan 2.2 I2V 原生 2s~5s，chunk_sec=5.0, min_segment_sec=2.0）：
-    - 5s  -> (5.0,)（原生能力范围，不分段）
-    - 6s  -> (4.0, 2.0)
-    - 10s -> (5.0, 5.0)
-    """
-    total = max(min_segment_sec, round(float(total_duration_sec), 2))
-    if total <= chunk_sec:
-        return (total,)
-
-    segments: list[float] = []
-    remaining = total
-    while remaining > chunk_sec:
-        segments.append(chunk_sec)
-        remaining = round(remaining - chunk_sec, 2)
-
-    if remaining > 0:
-        if remaining < min_segment_sec and segments:
-            deficit = round(min_segment_sec - remaining, 2)
-            segments[-1] = round(segments[-1] - deficit, 2)
-            remaining = min_segment_sec
-        segments.append(remaining)
-
-    return tuple(segments)
 
 
 def load_rgb_image(path: Path) -> Image.Image:
@@ -120,19 +67,8 @@ def build_artifact_metadata(
         meta["duration_sec"] = payload["duration_sec"]
     if "generate_audio" in payload:
         meta["generate_audio"] = bool(payload["generate_audio"])
-    if payload.get("style_preset"):
-        meta["style_preset"] = str(payload["style_preset"])
-    if payload.get("transparent_background"):
-        meta["transparent_background"] = True
-    if payload.get("qwen_layer_mode") and payload.get("qwen_layer_mode") != "none":
-        meta["qwen_layer_mode"] = str(payload["qwen_layer_mode"])
-    if payload.get("poster_text"):
-        meta["poster_text"] = str(payload["poster_text"])
-    if payload.get("bounding_boxes"):
-        meta["bounding_boxes"] = payload["bounding_boxes"]
-    creativity_val = float(payload.get("creativity", 0.0) or 0.0)
-    if creativity_val > 0.0:
-        meta["creativity"] = round(creativity_val, 3)
+    if payload.get("variation_strength"):
+        meta["variation_strength"] = int(payload["variation_strength"])
     return meta
 
 

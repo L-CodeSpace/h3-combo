@@ -4,6 +4,7 @@ import type {
   QualityPreset,
   StoredJobEntry,
   StoredJobParams,
+  VideoRecipe,
   WorkbenchTab,
 } from "../types";
 
@@ -11,33 +12,81 @@ const STORAGE_KEY = "h3_combo_recent_jobs_v1";
 const MAX_STORED_JOBS = 50;
 export const RECENT_FETCH_LIMIT = 5;
 
-export function readTelaRecipe(value: unknown) {
+export function readTelaRecipe(value: unknown): VideoRecipe | undefined {
   if (!value || typeof value !== "object") return;
   const r: Record<string, unknown> = Object.fromEntries(Object.entries(value));
   const { model, encoder, sampler, attention, spectral, decoder, refiner } = r;
-  if (typeof model === "string" && typeof encoder === "string" &&
-      typeof sampler === "string" && typeof attention === "string" &&
-      typeof spectral === "string" && typeof decoder === "string" &&
-      typeof refiner === "string") {
+  if (
+    (model === "tela-int8" || model === "tela-w4a8") &&
+    typeof encoder === "string" &&
+    typeof sampler === "string" &&
+    typeof attention === "string" &&
+    typeof spectral === "string" &&
+    typeof decoder === "string" &&
+    typeof refiner === "string"
+  ) {
     const upscaler = r.upscaler ?? "none";
     if (typeof upscaler !== "string") return;
-    return { model, encoder, sampler, attention, spectral, decoder, refiner, upscaler };
+    return {
+      model,
+      encoder,
+      sampler,
+      attention,
+      spectral,
+      decoder,
+      refiner,
+      upscaler,
+    };
   }
 }
 
 export function readImageRecipe(value: unknown): ImageRecipe | undefined {
   if (!value || typeof value !== "object") return;
-  const { model, encoder, attention, spectral, decoder = "ostris", canvas = "native", cleanup = "raw" } = Object.fromEntries(Object.entries(value));
-  if (model === "tela-image" && (encoder === "text-w4a8" || encoder === "text-int8") &&
-      (attention === "spark" || attention === "dense") && (spectral === "on" || spectral === "off")) {
+  const raw = Object.fromEntries(Object.entries(value));
+  const model = raw.model;
+  if (model === "ideogram-4.6") {
+    return {
+      model: "ideogram-4.6",
+      encoder: "qwen3vl-8b-int8",
+      attention: "dense",
+      spectral: "off",
+      decoder: "flux2-vae",
+      canvas: "native",
+      cleanup: "raw",
+      steps: raw.steps === 6 ? 6 : 12,
+      snapback: raw.snapback === "off" ? "off" : "on",
+    };
+  }
+  const {
+    encoder,
+    attention,
+    spectral,
+    decoder = "ostris",
+    canvas = "native",
+    cleanup = "raw",
+  } = raw;
+  if (
+    model === "tela-image" &&
+    (encoder === "text-w4a8" || encoder === "text-int8") &&
+    (attention === "spark" || attention === "dense") &&
+    (spectral === "on" || spectral === "off")
+  ) {
     if (decoder !== "ostris" && decoder !== "h3-image-fp16") return;
     if (canvas !== "native" && canvas !== "min-4mp") return;
     if (cleanup !== "raw" && cleanup !== "flat") return;
-    return { model, encoder, attention, spectral, decoder, canvas, cleanup };
+    return {
+      model,
+      encoder,
+      attention,
+      spectral,
+      decoder,
+      canvas,
+      cleanup,
+      steps: 6,
+      snapback: "on",
+    };
   }
 }
-
-const VALID_TABS = new Set<WorkbenchTab>(["video", "image", "tela", "image_tela"]);
 
 const VALID_PRESETS = new Set<QualityPreset>([
   "480p",
@@ -49,29 +98,44 @@ const VALID_PRESETS = new Set<QualityPreset>([
 ]);
 
 export function readNoise(r: Record<string, unknown> | undefined) {
-  const params: Pick<StoredJobParams, "seed" | "variation_strength" | "variation_seed"> = {};
+  const params: Pick<
+    StoredJobParams,
+    "seed" | "variation_strength" | "variation_seed"
+  > = {};
   if (!r) return params;
   if (typeof r.seed === "number" && Number.isFinite(r.seed)) params.seed = r.seed;
   const { variation_seed: other, variation_strength: strength } = r;
-  if (typeof strength === "number" && Number.isInteger(strength) && strength > 0 && strength <= 100 &&
-      typeof other === "number" && Number.isSafeInteger(other) && other >= 0) {
+  if (
+    typeof strength === "number" &&
+    Number.isInteger(strength) &&
+    strength > 0 &&
+    strength <= 100 &&
+    typeof other === "number" &&
+    Number.isSafeInteger(other) &&
+    other >= 0
+  ) {
     params.variation_strength = strength;
     params.variation_seed = other;
   }
   return params;
 }
 
+function coerceTab(raw: unknown): WorkbenchTab | undefined {
+  if (raw === "tela" || raw === "video") return "tela";
+  if (raw === "image_tela" || raw === "image") return "image_tela";
+  return undefined;
+}
+
 function parseParams(value: unknown): StoredJobParams | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const r = value as Record<string, unknown>;
-  if (typeof r.tab !== "string" || !VALID_TABS.has(r.tab as WorkbenchTab)) {
-    return undefined;
+  const tab = coerceTab(r.tab);
+  if (!tab) return undefined;
+  const params: StoredJobParams = { tab, ...readNoise(r) };
+  if (tab === "tela") params.tela_recipe = readTelaRecipe(r.tela_recipe);
+  if (tab === "image_tela") {
+    params.image_recipe = readImageRecipe(r.image_recipe ?? r.tela_recipe);
   }
-  const params: StoredJobParams = { tab: r.tab as WorkbenchTab, ...readNoise(r) };
-  if (params.tab === "tela") params.tela_recipe = readTelaRecipe(r.tela_recipe);
-  if (params.tab === "image_tela") params.image_recipe = readImageRecipe(r.image_recipe);
-  if (typeof r.model_variant === "string") params.model_variant = r.model_variant;
-  if (typeof r.negative_prompt === "string") params.negative_prompt = r.negative_prompt;
   if (typeof r.width === "number" && Number.isFinite(r.width)) params.width = r.width;
   if (typeof r.height === "number" && Number.isFinite(r.height)) params.height = r.height;
   if (typeof r.duration_sec === "number" && Number.isFinite(r.duration_sec)) {
@@ -82,15 +146,11 @@ function parseParams(value: unknown): StoredJobParams | undefined {
   } else if (r.steps === null) {
     params.steps = null;
   }
-  if (typeof r.guidance_scale === "number" && Number.isFinite(r.guidance_scale)) {
-    params.guidance_scale = r.guidance_scale;
-  } else if (r.guidance_scale === null) {
-    params.guidance_scale = null;
-  }
-  if (typeof r.creativity === "number" && Number.isFinite(r.creativity)) {
-    params.creativity = Math.min(1, Math.max(0, r.creativity));
-  }
   if (typeof r.generate_audio === "boolean") params.generate_audio = r.generate_audio;
+  if (typeof r.match_ref_size === "boolean") params.match_ref_size = r.match_ref_size;
+  if (typeof r.ref_count === "number" && Number.isFinite(r.ref_count)) {
+    params.ref_count = r.ref_count;
+  }
   if (
     typeof r.quality_preset === "string" &&
     VALID_PRESETS.has(r.quality_preset as QualityPreset)
@@ -106,10 +166,7 @@ function parseArtifacts(value: unknown): CachedArtifactSummary[] | undefined {
   for (const item of value) {
     if (typeof item !== "object" || item === null) continue;
     const r = item as Record<string, unknown>;
-    if (
-      typeof r.filename !== "string" ||
-      typeof r.download_url !== "string"
-    ) {
+    if (typeof r.filename !== "string" || typeof r.download_url !== "string") {
       continue;
     }
     result.push({
@@ -174,7 +231,7 @@ export function writeStoredJobs(list: StoredJobEntry[]): void {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(capped));
     return;
   } catch {
-    // 本地配额紧张时，从最旧记录起逐步淘汰缩略图 DataURL，保留提示词和参数
+    // 本地配额紧张时，从最旧记录起逐步淘汰缩略图 DataURL
   }
 
   const trimmed = capped.map((entry) => ({
@@ -196,7 +253,7 @@ export function writeStoredJobs(list: StoredJobEntry[]): void {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
       return;
     } catch {
-      // 继续清理更靠前的缩略图
+      // 继续清理
     }
   }
 }

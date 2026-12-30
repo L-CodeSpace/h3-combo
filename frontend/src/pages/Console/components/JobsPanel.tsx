@@ -92,11 +92,6 @@ interface JobsPanelProps {
     artifact: CachedArtifactSummary,
     target: ArtifactReuseTarget
   ) => Promise<void>;
-  onUpscaleVideo?: (
-    jobId: string,
-    artifact: CachedArtifactSummary,
-    targetVariant: "video_pruned_fl2va" | "video_pro_fl2va"
-  ) => Promise<void>;
 }
 
 type HistoryFilterKind = "all" | "image" | "video";
@@ -129,7 +124,6 @@ export function JobsPanel({
   onReuseJob,
   onRerollJob,
   onAddArtifactRef,
-  onUpscaleVideo,
 }: JobsPanelProps) {
   const [lookupInput, setLookupInput] = useState("");
   const [saveLocal, setSaveLocal] = useState(true);
@@ -466,7 +460,6 @@ export function JobsPanel({
                 onReuseJob={onReuseJob}
                 onRerollJob={onRerollJob}
                 onAddArtifactRef={onAddArtifactRef}
-                onUpscaleVideo={onUpscaleVideo}
               />
             </div>
           )}
@@ -535,7 +528,6 @@ export function JobsPanel({
                       onReuseJob={onReuseJob}
                       onRerollJob={onRerollJob}
                       onAddArtifactRef={onAddArtifactRef}
-                      onUpscaleVideo={onUpscaleVideo}
                     />
                   );
                 })}

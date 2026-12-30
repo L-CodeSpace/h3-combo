@@ -15,10 +15,52 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from h3_combo.config import AppSettings
-from h3_combo.pipelines.prompt_compilers import build_rule_enhanced_prompt
 from h3_combo.prompts import PromptSceneContext, PromptSkillRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def build_rule_enhanced_prompt(prompt: str, mode: str, language: str = "auto") -> str:
+    """未配置外接大模型时的内置规则扩写器（适配 Tela H3 视频/图像与 Ideogram 4.6）。"""
+    clean = prompt.strip()
+    if not clean:
+        return ""
+    use_zh = (language == "zh") or (language == "auto" and _has_cjk(clean))
+    if mode in ("video_gen", "video_edit"):
+        if use_zh:
+            return (
+                f"integrated_multimodal_description: [Shot 1] {clean}。"
+                "电影级稳定推镜，自然真实光影与丰富材质细节，动作流畅连贯。\n\n"
+                "overall_soundscape: 贴合画面场景的自然立体声环境音，层次清晰。\n\n"
+                "non_diegetic_music: 柔和克制的电影氛围配乐，与画面节奏自然融合。"
+            )
+        return (
+            f"integrated_multimodal_description: [Shot 1] {clean}. "
+            "Smooth cinematic camera movement, natural volumetric lighting, rich textures, "
+            "physically coherent motion.\n\n"
+            "overall_soundscape: Rich stereo ambient sound matching the visual environment.\n\n"
+            "non_diegetic_music: Subtle atmospheric cinematic score matching the scene pacing."
+        )
+    if mode == "image_edit":
+        if use_zh:
+            return (
+                f"{clean}。保持参考图主体身份、构图比例与未修改区域的自然光影和背景一致，"
+                "边缘过渡细腻真实。"
+            )
+        return (
+            f"{clean}. Preserve the untouched background, lighting, framing, and subject "
+            "consistency from the reference image with seamless natural blending."
+        )
+    if use_zh:
+        return f"{clean}，构图精致平衡，真实自然光影，细腻材质质感，高解析度清晰锐利，无多余水印。"
+    return (
+        f"{clean}, balanced composition, natural cinematic lighting, rich tactile materials, "
+        "crisp high-resolution detail, clean framing without unwanted artifacts."
+    )
 
 
 class PromptLlmError(RuntimeError):

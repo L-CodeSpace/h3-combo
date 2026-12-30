@@ -104,8 +104,7 @@ class Supervisor:
     async def launch(self, path: Path, commit: str, *, cold: bool = False) -> None:
         self.socket.unlink(missing_ok=True)
         env = {**os.environ, "H3_SERVICE_SOCKET": str(self.socket)}
-        if cold:
-            env["H3_PRELOAD_FEATURES"] = ""
+        _ = cold
         self.process = subprocess.Popen(
             [*UV_RUN, "h3-combo"],
             cwd=path,

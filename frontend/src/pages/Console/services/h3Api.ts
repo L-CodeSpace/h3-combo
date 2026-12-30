@@ -1,57 +1,30 @@
 import type {
-  AccelerationConfig,
-  AccelerationStatusResponse,
   AssetRecord,
-  BudgetExceededDetail,
-  BudgetSnapshot,
   ComparisonPayload,
-  RecipeCatalog,
   ImageRecipe,
-  ComponentId,
-  ComponentTierResponse,
-  DryRunResult,
-  FeatureId,
-  FeatureRuntimeInfo,
-  FeaturesReadinessSnapshot,
-  ImageEditPayload,
-  ImageGeneratePayload,
   JobListResponse,
   JobProgressSnapshot,
   LogQueryResponse,
-  LoraPresetInfo,
-  MaintenanceDemoteAllResponse,
-  MaintenanceUnloadIdleResponse,
-  PrefetchStatus,
   PromptEnhancePayload,
   PromptEnhanceResponse,
   PromptLlmConfigPublic,
   PromptLlmConfigUpdatePayload,
   PromptLlmModelsResponse,
   PromptLlmTestResponse,
-  QualityPreset,
+  RecipeCatalog,
   ServerActivitySnapshot,
-  SmartLoadExecuteResponse,
-  SmartLoadContext,
-  SmartLoadPlan,
-  StorageTier,
   SystemStatusResponse,
-  UnloadResult,
-  VideoEditPayload,
-  VideoGeneratePayload,
   VideoRecipe,
-  VideoUpscalePayload,
 } from "../types";
 import { getAdminSecret, getOrInitUserId } from "./clientIdentity";
 
 export class ApiError extends Error {
   readonly status: number;
-  readonly suggestions: string[];
 
-  constructor(message: string, status: number, suggestions: string[] = []) {
+  constructor(message: string, status: number) {
     super(message);
     this.name = "ApiError";
     this.status = status;
-    this.suggestions = suggestions;
   }
 }
 
@@ -79,31 +52,23 @@ function sanitizeErrorText(status: number, raw: string): string {
     }
     return `网关返回异常页面（HTTP ${status}），请稍后重试`;
   }
-  return trimmed.length > 220 ? `${trimmed.slice(0, 220)}…` : trimmed;
+  return trimmed.length > 260 ? `${trimmed.slice(0, 260)}…` : trimmed;
 }
 
-function parseBudgetDetail(
-  detail: unknown,
-  status: number
-): {
-  message: string;
-  suggestions: string[];
-} {
+function extractDetail(detail: unknown, status: number): string {
   if (typeof detail === "string" && detail.trim()) {
-    return { message: sanitizeErrorText(status, detail), suggestions: [] };
+    return sanitizeErrorText(status, detail);
   }
-  if (isRecord(detail)) {
-    const typed = detail as Partial<BudgetExceededDetail>;
-    const msg =
-      typeof typed.message === "string" && typed.message.trim()
-        ? sanitizeErrorText(status, typed.message)
-        : sanitizeErrorText(status, JSON.stringify(detail));
-    const suggestions = Array.isArray(typed.suggestions)
-      ? typed.suggestions.filter((s): s is string => typeof s === "string")
-      : [];
-    return { message: msg, suggestions };
+  if (Array.isArray(detail) && detail.length > 0) {
+    const first = detail[0];
+    if (isRecord(first) && typeof first.msg === "string") {
+      return sanitizeErrorText(status, first.msg);
+    }
   }
-  return { message: `请求失败（HTTP ${status}）`, suggestions: [] };
+  if (isRecord(detail) && typeof detail.message === "string") {
+    return sanitizeErrorText(status, detail.message);
+  }
+  return `请求失败（HTTP ${status}）`;
 }
 
 async function apiRequest<T>(
@@ -135,12 +100,7 @@ async function apiRequest<T>(
 
   if (!resp.ok) {
     const detail = isRecord(parsed) ? parsed.detail : undefined;
-    const { message, suggestions } = parseBudgetDetail(detail, resp.status);
-    throw new ApiError(
-      message || `HTTP ${resp.status}`,
-      resp.status,
-      suggestions
-    );
+    throw new ApiError(extractDetail(detail, resp.status), resp.status);
   }
 
   if (parseFailed) {
@@ -159,41 +119,63 @@ export async function getRecipeCatalog(): Promise<RecipeCatalog> {
 
 export async function submitTelaImages(payload: {
   prompt: string;
-  variation_seed?: number;
-  variation_strength?: number;
   width: number;
   height: number;
-  seed: number;
   count: number;
+  steps?: number | null;
+  reference_asset_ids?: string[];
+  match_ref_size?: boolean;
+  seed: number;
+  variation_seed?: number;
+  variation_strength?: number;
   recipe: ImageRecipe;
 }): Promise<JobProgressSnapshot[]> {
-  return (await apiRequest<JobProgressSnapshot[]>("/jobs/image/tela", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  })).data;
+  return (
+    await apiRequest<JobProgressSnapshot[]>("/jobs/image/tela", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  ).data;
 }
 
 export async function submitTelaVideo(payload: {
   prompt: string;
+  recipe: VideoRecipe;
+  width: number;
+  height: number;
+  duration_sec: number;
+  generate_audio: boolean;
+  steps?: number | null;
+  count: number;
+  seed: number;
   variation_seed?: number;
   variation_strength?: number;
-  seed: number;
-  recipe: VideoRecipe;
-  resolution: ComparisonPayload["resolution"];
-}): Promise<JobProgressSnapshot> {
-  return (await apiRequest<JobProgressSnapshot>("/jobs/video/tela", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  })).data;
+}): Promise<JobProgressSnapshot[]> {
+  return (
+    await apiRequest<JobProgressSnapshot[]>("/jobs/video/tela", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  ).data;
 }
 
-export async function releaseTela() {
-  return (await apiRequest<{ released: boolean }>("/models/tela/unload", { method: "POST" })).data;
+export async function releaseTela(): Promise<{
+  released: boolean;
+  message: string;
+}> {
+  return (
+    await apiRequest<{ released: boolean; message: string }>(
+      "/system/tela/release",
+      { method: "POST" }
+    )
+  ).data;
 }
 
-export async function submitComparison(payload: ComparisonPayload): Promise<JobProgressSnapshot> {
+export async function submitComparison(
+  payload: ComparisonPayload
+): Promise<JobProgressSnapshot> {
   const { data } = await apiRequest<JobProgressSnapshot>("/jobs/benchmark", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -239,166 +221,6 @@ export async function querySystemLogs(params?: {
   return data;
 }
 
-export async function getModelsBudget(): Promise<BudgetSnapshot> {
-  const { data } = await apiRequest<BudgetSnapshot>("/models/budget");
-  return data;
-}
-
-export async function getModelsReadiness(): Promise<FeaturesReadinessSnapshot> {
-  const { data } = await apiRequest<FeaturesReadinessSnapshot>(
-    "/models/readiness"
-  );
-  return data;
-}
-
-export async function prefetchFeatureWeights(
-  featureId: FeatureId
-): Promise<{ status: number; data: PrefetchStatus }> {
-  return apiRequest<PrefetchStatus>(
-    `/models/features/${encodeURIComponent(featureId)}/prefetch`,
-    { method: "POST" }
-  );
-}
-
-export async function updateQualityContext(
-  qualityPreset: QualityPreset,
-  videoDurationSec: number
-): Promise<BudgetSnapshot> {
-  const { data } = await apiRequest<BudgetSnapshot>("/models/budget/quality", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      quality_preset: qualityPreset,
-      video_duration_sec: videoDurationSec,
-    }),
-  });
-  return data;
-}
-
-export async function dryRunModelLoad(
-  featureId: FeatureId,
-  targetTier: StorageTier
-): Promise<DryRunResult> {
-  const { data } = await apiRequest<DryRunResult>("/models/budget/dry-run", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      feature_id: featureId,
-      target_tier: targetTier,
-    }),
-  });
-  return data;
-}
-
-export async function planSmartModelLoad(
-  featureId: FeatureId,
-  context?: SmartLoadContext
-): Promise<SmartLoadPlan> {
-  const { data } = await apiRequest<SmartLoadPlan>("/models/smart-load/plan", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ feature_id: featureId, ...context }),
-  });
-  return data;
-}
-
-export async function executeSmartModelLoad(
-  featureId: FeatureId,
-  context?: SmartLoadContext
-): Promise<{ status: number; data: SmartLoadExecuteResponse }> {
-  return apiRequest<SmartLoadExecuteResponse>("/models/smart-load/execute", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ feature_id: featureId, ...context }),
-  });
-}
-
-export async function loadFeature(
-  featureId: FeatureId,
-  targetTier: StorageTier
-): Promise<{ status: number; data: FeatureRuntimeInfo }> {
-  return apiRequest<FeatureRuntimeInfo>(
-    `/models/features/${encodeURIComponent(featureId)}/load`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ target_tier: targetTier }),
-    }
-  );
-}
-
-export async function unloadFeature(
-  featureId: FeatureId,
-  releasePinned = false
-): Promise<{ status: number; data: UnloadResult }> {
-  return apiRequest<UnloadResult>(
-    `/models/features/${encodeURIComponent(featureId)}/unload`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ release_pinned: releasePinned }),
-    }
-  );
-}
-
-export async function demoteAllIdleVramToRam(): Promise<MaintenanceDemoteAllResponse> {
-  const { data } = await apiRequest<MaintenanceDemoteAllResponse>(
-    "/models/maintenance/demote-all-vram",
-    { method: "POST" }
-  );
-  return data;
-}
-
-export async function unloadAllIdleFeatures(
-  releasePinned = false
-): Promise<MaintenanceUnloadIdleResponse> {
-  const { data } = await apiRequest<MaintenanceUnloadIdleResponse>(
-    "/models/maintenance/unload-idle",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ release_pinned: releasePinned }),
-    }
-  );
-  return data;
-}
-
-export async function setComponentTier(
-  componentId: ComponentId,
-  targetTier: StorageTier
-): Promise<ComponentTierResponse> {
-  const { data } = await apiRequest<ComponentTierResponse>(
-    `/models/components/${encodeURIComponent(componentId)}/tier`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ target_tier: targetTier }),
-    }
-  );
-  return data;
-}
-
-export async function getAccelerationConfig(): Promise<AccelerationStatusResponse> {
-  const { data } = await apiRequest<AccelerationStatusResponse>(
-    "/acceleration"
-  );
-  return data;
-}
-
-export async function updateAccelerationConfig(
-  config: AccelerationConfig
-): Promise<AccelerationStatusResponse> {
-  const { data } = await apiRequest<AccelerationStatusResponse>(
-    "/acceleration",
-    {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(config),
-    }
-  );
-  return data;
-}
-
 export async function uploadReferenceAsset(file: File): Promise<AssetRecord> {
   const fd = new FormData();
   fd.append("file", file);
@@ -406,21 +228,6 @@ export async function uploadReferenceAsset(file: File): Promise<AssetRecord> {
     method: "POST",
     body: fd,
   });
-  return data;
-}
-
-export async function uploadLoraFile(file: File): Promise<AssetRecord> {
-  const fd = new FormData();
-  fd.append("file", file);
-  const { data } = await apiRequest<AssetRecord>("/assets/upload-lora", {
-    method: "POST",
-    body: fd,
-  });
-  return data;
-}
-
-export async function getLoraPresets(): Promise<LoraPresetInfo[]> {
-  const { data } = await apiRequest<LoraPresetInfo[]>("/loras/presets");
   return data;
 }
 
@@ -508,70 +315,6 @@ export async function enhancePrompt(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  return data;
-}
-
-export async function submitImageGenerate(
-  payload: ImageGeneratePayload
-): Promise<JobProgressSnapshot> {
-  const { data } = await apiRequest<JobProgressSnapshot>(
-    "/jobs/image/generate",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }
-  );
-  return data;
-}
-
-export async function submitImageEdit(
-  payload: ImageEditPayload
-): Promise<JobProgressSnapshot> {
-  const { data } = await apiRequest<JobProgressSnapshot>("/jobs/image/edit", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return data;
-}
-
-export async function submitVideoGenerate(
-  payload: VideoGeneratePayload
-): Promise<JobProgressSnapshot> {
-  const { data } = await apiRequest<JobProgressSnapshot>(
-    "/jobs/video/generate",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }
-  );
-  return data;
-}
-
-export async function submitVideoEdit(
-  payload: VideoEditPayload
-): Promise<JobProgressSnapshot> {
-  const { data } = await apiRequest<JobProgressSnapshot>("/jobs/video/edit", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return data;
-}
-
-export async function submitVideoUpscale(
-  payload: VideoUpscalePayload
-): Promise<JobProgressSnapshot> {
-  const { data } = await apiRequest<JobProgressSnapshot>(
-    "/jobs/video/upscale",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }
-  );
   return data;
 }
 

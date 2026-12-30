@@ -1,7 +1,7 @@
 [project]
 name = "h3-combo"
-version = "0.1.69"
-description = "面向 Google Colab CUDA 的 MiniMax H3 视频与图像全能加速套件"
+version = "0.2.0"
+description = "基于 Tela 原生 C++/CUDA 引擎的 MiniMax-H3 (pi-H3 1.5 / H3-Image) 与 Ideogram 4.6 零 PyTorch 生成套件"
 readme = "README.md"
 authors = [
     { name = "L-CodeSpace", email = "118497244+L-CodeSpace@users.noreply.github.com" },
@@ -21,31 +21,13 @@ dependencies = [
 
 [project.optional-dependencies]
 cuda = [
-    "accelerate>=1.16.0",
     "av>=19.1.0",
-    "bitsandbytes>=0.51.0",
-    "diffusers==0.44.0",
-    "einops>=0.8.2",
-    "ftfy>=6.3.1",
     "hf-transfer>=0.1.9",
     "huggingface-hub>=2.8.0",
-    "hyperflow-h3-flash @ https://github.com/Video-Rebirth/hyperflow-h3-flash/archive/dc67ea77de7795a570a41f98dc97e48f66a5828b.zip#sha256=883291037ac41d7117a6d2f405c2a34a4e6028b00de2b1b28de2516f67b95b76",
     "numpy>=2.6.0",
-    "peft>=0.22.0",
-    "protobuf>=7.37.1",
-    "safetensors>=0.8.0",
-    "sentencepiece>=0.2.3",
-    "soundfile>=0.14.0",
-    "torch>=2.16.0",
-    "transformers>=5.24.1",
-]
-accel = [
-    "kernels>=0.18.3,<0.19.0",
-    "torchao>=0.18.0",
 ]
 colab = [
-    "h3-combo[cuda,accel]",
-    "aria2==0.0.1b0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "h3-combo[cuda]",
     "gradio>=6.34.0,<7",
     "ipywidgets>=8.1.9",
     "packaging>=26.4",

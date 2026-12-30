@@ -20,7 +20,6 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import {
   FEATURE_CREATOR_LABELS,
-  JOB_STAGE_LABELS,
   JOB_STATUS_LABELS,
   buildArtifactDownloadUrl,
   formatBytes,
@@ -39,7 +38,6 @@ import {
   JobElapsedBadge,
   JobMediaBox,
   JobReuseActions,
-  LongVideoSegmentBar,
   OwnerBadge,
   ParameterChips,
   formatJobElapsed,
@@ -68,11 +66,6 @@ interface JobCardProps {
     artifact: CachedArtifactSummary,
     target: ArtifactReuseTarget
   ) => Promise<void>;
-  onUpscaleVideo?: (
-    jobId: string,
-    artifact: CachedArtifactSummary,
-    targetVariant: "video_pruned_fl2va" | "video_pro_fl2va"
-  ) => Promise<void>;
 }
 
 export function JobCard({
@@ -91,16 +84,12 @@ export function JobCard({
   onReuseJob,
   onRerollJob,
   onAddArtifactRef,
-  onUpscaleVideo,
 }: JobCardProps) {
   const [copied, setCopied] = useState(false);
   const [sharedCopied, setSharedCopied] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [playingVideos, setPlayingVideos] = useState<Record<string, boolean>>(
     {}
-  );
-  const [selectedVideoName, setSelectedVideoName] = useState<string | null>(
-    null
   );
 
   const isGrid = layout === "grid";
@@ -195,67 +184,24 @@ export function JobCard({
   }
 
   const snap = cacheEntry.snapshot;
-  const pct = Math.round(Math.min(Math.max(snap.progress, 0), 1) * 100);
   const isActive = snap.status === "queued" || snap.status === "running";
   const effectiveOwnerId = snap.owner_id ?? meta?.owner_id ?? null;
   const elapsedLabel = !isActive
     ? formatJobElapsed(snap.started_at, snap.finished_at, snap.created_at)
     : null;
-  const stepDurationTip =
-    typeof snap.step_duration_s === "number" && snap.step_duration_s > 0
-      ? `平均 ${snap.step_duration_s.toFixed(2)} 秒/步`
-      : undefined;
 
   const hasVideo = snap.artifacts.some((a) =>
     a.content_type.startsWith("video/")
   );
-  const rawDisplayArtifacts = hasVideo
+  const displayArtifacts = hasVideo
     ? snap.artifacts.filter((a) => a.filename !== "thumb.webp")
     : snap.artifacts;
-  const segmentVideos = rawDisplayArtifacts.filter((a) =>
-    /^seg_\d+\.mp4$/i.test(a.filename)
-  );
-  const mergedVideo = rawDisplayArtifacts.find(
-    (a) => a.filename === "output.mp4"
-  );
-  const isLongMultiClip =
-    Boolean(snap.is_long_video) && segmentVideos.length > 0;
-  const switcherVideos: ArtifactMeta[] = isLongMultiClip
-    ? [...(mergedVideo ? [mergedVideo] : []), ...segmentVideos]
-    : [];
-  const defaultSelectedVideo =
-    mergedVideo?.filename ??
-    segmentVideos[segmentVideos.length - 1]?.filename ??
-    null;
-  const activeVideoFilename =
-    selectedVideoName &&
-    switcherVideos.some((v) => v.filename === selectedVideoName)
-      ? selectedVideoName
-      : defaultSelectedVideo;
-  const displayArtifacts = isLongMultiClip
-    ? switcherVideos.filter((v) => v.filename === activeVideoFilename)
-    : rawDisplayArtifacts;
   const primaryArtifact = displayArtifacts[0] ?? null;
 
   const coverThumbUrl =
     snap.thumbnail_url ??
     snap.artifacts.find((a) => a.filename === "thumb.webp")?.download_url ??
     null;
-
-  const formatClipLabel = (fname: string): string => {
-    if (fname === "output.mp4") {
-      return snap.status === "cancelled"
-        ? `已合并（前 ${snap.completed_segments ?? segmentVideos.length} 段）`
-        : `完整成片（${snap.completed_segments ?? segmentVideos.length} 段）`;
-    }
-    const match = /^seg_(\d+)\.mp4$/i.exec(fname);
-    if (match) {
-      const idx = Number(match[1]);
-      const dur = snap.segment_durations?.[idx - 1];
-      return dur ? `段 ${idx}（${dur}s）` : `段 ${idx}`;
-    }
-    return fname;
-  };
 
   const primarySummary: CachedArtifactSummary | null = primaryArtifact
     ? {
@@ -269,12 +215,8 @@ export function JobCard({
       }
     : null;
 
-  const creator = snap.params_summary?.tela_recipe
-    ? (snap.feature_id === "image_t2i" ? "Tela 生图" : "Tela 文生视频")
-    : FEATURE_CREATOR_LABELS[snap.feature_id] ?? snap.feature_id;
-  const statusLabel = isActive && snap.stage !== "tela"
-    ? `${JOB_STATUS_LABELS[snap.status]} · ${JOB_STAGE_LABELS[snap.stage]} (${pct}%)`
-    : JOB_STATUS_LABELS[snap.status];
+  const creator = FEATURE_CREATOR_LABELS[snap.feature_id] ?? snap.feature_id;
+  const statusLabel = JOB_STATUS_LABELS[snap.status];
 
   const primaryAspectClass = primaryArtifact?.content_type.startsWith("video/")
     ? "aspect-video"
@@ -317,22 +259,7 @@ export function JobCard({
             >
               {statusLabel}
             </Badge>
-            {!isActive && (
-              <JobElapsedBadge
-                elapsedLabel={elapsedLabel}
-                stepDurationTip={stepDurationTip}
-              />
-            )}
-            {snap.is_long_video && (snap.total_segments ?? 1) > 1 && (
-              <Badge
-                variant="outline"
-                className="h-5 border-sky-500/35 bg-sky-500/10 text-[10px] font-medium text-sky-700 tabular-nums dark:text-sky-300"
-              >
-                {isActive
-                  ? `${snap.current_segment ?? 1}/${snap.total_segments} 段`
-                  : `${snap.completed_segments ?? 0}/${snap.total_segments} 段`}
-              </Badge>
-            )}
+            {!isActive && <JobElapsedBadge elapsedLabel={elapsedLabel} />}
             <OwnerBadge
               showOwnerBadge={showOwnerBadge}
               effectiveOwnerId={effectiveOwnerId}
@@ -346,15 +273,7 @@ export function JobCard({
             </span>
           </div>
 
-          {isActive && <JobActiveProgress snap={snap} pct={pct} />}
-
-          <LongVideoSegmentBar
-            switcherVideos={switcherVideos}
-            activeVideoFilename={activeVideoFilename}
-            isActive={isActive}
-            formatClipLabel={formatClipLabel}
-            onSelectVideo={setSelectedVideoName}
-          />
+          {isActive && <JobActiveProgress snap={snap} />}
 
           {meta?.prompt && meta.source !== "manual" && (
             <p
@@ -375,22 +294,6 @@ export function JobCard({
             </div>
           )}
 
-          {displayArtifacts.length > 1 && (
-            <div className="flex flex-wrap gap-1.5">
-              {displayArtifacts.slice(1).map((extra) => (
-                <a
-                  key={extra.filename}
-                  href={buildArtifactDownloadUrl(extra.download_url)}
-                  download={extra.filename}
-                  className="inline-flex items-center gap-1 rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:text-foreground"
-                >
-                  <Download className="size-2.5" />
-                  <span>{extra.filename}</span>
-                </a>
-              ))}
-            </div>
-          )}
-
           {primaryArtifact && primarySummary && (
             <JobReuseActions
               jobId={jobId}
@@ -398,7 +301,6 @@ export function JobCard({
               summary={primarySummary}
               compact
               onAddArtifactRef={onAddArtifactRef}
-              onUpscaleVideo={onUpscaleVideo}
             />
           )}
 
@@ -441,7 +343,7 @@ export function JobCard({
                   className="h-6.5 gap-1 px-2 text-[11px]"
                 >
                   <Ban className="size-3" />
-                  {snap.is_long_video ? "中止" : "取消"}
+                  取消
                 </Button>
               )}
             </div>
@@ -610,24 +512,7 @@ export function JobCard({
               >
                 {statusLabel}
               </Badge>
-              {!isActive && (
-                <JobElapsedBadge
-                  elapsedLabel={elapsedLabel}
-                  stepDurationTip={stepDurationTip}
-                />
-              )}
-              {snap.is_long_video && (snap.total_segments ?? 1) > 1 && (
-                <Badge
-                  variant="outline"
-                  className="h-5 border-sky-500/35 bg-sky-500/10 text-[10px] font-medium text-sky-700 tabular-nums dark:text-sky-300"
-                >
-                  长视频 ·{" "}
-                  {isActive
-                    ? `第 ${snap.current_segment ?? 1}/${snap.total_segments} 段`
-                    : `${snap.completed_segments ?? 0}/${snap.total_segments} 段`}
-                  {isActive && snap.job_priority === "HIGH" ? " · 高优续写" : ""}
-                </Badge>
-              )}
+              {!isActive && <JobElapsedBadge elapsedLabel={elapsedLabel} />}
               <OwnerBadge
                 showOwnerBadge={showOwnerBadge}
                 effectiveOwnerId={effectiveOwnerId}
@@ -639,11 +524,6 @@ export function JobCard({
               >
                 #{jobId.slice(0, 8)}
               </span>
-              {meta?.source === "manual" && (
-                <Badge variant="outline" className="h-5 text-[10px]">
-                  他人分享
-                </Badge>
-              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-1">
@@ -665,7 +545,6 @@ export function JobCard({
                       size="xs"
                       variant="outline"
                       onClick={() => onRerollJob(meta)}
-                      title="保留同样设置，换个随机灵感重新生成一条"
                       className="h-6.5 gap-1 px-2 text-[11px]"
                     >
                       <Dices className="size-3" />
@@ -679,7 +558,6 @@ export function JobCard({
                 size="xs"
                 variant="ghost"
                 onClick={() => void handleCopy()}
-                title={`复制完整作品编号：${jobId}`}
                 className="h-6.5 gap-1 px-2 text-[11px]"
               >
                 {copied ? (
@@ -694,7 +572,6 @@ export function JobCard({
                 size="xs"
                 variant="ghost"
                 onClick={() => void handleCopyShareLink()}
-                title="复制直达链接发给朋友查看此作品"
                 className="h-6.5 gap-1 px-2 text-[11px]"
               >
                 {sharedCopied ? (
@@ -723,19 +600,10 @@ export function JobCard({
                   size="xs"
                   variant="destructive"
                   onClick={() => void onCancel(jobId)}
-                  title={
-                    snap.is_long_video
-                      ? "立即中止剩余分段，并将已完成分段自动拼接为完整视频"
-                      : "取消当前任务"
-                  }
                   className="h-6.5 gap-1 px-2 text-[11px]"
                 >
                   <Ban className="size-3" />
-                  {snap.is_long_video
-                    ? (snap.completed_segments ?? 0) > 0
-                      ? "提前中止并合并"
-                      : "提前中止"
-                    : "取消"}
+                  取消
                 </Button>
               )}
               {allowRemove && onRemove && (
@@ -753,15 +621,7 @@ export function JobCard({
             </div>
           </div>
 
-          {isActive && <JobActiveProgress snap={snap} pct={pct} />}
-
-          <LongVideoSegmentBar
-            switcherVideos={switcherVideos}
-            activeVideoFilename={activeVideoFilename}
-            isActive={isActive}
-            formatClipLabel={formatClipLabel}
-            onSelectVideo={setSelectedVideoName}
-          />
+          {isActive && <JobActiveProgress snap={snap} />}
 
           {meta?.prompt && meta.source !== "manual" && (
             <p className="line-clamp-3 text-xs leading-relaxed text-foreground/90">
@@ -788,7 +648,6 @@ export function JobCard({
               summary={primarySummary}
               compact={false}
               onAddArtifactRef={onAddArtifactRef}
-              onUpscaleVideo={onUpscaleVideo}
             />
             <a
               href={buildArtifactDownloadUrl(primaryArtifact.download_url)}

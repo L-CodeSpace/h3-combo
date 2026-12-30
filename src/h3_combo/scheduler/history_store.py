@@ -12,6 +12,8 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
+from h3_combo.catalog import coerce_feature_id
+
 logger = logging.getLogger(__name__)
 
 
@@ -82,16 +84,21 @@ def load_snapshot_from_disk(
     job_id: str,
     snapshot_cls: type[Any],
 ) -> tuple[Any, list[Any], dict[str, Path]] | None:
-    """从 `outputs/<job_id>/meta.json` 反序列化历史任务快照，并核验仍存在的产物路径。"""
+    """从 `outputs/<job_id>/meta.json` 反序列化历史任务快照，兼容旧版功能 ID 与旧字段。"""
     job_dir = output_root / job_id
     meta_file = meta_path(job_dir)
     if not meta_file.is_file():
         return None
     try:
         raw = json.loads(meta_file.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            if "feature_id" in raw:
+                raw["feature_id"] = coerce_feature_id(str(raw["feature_id"])).value
+            allowed = set(snapshot_cls.model_fields.keys())
+            raw = {k: v for k, v in raw.items() if k in allowed}
         snap = snapshot_cls.model_validate(raw)
     except (OSError, json.JSONDecodeError, ValidationError) as exc:
-        logger.debug("忽略损坏的任务元数据 %s：%s", meta_file, exc)
+        logger.debug("忽略损坏或不兼容的任务元数据 %s：%s", meta_file, exc)
         return None
 
     artifact_paths: dict[str, Path] = {}
@@ -102,15 +109,6 @@ def load_snapshot_from_disk(
             artifact_paths[art.filename] = fpath.resolve()
             valid_artifacts.append(art)
     return snap, valid_artifacts, artifact_paths
-
-
-def cleanup_long_video_scratch(output_dir: Path) -> None:
-    """清理长视频链式续写过程产生的临时分段目录与尾帧图片（`_seg_*`）。"""
-    for entry in output_dir.glob("_seg_*"):
-        if entry.is_dir():
-            shutil.rmtree(entry, ignore_errors=True)
-        else:
-            entry.unlink(missing_ok=True)
 
 
 def cleanup_output_dirs(

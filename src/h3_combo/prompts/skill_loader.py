@@ -12,10 +12,12 @@ logger = logging.getLogger(__name__)
 
 BUNDLED_SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 
+# 纯 Tela 下 H3-Video (pi-H3 1.5 / AnyFlow 2.0)、H3-Image 与 Ideogram 4.6 均为免 CFG 蒸馏推理
 DISTILLED_NO_NEGATIVE_FEATURES: frozenset[FeatureId] = frozenset(
     {
-        FeatureId.VIDEO_FLASH_FL2VA,
-        FeatureId.VIDEO_FLASH_REF2VA,
+        FeatureId.VIDEO_TELA,
+        FeatureId.IMAGE_T2I,
+        FeatureId.IMAGE_IDEOGRAM,
     }
 )
 
@@ -30,12 +32,7 @@ class PromptSceneContext:
     height: int | None = None
     duration_sec: int | None = None
     generate_audio: bool | None = None
-    has_first_frame: bool = False
-    has_last_frame: bool = False
-    has_mask: bool = False
     ref_image_count: int = 0
-    ref_video_count: int = 0
-    ref_audio_count: int = 0
     existing_negative_prompt: str = ""
     visual_labels: tuple[str, ...] = ()
 
@@ -64,7 +61,7 @@ def _format_aspect_ratio(width: int | None, height: int | None) -> str | None:
 
 
 class PromptSkillRegistry:
-    """模块化 MiniMax H3 / H3-Image Prompt Skill 路由器（内置官方 Skill + 本地目录热覆盖）。"""
+    """模块化 Tela Prompt Skill 路由器（覆盖 MiniMax-H3 视频/图像 + Ideogram 4.6 dev）。"""
 
     def __init__(self, settings: AppSettings) -> None:
         self._bundled_dir = BUNDLED_SKILLS_DIR
@@ -75,7 +72,6 @@ class PromptSkillRegistry:
         return self._override_dir
 
     def _read_skill_text(self, skill_name: str) -> tuple[str, bool]:
-        """读取指定名称的 Markdown Skill；若外部覆盖目录存在同名文件则优先热加载。"""
         filename = f"{skill_name}.md"
         override_path = self._override_dir / filename
         if override_path.is_file():
@@ -108,7 +104,6 @@ class PromptSkillRegistry:
         follow_input_language: bool = False,
         requested_language: str = "auto",
     ) -> ResolvedSkillBundle:
-        """根据用户选择的模型、参数、能力与素材槽位，动态装配单次调用所需的全部 Skill 与上下文。"""
         scene_id, scene_label, skill_keys, submode_hint = self._route_scene(ctx)
         supports_neg = self._supports_negative_prompt(ctx)
 
@@ -126,30 +121,29 @@ class PromptSkillRegistry:
             loaded_names.append("custom_global")
 
         lang_directive = self._build_language_directive(
+            scene_id=scene_id,
             follow_input_language=follow_input_language,
             requested_language=requested_language,
         )
-        neg_directive = self._build_negative_prompt_directive(
-            supports_neg=supports_neg,
-            has_existing_neg=bool(ctx.existing_negative_prompt.strip()),
+        neg_directive = (
+            '- `negative_prompt` MUST be `""` (empty string) because Tela runs distilled '
+            "few-step inference at CFG=1.0 without negative prompts."
         )
         vision_directive = (
             "## Multimodal Visual Grounding\n"
-            "You are provided with actual compressed reference image(s) / video keyframe(s) "
-            "in the user message, each preceded by its exact slot tag (e.g. `[First Frame]`, "
-            "`[<Picture 1>]`, `[<Video 1> Keyframe]`). Inspect every image carefully—ground "
-            "identities, clothing, poses, spatial layout, lighting, colors, and visible text "
-            "directly in what you observe rather than inventing contradicting details."
+            "You are provided with compressed reference image(s) in the user message, each "
+            "preceded by its slot tag. Ground identities, clothing, poses, spatial layout, "
+            "lighting, colors, and visible text directly in what you observe."
             if ctx.visual_labels
             else ""
         )
 
         system_parts = [
             (
-                "You are an expert MiniMax-H3 & MiniMax-H3-Image prompt engineer inside "
-                "H3-Combo Studio. Transform the user's brief idea into a single, production-ready "
-                "MiniMax H3 prompt in ONE pass by strictly following the loaded official skill "
-                "specifications and live runtime parameters below."
+                "You are an expert prompt engineer for H3-Combo Studio (Tela native engine: "
+                "MiniMax-H3 pi-H3 1.5 Video, MiniMax-H3-Image, and Ideogram 4.6 dev). "
+                "Transform the user's brief idea into a single, production-ready prompt in ONE "
+                "pass by strictly following the active skill specification below."
             ),
             *loaded_sections,
             f"## Target Sub-Mode Execution Hint\n{submode_hint}",
@@ -159,11 +153,9 @@ class PromptSkillRegistry:
                 "## Strict Single-Shot JSON Output Contract\n"
                 "Return ONLY one valid JSON object with no Markdown code fences, no preamble, "
                 "and no trailing explanation:\n"
-                '{"prompt": "<final H3 prompt text>", '
-                '"negative_prompt": "<negative prompt or empty string>"}\n'
+                '{"prompt": "<final prompt text>", "negative_prompt": ""}\n'
                 "- `prompt` must contain ONLY the final ready-to-render prompt following the "
-                "exact structure of the active skill (use `\\n` inside the JSON string for "
-                "required blank lines between sections; never include meta-commentary or "
+                "exact structure of the active skill (never include meta-commentary or "
                 "'Aspect ratio:' footers).\n"
                 f"{neg_directive}"
             ),
@@ -183,141 +175,65 @@ class PromptSkillRegistry:
     def _supports_negative_prompt(self, ctx: PromptSceneContext) -> bool:
         if ctx.feature_id is not None:
             return ctx.feature_id not in DISTILLED_NO_NEGATIVE_FEATURES
-        return True
+        return False
 
     def _route_scene(self, ctx: PromptSceneContext) -> tuple[str, str, tuple[str, ...], str]:
         fid = ctx.feature_id
         dur_str = f"{ctx.duration_sec:.2f}" if ctx.duration_sec else "5.00"
         dur_short = f"{ctx.duration_sec}s" if ctx.duration_sec else "5s"
-        audio_tag = "无声" if ctx.generate_audio is False else "含音效"
+        audio_tag = "无声" if ctx.generate_audio is False else "含立体声"
 
-        # 1. Viggle 换角 / 全景重拍
-        if fid == FeatureId.VIDEO_VIGGLE_ANIMATE:
+        # 1. Ideogram 4.6 dev (文生图 / 多图参考编辑)
+        if fid == FeatureId.IMAGE_IDEOGRAM or ctx.mode == "image_edit":
+            if ctx.ref_image_count > 0:
+                return (
+                    "ideogram_edit",
+                    f"Ideogram 4.6 修图 · {ctx.ref_image_count}张参考图",
+                    ("ideogram_46",),
+                    (
+                        "Active sub-mode: **Ideogram 4.6 dev Multi-Reference Edit** "
+                        f"({ctx.ref_image_count} reference image(s)). Describe clearly what to "
+                        "preserve from the reference image(s) and what to change; quote any "
+                        "requested typography verbatim."
+                    ),
+                )
+            ratio = _format_aspect_ratio(ctx.width, ctx.height)
+            suffix = f" · {ratio}" if ratio else ""
             return (
-                "video_viggle_animate",
-                f"Viggle 换角 · {dur_short}",
-                ("video_ref2va", "video_viggle"),
+                "ideogram_t2i",
+                f"Ideogram 4.6 生图{suffix}",
+                ("ideogram_46",),
                 (
-                    f"Active sub-mode: **Viggle One-Click Character Swap** (`{dur_str}s`). "
-                    "Use the 6-section Ref2VA format. Map `<Picture 1>` as `<Subject 1>` "
-                    "(character identity/outfit) and `<Video 1>` as the motion/camera/scene source."
-                ),
-            )
-        if fid == FeatureId.VIDEO_VIGGLE_REMAKE:
-            return (
-                "video_viggle_remake",
-                f"Viggle 重拍 · {dur_short}",
-                ("video_ref2va", "video_viggle"),
-                (
-                    f"Active sub-mode: **Viggle Full-Scene Remake** (`{dur_str}s`). "
-                    "Use the 6-section Ref2VA format. Preserve choreography and pacing from "
-                    "`<Video 1>` while transforming the world, style, or character as requested."
-                ),
-            )
-
-        # 2. Video Ref2VA 多参考编辑
-        if (
-            fid
-            in (
-                FeatureId.VIDEO_FLASH_REF2VA,
-                FeatureId.VIDEO_PRUNED_REF2VA,
-                FeatureId.VIDEO_PRO_REF2VA,
-            )
-            or ctx.mode == "video_edit"
-        ):
-            return (
-                "video_ref2va",
-                f"Ref2VA 多参考 · {dur_short} · {audio_tag}",
-                ("video_ref2va",),
-                (
-                    f"Active sub-mode: **Ref2VA Full-Reference Video** (`{dur_str}s`). "
-                    "Use the exact 6-section Ref2VA format (`subject_definitions`, `summary`, "
-                    "`retention_analysis`, `detailed_description`, `overall_soundscape`, "
-                    "`non_diegetic_music`) and keep every `<Picture N>`, `<Video N>`, `<Audio N>` "
-                    "tag consistent."
+                    "Active sub-mode: **Ideogram 4.6 dev Text-to-Image & Typography**. "
+                    "Write natural descriptive prose with crisp layout, lighting, and exact "
+                    'quoted text ("...") if typography is requested.'
                 ),
             )
 
-        # 3. Image Multi-Reference Edit
-        if (
-            fid == FeatureId.IMAGE_EDIT
-            or ctx.mode == "image_edit"
-            or (ctx.mode == "image_t2i" and ctx.ref_image_count > 0)
-        ):
-            count_note = f"{ctx.ref_image_count}张参考图" if ctx.ref_image_count > 0 else "多图编辑"
-            return (
-                "image_edit",
-                f"图像编辑 · {count_note}",
-                ("image_edit",),
-                (
-                    "Active sub-mode: **H3-Image Multi-Reference Edit**. Write ONE continuous "
-                    "plain-text paragraph (no headings) in the exact order: source definitions "
-                    "(`<Picture N>` -> `<Subject N>`) -> `The target image ...` + independent "
-                    "preservation/transfer relationships -> changed and new details."
-                ),
-            )
-
-        # 6. Image Text-to-Image
+        # 2. MiniMax-H3-Image 文生图
         if fid == FeatureId.IMAGE_T2I or ctx.mode == "image_t2i":
             ratio = _format_aspect_ratio(ctx.width, ctx.height)
             suffix = f" · {ratio}" if ratio else ""
             return (
                 "image_t2i",
-                f"文生图{suffix}",
+                f"H3-Image 文生图{suffix}",
                 ("image_t2i",),
                 (
-                    "Active sub-mode: **H3-Image Text-to-Image**. Open with deliverable/task "
+                    "Active sub-mode: **MiniMax-H3-Image Text-to-Image**. Open with deliverable "
                     "and layout before style, describe concrete visible light/materials, quote "
                     "exact desired text, or state 'The image contains no text, letters, or "
                     "numbers.' if no lettering was requested."
                 ),
             )
 
-        # 7. Video Base (FL2VA / I2VA / L2VA / T2VA)
-        if ctx.has_first_frame and ctx.has_last_frame:
-            return (
-                "video_fl2va",
-                f"FL2VA 首尾帧 · {dur_short} · {audio_tag}",
-                ("video_base",),
-                (
-                    f"Active sub-mode: **FL2VA (First + Last Frame)** over `{dur_str}s`. "
-                    "Start line 1 with the exact FL2VA alignment header referencing `Picture 1` "
-                    f"at `0.00`-second mark and `Picture 2` at `{dur_str}`-second mark, followed "
-                    "by a blank line and the 3 core fields. Prefer a single continuous shot "
-                    "bridging the exact first frame to the exact last frame."
-                ),
-            )
-        if ctx.has_first_frame:
-            return (
-                "video_i2va",
-                f"I2VA 图生视频 · {dur_short} · {audio_tag}",
-                ("video_base",),
-                (
-                    f"Active sub-mode: **I2VA (First Frame)** over `{dur_str}s`. "
-                    "Start line 1 with the exact I2VA alignment header referencing `<Picture 1>` "
-                    "at `0.00` seconds, followed by a blank line and the 3 core fields. Anchor "
-                    "`[Shot 1]` to the attached first frame and develop forward."
-                ),
-            )
-        if ctx.has_last_frame:
-            return (
-                "video_l2va",
-                f"L2VA 尾帧收敛 · {dur_short} · {audio_tag}",
-                ("video_base",),
-                (
-                    f"Active sub-mode: **L2VA (Last Frame)** over `{dur_str}s`. "
-                    "Start line 1 with the exact L2VA alignment header referencing `<Picture 1>` "
-                    f"at `{dur_str}`-second mark, followed by a blank line and the 3 core fields. "
-                    "Build a plausible opening and converge cleanly onto the attached last frame."
-                ),
-            )
+        # 3. MiniMax-H3 Tela 视频（pi-H3 1.5 / AnyFlow 2.0）
         return (
             "video_t2va",
-            f"T2VA 文生视频 · {dur_short} · {audio_tag}",
+            f"Tela π-H3 1.5 视频 · {dur_short} · {audio_tag}",
             ("video_base",),
             (
-                f"Active sub-mode: **T2VA (Text-to-Video-Audio)** over `{dur_str}s`. "
-                "No image-alignment header; start directly with "
+                f"Active sub-mode: **T2VA (Text-to-Video-Audio)** over `{dur_str}s` for "
+                "MiniMax-H3 (pi-H3 1.5 / AnyFlow 2.0). Start directly with "
                 "`integrated_multimodal_description: [Shot 1] ...`, followed by blank lines "
                 "and `overall_soundscape:` and `non_diegetic_music:`."
             ),
@@ -326,6 +242,7 @@ class PromptSkillRegistry:
     def _build_language_directive(
         self,
         *,
+        scene_id: str,
         follow_input_language: bool,
         requested_language: str,
     ) -> str:
@@ -335,58 +252,30 @@ class PromptSkillRegistry:
                 "quoted dialogue or visible scene text verbatim in its original language."
             )
         if follow_input_language or requested_language == "zh":
+            if scene_id.startswith("ideogram"):
+                return (
+                    "Follow the user's input language for descriptive prose while keeping any "
+                    'quoted typography strings ("...") exact in their original language.'
+                )
             return (
                 "Follow the user's input language for descriptive prose (if the user wrote "
                 "Chinese, write the narrative description in natural, cinematic Chinese). "
                 "HOWEVER, keep all required MiniMax structural field names "
                 "(`integrated_multimodal_description:`, `overall_soundscape:`, "
-                "`non_diegetic_music:`, `subject_definitions:`, `summary:`, "
-                "`retention_analysis:`, `detailed_description:`), shot/time tags (`[Shot 1]`, "
-                "`At 00:xx.000`), reference tokens (`<Picture N>`, `<Subject N>`, `<Video N>`, "
-                "`<Audio N>`), relationship markers (`fully_preserved`, etc.), and dialogue "
-                "tags (`<d>[Chinese] ...</d>`) intact."
+                "`non_diegetic_music:`), shot/time tags (`[Shot 1]`, `At 00:xx.000`), and "
+                "dialogue tags (`<d>[Chinese] ...</d>`) intact."
             )
         return (
-            "Follow MiniMax official best-practice language rules strictly: write structural "
-            "headers, field names, camera motions, and visual/audio descriptions in natural, "
-            "vivid English to match MiniMax H3's training distribution. Preserve all dialogue, "
-            "lyrics inside `<d>...</d>`, and visible on-screen/in-image text verbatim in "
-            "their original language (e.g., keep Chinese speech and Chinese signs in Chinese)."
-        )
-
-    def _build_negative_prompt_directive(
-        self,
-        *,
-        supports_neg: bool,
-        has_existing_neg: bool,
-    ) -> str:
-        if not supports_neg:
-            return (
-                '- `negative_prompt` MUST be `""` (empty string) because the selected '
-                "distilled Flash 14B model runs at CFG=1.0 and does not use negative prompts."
-            )
-        if has_existing_neg:
-            return (
-                "- The user already provided a custom negative prompt, so return "
-                '`"negative_prompt": ""` unless there is a critical conflict.'
-            )
-        return (
-            "- `negative_prompt` should be a concise comma-separated list (10–25 English words) "
-            "of targeted visual/temporal/anatomical failure modes specific to this scene "
-            "(e.g., unwanted text/watermarks, extra fingers, flickering, distorted motion, "
-            "plastic skin); avoid bloated generic clichés."
+            "Write structural headers, camera motions, and visual/audio descriptions in natural, "
+            "vivid English to match model training distributions. Preserve all quoted dialogue "
+            "and visible on-screen/in-image text verbatim in their original language."
         )
 
     def _build_user_context_block(self, ctx: PromptSceneContext, *, scene_id: str) -> str:
         lines: list[str] = ["[Runtime Generation Context]"]
         if ctx.feature_id is not None and ctx.feature_id in FEATURES:
             spec = FEATURES[ctx.feature_id]
-            tier_hint = (
-                "distilled 14B Flash (fast, CFG=1.0, no negative prompt)"
-                if ctx.feature_id in DISTILLED_NO_NEGATIVE_FEATURES
-                else f"{spec.display_name} (supports CFG negative prompt)"
-            )
-            lines.append(f"- Target Model: {ctx.feature_id.value} — {tier_hint}")
+            lines.append(f"- Target Model: {ctx.feature_id.value} — {spec.display_name}")
         lines.append(f"- Active Scene: {scene_id}")
 
         ratio = _format_aspect_ratio(ctx.width, ctx.height)
@@ -399,22 +288,8 @@ class PromptSkillRegistry:
                 "ENABLED" if ctx.generate_audio else "DISABLED (set soundscape & music to N/A)"
             )
             lines.append(f"- Native Stereo Audio Generation: {audio_state}")
-
-        slots: list[str] = []
-        if ctx.has_first_frame:
-            slots.append("first_frame")
-        if ctx.has_last_frame:
-            slots.append("last_frame")
-        if ctx.has_mask:
-            slots.append("inpaint_mask")
         if ctx.ref_image_count > 0:
-            slots.append(f"ref_images={ctx.ref_image_count} (<Picture 1..{ctx.ref_image_count}>)")
-        if ctx.ref_video_count > 0:
-            slots.append(f"ref_videos={ctx.ref_video_count} (<Video 1..{ctx.ref_video_count}>)")
-        if ctx.ref_audio_count > 0:
-            slots.append(f"ref_audios={ctx.ref_audio_count} (<Audio 1..{ctx.ref_audio_count}>)")
-        if slots:
-            lines.append(f"- Uploaded Media Slots: {', '.join(slots)}")
+            lines.append(f"- Uploaded Reference Images: {ctx.ref_image_count}")
         if ctx.visual_labels:
             lines.append(f"- Attached Visual Previews: {', '.join(ctx.visual_labels)}")
         return "\n".join(lines)

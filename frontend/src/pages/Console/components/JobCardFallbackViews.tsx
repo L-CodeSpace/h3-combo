@@ -1,7 +1,6 @@
 import {
   AlertCircle,
   Check,
-  Clapperboard,
   Copy,
   CornerUpLeft,
   Download,
@@ -112,7 +111,6 @@ export function UnfetchedJobCard({
 
         <ParameterChips params={meta?.params} />
 
-        {/* 本地缓存缩略图快捷引用条（零网络开销） */}
         {cachedArts.length > 0 && (
           <div className="flex flex-wrap gap-2 pt-0.5">
             {cachedArts.map((art) => {
@@ -143,43 +141,31 @@ export function UnfetchedJobCard({
                     {onAddArtifactRef && (
                       <div className="flex flex-wrap items-center gap-1">
                         {isImg && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void onAddArtifactRef(jobId, art, "image-edit")
-                              }
-                              className="inline-flex items-center gap-0.5 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary hover:bg-primary/20"
-                            >
-                              <Wand2 className="size-2.5" />
-                              图编
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void onAddArtifactRef(
-                                  jobId,
-                                  art,
-                                  "video-first-frame"
-                                )
-                              }
-                              className="inline-flex items-center gap-0.5 rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-secondary-foreground hover:bg-muted"
-                            >
-                              <Film className="size-2.5" />
-                              首帧
-                            </button>
-                          </>
-                        )}
-                        {(isImg || isVid) && (
                           <button
                             type="button"
                             onClick={() =>
-                              void onAddArtifactRef(jobId, art, "video-edit")
+                              void onAddArtifactRef(jobId, art, "ideogram-ref")
+                            }
+                            className="inline-flex items-center gap-0.5 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary hover:bg-primary/20"
+                          >
+                            <Wand2 className="size-2.5" />
+                            Ideogram 修图
+                          </button>
+                        )}
+                        {isVid && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onAddArtifactRef(
+                                jobId,
+                                art,
+                                "ideogram-ref-frame"
+                              )
                             }
                             className="inline-flex items-center gap-0.5 rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-secondary-foreground hover:bg-muted"
                           >
-                            <Clapperboard className="size-2.5" />
-                            视频编辑
+                            <Film className="size-2.5" />
+                            尾帧修图
                           </button>
                         )}
                       </div>

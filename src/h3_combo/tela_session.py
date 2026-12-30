@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
+from h3_combo.pipelines.media_io import align_h3_num_frames
 
 Recipe = ImageRecipe | VideoRecipe
-Resolution = str | tuple[int, int]
 
 if sys.platform == "win32":
     from multiprocessing.connection import PipeConnection as Connection
@@ -29,7 +29,12 @@ else:
 logger = logging.getLogger(__name__)
 
 
-def _worker(channel: Connection, folder: Path, recipe: Recipe, resolution: Resolution) -> None:
+def _worker(
+    channel: Connection,
+    folder: Path,
+    recipe: Recipe,
+    init_params: dict[str, Any],
+) -> None:
     from h3_combo.tela_assets import prepare_runtime
     from h3_combo.tela_benchmark import NativeCase, native_session
 
@@ -46,33 +51,65 @@ def _worker(channel: Connection, folder: Path, recipe: Recipe, resolution: Resol
                 progress("准备 Tela 运行环境")
                 report: dict[str, Any] = {}
                 binary = prepare_runtime(root, report, creation=True)
+                steps_override: int | None = init_params.get("steps")
+                hf_token: str | None = init_params.get("hf_token")
                 if isinstance(recipe, ImageRecipe):
-                    assert isinstance(resolution, tuple)
-                    case = NativeCase.from_image(recipe, *resolution)
+                    width = int(init_params.get("width", 1024))
+                    height = int(init_params.get("height", 1024))
+                    case = NativeCase.from_image(recipe, width, height, steps=steps_override)
                     report["prompt_mode"] = "cache"
                     output = folder / "output.png"
                 else:
-                    assert isinstance(resolution, str)
-                    case = NativeCase.from_recipe(recipe, resolution)
+                    width = int(init_params.get("width", 1280))
+                    height = int(init_params.get("height", 768))
+                    duration_sec = float(init_params.get("duration_sec", 5.0))
+                    generate_audio = bool(init_params.get("generate_audio", True))
+                    case = NativeCase.from_recipe(
+                        recipe,
+                        (width, height),
+                        duration_sec=duration_sec,
+                        generate_audio=generate_audio,
+                        steps=steps_override,
+                    )
                     output = folder / "output.mp4"
-                with native_session(binary, folder / "models", case, report, progress) as engine:
+                with native_session(
+                    binary, folder / "models", case, report, progress, hf_token=hf_token
+                ) as engine:
                     count = 0
                     while True:
                         request = channel.recv()
                         if request is None:
                             return
-                        prompt, seed, size, variation_seed, variation_strength = request
-                        # 图像宽高通过 tela_render 的输入传递，不需要重新打开权重。
-                        current = engine
-                        if isinstance(size, tuple):
-                            current = replace(
-                                engine, case=replace(case, width=size[0], height=size[1])
-                            )
+                        (
+                            prompt,
+                            seed,
+                            size,
+                            duration_sec,
+                            variation_seed,
+                            variation_strength,
+                            ref_paths_raw,
+                        ) = request
+                        # 宽高与帧数直接通过 tela_inputs 传入，同组合无需重新装载权重。
+                        req_w, req_h = size
+                        next_case = replace(
+                            case, width=req_w, height=req_h, duration_sec=duration_sec
+                        )
+                        next_frames = 1 if next_case.is_image else align_h3_num_frames(duration_sec)
+                        current = replace(engine, case=next_case, frames=next_frames)
+                        ref_paths = tuple(Path(p) for p in ref_paths_raw)
                         metrics, media = current.generate(
-                            prompt, seed, output, progress, variation_seed, variation_strength
+                            prompt,
+                            seed,
+                            output,
+                            progress,
+                            variation_seed,
+                            variation_strength,
+                            reference_paths=ref_paths,
                         )
                         metrics.update(
-                            slerp_available="slerp_library" in report,
+                            slerp_available=(
+                                "slerp_library" in report and not next_case.is_ideogram
+                            ),
                             media=media,
                             options=report["options"],
                             engine_reused=count > 0,
@@ -116,10 +153,11 @@ def _receive(
 class TelaSession:
     """仅队列 worker 在执行中操作会话，空闲释放由队列锁保护。"""
 
-    def __init__(self, idle_s: int) -> None:
+    def __init__(self, idle_s: int, *, hf_token: str | None = None) -> None:
         self.idle_s = idle_s
+        self.hf_token = hf_token
         self.last_used = 0.0
-        self.key: tuple[Recipe, str | None] | None = None
+        self.key: tuple[Any, ...] | None = None
         self._process: mp.process.BaseProcess | None = None
         self._channel: Connection | None = None
         self._scratch: tempfile.TemporaryDirectory[str] | None = None
@@ -156,14 +194,14 @@ class TelaSession:
             self._scratch.cleanup()
             self._scratch = None
 
-    def _start(self, recipe: Recipe, resolution: Resolution) -> None:
+    def _start(self, recipe: Recipe, init_params: dict[str, Any]) -> None:
         ctx = mp.get_context("spawn")
         self._scratch = tempfile.TemporaryDirectory(prefix="h3-tela-")
         self._channel, child = ctx.Pipe()
         with child:
             process = ctx.Process(
                 target=_worker,
-                args=(child, Path(self._scratch.name), recipe, resolution),
+                args=(child, Path(self._scratch.name), recipe, init_params),
                 name="h3-tela",
                 daemon=True,
             )
@@ -173,30 +211,56 @@ class TelaSession:
     def generate(
         self,
         recipe: Recipe,
-        resolution: Resolution,
+        size: tuple[int, int],
         prompt: str,
         seed: int,
         output: Path,
         cancel: threading.Event,
         notify: Callable[[str, float | None], None],
+        *,
         owner_id: str | None = None,
+        duration_sec: float = 5.0,
+        generate_audio: bool = True,
+        steps: int | None = None,
         variation_seed: int | None = None,
         variation_strength: int = 0,
+        reference_paths: tuple[Path, ...] = (),
     ) -> dict[str, Any]:
         start = time.monotonic()
-        # 图片文本缓存只在同一用户的临时会话内复用，随引擎释放。
         image = isinstance(recipe, ImageRecipe)
-        key = (recipe, owner_id if isinstance(resolution, tuple) else resolution)
+        eff_steps = steps if steps is not None else recipe.steps
+        # 图片文本缓存仅在同一用户会话内复用；视频侧当组合、步数、音频开关相同时可直接复用引擎。
+        key: tuple[Any, ...] = (
+            (recipe, eff_steps, owner_id) if image else (recipe, eff_steps, generate_audio)
+        )
+        init_params: dict[str, Any] = {
+            "width": size[0],
+            "height": size[1],
+            "duration_sec": duration_sec,
+            "generate_audio": generate_audio,
+            "steps": eff_steps,
+            "hf_token": self.hf_token,
+        }
         try:
             if not self.ready or self.key != key:
                 self.close()
-                notify("首次装载或切换 Tela 组合", None)
-                self._start(recipe, resolution)
+                notify("首次装载或切换 Tela 引擎组合", None)
+                self._start(recipe, init_params)
             else:
-                notify("复用已装载的 Tela 引擎", None)
+                notify("复用已驻留的 Tela 引擎", None)
             channel = self._channel
             assert channel and self._scratch
-            channel.send((prompt, seed, resolution, variation_seed, variation_strength))
+            channel.send(
+                (
+                    prompt,
+                    seed,
+                    size,
+                    duration_sec,
+                    variation_seed,
+                    variation_strength,
+                    tuple(str(p) for p in reference_paths),
+                )
+            )
             result = _receive(channel, cancel, start, notify)
             filename = "output.png" if image else "output.mp4"
             shutil.move(Path(self._scratch.name) / filename, output)

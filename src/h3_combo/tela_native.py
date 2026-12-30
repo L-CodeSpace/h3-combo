@@ -1,4 +1,4 @@
-"""Tela 0.6.1 的最小 C ABI 绑定，按发行包 include/tela/engine.h 校验布局。"""
+"""Tela 0.6.1 的最小 C ABI 绑定，按发行包 native/include/tela/engine.h 校验布局。"""
 
 from __future__ import annotations
 
@@ -8,8 +8,21 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+class Picture(ct.Structure):
+    """单张参考图片（<Picture 1..N> 或 Ideogram 4.6 --ref），RGB24 [height, width]。"""
+
+    _fields_ = [
+        ("rgb", ct.c_void_p),
+        ("width", ct.c_int),
+        ("height", ct.c_int),
+        ("megapixels", ct.c_double),
+        ("window_mask", ct.c_uint64),
+    ]
+
+
 class Inputs(ct.Structure):
-    # P0 仅传入文本和生成参数。未使用的参考图、音轨等成员保持零初始化。
+    """Tela C ABI 渲染输入结构，未使用的参考视频/音轨字段保持零初始化。"""
+
     _fields_ = [
         ("guide", ct.c_void_p),
         ("guide_shape", ct.c_int * 3),
@@ -36,7 +49,8 @@ class Inputs(ct.Structure):
 
 
 class Outputs(ct.Structure):
-    # 所有指针均由引擎持有，仅在下一次 render 或 close 之前有效。
+    """所有指针均由 Tela 引擎持有，仅在下一次 render 或 close 之前有效。"""
+
     _fields_ = [
         ("rgb", ct.c_void_p),
         ("frames", ct.c_int),
@@ -62,8 +76,14 @@ class Outputs(ct.Structure):
 def load_library(path: Path) -> ct.CDLL:
     lib = ct.CDLL(str(path))
     lib.tela_inputs_bytes.restype = lib.tela_outputs_bytes.restype = ct.c_size_t
-    layout = (lib.tela_abi_version(), lib.tela_inputs_bytes(), lib.tela_outputs_bytes())
-    if layout != (5, ct.sizeof(Inputs), ct.sizeof(Outputs)):
+    lib.tela_picture_bytes.restype = ct.c_size_t
+    layout = (
+        lib.tela_abi_version(),
+        lib.tela_inputs_bytes(),
+        lib.tela_outputs_bytes(),
+        lib.tela_picture_bytes(),
+    )
+    if layout != (5, ct.sizeof(Inputs), ct.sizeof(Outputs), ct.sizeof(Picture)):
         raise RuntimeError(f"Tela ABI 或输入输出结构不兼容 {layout}")
     lib.tela_open.argtypes = [ct.POINTER(ct.c_char_p), ct.c_int]
     lib.tela_open.restype = ct.c_void_p

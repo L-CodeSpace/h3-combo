@@ -1,4 +1,4 @@
-"""独立进程内共享的 Tela 引擎装载、单条推理与组合测试。"""
+"""独立进程内共享的 Tela 引擎装载、单条推理与组合测试（纯 Tela · Ideogram 4.6 + pi-H3 1.5）。"""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from h3_combo import tela_assets as assets
 from h3_combo.benchmark import _inspect
 from h3_combo.benchmark_recipes import ImageRecipe, TelaAttention, VideoRecipe
 from h3_combo.pipelines.media_io import align_h3_num_frames, mux_video_and_audio_mp4
-from h3_combo.tela_native import Inputs, Outputs, load_library, open_engine, render
+from h3_combo.tela_native import Inputs, Outputs, Picture, load_library, open_engine, render
 
 
 @dataclass(frozen=True)
@@ -39,75 +39,161 @@ class NativeCase:
     image_decoder: assets.Weight = assets.OSTRIS
     large_canvas: bool = False
     clean_flat: bool = False
+    duration_sec: float = 5.0
+    generate_audio: bool = True
+    use_piflow: bool = False
+    is_dwd: bool = False
+    snapback: bool = True
+
+    @property
+    def is_ideogram(self) -> bool:
+        return self.checkpoint == assets.IDEOGRAM_DIT
+
+    @property
+    def is_image(self) -> bool:
+        return self.checkpoint in (assets.IMAGE, assets.IDEOGRAM_DIT)
 
     def generation_size(self) -> tuple[int, int]:
+        if self.width <= 0 or self.height <= 0:
+            return 0, 0
         if self.relay_x2:
             return self.width // 2, self.height // 2
-        if not self.large_canvas or self.width * self.height >= 2048**2:
+        if self.is_ideogram or not self.large_canvas or self.width * self.height >= 2048**2:
             return self.width, self.height
         # 先等比放大再对齐视觉 token。极宽/长图仍遵守项目的单边上限。
         scale = min(2048 / math.sqrt(self.width * self.height), 4736 / max(self.width, self.height))
         return math.ceil(self.width * scale / 32) * 32, math.ceil(self.height * scale / 32) * 32
 
     @classmethod
-    def from_image(cls, recipe: ImageRecipe, width: int, height: int) -> NativeCase:
+    def from_image(
+        cls,
+        recipe: ImageRecipe,
+        width: int,
+        height: int,
+        *,
+        steps: int | None = None,
+    ) -> NativeCase:
+        if recipe.model == "ideogram-4.6":
+            eff_steps = steps if steps is not None else recipe.steps
+            return cls(
+                width=width,
+                height=height,
+                steps=eff_steps,
+                checkpoint=assets.IDEOGRAM_DIT,
+                adapter=None,
+                attention="dense",
+                spectral=False,
+                text_encoder=assets.IDEOGRAM_TEXT,
+                image_decoder=assets.IDEOGRAM_VAE,
+                large_canvas=False,
+                clean_flat=False,
+                generate_audio=False,
+                snapback=recipe.snapback == "on",
+            )
         return cls(
-            width,
-            height,
-            6,
-            assets.IMAGE,
-            None,
+            width=width,
+            height=height,
+            steps=6,
+            checkpoint=assets.IMAGE,
+            adapter=None,
             attention=recipe.attention,
             image_decoder=assets.IMAGE_VAE if recipe.decoder == "h3-image-fp16" else assets.OSTRIS,
             large_canvas=recipe.canvas == "min-4mp",
             clean_flat=recipe.cleanup == "flat",
             spectral=recipe.spectral == "on",
             text_encoder=assets.TEXT_INT4 if recipe.encoder == "text-w4a8" else assets.TEXT,
+            generate_audio=False,
         )
 
     @classmethod
-    def from_recipe(cls, recipe: VideoRecipe, resolution: str) -> NativeCase:
-        if recipe.attention == "auto":
-            raise ValueError("Tela 需要明确的注意力模式")
-        recipe.validate_resolution(resolution)
-        width, height = {"480p": (832, 480), "720p": (1280, 768)}[resolution]
+    def from_recipe(
+        cls,
+        recipe: VideoRecipe,
+        resolution: str | tuple[int, int],
+        *,
+        duration_sec: float = 5.0,
+        generate_audio: bool = True,
+        steps: int | None = None,
+    ) -> NativeCase:
+        if isinstance(resolution, tuple):
+            width, height = resolution
+            if recipe.upscaler == "relayvsr-x2" and (
+                width % 64 != 0 or height % 64 != 0 or width < 512 or height < 512
+            ):
+                raise ValueError("RelayVSR ×2 需要宽高均为 64 的倍数且不小于 512px")
+        else:
+            recipe.validate_resolution(resolution)
+            width, height = {"480p": (832, 480), "720p": (1280, 768)}[resolution]
+
         checkpoint = {"tela-int8": assets.INT8, "tela-w4a8": assets.INT4}[recipe.model]
-        adapter = {
-            "anyflow4": assets.ANYFLOW,
-            "anyflow6": assets.ANYFLOW,
-            "turbo4": assets.TURBO,
-            "piflow2": assets.DWD[2],
-            "piflow4": assets.DWD[4],
-        }[recipe.sampler]
+        is_piflow = recipe.sampler in ("piflow2", "piflow4", "piflow8")
+        is_dwd = recipe.decoder == "dwd"
+        if is_piflow:
+            if is_dwd:
+                adapter = assets.DWD[2 if recipe.sampler == "piflow2" else 4]
+            else:
+                adapter = assets.PI_VAE[2 if recipe.sampler == "piflow2" else 4]
+        else:
+            adapter = {
+                "anyflow4": assets.ANYFLOW,
+                "anyflow6": assets.ANYFLOW,
+                "turbo4": assets.TURBO,
+            }[recipe.sampler]
+
+        eff_steps = steps if steps is not None else recipe.steps
         return cls(
-            width,
-            height,
-            recipe.steps,
-            checkpoint,
-            adapter,
+            width=width,
+            height=height,
+            steps=eff_steps,
+            checkpoint=checkpoint,
+            adapter=adapter,
             attention=recipe.attention,
             spectral=recipe.spectral == "on",
             text_encoder=assets.TEXT_INT4 if recipe.encoder == "text-w4a8" else assets.TEXT,
             video_decoder=assets.VIDEO_FP16 if recipe.decoder == "vae-fp16" else assets.VIDEO,
             host_refiner=recipe.refiner == "host",
             relay_x2=recipe.upscaler == "relayvsr-x2",
+            duration_sec=duration_sec,
+            generate_audio=generate_audio,
+            use_piflow=is_piflow,
+            is_dwd=is_dwd,
         )
 
     def weights(self) -> list[tuple[str, assets.Weight]]:
-        files = [("diffusion_models", self.checkpoint), ("text_encoders", self.text_encoder)]
-        if self.adapter:
+        files: list[tuple[str, assets.Weight]] = [
+            ("diffusion_models", self.checkpoint),
+            ("text_encoders", self.text_encoder),
+        ]
+        if self.adapter is not None:
             files.append(("loras", self.adapter))
-        if self.checkpoint == assets.IMAGE:
+        if self.is_image:
             files.append(("vae", self.image_decoder))
         else:
-            files.append(("vae", assets.AUDIO))
-            if self.adapter not in assets.DWD.values():
+            if self.generate_audio:
+                files.append(("vae", assets.AUDIO))
+            if not self.is_dwd:
                 files.append(("vae", self.video_decoder))
             if self.relay_x2:
                 files.extend([("diffusion_models", assets.RELAY_DIT), ("vae", assets.RELAY_VAE)])
         return files
 
     def options(self) -> list[str]:
+        if self.is_ideogram:
+            return [
+                f"checkpoint={self.checkpoint.name}",
+                "quant=dit=int8",
+                "quant=text=int8",
+                f"text-encoder={self.text_encoder.name}",
+                f"vae={self.image_decoder.name}",
+                f"steps={self.steps}",
+                "sampler=euler",
+                "audio=none",
+                "lora=none",
+                "preview=off",
+                "one-shot=off",
+                f"snapback={'on' if self.snapback else 'off'}",
+            ]
+
         int4 = self.checkpoint == assets.INT4
         opts = [
             f"checkpoint={self.checkpoint.name}",
@@ -121,7 +207,6 @@ class NativeCase:
         ]
         if self.checkpoint == assets.IMAGE:
             # Tela 0.6.1 仅在未指定 steps/knots 时采用权重内的六步 PDD 时间表。
-            # 显式 steps=6 会改用通用 shift=12，跳过训练时的低噪声区间。
             if self.attention == "spark":
                 opts.append("spark-min-rows=0")
             return [
@@ -131,27 +216,30 @@ class NativeCase:
                 "sampler=euler",
                 f"image-vae={self.image_decoder.name}",
             ]
-        opts.extend([f"steps={self.steps}", "shift=12/3", "audio=generate"])
-        if self.adapter in assets.DWD.values():
+
+        audio_opt = "audio=generate" if self.generate_audio else "audio=none"
+        opts.extend([f"steps={self.steps}", "shift=12/3", audio_opt])
+        if self.is_dwd:
+            assert self.adapter is not None
             if self.relay_x2:
-                # 640×384 的 token 数低于 Tela 默认的 12288 行门槛。
                 opts.extend(["spark-min-rows=0", "vram-budget=16gb"])
             if self.attention == "spark-full":
-                # Tela 默认 ceil(0.2 × 2) 会让第一步走 Dense。
                 opts.extend(["spark-warmup=0", "spark-topk=0.2"])
             return [
                 *opts,
                 "lora=none",
                 "sampler=piflow",
-                f"dwd-adapter={assets.DWD[self.steps].name}",
+                f"dwd-adapter={self.adapter.name}",
             ]
+
         if self.video_decoder == assets.VIDEO_FP16:
             opts.append("quant=vae-video-dec=fp16")
         if self.host_refiner:
             opts.append("refiner-residency=host")
         assert self.adapter is not None
         mode = "branch" if int4 else "fold"
-        return [*opts, "sampler=euler", f"lora={self.adapter.name}:1.0:{mode}"]
+        sampler = "piflow" if self.use_piflow else "euler"
+        return [*opts, f"sampler={sampler}", f"lora={self.adapter.name}:1.0:{mode}"]
 
 
 CASES = {
@@ -163,9 +251,35 @@ CASES = {
         1280, 768, 4, assets.INT8, assets.ANYFLOW, attention="spark", text_encoder=assets.TEXT_INT4
     ),
     "F": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW, attention="spark", spectral=True),
-    "G": NativeCase(832, 480, 2, assets.INT8, assets.DWD[2]),
-    "H": NativeCase(832, 480, 4, assets.INT8, assets.DWD[4]),
-    "I": NativeCase(1024, 1024, 6, assets.IMAGE, None),
+    "G": NativeCase(832, 480, 2, assets.INT8, assets.DWD[2], use_piflow=True, is_dwd=True),
+    "H": NativeCase(832, 480, 4, assets.INT8, assets.DWD[4], use_piflow=True, is_dwd=True),
+    "P4": NativeCase(
+        1280,
+        768,
+        4,
+        assets.INT8,
+        assets.PI_VAE[4],
+        text_encoder=assets.TEXT_INT4,
+        video_decoder=assets.VIDEO_FP16,
+        use_piflow=True,
+        is_dwd=False,
+    ),
+    "I": NativeCase(1024, 1024, 6, assets.IMAGE, None, generate_audio=False),
+    "ID": NativeCase.from_image(
+        ImageRecipe(
+            model="ideogram-4.6",
+            encoder="qwen3vl-8b-int8",
+            attention="dense",
+            spectral="off",
+            decoder="flux2-vae",
+            canvas="native",
+            cleanup="raw",
+            steps=12,
+            snapback="on",
+        ),
+        1024,
+        1024,
+    ),
 }
 
 
@@ -196,12 +310,14 @@ def _metrics(out: Outputs, steps: int) -> dict[str, Any]:
 
 
 def _check_rgb(out: Outputs, inputs: Inputs, scale: int) -> None:
-    if not out.rgb or (out.width, out.height, out.frames) != (
-        inputs.width * scale,
-        inputs.height * scale,
-        inputs.frames,
+    if not out.rgb or out.width <= 0 or out.height <= 0 or out.frames != inputs.frames:
+        raise ValueError("Tela RGB 输出为空或帧数与请求不符")
+    if (
+        inputs.width > 0
+        and inputs.height > 0
+        and (out.width, out.height) != (inputs.width * scale, inputs.height * scale)
     ):
-        raise ValueError("Tela RGB 输出为空或规格与请求不符")
+        raise ValueError("Tela RGB 输出分辨率与请求不符")
 
 
 def _clean_flat_areas(image: Image.Image) -> Image.Image:
@@ -209,7 +325,6 @@ def _clean_flat_areas(image: Image.Image) -> Image.Image:
     delta = ImageChops.difference(image, image.filter(ImageFilter.BoxBlur(4)))
     red, green, blue = delta.split()
     peak = ImageChops.lighter(red, ImageChops.lighter(green, blue))
-    # 8 位 L4 样本中，纯色墙面局部偏差通常为 2～3，叶脉等细节超过 6。
     contrast = peak.filter(ImageFilter.BoxBlur(2))
     mask = contrast.point([max(0, min(192, (6 - x) * 64)) for x in range(256)])
     mask = mask.filter(ImageFilter.BoxBlur(1))
@@ -227,7 +342,8 @@ def _write_media(
     scale: int = 1,
     image_size: tuple[int, int] | None = None,
     clean_flat: bool = False,
-) -> None:
+    expect_audio: bool = True,
+) -> tuple[int, int]:
     _check_rgb(out, inputs, scale)
     size = (out.width, out.height)
     stride = out.width * out.height * 3
@@ -237,20 +353,56 @@ def _write_media(
     ]
     if out.frames == 1:
         image = frames[0]
-        if image_size and image_size != size:
+        if image_size and image_size[0] > 0 and image_size[1] > 0 and image_size != size:
             image = image.resize(image_size, Image.Resampling.LANCZOS)
         if clean_flat:
             image = _clean_flat_areas(image)
         image.save(path, "PNG")
-        return
-    if not out.audio or out.rate != 32000 or abs(out.samples / out.rate - out.frames / 24) > 0.2:
-        raise ValueError(f"Tela 音频采样异常 {out.samples} / {out.rate} Hz")
-    # ABI 的 PCM 为交错双声道，复用 Diffusers 成片的编码器、码率和封装方式。
-    np = importlib.import_module("numpy")
-    pcm = np.frombuffer(ct.string_at(out.audio, out.samples * 8), dtype=np.float32).reshape(-1, 2)
-    if not np.isfinite(pcm).all():
-        raise ValueError("Tela 音频存在无效采样")
-    mux_video_and_audio_mp4(frames, pcm, out.rate, path)
+        return image.size
+
+    pcm: Any = None
+    rate = 32000
+    if expect_audio:
+        if (
+            not out.audio
+            or out.rate != 32000
+            or abs(out.samples / out.rate - out.frames / 24) > 0.25
+        ):
+            raise ValueError(f"Tela 音频采样异常 {out.samples} / {out.rate} Hz")
+        np = importlib.import_module("numpy")
+        pcm = np.frombuffer(ct.string_at(out.audio, out.samples * 8), dtype=np.float32).reshape(
+            -1, 2
+        )
+        if not np.isfinite(pcm).all():
+            raise ValueError("Tela 音频存在无效采样")
+        rate = out.rate
+    mux_video_and_audio_mp4(frames, pcm, rate, path)
+    return size
+
+
+def _load_picture_buffers(
+    reference_paths: tuple[Path, ...],
+) -> tuple[list[bytes], Any]:
+    """将多张参考图片读取为 RGB24 连续字节并组装为 ctypes Picture 数组。"""
+    buffers: list[bytes] = []
+    pics: list[Picture] = []
+    for ref_path in reference_paths:
+        with Image.open(ref_path) as raw:
+            rgb = raw.convert("RGB")
+            w, h = rgb.size
+            data = rgb.tobytes()
+        buffers.append(data)
+        pics.append(
+            Picture(
+                rgb=ct.cast(ct.c_char_p(data), ct.c_void_p),
+                width=w,
+                height=h,
+                megapixels=0.0,
+                window_mask=0,
+            )
+        )
+    array_type = Picture * len(pics)
+    return buffers, array_type(*pics)
 
 
 Progress = Callable[[str, float | None], None]
@@ -272,10 +424,23 @@ class NativeEngine:
         progress: Progress,
         variation_seed: int | None = None,
         variation_strength: int = 0,
+        reference_paths: tuple[Path, ...] = (),
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         case = self.case
         scale = 2 if case.relay_x2 else 1
         width, height = case.generation_size()
+        if case.is_ideogram and 0 < variation_strength < 100:
+            raise ValueError("Ideogram 4.6 仅支持 0%（锁定种子）或 100%（独立随机）")
+
+        ref_buffers: list[bytes] = []
+        ref_array: Any = None
+        sheets_ptr: Any = None
+        sheet_count = 0
+        if reference_paths:
+            ref_buffers, ref_array = _load_picture_buffers(reference_paths)
+            sheets_ptr = ct.cast(ref_array, ct.c_void_p)
+            sheet_count = len(reference_paths)
+
         inputs = Inputs(
             prompt=prompt.encode("utf-8"),
             width=width,
@@ -283,12 +448,16 @@ class NativeEngine:
             frames=self.frames,
             cfg=1.0,
             seed=variation_seed if variation_strength == 100 else seed,
+            sheets=sheets_ptr,
+            sheet_count=sheet_count,
         )
-        size = f"{inputs.width}×{inputs.height}"
+        size = f"{inputs.width}×{inputs.height}" if inputs.width > 0 else "跟随参考图尺寸"
         if case.relay_x2:
             size += f" → RelayVSR ×2 · {case.width}×{case.height}"
-        elif (width, height) != (case.width, case.height):
+        elif inputs.width > 0 and (width, height) != (case.width, case.height):
             size += f" → 缩小至 {case.width}×{case.height}"
+        if sheet_count:
+            size += f" · {sheet_count} 参考图"
         progress(f"原生推理 · {case.steps} 步 · {size}", None)
         if 0 < variation_strength < 100 and variation_seed is None:
             raise ValueError("缺少变化种子")
@@ -297,14 +466,15 @@ class NativeEngine:
             out = render(self.lib, self.handle, inputs, variation_seed, variation_strength)
         else:
             out = render(self.lib, self.handle, inputs)
+        # 显式保持参考图 buffer 引用直到 render 结束
+        del ref_buffers, ref_array
         rendered = time.monotonic()
         metrics = _metrics(out, case.steps)
         if case.relay_x2:
             if not self.relay_handle:
                 raise RuntimeError("RelayVSR 引擎未就绪")
             _check_rgb(out, inputs, 1)
-            progress("RelayVSR ×2 · 正在放大 124 帧", None)
-            # 两个独立句柄分别持有 RGB 与 PCM，直到封装完成都不再次渲染或释放。
+            progress(f"RelayVSR ×2 · 正在放大 {out.frames} 帧", None)
             guide = Inputs(
                 guide=out.rgb,
                 guide_shape=(out.frames, out.width, out.height),
@@ -328,20 +498,35 @@ class NativeEngine:
             out = scaled
             rendered = relay_end
         progress("正在封装成片", None)
-        image_size = (case.width, case.height) if self.frames == 1 else None
-        _write_media(
-            out, inputs, path, scale=scale, image_size=image_size, clean_flat=case.clean_flat
+        image_size = (case.width, case.height) if self.frames == 1 and case.width > 0 else None
+        final_w, final_h = _write_media(
+            out,
+            inputs,
+            path,
+            scale=scale,
+            image_size=image_size,
+            clean_flat=case.clean_flat,
+            expect_audio=case.generate_audio,
         )
         end = time.monotonic()
         metrics.update(elapsed_s=round(end - start, 4), render_s=round(rendered - start, 4))
         image = self.frames == 1
         if image:
             metrics.update(
-                generation_size=[width, height], schedule="pdd", flat_denoise=case.clean_flat
+                generation_size=[width or final_w, height or final_h],
+                schedule="ideogram-euler" if case.is_ideogram else "pdd",
+                flat_denoise=case.clean_flat,
             )
         metrics["stage_wall_s"]["save" if image else "mux"] = round(end - rendered, 4)
         progress("正在校验成片", None)
-        media = _inspect(path.read_bytes(), case.width, case.height, 0 if image else 24)
+        media = _inspect(
+            path.read_bytes(),
+            final_w,
+            final_h,
+            0 if image else 24,
+            expected_frames=None if image else self.frames,
+            expect_audio=case.generate_audio,
+        )
         return metrics, media
 
 
@@ -353,36 +538,40 @@ def native_session(
     report: dict[str, Any],
     progress: Progress,
     check_idle: Callable[[], None] | None = None,
+    *,
+    hf_token: str | None = None,
 ) -> Iterator[NativeEngine]:
-    image = case.checkpoint == assets.IMAGE
-    frames = 1 if image else align_h3_num_frames(5)
+    image = case.is_image
+    frames = 1 if image else align_h3_num_frames(case.duration_sec)
     body = {
         "width": case.width,
         "height": case.height,
         "frames": frames,
-        "generate_audio": not image,
+        "generate_audio": case.generate_audio and not image,
         "guidance_scale": 1.0,
         "steps": case.steps,
     }
-    # 普通对比关闭文本缓存，避免上一组的同轮输入跳过编码。专测缓存时从空目录起跑。
     cache_test = report.get("prompt_mode") == "cache"
     options = [*case.options(), "encode-cache=on" if cache_test else "encode-cache=off"]
     report.update(options=options, request=body, weights=[])
     cache = models.parent / "tela-cache" if cache_test else binary.parents[2] / "cache"
     os.environ.update(TELA_OFFLINE="1", TELA_CACHE=str(cache))
     release = binary.parents[1]
-    lib = load_library(report.get("slerp_library", release / "lib/libtela.so"))
+    lib_path = (
+        release / "lib/libtela.so"
+        if case.is_ideogram
+        else report.get("slerp_library", release / "lib/libtela.so")
+    )
+    lib = load_library(lib_path)
     opts = [f"models={models}", f"tokenizer={release / 'assets/qwen2-tokenizer'}", *options]
     start = time.monotonic()
 
-    assets.prepare_weights(models, case.weights(), report["weights"], progress)
+    assets.prepare_weights(models, case.weights(), report["weights"], progress, hf_token=hf_token)
     report["fetch_s"] = round(time.monotonic() - start, 3)
     if check_idle:
         check_idle()
     progress("正在初始化 Tela 引擎", None)
     start = time.monotonic()
-    # Tela 0.6.1 内联超分在移走 spill ranges 后才读取帧数，可能得到 0。
-    # 使用独立的常驻超分句柄，限制两个引擎的显存，避免逐条卸载 H3。
     relay_opts = ["upscaler=relayvsr-x2", "vram-budget=3gb", "one-shot=off"]
     if case.relay_x2:
         report["relay_options"] = relay_opts

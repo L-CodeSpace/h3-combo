@@ -1,11 +1,11 @@
-"""视频对比可选择的阶段。API 与工作台只使用这里列出的可执行组合。"""
+"""纯 Tela 引擎可执行配方目录。API 与工作台只使用这里列出的受验组合。"""
 
 from __future__ import annotations
 
 from itertools import combinations, product
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MAX_RECIPES = 8
 TelaAttention = Literal["dense", "spark", "spark-full"]
@@ -19,34 +19,74 @@ IMAGE_FAST_LARGE_PIXELS = 12_288 * 32 * 32
 class ImageRecipe(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    model: Literal["tela-image"] = "tela-image"
-    encoder: Literal["text-w4a8", "text-int8"] = "text-w4a8"
+    model: Literal["tela-image", "ideogram-4.6"] = "tela-image"
+    encoder: Literal["text-w4a8", "text-int8", "qwen3vl-8b-int8"] = "text-w4a8"
     attention: Literal["dense", "spark"] = "dense"
     spectral: Literal["off", "on"] = "off"
-    decoder: Literal["ostris", "h3-image-fp16"] = "ostris"
+    decoder: Literal["ostris", "h3-image-fp16", "flux2-vae"] = "ostris"
     canvas: Literal["native", "min-4mp"] = "native"
     cleanup: Literal["raw", "flat"] = "raw"
+    steps: Literal[6, 12] = 6
+    snapback: Literal["on", "off"] = "on"
+
+    @model_validator(mode="after")
+    def _validate_family(self) -> ImageRecipe:
+        if self.model == "ideogram-4.6":
+            if self.encoder != "qwen3vl-8b-int8":
+                raise ValueError("Ideogram 4.6 必须使用 Qwen3-VL 8B INT8 编码器。")
+            if self.decoder != "flux2-vae":
+                raise ValueError("Ideogram 4.6 必须使用 Flux.2 32-ch VAE。")
+            if self.attention != "dense" or self.spectral != "off":
+                raise ValueError("Ideogram 4.6 使用内置 WHT256 FP8 注意力，不支持 Spark/Spectral。")
+            if self.canvas != "native" or self.cleanup != "raw":
+                raise ValueError("Ideogram 4.6 仅支持按输出尺寸原生生成且无需平坦区降噪。")
+        else:
+            if self.encoder not in ("text-w4a8", "text-int8"):
+                raise ValueError("H3-Image 仅支持 32B W4A8 或 32B INT8 文本编码器。")
+            if self.decoder not in ("ostris", "h3-image-fp16"):
+                raise ValueError("H3-Image 仅支持 Ostris FP16 或 H3 原版 FP16 解码器。")
+            if self.steps != 6:
+                raise ValueError("H3-Image 固定使用 6 步 PDD 调度。")
+        return self
 
     @property
     def label(self) -> str:
-        return " · ".join(LABELS[v] for v in self.model_dump().values())
+        if self.model == "ideogram-4.6":
+            return f"Ideogram 4.6 INT8 · {self.steps} 步"
+        parts: list[str] = [self.model, self.encoder, self.attention, self.spectral, self.decoder]
+        if self.canvas != "native":
+            parts.append(self.canvas)
+        if self.cleanup != "raw":
+            parts.append(self.cleanup)
+        return " · ".join(LABELS[v] for v in parts)
 
 
 IMAGE_QUALITY = ImageRecipe(decoder="h3-image-fp16", canvas="min-4mp", cleanup="flat")
 IMAGE_BALANCED = ImageRecipe(decoder="h3-image-fp16")
 IMAGE_FAST = ImageRecipe(decoder="h3-image-fp16", spectral="on")
 IMAGE_FAST_LARGE = ImageRecipe(decoder="h3-image-fp16", attention="spark", spectral="on")
+IDEOGRAM_DEFAULT = ImageRecipe(
+    model="ideogram-4.6",
+    encoder="qwen3vl-8b-int8",
+    attention="dense",
+    spectral="off",
+    decoder="flux2-vae",
+    canvas="native",
+    cleanup="raw",
+    steps=12,
+    snapback="on",
+)
 
 
 class VideoRecipe(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    model: Literal["tela-int8", "tela-w4a8", "hyperflow"]
-    encoder: Literal["text-w4a8", "text-int8", "8b_clipproj", "4b_clipproj"]
-    sampler: Literal["anyflow4", "anyflow6", "turbo4", "piflow2", "piflow4", "flash4", "flash6"]
-    attention: TelaAttention | Literal["auto"]
+    model: Literal["tela-int8", "tela-w4a8"]
+    encoder: Literal["text-w4a8", "text-int8"]
+    sampler: Literal["piflow2", "piflow4", "piflow8", "anyflow4", "anyflow6", "turbo4"]
+    attention: TelaAttention
     spectral: Literal["off", "on"]
-    decoder: Literal["vae-int8", "vae-fp16", "dwd", "light_12l", "sol_24l", "stock_36l"]
+    decoder: Literal["vae-fp16", "vae-int8", "dwd"]
     refiner: Literal["auto", "host"] = "auto"
     upscaler: Literal["none", "relayvsr-x2"] = "none"
 
@@ -57,13 +97,12 @@ class VideoRecipe(BaseModel):
     @property
     def steps(self) -> int:
         return {
+            "piflow2": 2,
+            "piflow4": 4,
+            "piflow8": 8,
             "anyflow4": 4,
             "anyflow6": 6,
             "turbo4": 4,
-            "piflow2": 2,
-            "piflow4": 4,
-            "flash4": 4,
-            "flash6": 6,
         }[self.sampler]
 
     @property
@@ -71,24 +110,23 @@ class VideoRecipe(BaseModel):
         return " · ".join(LABELS[v] for v in self.model_dump().values())
 
 
-LABELS = {
+LABELS: dict[str, str] = {
     "tela-image": "Tela H3-Image INT8",
-    "hyperflow": "HyperFlow 14B",
+    "ideogram-4.6": "Ideogram 4.6 INT8",
     "tela-int8": "Tela INT8",
     "tela-w4a8": "Tela W4A8",
-    "8b_clipproj": "ClipProj 8B",
-    "4b_clipproj": "ClipProj 4B",
     "text-w4a8": "32B W4A8",
     "text-int8": "32B INT8",
-    "flash4": "Flash 4 步",
-    "flash6": "Flash 6 步",
+    "qwen3vl-8b-int8": "Qwen3-VL 8B INT8",
+    "piflow2": "π-H3 1.5 · 2 步",
+    "piflow4": "π-H3 1.5 · 4 步",
+    "piflow8": "π-H3 1.5 · 8 步",
+    "anyflow4": "AnyFlow 2.0 · 4 步",
+    "anyflow6": "AnyFlow 2.0 · 6 步",
     "turbo4": "Turbo 4 步",
-    "anyflow4": "AnyFlow 4 步",
-    "anyflow6": "AnyFlow 6 步",
-    "piflow2": "π-Flow 2 步",
-    "piflow4": "π-Flow 4 步",
     "ostris": "Ostris FP16",
     "h3-image-fp16": "H3 原版 FP16",
+    "flux2-vae": "Flux.2 32ch VAE",
     "native": "按输出尺寸生成",
     "flat": "平坦区降噪",
     "raw": "关闭降噪",
@@ -100,38 +138,39 @@ LABELS = {
     "dense": "Dense",
     "on": "Spectral",
     "off": "原分辨率",
-    "dwd": "DWD 直出",
+    "dwd": "DWD 免解码",
     "none": "不超分",
     "relayvsr-x2": "RelayVSR ×2",
     "vae-int8": "VAE INT8",
     "vae-fp16": "VAE FP16",
-    "stock_36l": "原版 36 层",
-    "sol_24l": "Sol 24 层",
-    "light_12l": "Light 12 层",
 }
 
 
-# 保持选项与引擎的真实约束一致。按前序阶段筛选后序选项，禁止任意原生参数或路径。
 def _supported() -> tuple[VideoRecipe, ...]:
-    variants = []
+    variants: list[VideoRecipe] = []
     for model, encoder, sampler, attention, spectral, decoder, refiner in product(
         ("tela-int8", "tela-w4a8"),
         ("text-w4a8", "text-int8"),
-        ("anyflow4", "anyflow6", "turbo4", "piflow2", "piflow4"),
-        ("spark", "dense", "spark-full"),
+        ("piflow2", "piflow4", "piflow8", "anyflow4", "anyflow6", "turbo4"),
+        ("dense", "spark", "spark-full"),
         ("off", "on"),
-        ("vae-int8", "vae-fp16", "dwd"),
+        ("vae-fp16", "vae-int8", "dwd"),
         ("auto", "host"),
     ):
-        if (sampler in ("piflow2", "piflow4")) != (decoder == "dwd"):
+        is_piflow = sampler in ("piflow2", "piflow4", "piflow8")
+        # DWD 仅用于 pi-H3 1.5 的 2/4 步；非 pi-H3 采样器不能选 DWD。
+        if decoder == "dwd" and sampler not in ("piflow2", "piflow4"):
             continue
+        # spark-full（warmup=0）仅用于 2 步 pi-H3。
         if attention == "spark-full" and sampler != "piflow2":
             continue
-        if sampler in ("piflow2", "piflow4"):
+        if decoder == "dwd":
             if model != "tela-int8" or refiner != "auto":
                 continue
             if spectral == "on" and attention != "spark-full":
                 continue
+        if is_piflow and decoder != "dwd" and attention == "spark-full":
+            continue
         variants.append(
             VideoRecipe.model_validate(
                 dict(
@@ -145,31 +184,26 @@ def _supported() -> tuple[VideoRecipe, ...]:
                 )
             )
         )
-    for encoder, sampler, decoder in product(
-        ("8b_clipproj", "4b_clipproj"), ("flash6", "flash4"), ("light_12l", "sol_24l", "stock_36l")
-    ):
-        variants.append(
-            VideoRecipe.model_validate(
-                dict(
-                    model="hyperflow",
-                    encoder=encoder,
-                    sampler=sampler,
-                    attention="auto",
-                    spectral="off",
-                    decoder=decoder,
-                )
-            )
-        )
     return tuple(variants)
 
 
+# 默认主力视频组合：pi-H3 1.5 双模式（VAE FP16 4 步 / DWD 4 步 / DWD 2 步）+ AnyFlow 对照
 QUALITY_TELA = VideoRecipe(
     model="tela-int8",
     encoder="text-w4a8",
-    sampler="anyflow4",
+    sampler="piflow4",
     attention="dense",
     spectral="off",
     decoder="vae-fp16",
+)
+
+BALANCED_TELA = VideoRecipe(
+    model="tela-int8",
+    encoder="text-w4a8",
+    sampler="piflow4",
+    attention="dense",
+    spectral="off",
+    decoder="dwd",
 )
 
 FAST_TELA = VideoRecipe(
@@ -181,16 +215,21 @@ FAST_TELA = VideoRecipe(
     decoder="dwd",
 )
 
-BALANCED_TELA = VideoRecipe(
+ANYFLOW_TELA = VideoRecipe(
     model="tela-int8",
     encoder="text-w4a8",
-    sampler="piflow4",
+    sampler="anyflow4",
     attention="dense",
     spectral="off",
-    decoder="dwd",
+    decoder="vae-fp16",
 )
+
 DEFAULT_TELA = QUALITY_TELA
-SUPPORTED = (*_supported(), FAST_TELA.model_copy(update={"upscaler": "relayvsr-x2"}))
+SUPPORTED = (
+    *_supported(),
+    FAST_TELA.model_copy(update={"upscaler": "relayvsr-x2"}),
+    BALANCED_TELA.model_copy(update={"upscaler": "relayvsr-x2"}),
+)
 
 
 class RecipeCatalog(BaseModel):
@@ -198,27 +237,24 @@ class RecipeCatalog(BaseModel):
     image_fast_large: ImageRecipe = IMAGE_FAST_LARGE
     image_quality: ImageRecipe = IMAGE_QUALITY
     image_balanced: ImageRecipe = IMAGE_BALANCED
+    image_ideogram: ImageRecipe = IDEOGRAM_DEFAULT
     image_spark_min_pixels: int = IMAGE_SPARK_MIN_PIXELS
     image_fast_large_pixels: int = IMAGE_FAST_LARGE_PIXELS
     default_tela: VideoRecipe = DEFAULT_TELA
-    fast_tela: VideoRecipe = FAST_TELA
     quality_tela: VideoRecipe = QUALITY_TELA
     balanced_tela: VideoRecipe = BALANCED_TELA
+    fast_tela: VideoRecipe = FAST_TELA
+    anyflow_tela: VideoRecipe = ANYFLOW_TELA
     choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: SUPPORTED)
     labels: dict[str, str] = LABELS
     max_groups: int = MAX_RECIPES
     sources: dict[str, str] = {
-        "Tela · 量化、采样和稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.1/README.md#benchmarks",
+        "Tela 0.6.1 · 量化/采样/稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.1/README.md#benchmarks",
+        "Ideogram 4.6 dev (9.3B INT8)": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
+        "π-H3 1.5 (DWD & Video VAE)": "https://huggingface.co/Lakonik/pi-H3",
+        "AnyFlow 2.0": "https://huggingface.co/sfumato-ai/AnyFlow2-H3-safetensors",
         "Spectral 叠加 Spark": "https://github.com/sfumato-ai/tela/blob/v0.6.1/README.md#spectral-tracing---spectral",
-        "Refiner 驻留": "https://github.com/sfumato-ai/tela/pull/372",
-        "HyperFlow": "https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash",
-        "ClipProj": "https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3",
-        "LightVAE": "https://github.com/ModelTC/LightVAE",
-        "Sol VAE": "https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE",
-        "VAE 精度对照": "https://huggingface.co/indhic-ai/MiniMax-H3-CrispVAE",
-        "π-Flow": "https://huggingface.co/Lakonik/pi-H3",
         "RelayVSR ×2": "https://huggingface.co/Comfy-Org/RelayVSR",
-        "π-H3 两步全程 Spark": "https://github.com/Lakonik/ComfyUI-piFlow/blob/main/workflows/pi-H3-1_5-DWD.json",
         "Turbo": "https://huggingface.co/lightx2v/Minimax-h3-Turbo",
     }
 

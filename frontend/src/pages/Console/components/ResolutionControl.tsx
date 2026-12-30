@@ -36,6 +36,11 @@ interface ResolutionControlProps {
   mode: "image" | "video";
   width: number;
   height: number;
+  step?: number;
+  maxDimOverride?: number;
+  presetsOverride?: ReadonlyArray<{ value: string; label: string }>;
+  disabled?: boolean;
+  disabledHint?: string;
   onChange: (width: number, height: number) => void;
 }
 
@@ -45,14 +50,21 @@ export function ResolutionControl({
   mode,
   width,
   height,
+  step = DIMENSION_STEP,
+  maxDimOverride,
+  presetsOverride,
+  disabled = false,
+  disabledHint,
   onChange,
 }: ResolutionControlProps) {
   const presets =
-    mode === "image" ? IMAGE_RESOLUTION_OPTIONS : VIDEO_RESOLUTION_OPTIONS;
+    presetsOverride ??
+    (mode === "image" ? IMAGE_RESOLUTION_OPTIONS : VIDEO_RESOLUTION_OPTIONS);
   const shortcuts =
     mode === "image" ? IMAGE_ASPECT_SHORTCUTS : VIDEO_ASPECT_SHORTCUTS;
   const minDim = mode === "image" ? IMAGE_DIM_MIN : VIDEO_DIM_MIN;
-  const maxDim = mode === "image" ? IMAGE_DIM_MAX : VIDEO_DIM_MAX;
+  const maxDim =
+    maxDimOverride ?? (mode === "image" ? IMAGE_DIM_MAX : VIDEO_DIM_MAX);
 
   const currentKey = `${width}x${height}`;
   const matchedPreset = presets.find((p) => p.value === currentKey);
@@ -62,22 +74,21 @@ export function ResolutionControl({
   const megaPixels = totalPixels / 1_000_000;
   const aspectRatio = formatAspectRatio(width, height);
   const isOverNative4K =
-    mode === "image" && totalPixels > IMAGE_NATIVE_MAX_PIXELS;
+    mode === "image" && !disabled && totalPixels > IMAGE_NATIVE_MAX_PIXELS;
 
   const handlePresetChange = (val: string | null) => {
-    if (!val || val === CUSTOM_SENTINEL) return;
+    if (disabled || !val || val === CUSTOM_SENTINEL) return;
     const parsed = parseResolution(val);
     onChange(parsed.width, parsed.height);
   };
 
   const handleSwap = () => {
-    if (width === height) return;
+    if (disabled || width === height) return;
     onChange(height, width);
   };
 
   return (
-    <div className="space-y-2.5">
-      {/* Top Row: Preset Select + Aspect Shortcuts + Ratio/MP Pill + W↔H Swap */}
+    <div className={cn("space-y-2.5", disabled && "opacity-60")}>
       <div className="space-y-1.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Label className="text-xs text-muted-foreground">分辨率</Label>
@@ -86,6 +97,7 @@ export function ResolutionControl({
               <button
                 key={sc.label}
                 type="button"
+                disabled={disabled}
                 onClick={() => handlePresetChange(sc.value)}
                 className={cn(
                   "rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors",
@@ -101,8 +113,12 @@ export function ResolutionControl({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="min-w-[180px] flex-1">
-            <Select value={selectValue} onValueChange={handlePresetChange}>
+          <div className="min-w-[160px] flex-1">
+            <Select
+              value={selectValue}
+              onValueChange={handlePresetChange}
+              disabled={disabled}
+            >
               <SelectTrigger size="sm" className="w-full bg-background">
                 <SelectValue>
                   {() =>
@@ -141,7 +157,7 @@ export function ResolutionControl({
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={width === height}
+                  disabled={disabled || width === height}
                   onClick={handleSwap}
                   aria-label="互换宽高"
                   className="h-7 shrink-0 gap-1 px-2 text-xs"
@@ -156,37 +172,41 @@ export function ResolutionControl({
         </div>
       </div>
 
-      {/* Dual Width / Height Sliders (Step = 32) */}
-      <div className="grid gap-3 sm:grid-cols-2">
-        <ParameterSlider
-          label="宽度"
-          value={width}
-          min={minDim}
-          max={maxDim}
-          step={DIMENSION_STEP}
-          snapStep
-          unit="px"
-          onChange={(nextW) => onChange(nextW, height)}
-        />
+      {disabled && disabledHint ? (
+        <p className="rounded-lg border border-primary/30 bg-primary/5 px-2.5 py-1.5 text-[11px] text-primary">
+          {disabledHint}
+        </p>
+      ) : (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <ParameterSlider
+            label="宽度"
+            value={width}
+            min={minDim}
+            max={maxDim}
+            step={step}
+            snapStep
+            unit="px"
+            onChange={(nextW) => onChange(nextW, height)}
+          />
 
-        <ParameterSlider
-          label="高度"
-          value={height}
-          min={minDim}
-          max={maxDim}
-          step={DIMENSION_STEP}
-          snapStep
-          unit="px"
-          onChange={(nextH) => onChange(width, nextH)}
-        />
-      </div>
+          <ParameterSlider
+            label="高度"
+            value={height}
+            min={minDim}
+            max={maxDim}
+            step={step}
+            snapStep
+            unit="px"
+            onChange={(nextH) => onChange(width, nextH)}
+          />
+        </div>
+      )}
 
-      {/* High-Pixel VRAM Advisory for > 16.8 MP Image */}
       {isOverNative4K && (
         <div className="flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
           <AlertTriangle className="size-3.5 shrink-0" />
           <span>
-            当前 {megaPixels.toFixed(2)} MP 超过 4K 基准（16.8 MP），显存占用会明显增加
+            当前 {megaPixels.toFixed(2)} MP 超过 Tela H3-Image 上限（16.82 MP），请缩小尺寸
           </span>
         </div>
       )}

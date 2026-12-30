@@ -1,10 +1,10 @@
 import {
-  CloudDownload,
-  Layers,
+  Cpu,
   FlaskConical,
   Monitor,
   Moon,
   RefreshCw,
+  Settings,
   Sparkles,
   Sun,
   Terminal,
@@ -20,9 +20,7 @@ import {
 import type { ThemeMode } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
 import type {
-  BudgetSnapshot,
-  FeaturesReadinessSnapshot,
-  ServerActivitySnapshot,
+  PromptLlmConfigPublic,
   SystemStatusResponse,
 } from "../types";
 
@@ -30,14 +28,12 @@ export type ConsoleViewMode = "studio" | "logs" | "lab";
 
 interface ConsoleHeaderProps {
   systemStatus: SystemStatusResponse | null;
-  budgetSnapshot: BudgetSnapshot | null;
-  readinessSnapshot: FeaturesReadinessSnapshot | null;
-  activity: ServerActivitySnapshot | null;
+  promptLlmConfig: PromptLlmConfigPublic | null;
   activeView: ConsoleViewMode;
   onViewChange: (view: ConsoleViewMode) => void;
   isRefreshing: boolean;
   onRefresh: () => void;
-  onOpenModelsModal: () => void;
+  onOpenLlmDialog: () => void;
   theme: ThemeMode;
   onThemeChange: (mode: ThemeMode) => void;
 }
@@ -54,27 +50,25 @@ const THEME_OPTIONS: ReadonlyArray<{
 
 export function ConsoleHeader({
   systemStatus,
-  readinessSnapshot,
-  activity,
+  promptLlmConfig,
   activeView,
   onViewChange,
   isRefreshing,
   onRefresh,
-  onOpenModelsModal,
+  onOpenLlmDialog,
   theme,
   onThemeChange,
 }: ConsoleHeaderProps) {
   const queue = systemStatus?.queue;
-  const readyNow = readinessSnapshot?.ready_now_count ?? 0;
-  const totalModels = readinessSnapshot?.total_count ?? 16;
-  const isPrefetching = Boolean(
-    activity?.prefetch || readinessSnapshot?.prefetch.active
+  const hw = systemStatus?.hardware;
+  const mem = systemStatus?.memory;
+  const llmReady = Boolean(
+    promptLlmConfig?.configured && promptLlmConfig.enabled
   );
 
   return (
     <header className="sticky top-0 z-30 border-b border-border/80 bg-background/85 backdrop-blur-md">
       <div className="mx-auto flex max-w-[1160px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-        {/* Brand & Plain-language Model Entry */}
         <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
           <div className="flex items-center gap-2.5">
             <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-primary to-sky-500 text-primary-foreground shadow-xs">
@@ -82,52 +76,51 @@ export function ConsoleHeader({
             </div>
             <div className="flex flex-col">
               <h1 className="text-sm font-semibold tracking-tight sm:text-base">
-                H3 视频与图像创作台
+                H3-Combo · Tela 创作台
               </h1>
               <p className="hidden text-[11px] text-muted-foreground sm:block">
-                AI 视频生成 · 画面编辑 · 立体声配音
+                π-H3 1.5 视频 · H3-Image · Ideogram 4.6
               </p>
             </div>
           </div>
 
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            {hw && (
+              <Badge
+                variant="outline"
+                className={cn(
+                  "h-7 gap-1.5 rounded-full px-2.5 text-[11px] font-medium tabular-nums",
+                  queue?.tela_resident
+                    ? "border-emerald-500/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                    : "border-border bg-muted/50 text-foreground"
+                )}
+              >
+                <Cpu className="size-3.5" />
+                <span>
+                  {hw.device_name}
+                  {hw.cuda_available && mem
+                    ? ` · ${mem.vram_allocated_gb.toFixed(1)}/${hw.total_vram_gb.toFixed(0)} GB`
+                    : " · 仿真"}
+                </span>
+                {queue?.tela_resident && (
+                  <span className="rounded-full bg-emerald-500/20 px-1.5 text-[10px]">
+                    已驻留
+                  </span>
+                )}
+              </Badge>
+            )}
+
             <Button
               type="button"
               size="xs"
-              variant={readyNow > 0 ? "outline" : "default"}
-              onClick={onOpenModelsModal}
-              className={cn(
-                "h-7 gap-1.5 rounded-full px-3 text-xs font-medium",
-                readyNow > 0 &&
-                  "border-emerald-500/45 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
-              )}
+              variant="outline"
+              onClick={onOpenLlmDialog}
+              className="h-7 gap-1.5 rounded-full px-3 text-xs font-medium"
             >
-              {isPrefetching ? (
-                <CloudDownload
-                  className={cn(
-                    "size-3.5 animate-pulse",
-                    readyNow > 0
-                      ? "text-sky-600 dark:text-sky-300"
-                      : "text-primary-foreground"
-                  )}
-                />
-              ) : (
-                <Layers className="size-3.5" />
-              )}
-              <span>
-                {queue?.tela_resident ? "Tela 已驻留 · 模型管理" : `模型池 · ${readyNow}/${totalModels} 已就绪`}
-              </span>
-              {isPrefetching && (
-                <span
-                  className={cn(
-                    "rounded-full px-1.5 py-0.2 font-mono text-[10px] font-medium",
-                    readyNow > 0
-                      ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
-                      : "bg-primary-foreground/20 text-primary-foreground"
-                  )}
-                >
-                  提前下载中
-                </span>
+              <Settings className="size-3.5" />
+              <span>润色模型</span>
+              {llmReady && (
+                <span className="size-1.5 rounded-full bg-emerald-500" />
               )}
             </Button>
 
@@ -148,7 +141,9 @@ export function ConsoleHeader({
               type="button"
               size="xs"
               variant={activeView === "lab" ? "default" : "outline"}
-              onClick={() => onViewChange(activeView === "lab" ? "studio" : "lab")}
+              onClick={() =>
+                onViewChange(activeView === "lab" ? "studio" : "lab")
+              }
               className="h-7 gap-1.5 rounded-full px-3 text-xs font-medium"
             >
               <FlaskConical className="size-3.5" />
@@ -166,7 +161,6 @@ export function ConsoleHeader({
           </div>
         </div>
 
-        {/* Right Controls: Theme Switcher & Refresh */}
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="radiogroup"

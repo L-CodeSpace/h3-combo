@@ -6,15 +6,14 @@ from typing import Annotated
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
 
+from h3_combo.config import EngineMode
 from h3_combo.pipelines import PromptLlmError, extract_video_frame
 from h3_combo.prompts import PromptSceneContext
 from h3_combo.scheduler import ArtifactNotFoundError, JobNotFoundError
 from h3_combo.server.deps import ContainerDep
-from h3_combo.server.lora_presets import discover_lora_presets
 from h3_combo.server.schemas import (
     ArtifactToAssetRequest,
     AssetRecord,
-    LoraPresetInfo,
     PromptEnhanceRequest,
     PromptEnhanceResponse,
     PromptLlmConfigPublic,
@@ -33,14 +32,13 @@ router = APIRouter()
     response_model=AssetRecord,
     status_code=status.HTTP_201_CREATED,
     operation_id="uploadReferenceAsset",
-    summary="上传参考图片/视频/音频素材",
+    summary="上传参考图片素材（供 Ideogram 4.6 多图参考编辑使用）",
     tags=["素材上传"],
 )
 def upload_reference_asset(
     container: ContainerDep,
-    file: Annotated[UploadFile, File(description="待上传的参考图片、视频或音频文件。")],
+    file: Annotated[UploadFile, File(description="待上传的参考图片文件。")],
 ) -> AssetRecord:
-    """上传参考素材并返回独立 asset_id，供图生视频、首尾帧、多图或 Ref2VA 编辑引用。"""
     data = file.file.read()
     if not data:
         raise HTTPException(
@@ -55,50 +53,6 @@ def upload_reference_asset(
 
 
 @router.post(
-    "/assets/upload-lora",
-    response_model=AssetRecord,
-    status_code=status.HTTP_201_CREATED,
-    operation_id="uploadLoraWeights",
-    summary="上传自定义 LoRA 权重文件（.safetensors）",
-    tags=["素材上传"],
-)
-def upload_lora_weights(
-    container: ContainerDep,
-    file: Annotated[UploadFile, File(description="待上传的 .safetensors LoRA 权重文件。")],
-) -> AssetRecord:
-    """上传用户自定义 LoRA 权重文件，返回 asset_id（提交任务时以 asset:<id> 引用）。"""
-    fname = file.filename or ""
-    if not fname.lower().endswith(".safetensors"):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="仅支持上传 .safetensors 格式的 LoRA 权重文件。",
-        )
-    data = file.file.read()
-    if not data:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="上传的 LoRA 文件内容为空。",
-        )
-    return container.assets.save_bytes(
-        filename=fname,
-        content_type="application/octet-stream",
-        data=data,
-    )
-
-
-@router.get(
-    "/loras/presets",
-    response_model=list[LoraPresetInfo],
-    operation_id="listLoraPresets",
-    summary="获取内置精选及本地目录（H3_LORA_DIR）LoRA 插件清单",
-    tags=["任务提交"],
-)
-def list_lora_presets(container: ContainerDep) -> list[LoraPresetInfo]:
-    """返回面向视频/图片创作者精选的官方、社区及本地扫描到的 LoRA 插件列表。"""
-    return discover_lora_presets(container.settings.lora_dir)
-
-
-@router.post(
     "/assets/from-artifact",
     response_model=AssetRecord,
     status_code=status.HTTP_201_CREATED,
@@ -110,7 +64,6 @@ def create_asset_from_artifact(
     body: ArtifactToAssetRequest,
     container: ContainerDep,
 ) -> AssetRecord:
-    """无需重新上传，直接复用服务端已有任务产物或抽取视频尾帧用于续写。"""
     try:
         src_path, content_type = container.queue.resolve_artifact_path(
             body.job_id,
@@ -129,6 +82,7 @@ def create_asset_from_artifact(
                 out_frame,
                 position=body.extract_frame,
                 fallback_image_path=thumb_fallback if thumb_fallback.is_file() else None,
+                allow_mock=container.hardware.effective_engine == EngineMode.MOCK,
             )
             return container.assets.save_file_copy(
                 out_frame,
@@ -151,7 +105,6 @@ def create_asset_from_artifact(
     tags=["任务提交"],
 )
 def get_prompt_llm_config(container: ContainerDep) -> PromptLlmConfigPublic:
-    """返回后端持久化保存的全局外接润色模型状态（API Key 仅返回脱敏掩码）。"""
     return container.prompt_llm.get_public_config()
 
 
@@ -166,7 +119,6 @@ def update_prompt_llm_config(
     body: PromptLlmConfigUpdateRequest,
     container: ContainerDep,
 ) -> PromptLlmConfigPublic:
-    """将 URL、API Key 与模型名称保存到后端文件，所有用户全局共用。"""
     try:
         return container.prompt_llm.update_config(
             enabled=body.enabled,
@@ -192,7 +144,6 @@ def list_prompt_llm_models(
     container: ContainerDep,
     body: PromptLlmModelsRequest | None = None,
 ) -> PromptLlmModelsResponse:
-    """代理请求 OpenAI 兼容 `/models` 接口，辅助用户选择外接模型名称。"""
     req = body or PromptLlmModelsRequest()
     try:
         models = container.prompt_llm.list_remote_models(
@@ -215,7 +166,6 @@ def test_prompt_llm_config(
     container: ContainerDep,
     body: PromptLlmTestRequest | None = None,
 ) -> PromptLlmTestResponse:
-    """发送轻量测试请求验证 URL、API Key 与模型可用性。"""
     req = body or PromptLlmTestRequest()
     try:
         ok, model_name, latency_ms, message = container.prompt_llm.test_connection(
@@ -244,7 +194,6 @@ def enhance_prompt(
     body: PromptEnhanceRequest,
     container: ContainerDep,
 ) -> PromptEnhanceResponse:
-    """按所选模型、参数与视觉素材动态装配官方 H3 Skill，单次会话返回正/负面提示词。"""
     scene_ctx = PromptSceneContext(
         mode=body.mode,
         feature_id=body.feature_id,
@@ -252,12 +201,7 @@ def enhance_prompt(
         height=body.height,
         duration_sec=body.duration_sec,
         generate_audio=body.generate_audio,
-        has_first_frame=body.has_first_frame,
-        has_last_frame=body.has_last_frame,
-        has_mask=body.has_mask,
         ref_image_count=body.ref_image_count,
-        ref_video_count=body.ref_video_count,
-        ref_audio_count=body.ref_audio_count,
         existing_negative_prompt=body.existing_negative_prompt,
         visual_labels=tuple(item.label for item in body.visual_inputs),
     )

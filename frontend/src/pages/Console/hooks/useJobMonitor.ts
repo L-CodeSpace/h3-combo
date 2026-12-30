@@ -51,11 +51,10 @@ function snapshotToStoredParams(
 ): StoredJobParams | undefined {
   const raw = snap.params_summary;
   if (!raw || typeof raw !== "object") return undefined;
-  const tab = snap.feature_id.startsWith("image") ? "image" : "video";
+  const tab = snap.feature_id.startsWith("image") ? "image_tela" : "tela";
   const params: StoredJobParams = {
     tab,
     ...readNoise(raw),
-    model_variant: snap.feature_id,
   };
   const recipe = readTelaRecipe(raw.tela_recipe);
   const imageRecipe = readImageRecipe(raw.tela_recipe);
@@ -66,9 +65,6 @@ function snapshotToStoredParams(
   if (recipe) {
     params.tab = "tela";
     params.tela_recipe = recipe;
-  }
-  if (typeof raw.negative_prompt === "string") {
-    params.negative_prompt = raw.negative_prompt;
   }
   if (typeof raw.width === "number" && Number.isFinite(raw.width)) {
     params.width = raw.width;
@@ -85,21 +81,14 @@ function snapshotToStoredParams(
   if (typeof raw.steps === "number" && Number.isFinite(raw.steps)) {
     params.steps = raw.steps;
   }
-  if (
-    typeof raw.guidance_scale === "number" &&
-    Number.isFinite(raw.guidance_scale)
-  ) {
-    params.guidance_scale = raw.guidance_scale;
-  }
-  if (
-    typeof raw.creativity === "number" &&
-    Number.isFinite(raw.creativity) &&
-    raw.creativity > 0
-  ) {
-    params.creativity = Math.min(1, Math.max(0, raw.creativity));
-  }
   if (typeof raw.generate_audio === "boolean") {
     params.generate_audio = raw.generate_audio;
+  }
+  if (typeof raw.match_ref_size === "boolean") {
+    params.match_ref_size = raw.match_ref_size;
+  }
+  if (typeof raw.ref_count === "number" && Number.isFinite(raw.ref_count)) {
+    params.ref_count = raw.ref_count;
   }
   if (
     typeof raw.quality_preset === "string" &&

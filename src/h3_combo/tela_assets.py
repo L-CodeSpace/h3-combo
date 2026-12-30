@@ -1,4 +1,4 @@
-"""Tela 创作与组合测试共用的 Linux 发行包及固定版本模型。"""
+"""Tela 创作与组合测试共用的 Linux 发行包及固定版本模型（含 pi-H3 1.5 双模式与 Ideogram 4.6）。"""
 
 from __future__ import annotations
 
@@ -19,8 +19,6 @@ from typing import Any
 
 import httpx
 
-from h3_combo.pipelines.hf_progress import make_byte_progress_class
-
 VERSION = "0.6.1"
 SLERP_RELEASE = "tela-slerp-v0.6.1-1"
 SLERP_SHA256 = "df11f775ceaac9791013b79fa930b7e832bdb04cc0b07fab7bc9c9d2044ef148"
@@ -28,6 +26,74 @@ ARCHIVES = {
     "cu128": "265fb60569fff1948731a032e005fd6744498f740cf517f0d237d2cab4b0be03",
     "cu134": "f98abb5fc3c8865473b71198e2b5e3337b21c600a2b50ee260498bc363d81b42",
 }
+
+
+def make_byte_progress_class(
+    publish: Callable[[str, float, float, float], None],
+    min_interval_s: float,
+) -> type[Any]:
+    """轻量 Hub 下载进度适配器，回传文件名、已下载字节、总字节和墙钟秒数。"""
+
+    class _ByteTqdm:
+        def __init__(
+            self,
+            iterable: Any = None,
+            *args: Any,
+            desc: str | None = None,
+            total: float | None = None,
+            initial: float = 0.0,
+            unit: str = "B",
+            disable: bool = False,
+            **kwargs: Any,
+        ) -> None:
+            del args, kwargs
+            self._iterable = iterable
+            self.desc = str(desc or "").strip()
+            self.total = float(total) if total is not None else 0.0
+            self.n = float(initial or 0.0)
+            self.unit = str(unit or "B")
+            self.disable = bool(disable)
+            self._start_ts = time.monotonic()
+            self._last_emit = 0.0
+            if not self.disable and self.total > 0 and self.unit == "B":
+                self._emit(force=True)
+
+        def __iter__(self) -> Any:
+            if self._iterable is None:
+                return iter(())
+            for item in self._iterable:
+                yield item
+                self.update(1)
+
+        def __enter__(self) -> _ByteTqdm:
+            return self
+
+        def __exit__(self, *exc_info: Any) -> None:
+            self.close()
+
+        def set_description(self, desc: str | None = None, refresh: bool = True) -> None:
+            if desc is not None:
+                self.desc = str(desc).strip()
+            if refresh:
+                self._emit(force=False)
+
+        def update(self, n: float = 1) -> None:
+            self.n += float(n or 0)
+            self._emit(force=False)
+
+        def close(self) -> None:
+            self._emit(force=True)
+
+        def _emit(self, *, force: bool) -> None:
+            if self.disable or self.total <= 0 or self.unit != "B":
+                return
+            now = time.monotonic()
+            if not force and (now - self._last_emit) < min_interval_s:
+                return
+            self._last_emit = now
+            publish(self.desc, self.n, self.total, now - self._start_ts)
+
+    return _ByteTqdm
 
 
 def cuda_build(driver: str) -> str:
@@ -155,7 +221,6 @@ def prepare_runtime(
     doctor = json.loads(probe.stdout)
     gpu = doctor["gpu"]
     info["gpu"] = gpu
-    # 空缓存时 doctor 也可能报告缺失权重，具体权重按测试组准备。
     if not gpu["ok"] or not gpu["kernel_image_ok"] or gpu["cc"] not in (86, 89, 120, 121):
         raise RuntimeError(f"Tela 预编译内核与当前 GPU 不兼容 {gpu}")
     if use_slerp:
@@ -169,10 +234,12 @@ class Weight:
     revision: str
     path: str
     size: int
+    local_rel: str | None = None
+    gated: bool = False
 
     @property
     def name(self) -> str:
-        return Path(self.path).name
+        return self.local_rel or Path(self.path).name
 
 
 H3 = "Comfy-Org/MiniMax-H3"
@@ -215,15 +282,31 @@ ANYFLOW = Weight(
     "anyflow2_h3_t2va_33b_4step_bf16.safetensors",
     2781163424,
 )
+
+PI_H3_REPO = "Lakonik/pi-H3"
+PI_H3_REV = "dc5e89e06d898f014f705e6b1108fa5b25f3b396"
+# pi-H3 1.5 免解码器 DWD 适配器（2 / 4 步，2.04 GiB）
 DWD = {
     steps: Weight(
-        "Lakonik/pi-H3",
-        "dc5e89e06d898f014f705e6b1108fa5b25f3b396",
+        PI_H3_REPO,
+        PI_H3_REV,
         f"pi_h3_1_5_{steps}step_dwd_adapter_int8_convrot.safetensors",
         2192176240,
     )
     for steps in (2, 4)
 }
+# pi-H3 1.5 标准 Video VAE 适配器（2 / 4 / 8 步，480 MiB，规避 DWD 额外人声）
+PI_VAE = {
+    steps: Weight(
+        PI_H3_REPO,
+        PI_H3_REV,
+        f"pi_h3_1_5_{steps}step_adapter/diffusion_pytorch_model.safetensors",
+        503383808,
+        local_rel=f"pi_h3_1_5_{steps}step_adapter/diffusion_pytorch_model.safetensors",
+    )
+    for steps in (2, 4)
+}
+
 IMAGE = Weight(
     "Comfy-Org/MiniMax-H3-Image",
     "bacff39403ac8e4a4cb6e34d5a130455b3da3bf2",
@@ -240,21 +323,67 @@ OSTRIS = Weight(
     1168505512,
 )
 
+# Ideogram 4.6 dev (9.3B INT8-ConvRot + Qwen3-VL-8B INT8 + Flux.2 32-ch VAE，门控仓库需 HF_TOKEN)
+IDEOGRAM_REPO = "ideogram-ai/Ideogram-4.6-dev-Comfy"
+IDEOGRAM_REV = "d93b2476272e07ca999f8931ed950b7d8691c2ac"
+IDEOGRAM_DIT = Weight(
+    IDEOGRAM_REPO,
+    IDEOGRAM_REV,
+    "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+    9588217306,
+    gated=True,
+)
+IDEOGRAM_TEXT = Weight(
+    IDEOGRAM_REPO,
+    IDEOGRAM_REV,
+    "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+    9350798360,
+    gated=True,
+)
+IDEOGRAM_VAE = Weight(
+    IDEOGRAM_REPO,
+    IDEOGRAM_REV,
+    "vae/flux2-vae.safetensors",
+    336211292,
+    gated=True,
+)
+
+
+def _resolve_hf_token(explicit: str | None = None) -> str | None:
+    for cand in (
+        explicit,
+        os.getenv("H3_HF_TOKEN"),
+        os.getenv("HF_TOKEN"),
+        os.getenv("HUGGING_FACE_HUB_TOKEN"),
+    ):
+        if cand and cand.strip():
+            return cand.strip()
+    return None
+
 
 def prepare_weights(
     models: Path,
     weights: list[tuple[str, Weight]],
     records: list[dict[str, Any]],
     progress: Callable[[str, float | None], None],
+    *,
+    hf_token: str | None = None,
 ) -> None:
     hub = importlib.import_module("huggingface_hub")
     cache = Path(importlib.import_module("huggingface_hub.constants").HF_HUB_CACHE)
     cache.mkdir(parents=True, exist_ok=True)
+    token = _resolve_hf_token(hf_token)
     pending = []
     for folder, weight in weights:
         dest = models / folder / weight.name
         cached = hub.try_to_load_from_cache(weight.repo, weight.path, revision=weight.revision)
-        pending.append((weight, dest, isinstance(cached, str)))
+        hit = isinstance(cached, str)
+        if not hit and weight.gated and not token:
+            raise PermissionError(
+                f"模型权重 {weight.repo} 为 HuggingFace 门控仓库，"
+                f"请先在 https://huggingface.co/{weight.repo} 同意许可协议并在环境配置 HF_TOKEN。"
+            )
+        pending.append((weight, dest, hit))
     required = sum(w.size for w, _, hit in pending if not hit)
     free = shutil.disk_usage(cache).free
     if required + 3 * 2**30 > free:
@@ -268,7 +397,7 @@ def prepare_weights(
             "text_encoders": "文本编码器",
             "loras": "适配器",
             "vae": "解码器",
-        }[dest.parent.name]
+        }.get(dest.parts[len(models.parts)], "权重")
         label = f"权重 {idx}/{len(pending)} · {role}"
         progress(
             f"{label} · {'检查缓存' if hit else '准备下载'} {weight.size / 2**30:.2f} GiB", None
@@ -286,17 +415,29 @@ def prepare_weights(
             f"{'缓存' if hit else '下载'} {weight.name} ({weight.size / 2**30:.2f} GiB)", flush=True
         )
         start = time.monotonic()
-        path = Path(
-            hub.hf_hub_download(
-                weight.repo,
-                weight.path,
-                revision=weight.revision,
-                tqdm_class=make_byte_progress_class(downloaded, 3.0),
+        try:
+            path = Path(
+                hub.hf_hub_download(
+                    weight.repo,
+                    weight.path,
+                    revision=weight.revision,
+                    token=token,
+                    tqdm_class=make_byte_progress_class(downloaded, 3.0),
+                )
             )
-        )
+        except Exception as exc:
+            msg = str(exc).lower()
+            if weight.gated and ("401" in msg or "403" in msg or "gated" in msg or "access" in msg):
+                raise PermissionError(
+                    f"下载门控仓库 {weight.repo} 被拒绝：请确认所用 HF_TOKEN 已在 "
+                    f"https://huggingface.co/{weight.repo} 同意协议并具备读取权限。"
+                ) from exc
+            raise
         if path.stat().st_size != weight.size:
             raise ValueError(f"权重大小异常 {weight.name}")
         dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
         dest.symlink_to(path.absolute())
         records.append(
             {

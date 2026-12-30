@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import importlib
 import json
 import os
+import shutil
 import subprocess
 from enum import StrEnum
 from pathlib import Path
@@ -14,7 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class EngineMode(StrEnum):
-    """推理流水线的执行后端模式。"""
+    """推理引擎执行后端模式。"""
 
     AUTO = "auto"
     CUDA = "cuda"
@@ -22,7 +22,7 @@ class EngineMode(StrEnum):
 
 
 class HardwareTier(StrEnum):
-    """探测到的硬件档位，用于自动推荐 H3 模型组合。"""
+    """探测到的硬件档位。"""
 
     L4_24G = "L4_24G"
     A100_40G = "A100_40G"
@@ -44,11 +44,11 @@ class AppSettings(BaseSettings):
 
     engine_mode: EngineMode = Field(
         default=EngineMode.AUTO,
-        description="推理执行模式：auto（有 CUDA 自动启用真卡，否则回退 mock）、cuda 或 mock。",
+        description="推理执行模式：auto（有 CUDA 自动启用 Tela，否则回退 mock）、cuda 或 mock。",
     )
     cache_dir: Path = Field(
         default=Path("./cache"),
-        description="本地或 Google Drive 的 Hugging Face 模型权重缓存目录。",
+        description="本地缓存与日志根目录。",
     )
     output_dir: Path = Field(
         default=Path("./outputs"),
@@ -56,31 +56,7 @@ class AppSettings(BaseSettings):
     )
     upload_dir: Path = Field(
         default=Path("./uploads"),
-        description="上传参考素材的隔离存储根目录。",
-    )
-    lora_dir: Path | None = Field(
-        default=None,
-        description=(
-            "可选的本地或 Google Drive 自定义 LoRA 目录（H3_LORA_DIR），"
-            "自动扫描其中的 .safetensors 权重并展示在插件列表中。"
-        ),
-    )
-    ram_redline_ratio: float = Field(
-        default=0.85,
-        ge=0.5,
-        le=0.98,
-        description="系统内存允许用于模型热缓存的安全红线比例上限。",
-    )
-    vram_headroom_gb: float = Field(
-        default=2.0,
-        ge=0.5,
-        le=16.0,
-        description="为 CUDA 上下文与显存分配碎片预留的安全余量（GB）。",
-    )
-    max_vram_streak: int = Field(
-        default=0,
-        ge=0,
-        description=("显存模型连续优先执行的最大任务数；0 表示严格显存优先，避免频繁换页。"),
+        description="上传参考素材的隔离存储根目录（用于 Ideogram 4.6 多图参考编辑）。",
     )
     mock_step_delay_s: float = Field(
         default=0.05,
@@ -89,20 +65,23 @@ class AppSettings(BaseSettings):
         description="Mock 仿真模式下每步去噪的模拟耗时（秒）。",
     )
     mock_vram_gb: float = Field(
-        default=40.0,
+        default=24.0,
         ge=8.0,
         le=256.0,
         description="Mock 仿真模式模拟的 GPU 显存容量（GB）。",
     )
     mock_ram_gb: float = Field(
-        default=96.0,
+        default=53.0,
         ge=16.0,
         le=512.0,
         description="Mock 仿真模式模拟的系统内存容量（GB）。",
     )
     host: str = Field(default="0.0.0.0", description="FastAPI 服务监听地址。")
     port: int = Field(default=8000, ge=1, le=65535, description="FastAPI 服务监听端口。")
-    hf_token: str | None = Field(default=None, description="可选的 Hugging Face 访问令牌。")
+    hf_token: str | None = Field(
+        default=None,
+        description="Hugging Face 令牌（下载门控模型 Ideogram 4.6 必需，也可通过 HF_TOKEN 传入）。",
+    )
     admin_secret: str = Field(
         default="",
         description=(
@@ -111,7 +90,9 @@ class AppSettings(BaseSettings):
         ),
     )
     tela_idle_s: int = Field(
-        default=600, ge=0, description="空闲多久后释放 Tela 引擎，0 为不保留。"
+        default=600,
+        ge=0,
+        description="空闲多久后释放驻留 Tela 引擎，0 表示任务结束立即释放。",
     )
     output_ttl_hours: float = Field(
         default=0.0,
@@ -122,13 +103,6 @@ class AppSettings(BaseSettings):
         default=0.0,
         ge=0.0,
         description="产物目录最大磁盘配额（GB，0 表示不限制，超限时按最老任务逐出）。",
-    )
-    preload_features: str = Field(
-        default="",
-        description=(
-            "服务启动时后台自动预加载的功能清单，逗号分隔，"
-            "格式如 'video_flash_fl2va:VRAM,image_t2i:RAM'。"
-        ),
     )
     prompt_llm_config_path: Path | None = Field(
         default=None,
@@ -156,14 +130,6 @@ class AppSettings(BaseSettings):
     prompt_llm_model: str = Field(
         default="",
         description="可选的初始外接提示词润色模型名称（如 gpt-4o-mini / gemini-2.5-flash）。",
-    )
-    component_repo_overrides: dict[str, str] = Field(
-        default_factory=dict,
-        description=(
-            "可选的组件权重仓库覆写映射（环境变量 H3_COMPONENT_REPO_OVERRIDES，JSON 字典）。"
-            "值支持 'org/repo'、'org/repo::subfolder' 或 'org/repo::file.safetensors'，"
-            "可用于一键切换社区无审查/Abliterated 或镜像权重源。"
-        ),
     )
     cors_allow_origins: list[str] = Field(
         default_factory=lambda: ["*"],
@@ -197,28 +163,20 @@ class AppSettings(BaseSettings):
         msg = "cors_allow_origins 必须是字符串列表或逗号分隔字符串。"
         raise ValueError(msg)
 
-    @field_validator("component_repo_overrides", mode="before")
-    @classmethod
-    def _parse_component_repo_overrides(cls, value: Any) -> dict[str, str]:
-        if value is None or value == "":
-            return {}
-        if isinstance(value, str):
-            text = value.strip()
-            if not text:
-                return {}
-            parsed = json.loads(text)
-            if not isinstance(parsed, dict):
-                msg = "H3_COMPONENT_REPO_OVERRIDES 必须是 JSON 对象（字典）。"
-                raise TypeError(msg)
-            return {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(v).strip()}
-        if isinstance(value, dict):
-            return {str(k).strip(): str(v).strip() for k, v in value.items() if str(v).strip()}
-        msg = "component_repo_overrides 必须是字典或 JSON 对象字符串。"
-        raise ValueError(msg)
+    def resolved_hf_token(self) -> str | None:
+        """按优先级解析 Hugging Face Token（H3_HF_TOKEN > HF_TOKEN > HUGGING_FACE_HUB_TOKEN）。"""
+        for cand in (
+            self.hf_token,
+            os.getenv("HF_TOKEN"),
+            os.getenv("HUGGING_FACE_HUB_TOKEN"),
+        ):
+            if cand and cand.strip():
+                return cand.strip()
+        return None
 
 
 class HardwareProfile(BaseModel):
-    """当前 GPU 与宿主机内存能力的不可变探测快照。"""
+    """当前 GPU 与宿主机内存能力的不可变探测快照（零 PyTorch 依赖，纯 nvidia-smi 采集）。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -230,7 +188,7 @@ class HardwareProfile(BaseModel):
     total_vram_gb: float = Field(description="物理总显存容量（GB）。")
     usable_vram_gb: float = Field(description="扣除安全余量后的可用显存上限（GB）。")
     total_ram_gb: float = Field(description="宿主机物理总内存（GB）。")
-    usable_ram_gb: float = Field(description="按安全红线比例折算的可用内存上限（GB）。")
+    usable_ram_gb: float = Field(description="可用系统内存估算上限（GB）。")
     supports_bf16: bool = Field(description="是否原生支持 BF16 精度。")
     supports_fp8: bool = Field(description="是否原生支持 FP8 Tensor Core（Ada/Hopper+）。")
     cpu_count: int = Field(description="逻辑 CPU 核心数。")
@@ -243,44 +201,58 @@ class LiveMemoryTelemetry(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    vram_allocated_gb: float = Field(description="当前 PyTorch 已分配显存（GB）。")
-    vram_reserved_gb: float = Field(description="当前 PyTorch 已预留显存（GB）。")
+    vram_allocated_gb: float = Field(description="当前整卡已用显存（GB，nvidia-smi 口径）。")
+    vram_reserved_gb: float = Field(description="当前整卡已用显存（GB，与 allocated 保持同口径）。")
     ram_used_gb: float = Field(description="当前系统已用内存（GB）。")
     ram_available_gb: float = Field(description="当前系统可用内存（GB）。")
 
 
-def _import_torch() -> Any | None:
-    try:
-        return importlib.import_module("torch")
-    except ImportError:
+def _probe_nvidia_smi() -> tuple[str, int, int, float] | None:
+    if not shutil.which("nvidia-smi"):
         return None
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "-i",
+                "0",
+                "--query-gpu=name,compute_cap,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip()
+        if not out:
+            return None
+        first_line = out.splitlines()[0]
+        parts = [p.strip() for p in first_line.split(",")]
+        if len(parts) < 3:
+            return None
+        name = parts[0]
+        sm_parts = parts[1].split(".")
+        sm_major = int(sm_parts[0])
+        sm_minor = int(sm_parts[1]) if len(sm_parts) > 1 else 0
+        total_vram_gb = round(float(parts[2]) / 1024.0, 2)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    else:
+        return name, sm_major, sm_minor, total_vram_gb
 
 
 def _classify_tier(
     device_name: str, total_vram_gb: float, sm_major: int, sm_minor: int
 ) -> tuple[HardwareTier, tuple[str, ...]]:
     name_upper = device_name.upper()
+    default_recs = ("video_tela", "image_ideogram", "image_t2i")
     if "H100" in name_upper or "H200" in name_upper or "B200" in name_upper or sm_major >= 9:
-        return (
-            HardwareTier.H100_80G,
-            ("image_t2i", "image_edit", "video_flash_fl2va", "video_pro_fl2va"),
-        )
+        return (HardwareTier.H100_80G, default_recs)
     if "A100" in name_upper and total_vram_gb >= 70.0:
-        return (
-            HardwareTier.A100_80G,
-            ("image_t2i", "image_edit", "video_flash_fl2va", "video_pro_fl2va"),
-        )
+        return (HardwareTier.A100_80G, default_recs)
     if "A100" in name_upper or total_vram_gb >= 36.0:
-        return (
-            HardwareTier.A100_40G,
-            ("image_t2i", "image_edit", "video_flash_fl2va"),
-        )
+        return (HardwareTier.A100_40G, default_recs)
     if "L4" in name_upper or (20.0 <= total_vram_gb < 36.0 and sm_major >= 8 and sm_minor >= 9):
-        return (
-            HardwareTier.L4_24G,
-            ("image_qwen_21_turbo", "image_flux3_klein", "image_qwen_21"),
-        )
-    return (HardwareTier.CUSTOM_CUDA, ("image_qwen_21_turbo", "image_flux3_klein"))
+        return (HardwareTier.L4_24G, default_recs)
+    return (HardwareTier.CUSTOM_CUDA, default_recs)
 
 
 def probe_hardware(settings: AppSettings) -> HardwareProfile:
@@ -289,47 +261,38 @@ def probe_hardware(settings: AppSettings) -> HardwareProfile:
     vm = psutil.virtual_memory()
     host_total_ram_gb = round(vm.total / (1024**3), 2)
 
-    torch_mod = _import_torch()
-    cuda_available = bool(torch_mod is not None and torch_mod.cuda.is_available())
+    gpu_info = None if settings.engine_mode == EngineMode.MOCK else _probe_nvidia_smi()
+    cuda_available = gpu_info is not None
 
     if settings.engine_mode == EngineMode.CUDA and not cuda_available:
-        msg = "已指定 H3_ENGINE_MODE=cuda，但当前运行环境未检测到可用的 CUDA GPU。"
+        msg = "已指定 H3_ENGINE_MODE=cuda，但当前运行环境未检测到可用的 NVIDIA CUDA GPU。"
         raise RuntimeError(msg)
 
-    use_mock = settings.engine_mode == EngineMode.MOCK or (
-        settings.engine_mode == EngineMode.AUTO and not cuda_available
-    )
-
+    use_mock = settings.engine_mode == EngineMode.MOCK or not cuda_available
     if use_mock:
         total_vram_gb = round(settings.mock_vram_gb, 2)
         total_ram_gb = round(settings.mock_ram_gb, 2)
-        usable_vram_gb = round(max(total_vram_gb - settings.vram_headroom_gb, 4.0), 2)
-        usable_ram_gb = round(total_ram_gb * settings.ram_redline_ratio, 2)
         return HardwareProfile(
             cuda_available=False,
             effective_engine=EngineMode.MOCK,
             device_name=f"模拟 CUDA GPU ({total_vram_gb:.0f}GB)",
             sm_major=8,
-            sm_minor=0,
+            sm_minor=9,
             total_vram_gb=total_vram_gb,
-            usable_vram_gb=usable_vram_gb,
+            usable_vram_gb=round(max(total_vram_gb - 2.0, 4.0), 2),
             total_ram_gb=total_ram_gb,
-            usable_ram_gb=usable_ram_gb,
+            usable_ram_gb=round(total_ram_gb * 0.85, 2),
             supports_bf16=True,
-            supports_fp8=False,
+            supports_fp8=True,
             cpu_count=cpu_count,
             hardware_tier=HardwareTier.MOCK_DEV,
-            recommended_features=("image_t2i", "image_edit", "video_flash_fl2va"),
+            recommended_features=("video_tela", "image_ideogram", "image_t2i"),
         )
 
-    assert torch_mod is not None
-    props = torch_mod.cuda.get_device_properties(0)
-    device_name = str(props.name)
-    sm_major = int(props.major)
-    sm_minor = int(props.minor)
-    total_vram_gb = round(float(props.total_memory) / (1024**3), 2)
-    usable_vram_gb = round(max(total_vram_gb - settings.vram_headroom_gb, 4.0), 2)
-    usable_ram_gb = round(host_total_ram_gb * settings.ram_redline_ratio, 2)
+    assert gpu_info is not None
+    device_name, sm_major, sm_minor, total_vram_gb = gpu_info
+    usable_vram_gb = round(max(total_vram_gb - 1.5, 3.0), 2)
+    usable_ram_gb = round(host_total_ram_gb * 0.85, 2)
     supports_bf16 = sm_major >= 8
     supports_fp8 = sm_major > 8 or (sm_major == 8 and sm_minor >= 9)
     tier, recommended = _classify_tier(device_name, total_vram_gb, sm_major, sm_minor)
@@ -353,7 +316,7 @@ def probe_hardware(settings: AppSettings) -> HardwareProfile:
 
 
 def device_used_mib() -> int:
-    """与 Tela 独立对比使用相同的整卡口径，包含其他进程和 CUDA 上下文。"""
+    """采集整卡已用显存（MiB，包含 Tela 子进程与 CUDA 上下文）。"""
     result = subprocess.check_output(
         ["nvidia-smi", "-i", "0", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
         text=True,
@@ -376,20 +339,13 @@ def sample_live_memory(cuda_available: bool) -> LiveMemoryTelemetry:
             ram_available_gb=ram_available_gb,
         )
 
-    torch_mod = _import_torch()
-    if torch_mod is None or not torch_mod.cuda.is_available():
-        return LiveMemoryTelemetry(
-            vram_allocated_gb=0.0,
-            vram_reserved_gb=0.0,
-            ram_used_gb=ram_used_gb,
-            ram_available_gb=ram_available_gb,
-        )
-
-    vram_allocated_gb = round(float(torch_mod.cuda.memory_allocated(0)) / (1024**3), 2)
-    vram_reserved_gb = round(float(torch_mod.cuda.memory_reserved(0)) / (1024**3), 2)
+    try:
+        used_gb = round(device_used_mib() / 1024.0, 2)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        used_gb = 0.0
     return LiveMemoryTelemetry(
-        vram_allocated_gb=vram_allocated_gb,
-        vram_reserved_gb=vram_reserved_gb,
+        vram_allocated_gb=used_gb,
+        vram_reserved_gb=used_gb,
         ram_used_gb=ram_used_gb,
         ram_available_gb=ram_available_gb,
     )
