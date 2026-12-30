@@ -11,7 +11,10 @@ import {
   setCustomUserId,
 } from "../services/clientIdentity";
 import {
+  ApiError,
+  batchDeleteServerJobs,
   cancelJob,
+  deleteServerJob,
   getJobProgress,
   listServerJobs,
   subscribeJobEvents,
@@ -557,22 +560,70 @@ export function useJobMonitor(onJobTerminal: () => void) {
     }
   }, []);
 
-  const removeJob = useCallback(
-    (jobId: string) => {
-      closeStream(jobId);
-      cachedThumbJobsRef.current.delete(jobId);
+  const purgeLocalIds = useCallback(
+    (ids: Iterable<string>) => {
+      const idSet = new Set(ids);
+      if (idSet.size === 0) return;
+      for (const jid of idSet) {
+        closeStream(jid);
+        cachedThumbJobsRef.current.delete(jid);
+      }
       setJobCache((prev) => {
         const next = { ...prev };
-        delete next[jobId];
+        for (const jid of idSet) delete next[jid];
         return next;
       });
+      setServerJobs((prev) => prev.filter((item) => !idSet.has(item.job_id)));
       setStoredJobs((prev) => {
-        const next = prev.filter((item) => item.job_id !== jobId);
+        const next = prev.filter((item) => !idSet.has(item.job_id));
         writeStoredJobs(next);
         return next;
       });
+      setLookupJobId((prev) => (idSet.has(prev) ? "" : prev));
     },
     [closeStream]
+  );
+
+  const removeJob = useCallback(
+    async (jobId: string) => {
+      try {
+        await deleteServerJob(jobId);
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 404)) {
+          const msg = err instanceof Error ? err.message : "删除任务产物失败";
+          toast.error("删除任务失败", { description: msg });
+          return;
+        }
+      }
+      purgeLocalIds([jobId]);
+      setServerTotal((prev) => Math.max(0, prev - 1));
+      toast.success(`已永久删除任务 #${jobId.slice(0, 8)} 及其磁盘产物`);
+      void syncServerJobs();
+    },
+    [purgeLocalIds, syncServerJobs]
+  );
+
+  const batchDeleteJobs = useCallback(
+    async (jobIds: string[]) => {
+      if (jobIds.length === 0) return;
+      try {
+        const res = await batchDeleteServerJobs({ job_ids: jobIds });
+        const missingButLocal = res.denied_or_missing_ids.filter(
+          (id) => !serverJobs.some((item) => item.job_id === id)
+        );
+        purgeLocalIds([...res.deleted_ids, ...missingButLocal]);
+        if (res.deleted_count > 0 || missingButLocal.length > 0) {
+          toast.success(res.message);
+        } else {
+          toast.warning(res.message);
+        }
+        await syncServerJobs();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "批量删除产物失败";
+        toast.error("批量删除失败", { description: msg });
+      }
+    },
+    [purgeLocalIds, serverJobs, syncServerJobs]
   );
 
   const switchUserId = useCallback(
@@ -667,19 +718,29 @@ export function useJobMonitor(onJobTerminal: () => void) {
     watchJobStream,
   ]);
 
-  const clearHistory = useCallback(() => {
-    for (const close of activeStreamsRef.current.values()) {
-      close();
+  const clearHistory = useCallback(async () => {
+    try {
+      const targetOwner =
+        viewerRole === "admin" && adminOwnerFilterRef.current !== "__all__"
+          ? adminOwnerFilterRef.current
+          : null;
+      const res = await batchDeleteServerJobs({
+        job_ids: null,
+        owner_id: targetOwner,
+      });
+      const keepRunning = new Set(res.skipped_running_ids);
+      const localOnlyIds = storedJobs
+        .map((item) => item.job_id)
+        .filter((id) => !keepRunning.has(id));
+      purgeLocalIds([...res.deleted_ids, ...localOnlyIds]);
+      setFetchedWindowSize(RECENT_FETCH_LIMIT);
+      toast.success(res.message);
+      await syncServerJobs();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "清空任务产物失败";
+      toast.error("清空产物失败", { description: msg });
     }
-    activeStreamsRef.current.clear();
-    cachedThumbJobsRef.current.clear();
-    setJobCache({});
-    setStoredJobs([]);
-    writeStoredJobs([]);
-    setFetchedWindowSize(RECENT_FETCH_LIMIT);
-    setLookupJobId("");
-    toast.success("已清空本地任务历史记录");
-  }, []);
+  }, [purgeLocalIds, storedJobs, syncServerJobs, viewerRole]);
 
   return {
     storedJobs: displayedJobs,
@@ -706,6 +767,7 @@ export function useJobMonitor(onJobTerminal: () => void) {
     refreshOneJob,
     cancelOneJob,
     removeJob,
+    batchDeleteJobs,
     loadMoreHistory,
     clearHistory,
   };

@@ -416,3 +416,11 @@ export interface TelaWeightsStatusResponse {
   last_error: string | null;
   bundles: TelaWeightBundleStatus[];
 }
+
+export interface BatchDeleteJobsResponse {
+  deleted_ids: string[];
+  skipped_running_ids: string[];
+  denied_or_missing_ids: string[];
+  deleted_count: number;
+  message: string;
+}

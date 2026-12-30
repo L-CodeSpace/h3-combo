@@ -570,16 +570,82 @@ class VramPriorityJobQueue:
 
             return self._build_snapshot_locked(rec)
 
-    def delete_job(self, job_id: str) -> None:
-        """删除已完成/失败/取消的历史任务及其磁盘产物。"""
+    def delete_job(
+        self,
+        job_id: str,
+        *,
+        owner_id: str | None = None,
+        is_admin: bool = False,
+    ) -> None:
+        """删除已完成/失败/取消的历史任务及其磁盘产物（校验归属或管理员权限）。"""
+        clean_owner = owner_id.strip() if owner_id else None
         with self._lock:
             rec = self._jobs.get(job_id) or self._load_job_from_disk_locked(job_id)
             if rec is None:
                 raise JobNotFoundError(job_id)
+            if not is_admin and rec.owner_id is not None and rec.owner_id != clean_owner:
+                raise PermissionError("无权删除其他用户的任务产物。")
             if rec.status in (JobStatus.QUEUED, JobStatus.RUNNING):
                 raise BenchmarkBusyError("任务正在排队或执行中，请先取消后再删除。")
             self._jobs.pop(job_id, None)
             shutil.rmtree(rec.output_dir, ignore_errors=True)
+
+    def batch_delete_jobs(
+        self,
+        *,
+        job_ids: tuple[str, ...] | None = None,
+        owner_id: str | None = None,
+        is_admin: bool = False,
+        target_owner_id: str | None = None,
+    ) -> tuple[list[str], list[str], list[str]]:
+        """批量真删除已结束任务及其磁盘产物，自动跳过排队或运行中任务。"""
+        clean_owner = owner_id.strip() if owner_id else None
+        clean_target = target_owner_id.strip() if target_owner_id else None
+        deleted: list[str] = []
+        skipped_running: list[str] = []
+        denied_or_missing: list[str] = []
+
+        with self._lock:
+            if job_ids is not None:
+                seen: set[str] = set()
+                for raw_id in job_ids:
+                    jid = raw_id.strip()
+                    if not jid or jid in seen:
+                        continue
+                    seen.add(jid)
+                    rec = self._jobs.get(jid) or self._load_job_from_disk_locked(jid)
+                    if rec is None:
+                        denied_or_missing.append(jid)
+                        continue
+                    if not is_admin and rec.owner_id is not None and rec.owner_id != clean_owner:
+                        denied_or_missing.append(jid)
+                        continue
+                    if rec.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+                        skipped_running.append(jid)
+                        continue
+                    self._jobs.pop(jid, None)
+                    shutil.rmtree(rec.output_dir, ignore_errors=True)
+                    deleted.append(jid)
+                return deleted, skipped_running, denied_or_missing
+
+            candidates = list(self._jobs.values())
+            for rec in candidates:
+                if is_admin:
+                    if clean_target == "__legacy__":
+                        if rec.owner_id is not None:
+                            continue
+                    elif clean_target is not None and rec.owner_id != clean_target:
+                        continue
+                else:
+                    if not clean_owner or rec.owner_id != clean_owner:
+                        continue
+                if rec.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+                    skipped_running.append(rec.job_id)
+                    continue
+                self._jobs.pop(rec.job_id, None)
+                shutil.rmtree(rec.output_dir, ignore_errors=True)
+                deleted.append(rec.job_id)
+            return deleted, skipped_running, denied_or_missing
 
     def get_job_snapshot(self, job_id: str) -> JobProgressSnapshot:
         with self._lock:

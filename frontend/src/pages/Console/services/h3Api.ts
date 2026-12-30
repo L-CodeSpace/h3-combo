@@ -1,5 +1,6 @@
 import type {
   AssetRecord,
+  BatchDeleteJobsResponse,
   ComparisonPayload,
   ImageRecipe,
   JobListResponse,
@@ -376,6 +377,27 @@ export async function cancelJob(jobId: string): Promise<JobProgressSnapshot> {
   const { data } = await apiRequest<JobProgressSnapshot>(
     `/jobs/${encodeURIComponent(jobId)}/cancel`,
     { method: "POST" }
+  );
+  return data;
+}
+
+export async function deleteServerJob(jobId: string): Promise<void> {
+  await apiRequest<null>(`/jobs/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function batchDeleteServerJobs(payload: {
+  job_ids?: string[] | null;
+  owner_id?: string | null;
+}): Promise<BatchDeleteJobsResponse> {
+  const { data } = await apiRequest<BatchDeleteJobsResponse>(
+    "/jobs/batch-delete",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
   );
   return data;
 }

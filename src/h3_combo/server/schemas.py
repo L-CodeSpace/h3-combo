@@ -422,10 +422,40 @@ class JobListResponse(BaseModel):
     owners: tuple[JobOwnerSummary, ...] = ()
 
 
+class BatchDeleteJobsRequest(BaseModel):
+    """批量真删除历史任务及其磁盘产物。job_ids 省略时清空当前权限范围内所有已结束任务。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    job_ids: tuple[str, ...] | None = Field(
+        default=None,
+        max_length=500,
+        description="待删除的 job_id 列表；省略或为 null 时清空当前权限范围下全部已结束任务。",
+    )
+    owner_id: str | None = Field(
+        default=None,
+        description="仅管理员清空全部时生效：限定仅清空指定用户 ID（或 __legacy__）的产物。",
+    )
+
+
+class BatchDeleteJobsResponse(BaseModel):
+    """批量真删除任务结果汇总。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    deleted_ids: list[str]
+    skipped_running_ids: list[str]
+    denied_or_missing_ids: list[str]
+    deleted_count: int
+    message: str
+
+
 __all__ = [
     "ArtifactMeta",
     "ArtifactToAssetRequest",
     "AssetRecord",
+    "BatchDeleteJobsRequest",
+    "BatchDeleteJobsResponse",
     "BenchmarkRequest",
     "JobArtifactsResponse",
     "JobListResponse",

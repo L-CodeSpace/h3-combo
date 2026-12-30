@@ -120,6 +120,7 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
             onRefreshJob={jobMonitor.refreshOneJob}
             onCancelJob={jobMonitor.cancelOneJob}
             onRemoveJob={jobMonitor.removeJob}
+            onBatchDeleteJobs={jobMonitor.batchDeleteJobs}
             onLoadMore={jobMonitor.loadMoreHistory}
             onClearHistory={jobMonitor.clearHistory}
             onReuseJob={(entry) => workbenchRef.current?.applyReuseJob(entry)}

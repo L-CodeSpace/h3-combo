@@ -1,4 +1,5 @@
 import {
+  CheckSquare,
   ChevronDown,
   Filter,
   Fingerprint,
@@ -82,9 +83,10 @@ interface JobsPanelProps {
   onClearLookup: () => void;
   onRefreshJob: (jobId: string) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
-  onRemoveJob: (jobId: string) => void;
+  onRemoveJob: (jobId: string) => Promise<void>;
+  onBatchDeleteJobs: (jobIds: string[]) => Promise<void>;
   onLoadMore: () => Promise<void>;
-  onClearHistory: () => void;
+  onClearHistory: () => Promise<void>;
   onReuseJob: (entry: StoredJobEntry) => void;
   onRerollJob: (entry: StoredJobEntry) => void;
   onAddArtifactRef: (
@@ -119,6 +121,7 @@ export function JobsPanel({
   onRefreshJob,
   onCancelJob,
   onRemoveJob,
+  onBatchDeleteJobs,
   onLoadMore,
   onClearHistory,
   onReuseJob,
@@ -131,6 +134,10 @@ export function JobsPanel({
     null
   );
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [confirmBatchOpen, setConfirmBatchOpen] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [identityDialogOpen, setIdentityDialogOpen] = useState(false);
 
   // 本地缓存历史搜索、类型筛选与排版布局（卡片 / 列表）
@@ -178,6 +185,49 @@ export function JobsPanel({
   const fetchedCount = Math.min(storedJobs.length, fetchedWindowSize);
   const remaining = Math.max(0, totalAvailable - fetchedCount);
   const hasFilter = historyQuery.trim().length > 0 || historyKind !== "all";
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const visibleIds = useMemo(
+    () => filteredEntries.map(({ meta }) => meta.job_id),
+    [filteredEntries]
+  );
+
+  const toggleSelectId = (jobId: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(jobId) ? prev.filter((id) => id !== jobId) : [...prev, jobId]
+    );
+  };
+
+  const handleToggleSelectMode = () => {
+    setSelectMode((prev) => {
+      if (prev) setSelectedIds([]);
+      return !prev;
+    });
+  };
+
+  const handleConfirmBatchDelete = async () => {
+    if (selectedIds.length === 0) return;
+    setIsDeleting(true);
+    try {
+      await onBatchDeleteJobs(selectedIds);
+      setSelectedIds([]);
+      setSelectMode(false);
+      setConfirmBatchOpen(false);
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  const handleConfirmClearAll = async () => {
+    setIsDeleting(true);
+    try {
+      await onClearHistory();
+      setSelectedIds([]);
+      setSelectMode(false);
+      setConfirmClearOpen(false);
+    } finally {
+      setIsDeleting(false);
+    }
+  };
 
   const handleLookupSubmit = async (evt: React.FormEvent) => {
     evt.preventDefault();
@@ -421,7 +471,60 @@ export function JobsPanel({
                     <span>列表</span>
                   </button>
                 </div>
+
+                {storedJobs.length > 0 && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={selectMode ? "default" : "outline"}
+                    onClick={handleToggleSelectMode}
+                    className="h-7 gap-1 px-2 text-xs"
+                  >
+                    <CheckSquare className="size-3.5" />
+                    <span>{selectMode ? "退出批量" : "批量删除"}</span>
+                  </Button>
+                )}
               </div>
+            </div>
+          )}
+
+          {selectMode && storedJobs.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-primary/5 px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-foreground tabular-nums">
+                  已勾选 {selectedIds.length} 条产物
+                </span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => setSelectedIds(visibleIds)}
+                  disabled={visibleIds.length === 0}
+                >
+                  全选当前 ({visibleIds.length})
+                </Button>
+                {selectedIds.length > 0 && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => setSelectedIds([])}
+                  >
+                    取消全选
+                  </Button>
+                )}
+              </div>
+              <Button
+                type="button"
+                size="xs"
+                variant="destructive"
+                disabled={selectedIds.length === 0 || isDeleting}
+                onClick={() => setConfirmBatchOpen(true)}
+                className="gap-1"
+              >
+                <Trash2 className="size-3.5" />
+                永久删除所选 ({selectedIds.length})
+              </Button>
             </div>
           )}
 
@@ -508,27 +611,45 @@ export function JobsPanel({
                   const cacheEntry = jobCache[meta.job_id];
                   const unfetched =
                     !cacheEntry && originalIdx >= fetchedWindowSize;
+                  const checked = selectedSet.has(meta.job_id);
                   return (
-                    <JobCard
+                    <div
                       key={meta.job_id}
-                      jobId={meta.job_id}
-                      layout={layoutMode}
-                      meta={meta}
-                      cacheEntry={cacheEntry}
-                      allowRemove={
-                        viewerRole !== "admin" || meta.source !== "server"
-                      }
-                      unfetched={unfetched}
-                      showOwnerBadge={viewerRole === "admin"}
-                      viewerUserId={viewerUserId}
-                      onRefresh={onRefreshJob}
-                      onCancel={onCancelJob}
-                      onRemove={onRemoveJob}
-                      onPreviewArtifact={setPreviewArtifact}
-                      onReuseJob={onReuseJob}
-                      onRerollJob={onRerollJob}
-                      onAddArtifactRef={onAddArtifactRef}
-                    />
+                      className={cn(
+                        "relative rounded-xl",
+                        selectMode && checked && "ring-2 ring-primary ring-offset-1 ring-offset-background"
+                      )}
+                    >
+                      {selectMode && (
+                        <button
+                          type="button"
+                          onClick={() => toggleSelectId(meta.job_id)}
+                          aria-pressed={checked}
+                          aria-label={`选择任务 ${meta.job_id.slice(0, 8)}`}
+                          className="absolute top-2 left-2 z-20 flex items-center gap-1.5 rounded-md border border-border bg-background/95 px-2 py-1 text-[11px] font-medium shadow-xs backdrop-blur-xs hover:border-primary"
+                        >
+                          <Checkbox checked={checked} />
+                          <span>{checked ? "已选" : "选择"}</span>
+                        </button>
+                      )}
+                      <JobCard
+                        jobId={meta.job_id}
+                        layout={layoutMode}
+                        meta={meta}
+                        cacheEntry={cacheEntry}
+                        allowRemove={!selectMode}
+                        unfetched={unfetched}
+                        showOwnerBadge={viewerRole === "admin"}
+                        viewerUserId={viewerUserId}
+                        onRefresh={onRefreshJob}
+                        onCancel={onCancelJob}
+                        onRemove={(jid) => void onRemoveJob(jid)}
+                        onPreviewArtifact={setPreviewArtifact}
+                        onReuseJob={onReuseJob}
+                        onRerollJob={onRerollJob}
+                        onAddArtifactRef={onAddArtifactRef}
+                      />
+                    </div>
                   );
                 })}
               </AnimatePresence>
@@ -564,11 +685,12 @@ export function JobsPanel({
                   type="button"
                   size="sm"
                   variant="destructive"
+                  disabled={isDeleting}
                   onClick={() => setConfirmClearOpen(true)}
                   className="gap-1"
                 >
                   <Trash2 className="size-3.5" />
-                  清空本地记录
+                  清空已结束产物
                 </Button>
               </div>
             </div>
@@ -596,15 +718,13 @@ export function JobsPanel({
         />
       )}
 
-      {/* Clear Local History Confirmation Dialog */}
-      <Dialog open={confirmClearOpen} onOpenChange={setConfirmClearOpen}>
+      {/* Batch Delete Selected Confirmation Dialog */}
+      <Dialog open={confirmBatchOpen} onOpenChange={setConfirmBatchOpen}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
-            <DialogTitle>清空本地任务记录？</DialogTitle>
+            <DialogTitle>永久删除所选 {selectedIds.length} 条产物？</DialogTitle>
             <DialogDescription>
-              此操作仅清除浏览器 localStorage 中保存的 {storedJobs.length} 条
-              job_id、提示词、参数及缓存缩略图，不会删除服务器上的已生成产物；若记有
-              job_id 仍可随时重新查询。
+              将同时永久删除服务器磁盘上的成片文件与任务记录（不可恢复），正在排队或生成中的任务会自动跳过。
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -612,6 +732,39 @@ export function JobsPanel({
               type="button"
               variant="outline"
               size="sm"
+              disabled={isDeleting}
+              onClick={() => setConfirmBatchOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={isDeleting}
+              onClick={() => void handleConfirmBatchDelete()}
+            >
+              {isDeleting ? "删除中..." : "确认永久删除"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Clear All Finished Artifacts Confirmation Dialog */}
+      <Dialog open={confirmClearOpen} onOpenChange={setConfirmClearOpen}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>永久清空全部已结束产物？</DialogTitle>
+            <DialogDescription>
+              此操作将永久删除当前视图下服务器磁盘上的已结束产物文件及本地历史记录（不可恢复）；正在排队或执行中的任务会自动保留。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={isDeleting}
               onClick={() => setConfirmClearOpen(false)}
             >
               取消
@@ -620,12 +773,10 @@ export function JobsPanel({
               type="button"
               variant="destructive"
               size="sm"
-              onClick={() => {
-                onClearHistory();
-                setConfirmClearOpen(false);
-              }}
+              disabled={isDeleting}
+              onClick={() => void handleConfirmClearAll()}
             >
-              确认清空
+              {isDeleting ? "清空中..." : "确认永久清空"}
             </Button>
           </DialogFooter>
         </DialogContent>

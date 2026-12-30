@@ -25,6 +25,8 @@ from h3_combo.server.deps import (
     resolve_assets_or_404,
 )
 from h3_combo.server.schemas import (
+    BatchDeleteJobsRequest,
+    BatchDeleteJobsResponse,
     BenchmarkRequest,
     JobArtifactsResponse,
     JobListResponse,
@@ -334,17 +336,55 @@ def cancel_job(job_id: str, container: ContainerDep) -> JobProgressSnapshot:
     "/jobs/{job_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     operation_id="deleteJob",
-    summary="删除已结束的历史任务及其产物",
+    summary="永久删除已结束的历史任务及其磁盘产物",
     tags=["进度监控"],
 )
-def delete_job(job_id: str, container: ContainerDep) -> Response:
+def delete_job(job_id: str, container: ContainerDep, identity: ClientIdentityDep) -> Response:
     try:
-        container.queue.delete_job(job_id)
+        container.queue.delete_job(
+            job_id,
+            owner_id=identity.user_id,
+            is_admin=identity.is_admin,
+        )
     except JobNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except BenchmarkBusyError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/jobs/batch-delete",
+    response_model=BatchDeleteJobsResponse,
+    operation_id="batchDeleteJobs",
+    summary="批量永久删除已结束的历史任务及其磁盘产物（自动跳过运行/排队任务）",
+    tags=["进度监控"],
+)
+def batch_delete_jobs(
+    body: BatchDeleteJobsRequest,
+    container: ContainerDep,
+    identity: ClientIdentityDep,
+) -> BatchDeleteJobsResponse:
+    deleted, skipped_running, denied_or_missing = container.queue.batch_delete_jobs(
+        job_ids=body.job_ids,
+        owner_id=identity.user_id,
+        is_admin=identity.is_admin,
+        target_owner_id=body.owner_id if identity.is_admin else None,
+    )
+    parts = [f"已永久删除 {len(deleted)} 条任务产物"]
+    if skipped_running:
+        parts.append(f"跳过 {len(skipped_running)} 条进行中任务")
+    if denied_or_missing:
+        parts.append(f"忽略 {len(denied_or_missing)} 条无权或不存在记录")
+    return BatchDeleteJobsResponse(
+        deleted_ids=deleted,
+        skipped_running_ids=skipped_running,
+        denied_or_missing_ids=denied_or_missing,
+        deleted_count=len(deleted),
+        message="，".join(parts) + "。",
+    )
 
 
 @router.get(
