@@ -231,26 +231,30 @@ export function TelaImageTab({
     if (!recipe || !catalog || recipe.model !== "tela-image") return null;
     const currentRecipe = recipe;
     return (
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="w-16 text-xs text-muted-foreground">{title}</span>
-        {values.map((value) => (
-          <Button
-            key={String(value)}
-            type="button"
-            size="xs"
-            variant={currentRecipe[key] === value ? "default" : "outline"}
-            aria-pressed={currentRecipe[key] === value}
-            disabled={value === "spark" && !canSpark}
-            onClick={() =>
-              onChange({
-                ...draft,
-                custom: { ...currentRecipe, [key]: value },
-              })
-            }
-          >
-            {catalog.labels[String(value)] ?? String(value)}
-          </Button>
-        ))}
+      <div className="flex items-start gap-2">
+        <span className="w-16 shrink-0 pt-1 text-xs text-muted-foreground">
+          {title}
+        </span>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+          {values.map((value) => (
+            <Button
+              key={String(value)}
+              type="button"
+              size="xs"
+              variant={currentRecipe[key] === value ? "default" : "outline"}
+              aria-pressed={currentRecipe[key] === value}
+              disabled={value === "spark" && !canSpark}
+              onClick={() =>
+                onChange({
+                  ...draft,
+                  custom: { ...currentRecipe, [key]: value },
+                })
+              }
+            >
+              {catalog.labels[String(value)] ?? String(value)}
+            </Button>
+          ))}
+        </div>
       </div>
     );
   }

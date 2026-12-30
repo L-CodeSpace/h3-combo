@@ -855,18 +855,22 @@ class VramPriorityJobQueue:
     def _run_tela(self, rec: _JobRecord, recipe: VideoRecipe | ImageRecipe) -> None:
         report = self._make_progress_reporter(rec)
 
-        def notify(message: str, fraction: float | None) -> None:
+        def notify(message: str, fraction: float | None, step_num: int | None = None) -> None:
             logger.info("Tela [%s] %s", rec.job_id[:8], message)
             with self._lock:
                 rec.stage_progress = fraction
-                report(JobStage.TELA, 0, rec.total_steps, message)
+                step_val = rec.step if step_num is None else max(0, min(rec.total_steps, step_num))
+                report(JobStage.TELA, step_val, rec.total_steps, message)
+
+        def mock_notify(message: str, fraction: float | None) -> None:
+            notify(message, fraction, None)
 
         image = isinstance(recipe, ImageRecipe)
         output = rec.output_dir / ("output.png" if image else "output.mp4")
 
         if self._hardware.effective_engine == EngineMode.MOCK:
             try:
-                metrics, outputs = _render_mock_tela(rec, recipe, output, notify)
+                metrics, outputs = _render_mock_tela(rec, recipe, output, mock_notify)
             except InterruptedError:
                 if not rec.cancel_event.is_set():
                     raise

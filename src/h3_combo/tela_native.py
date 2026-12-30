@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import ctypes as ct
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
+
+STAGE_ENCODE_START = 0
+STAGE_ENCODE_DONE = 1
+STAGE_SAMPLE_START = 2
+STAGE_BLOCK = 3
+STAGE_STEP_X0 = 4
+STAGE_DECODE_START = 5
+STAGE_DECODE_DONE = 6
+STAGE_DONE = 7
+STAGE_CALIBRATE = 8
 
 
 class Picture(ct.Structure):
@@ -73,6 +83,50 @@ class Outputs(ct.Structure):
     ]
 
 
+class ProgressEvent(ct.Structure):
+    """Tela C ABI 实时进度事件结构体（与 engine.h::tela_progress_event 逐字节对齐）。"""
+
+    _fields_ = [
+        ("stage", ct.c_int),
+        ("step", ct.c_int),
+        ("steps", ct.c_int),
+        ("block", ct.c_int),
+        ("blocks", ct.c_int),
+        ("frames", ct.c_int),
+        ("width", ct.c_int),
+        ("height", ct.c_int),
+        ("video_t", ct.c_int),
+        ("video_h", ct.c_int),
+        ("video_w", ct.c_int),
+        ("packed_rows", ct.c_int),
+        ("resident_blocks", ct.c_int),
+        ("total_blocks", ct.c_int),
+        ("is_spark", ct.c_int),
+        ("spark_topk", ct.c_float),
+        ("cc", ct.c_int),
+        ("gpu_name", ct.c_char_p),
+        ("quant", ct.c_char_p),
+        ("vram_budget", ct.c_size_t),
+        ("stream_bytes", ct.c_size_t),
+        ("stage_ms", ct.c_double),
+        ("encode_ms", ct.c_double),
+        ("dit_ms", ct.c_double),
+        ("decode_ms", ct.c_double),
+        ("denoised", ct.c_void_p),
+        ("is_device", ct.c_int),
+        ("cuda_stream", ct.c_void_p),
+        ("label", ct.c_char_p),
+        ("decoded_rgb", ct.c_void_p),
+        ("decoded_w", ct.c_int),
+        ("decoded_h", ct.c_int),
+        ("latent_channels", ct.c_int),
+        ("step_tflops", ct.c_double),
+    ]
+
+
+PROGRESS_CB_TYPE = ct.CFUNCTYPE(None, ct.c_void_p, ct.POINTER(ProgressEvent))
+
+
 def load_library(path: Path) -> ct.CDLL:
     lib = ct.CDLL(str(path))
     lib.tela_inputs_bytes.restype = lib.tela_outputs_bytes.restype = ct.c_size_t
@@ -87,6 +141,15 @@ def load_library(path: Path) -> ct.CDLL:
         raise RuntimeError(f"Tela ABI 或输入输出结构不兼容 {layout}")
     lib.tela_open.argtypes = [ct.POINTER(ct.c_char_p), ct.c_int]
     lib.tela_open.restype = ct.c_void_p
+    if hasattr(lib, "tela_set"):
+        lib.tela_set.argtypes = [ct.c_void_p, ct.POINTER(ct.c_char_p), ct.c_int]
+        lib.tela_set.restype = ct.c_int
+    if hasattr(lib, "tela_set_progress") and hasattr(lib, "tela_progress_event_bytes"):
+        lib.tela_progress_event_bytes.restype = ct.c_size_t
+        if lib.tela_progress_event_bytes() == ct.sizeof(ProgressEvent):
+            lib.tela_set_progress.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_void_p]
+            lib.tela_set_progress.restype = None
+            lib._h3_progress_supported = True  # type: ignore[attr-defined]
     lib.tela_render.argtypes = [ct.c_void_p, ct.POINTER(Inputs), ct.POINTER(Outputs)]
     lib.tela_render.restype = ct.c_int
     lib.tela_error.argtypes = [ct.c_void_p]
@@ -108,25 +171,63 @@ def open_engine(lib: ct.CDLL, options: list[str]) -> Iterator[int]:
         lib.tela_close(engine)
 
 
+def set_options(lib: ct.CDLL, engine: int, options: list[str]) -> None:
+    """调用原生 tela_set 原地热切换参数，底层自动保留未变化的 DiT 与文本编码器权重。"""
+    if not hasattr(lib, "tela_set"):
+        raise RuntimeError("当前 Tela 运行库不支持 tela_set 原地热切换")
+    args = (ct.c_char_p * len(options))(*(opt.encode() for opt in options))
+    error = lib.tela_set(engine, args, len(args))
+    if error:
+        raise RuntimeError(lib.tela_error(engine).decode(errors="replace"))
+
+
+@contextmanager
+def progress_scope(
+    lib: ct.CDLL,
+    engine: int,
+    on_event: Callable[[int, int, int, float], None] | None,
+) -> Iterator[None]:
+    """在单次 render 期间挂载轻量原生进度回调，退出时自动清除（零额外开销）。"""
+    if on_event is None or not getattr(lib, "_h3_progress_supported", False):
+        yield
+        return
+
+    def _trampoline(_ctx: int, ptr: ct.POINTER(ProgressEvent)) -> None:  # type: ignore[valid-type]
+        if not ptr:
+            return
+        ev = ptr.contents
+        with suppress(Exception):
+            on_event(int(ev.stage), int(ev.step), int(ev.steps), float(ev.stage_ms))
+
+    cb = PROGRESS_CB_TYPE(_trampoline)
+    lib.tela_set_progress(engine, ct.cast(cb, ct.c_void_p), None)
+    try:
+        yield
+    finally:
+        lib.tela_set_progress(engine, None, None)
+
+
 def render(
     lib: ct.CDLL,
     engine: int,
     inputs: Inputs,
     variation_seed: int | None = None,
     variation_strength: int = 0,
+    on_progress: Callable[[int, int, int, float], None] | None = None,
 ) -> Outputs:
     result = Outputs()
-    if variation_seed is None:
-        error = lib.tela_render(engine, ct.byref(inputs), ct.byref(result))
-    else:
-        if not hasattr(lib, "tela_render_slerp"):
-            raise RuntimeError("当前 Tela 运行库不支持中间随机程度，请使用 0% 或 100%")
-        slerp = lib.tela_render_slerp
-        slerp.argtypes = [*lib.tela_render.argtypes, ct.c_uint64, ct.c_uint]
-        slerp.restype = ct.c_int
-        error = slerp(
-            engine, ct.byref(inputs), ct.byref(result), variation_seed, variation_strength
-        )
+    with progress_scope(lib, engine, on_progress):
+        if variation_seed is None:
+            error = lib.tela_render(engine, ct.byref(inputs), ct.byref(result))
+        else:
+            if not hasattr(lib, "tela_render_slerp"):
+                raise RuntimeError("当前 Tela 运行库不支持中间随机程度，请使用 0% 或 100%")
+            slerp = lib.tela_render_slerp
+            slerp.argtypes = [*lib.tela_render.argtypes, ct.c_uint64, ct.c_uint]
+            slerp.restype = ct.c_int
+            error = slerp(
+                engine, ct.byref(inputs), ct.byref(result), variation_seed, variation_strength
+            )
     if error:
         raise RuntimeError(lib.tela_error(engine).decode(errors="replace"))
     return result

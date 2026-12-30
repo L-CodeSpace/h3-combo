@@ -130,7 +130,7 @@ LABELS: dict[str, str] = {
     "native": "按输出尺寸生成",
     "flat": "平坦区降噪",
     "raw": "关闭降噪",
-    "min-4mp": "小图按 4 MP 生成后缩小",
+    "min-4mp": "4 MP 超采缩小",
     "auto": "自动",
     "host": "主机内存",
     "spark": "Spark",

@@ -20,7 +20,19 @@ from h3_combo import tela_assets as assets
 from h3_combo.benchmark import _inspect
 from h3_combo.benchmark_recipes import ImageRecipe, TelaAttention, VideoRecipe
 from h3_combo.pipelines.media_io import align_h3_num_frames, mux_video_and_audio_mp4
-from h3_combo.tela_native import Inputs, Outputs, Picture, load_library, open_engine, render
+from h3_combo.tela_native import (
+    STAGE_DECODE_START,
+    STAGE_ENCODE_START,
+    STAGE_SAMPLE_START,
+    STAGE_STEP_X0,
+    Inputs,
+    Outputs,
+    Picture,
+    load_library,
+    open_engine,
+    render,
+    set_options,
+)
 
 
 @dataclass(frozen=True)
@@ -404,6 +416,7 @@ def _load_picture_buffers(
 
 
 Progress = Callable[[str, float | None], None]
+StepProgress = Callable[[str, float | None, int | None], None]
 
 
 @dataclass(frozen=True)
@@ -413,6 +426,74 @@ class NativeEngine:
     case: NativeCase
     frames: int
     relay_handle: int | None = None
+    models: Path | None = None
+    tokenizer: Path | None = None
+    encode_cache: bool = False
+    preload_codecs: bool = False
+    active_options: tuple[str, ...] = ()
+
+    def build_options(self, case: NativeCase) -> list[str]:
+        opts = [
+            *case.options(),
+            "encode-cache=on" if self.encode_cache else "encode-cache=off",
+        ]
+        if self.preload_codecs:
+            opts.append("preload-codecs=on")
+        return opts
+
+    def reconfigure(
+        self,
+        next_case: NativeCase,
+        progress: Progress,
+        *,
+        hf_token: str | None = None,
+    ) -> tuple[NativeEngine, list[str], float, float]:
+        """原地热切换引擎选项：若选项完全相同耗时 0s；否则调用 tela_set 保留未变权重。"""
+        next_frames = 1 if next_case.is_image else align_h3_num_frames(next_case.duration_sec)
+        next_opts = self.build_options(next_case)
+        if tuple(next_opts) == self.active_options:
+            updated = NativeEngine(
+                lib=self.lib,
+                handle=self.handle,
+                case=next_case,
+                frames=next_frames,
+                relay_handle=self.relay_handle,
+                models=self.models,
+                tokenizer=self.tokenizer,
+                encode_cache=self.encode_cache,
+                preload_codecs=self.preload_codecs,
+                active_options=self.active_options,
+            )
+            return updated, next_opts, 0.0, 0.0
+
+        assert self.models is not None and self.tokenizer is not None
+        fetch_start = time.monotonic()
+        assets.prepare_weights(self.models, next_case.weights(), [], progress, hf_token=hf_token)
+        fetch_s = round(time.monotonic() - fetch_start, 3)
+
+        progress("原地热切换参数（复用已驻留权重）", None)
+        reconf_start = time.monotonic()
+        full_opts = [
+            "reset",
+            f"models={self.models}",
+            f"tokenizer={self.tokenizer}",
+            *next_opts,
+        ]
+        set_options(self.lib, self.handle, full_opts)
+        reconfigure_s = round(time.monotonic() - reconf_start, 3)
+        updated = NativeEngine(
+            lib=self.lib,
+            handle=self.handle,
+            case=next_case,
+            frames=next_frames,
+            relay_handle=self.relay_handle,
+            models=self.models,
+            tokenizer=self.tokenizer,
+            encode_cache=self.encode_cache,
+            preload_codecs=self.preload_codecs,
+            active_options=tuple(next_opts),
+        )
+        return updated, next_opts, fetch_s, reconfigure_s
 
     def generate(
         self,
@@ -423,6 +504,7 @@ class NativeEngine:
         variation_seed: int | None = None,
         variation_strength: int = 0,
         reference_paths: tuple[Path, ...] = (),
+        step_progress: StepProgress | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         case = self.case
         scale = 2 if case.relay_x2 else 1
@@ -459,11 +541,44 @@ class NativeEngine:
         progress(f"原生推理 · {case.steps} 步 · {size}", None)
         if 0 < variation_strength < 100 and variation_seed is None:
             raise ValueError("缺少变化种子")
+
+        on_native_event: Callable[[int, int, int, float], None] | None = None
+        if step_progress is not None:
+
+            def _handle_event(stage: int, step_idx: int, total_steps: int, stage_ms: float) -> None:
+                denom = max(1, total_steps or case.steps)
+                if stage == STAGE_ENCODE_START:
+                    step_progress("正在编码提示词与参考素材…", 0.04, 0)
+                elif stage == STAGE_SAMPLE_START:
+                    step_progress(f"开始去噪 · 0/{denom} 步 · {size}", 0.08, 0)
+                elif stage == STAGE_STEP_X0:
+                    done = min(denom, max(1, step_idx + 1))
+                    frac = 0.08 + 0.84 * (done / denom)
+                    sec_hint = f"（{stage_ms / 1000:.1f}s）" if stage_ms > 0 else ""
+                    step_progress(f"去噪第 {done}/{denom} 步{sec_hint} · {size}", frac, done)
+                elif stage == STAGE_DECODE_START:
+                    step_progress("正在 VAE 解码输出…", 0.94, denom)
+
+            on_native_event = _handle_event
+
         start = time.monotonic()
         if 0 < variation_strength < 100:
-            out = render(self.lib, self.handle, inputs, variation_seed, variation_strength)
+            if on_native_event is not None:
+                out = render(
+                    self.lib,
+                    self.handle,
+                    inputs,
+                    variation_seed,
+                    variation_strength,
+                    on_progress=on_native_event,
+                )
+            else:
+                out = render(self.lib, self.handle, inputs, variation_seed, variation_strength)
         else:
-            out = render(self.lib, self.handle, inputs)
+            if on_native_event is not None:
+                out = render(self.lib, self.handle, inputs, on_progress=on_native_event)
+            else:
+                out = render(self.lib, self.handle, inputs)
         # 显式保持参考图 buffer 引用直到 render 结束
         del ref_buffers, ref_array
         rendered = time.monotonic()
@@ -550,7 +665,10 @@ def native_session(
         "steps": case.steps,
     }
     cache_test = report.get("prompt_mode") == "cache"
+    preload_codecs = bool(report.get("preload_codecs", False))
     options = [*case.options(), "encode-cache=on" if cache_test else "encode-cache=off"]
+    if preload_codecs:
+        options.append("preload-codecs=on")
     report.update(options=options, request=body, weights=[])
     cache = models.parent / "tela-cache" if cache_test else binary.parents[2] / "cache"
     os.environ.update(TELA_OFFLINE="1", TELA_CACHE=str(cache))
@@ -561,7 +679,8 @@ def native_session(
         else report.get("slerp_library", release / "lib/libtela.so")
     )
     lib = load_library(lib_path)
-    opts = [f"models={models}", f"tokenizer={release / 'assets/qwen2-tokenizer'}", *options]
+    tokenizer_path = release / "assets/qwen2-tokenizer"
+    opts = [f"models={models}", f"tokenizer={tokenizer_path}", *options]
     start = time.monotonic()
 
     assets.prepare_weights(models, case.weights(), report["weights"], progress, hf_token=hf_token)
@@ -577,7 +696,18 @@ def native_session(
     with open_engine(lib, opts) as engine, relay as relay_handle:
         report["load_s"] = round(time.monotonic() - start, 3)
         print(f"Tela 就绪 {report['load_s']} 秒", flush=True)
-        yield NativeEngine(lib, engine, case, frames, relay_handle)
+        yield NativeEngine(
+            lib,
+            engine,
+            case,
+            frames,
+            relay_handle,
+            models=models,
+            tokenizer=tokenizer_path,
+            encode_cache=cache_test,
+            preload_codecs=preload_codecs,
+            active_options=tuple(options),
+        )
 
 
 def run_native(
