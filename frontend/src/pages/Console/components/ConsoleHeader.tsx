@@ -9,6 +9,7 @@ import {
   Sparkles,
   Sun,
   Terminal,
+  Zap,
 } from "lucide-react";
 import { motion } from "motion/react";
 import { Badge } from "@/components/ui/badge";
@@ -22,6 +23,7 @@ import type { ThemeMode } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
 import type {
   PromptLlmConfigPublic,
+  ResidentModelInfo,
   SystemStatusResponse,
 } from "../types";
 
@@ -36,6 +38,7 @@ interface ConsoleHeaderProps {
   onRefresh: () => void;
   onOpenWeightsDialog: () => void;
   onOpenLlmDialog: () => void;
+  onUseResidentModel?: (model: ResidentModelInfo) => void;
   theme: ThemeMode;
   onThemeChange: (mode: ThemeMode) => void;
 }
@@ -59,6 +62,7 @@ export function ConsoleHeader({
   onRefresh,
   onOpenWeightsDialog,
   onOpenLlmDialog,
+  onUseResidentModel,
   theme,
   onThemeChange,
 }: ConsoleHeaderProps) {
@@ -105,12 +109,51 @@ export function ConsoleHeader({
                     ? ` · ${mem.vram_allocated_gb.toFixed(1)}/${hw.total_vram_gb.toFixed(0)} GB`
                     : " · 仿真"}
                 </span>
-                {queue?.tela_resident && (
+                {queue?.tela_resident && !queue.resident_model && (
                   <span className="rounded-full bg-emerald-500/20 px-1.5 text-[10px]">
-                    已驻留
+                    {queue.tela_parked ? "热停泊" : "已驻留"}
                   </span>
                 )}
               </Badge>
+            )}
+
+            {queue?.resident_model && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUseResidentModel?.(queue.resident_model!)
+                      }
+                      className={cn(
+                        "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-all hover:shadow-2xs focus-visible:outline-2 focus-visible:outline-ring",
+                        queue.tela_parked
+                          ? "border-sky-500/45 bg-sky-500/12 text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
+                          : "border-emerald-500/50 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/22 dark:text-emerald-300"
+                      )}
+                    />
+                  }
+                >
+                  <Zap className="size-3 shrink-0 fill-current" />
+                  <span className="whitespace-nowrap">
+                    {queue.tela_parked ? "热停泊" : "显存中"}:{" "}
+                    {queue.resident_model.short_label}
+                  </span>
+                  <span className="hidden rounded-full bg-background/70 px-1.5 py-[1px] text-[10px] sm:inline">
+                    立即使用
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  <p className="font-medium">
+                    点击立即切换使用（
+                    {queue.tela_parked ? "主机内存秒恢复" : "显存零重载"}）
+                  </p>
+                  <p className="text-[11px] opacity-85">
+                    {queue.resident_model.detail_label}
+                  </p>
+                </TooltipContent>
+              </Tooltip>
             )}
 
             <Button

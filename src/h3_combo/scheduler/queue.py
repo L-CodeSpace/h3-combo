@@ -149,6 +149,62 @@ class JobProgressSnapshot(BaseModel):
     error: str | None = Field(description="失败时的错误详情（成功时为 null）。")
 
 
+class ResidentModelInfo(BaseModel):
+    """当前驻留于显存（或热停泊于主机内存）的 Tela 模型信息，供顶部栏展示与一键切换使用。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tab: Literal["tela", "image_tela"] = Field(description="对应工作台主标签页。")
+    model_id: str = Field(description="底层模型标识（如 ideogram-4.6 / tela-image / tela-int8）。")
+    short_label: str = Field(description="顶部状态栏展示的精简模型名。")
+    detail_label: str = Field(description="完整配方说明（用于悬停提示）。")
+    video_mode: Literal["t2v", "fl2va", "ref2va"] | None = Field(
+        default=None, description="视频模型对应的创作模式。"
+    )
+    recipe: dict[str, Any] = Field(
+        default_factory=dict, description="完整配方字典，点击后直接回填实现零重载复用。"
+    )
+
+
+def _build_resident_model_info(
+    recipe: VideoRecipe | ImageRecipe,
+    video_mode: str | None = None,
+) -> ResidentModelInfo:
+    if isinstance(recipe, ImageRecipe):
+        short = "Ideogram 4.6" if recipe.model == "ideogram-4.6" else "H3-Image"
+        return ResidentModelInfo(
+            tab="image_tela",
+            model_id=recipe.model,
+            short_label=short,
+            detail_label=recipe.label,
+            video_mode=None,
+            recipe=recipe.model_dump(),
+        )
+
+    eff_mode: Literal["t2v", "fl2va", "ref2va"]
+    if recipe.model == "tela-ref2va-int8":
+        eff_mode = "ref2va"
+        short = "Ref2VA · Pika Flex" if recipe.sampler == "pika6" else "Ref2VA · AnyFlow"
+    else:
+        eff_mode = "fl2va" if video_mode == "fl2va" else "t2v"
+        if recipe.decoder == "dwd":
+            short = f"π-H3 1.5 DWD {recipe.steps}步"
+        elif recipe.sampler in ("piflow2", "piflow4"):
+            short = f"π-H3 1.5 {recipe.steps}步"
+        elif recipe.sampler in ("anyflow4", "anyflow6"):
+            short = f"AnyFlow {recipe.steps}步"
+        else:
+            short = "Turbo 4步"
+    return ResidentModelInfo(
+        tab="tela",
+        model_id=recipe.model,
+        short_label=short,
+        detail_label=recipe.label,
+        video_mode=eff_mode,
+        recipe=recipe.model_dump(),
+    )
+
+
 class QueueSummary(BaseModel):
     """匿名队列深度统计，绝不暴露其他用户的 job_id 或产物信息。"""
 
@@ -158,6 +214,7 @@ class QueueSummary(BaseModel):
     tela_parked: bool = False
     tela_idle_s: int = 0
     tela_idle_remaining_s: float | None = None
+    resident_model: ResidentModelInfo | None = None
     total_queued: int = Field(description="当前总排队任务数。")
     running_feature: FeatureId | None = Field(description="当前正在 GPU 上运行的功能 ID。")
     queued_by_feature: dict[FeatureId, int] = Field(description="按功能统计的排队任务数。")
@@ -938,20 +995,34 @@ class VramPriorityJobQueue:
                 rec = self._jobs[jid]
                 by_feat[rec.feature_id] = by_feat.get(rec.feature_id, 0) + 1
 
-            running_feature = (
-                self._jobs[self._running_job_id].feature_id
+            running_rec = (
+                self._jobs[self._running_job_id]
                 if self._running_job_id and self._running_job_id in self._jobs
                 else None
             )
+            running_feature = running_rec.feature_id if running_rec is not None else None
             tela_active = self.tela_active
             resident = bool(self._tela.key) if tela_active else self._tela.ready
             parked = (not tela_active) and self._tela.parked
             remaining = self._tela.idle_remaining_s if (resident and not tela_active) else None
+            resident_model: ResidentModelInfo | None = None
+            if tela_active and running_rec is not None and running_rec.tela_recipe is not None:
+                raw_mode = running_rec.payload.get("mode")
+                resident_model = _build_resident_model_info(
+                    running_rec.tela_recipe,
+                    raw_mode if isinstance(raw_mode, str) else None,
+                )
+            elif resident and self._tela.active_recipe is not None:
+                resident_model = _build_resident_model_info(
+                    self._tela.active_recipe,
+                    self._tela.active_video_mode,
+                )
             return QueueSummary(
                 tela_resident=resident,
                 tela_parked=parked,
                 tela_idle_remaining_s=remaining,
                 tela_idle_s=self._tela.idle_s,
+                resident_model=resident_model,
                 total_queued=len(self._pending_ids),
                 running_feature=running_feature,
                 queued_by_feature=by_feat,
@@ -1186,6 +1257,10 @@ class VramPriorityJobQueue:
         first_frame_raw = rec.payload.get("first_frame_path")
         last_frame_raw = rec.payload.get("last_frame_path")
         audio_mode_raw = rec.payload.get("audio_mode", "auto")
+        raw_vmode = rec.payload.get("mode")
+        eff_vmode: Literal["t2v", "fl2va", "ref2va"] | None = (
+            raw_vmode if raw_vmode in ("t2v", "fl2va", "ref2va") else None
+        )
         try:
             metrics = self._tela.generate(
                 recipe,
@@ -1207,6 +1282,7 @@ class VramPriorityJobQueue:
                 first_frame_path=Path(first_frame_raw) if first_frame_raw else None,
                 last_frame_path=Path(last_frame_raw) if last_frame_raw else None,
                 audio_mode=audio_mode_raw,
+                video_mode=eff_vmode,
             )
         except InterruptedError:
             if not rec.cancel_event.is_set():

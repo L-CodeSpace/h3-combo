@@ -96,11 +96,21 @@ export interface LiveMemoryTelemetry {
   ram_available_gb: number;
 }
 
+export interface ResidentModelInfo {
+  tab: WorkbenchTab;
+  model_id: string;
+  short_label: string;
+  detail_label: string;
+  video_mode?: VideoCreationMode | null;
+  recipe: Record<string, unknown>;
+}
+
 export interface QueueSummary {
   tela_resident: boolean;
   tela_parked?: boolean;
   tela_idle_s: number;
   tela_idle_remaining_s: number | null;
+  resident_model?: ResidentModelInfo | null;
   total_queued: number;
   running_feature: FeatureId | null;
   queued_by_feature: Partial<Record<FeatureId, number>>;

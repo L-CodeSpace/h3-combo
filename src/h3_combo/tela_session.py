@@ -418,6 +418,8 @@ class TelaSession:
         self.cache_dir = cache_dir
         self.last_used = 0.0
         self.key: tuple[Any, ...] | None = None
+        self.active_recipe: Recipe | None = None
+        self.active_video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None
         self._parked = False
         self._parked_at = 0.0
         self._runtime_cache: dict[str, Any] | None = None
@@ -487,6 +489,8 @@ class TelaSession:
         process, channel = self._process, self._channel
         had_proc = process is not None
         self.key = None
+        self.active_recipe = None
+        self.active_video_mode = None
         self._parked = False
         self._parked_at = 0.0
         if channel:
@@ -549,6 +553,7 @@ class TelaSession:
         first_frame_path: Path | None = None,
         last_frame_path: Path | None = None,
         audio_mode: RequestedAudioMode = "auto",
+        video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None,
     ) -> dict[str, Any]:
         start = time.monotonic()
         image = isinstance(recipe, ImageRecipe)
@@ -612,6 +617,8 @@ class TelaSession:
             raise
         else:
             self.key = key
+            self.active_recipe = recipe
+            self.active_video_mode = None if image else video_mode
             self._parked = False
             self._parked_at = 0.0
             self.last_used = time.monotonic()

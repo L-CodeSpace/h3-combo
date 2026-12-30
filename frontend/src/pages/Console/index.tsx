@@ -55,6 +55,13 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
         }}
         onOpenWeightsDialog={() => setWeightsDialogOpen(true)}
         onOpenLlmDialog={() => setLlmDialogOpen(true)}
+        onUseResidentModel={(model) => {
+          setActiveView("studio");
+          workbenchRef.current?.applyResidentModel(
+            model,
+            Boolean(consoleData.systemStatus?.queue.tela_parked)
+          );
+        }}
         theme={theme}
         onThemeChange={onThemeChange}
       />
