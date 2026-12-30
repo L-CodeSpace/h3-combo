@@ -571,10 +571,15 @@ class TelaSession:
         prev_unload_s = 0.0
         spawn_t0 = time.monotonic()
         spawned_new = False
+        prev_label = self.active_recipe.label if self.active_recipe is not None else None
+        next_label = recipe.label
         try:
             if not self.ready or self.key != key:
                 prev_unload_s = self.close()
-                notify("首次装载或切换 Tela 引擎家族", None, 0)
+                if prev_label:
+                    notify(f"正在卸载 {prev_label} 并切换载入 {next_label}…", None, 0)
+                else:
+                    notify(f"首次装载 Tela 引擎（{next_label}）…", None, 0)
                 self._start(recipe, init_params)
                 spawned_new = True
             elif self._parked:

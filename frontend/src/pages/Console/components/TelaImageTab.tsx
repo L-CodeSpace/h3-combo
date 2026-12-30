@@ -21,6 +21,10 @@ import type {
   ImageRecipe,
   MattingModelId,
 } from "../types";
+import {
+  BackboneSwitchNotice,
+  imageRecipeToSwitchTarget,
+} from "./BackboneSwitchNotice";
 import { FileDropZone } from "./FileDropZone";
 import { ParameterSlider } from "./ParameterSlider";
 import {
@@ -89,6 +93,7 @@ export function TelaImageTab({
   system,
   onSubmit,
   refresh,
+  onUseResidentModel,
   resolveAssetId,
   enhanceAction,
   ideogramUploadedMentions,
@@ -637,6 +642,13 @@ export function TelaImageTab({
               {problem}
             </p>
           )}
+
+          <BackboneSwitchNotice
+            resident={queue?.resident_model}
+            parked={Boolean(queue?.tela_parked)}
+            target={imageRecipeToSwitchTarget(recipe)}
+            onUseResidentModel={onUseResidentModel}
+          />
 
           <Button
             type="button"

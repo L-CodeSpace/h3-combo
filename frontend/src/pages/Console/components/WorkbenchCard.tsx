@@ -566,51 +566,56 @@ export function WorkbenchCard({
     }
   };
 
+  const applyResidentModel = useCallback(
+    (model: ResidentModelInfo, parked = false) => {
+      if (model.tab === "image_tela") {
+        const isIdeogram = model.model_id === "ideogram-4.6";
+        const parsedImg = readImageRecipe(model.recipe);
+        setActiveTab("image_tela");
+        setTelaImage((prev) => ({
+          ...prev,
+          modelFamily: isIdeogram ? "ideogram-4.6" : "tela-image",
+          steps: isIdeogram ? (parsedImg?.steps ?? prev.steps) : null,
+          snapback: isIdeogram
+            ? parsedImg?.snapback !== "off"
+            : prev.snapback,
+          mode: !isIdeogram && parsedImg ? "custom" : prev.mode,
+          custom: !isIdeogram && parsedImg ? parsedImg : prev.custom,
+        }));
+      } else {
+        const parsedVid = readTelaRecipe(model.recipe);
+        const isRef2va =
+          model.model_id === "tela-ref2va-int8" ||
+          model.video_mode === "ref2va";
+        const nextMode = isRef2va
+          ? "ref2va"
+          : model.video_mode === "fl2va"
+            ? "fl2va"
+            : "t2v";
+        setActiveTab("tela");
+        setTela((prev) => ({
+          ...prev,
+          videoMode: nextMode,
+          steps: null,
+          recipe: !isRef2va && parsedVid ? parsedVid : prev.recipe,
+          ref2vaRecipe: isRef2va && parsedVid ? parsedVid : prev.ref2vaRecipe,
+          batch: false,
+        }));
+      }
+      toast.success(
+        parked
+          ? `已切换至热停泊模型：${model.short_label}（秒级恢复）`
+          : `已切换至显存驻留模型：${model.short_label}（零重载直出）`
+      );
+      scrollIntoViewSmooth();
+    },
+    []
+  );
+
   useImperativeHandle(
     workbenchRef,
     () => ({
-      applyResidentModel(model: ResidentModelInfo, parked = false) {
-        if (model.tab === "image_tela") {
-          const isIdeogram = model.model_id === "ideogram-4.6";
-          const parsedImg = readImageRecipe(model.recipe);
-          setActiveTab("image_tela");
-          setTelaImage((prev) => ({
-            ...prev,
-            modelFamily: isIdeogram ? "ideogram-4.6" : "tela-image",
-            steps: isIdeogram ? (parsedImg?.steps ?? prev.steps) : null,
-            snapback: isIdeogram
-              ? parsedImg?.snapback !== "off"
-              : prev.snapback,
-            mode: !isIdeogram && parsedImg ? "custom" : prev.mode,
-            custom: !isIdeogram && parsedImg ? parsedImg : prev.custom,
-          }));
-        } else {
-          const parsedVid = readTelaRecipe(model.recipe);
-          const isRef2va =
-            model.model_id === "tela-ref2va-int8" ||
-            model.video_mode === "ref2va";
-          const nextMode = isRef2va
-            ? "ref2va"
-            : model.video_mode === "fl2va"
-              ? "fl2va"
-              : "t2v";
-          setActiveTab("tela");
-          setTela((prev) => ({
-            ...prev,
-            videoMode: nextMode,
-            steps: null,
-            recipe: !isRef2va && parsedVid ? parsedVid : prev.recipe,
-            ref2vaRecipe: isRef2va && parsedVid ? parsedVid : prev.ref2vaRecipe,
-            batch: false,
-          }));
-        }
-        toast.success(
-          parked
-            ? `已切换至热停泊模型：${model.short_label}（秒级恢复）`
-            : `已切换至显存驻留模型：${model.short_label}（零重载直出）`
-        );
-        scrollIntoViewSmooth();
-      },
+      applyResidentModel,
 
       applyReuseJob(entry: StoredJobEntry, randomizeSeed = false) {
         const p = entry.params;
@@ -957,6 +962,8 @@ export function WorkbenchCard({
     error: catalogError,
     system,
     refresh,
+    onUseResidentModel: (model: ResidentModelInfo) =>
+      applyResidentModel(model, Boolean(system?.queue.tela_parked)),
     onSubmit: onJobSubmitted,
   };
 

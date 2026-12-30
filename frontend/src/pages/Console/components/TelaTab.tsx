@@ -18,12 +18,17 @@ import type {
   CachedArtifactSummary,
   JobProgressSnapshot,
   RecipeCatalog,
+  ResidentModelInfo,
   StoredJobParams,
   SystemStatusResponse,
   VideoAudioMode,
   VideoCreationMode,
   VideoRecipe,
 } from "../types";
+import {
+  BackboneSwitchNotice,
+  videoRecipeToSwitchTarget,
+} from "./BackboneSwitchNotice";
 import { FileDropZone } from "./FileDropZone";
 import { ParameterSlider } from "./ParameterSlider";
 import {
@@ -73,6 +78,7 @@ export interface TelaControls {
   error: string;
   system: SystemStatusResponse | null;
   refresh: () => void;
+  onUseResidentModel?: (model: ResidentModelInfo) => void;
   onSubmit: (
     job: JobProgressSnapshot,
     prompt: string,
@@ -142,6 +148,7 @@ export function TelaTab({
   onChange,
   system,
   refresh,
+  onUseResidentModel,
   onSubmit,
   catalog,
   error,
@@ -923,6 +930,13 @@ export function TelaTab({
               {problem}
             </p>
           )}
+
+          <BackboneSwitchNotice
+            resident={queue?.resident_model}
+            parked={Boolean(queue?.tela_parked)}
+            target={videoRecipeToSwitchTarget(recipe)}
+            onUseResidentModel={onUseResidentModel}
+          />
 
           <Button
             type="button"

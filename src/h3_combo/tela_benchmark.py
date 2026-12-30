@@ -87,6 +87,13 @@ class NativeCase:
         return self.checkpoint == assets.REF2VA_INT8
 
     @property
+    def uses_branch_lora(self) -> bool:
+        if self.is_image or self.is_dwd or self.adapter is None:
+            return False
+        int4 = self.checkpoint == assets.INT4
+        return not (self.use_piflow and not int4)
+
+    @property
     def needs_video_encoder(self) -> bool:
         return (
             self.is_ref2va or self.first_frame_path is not None or self.last_frame_path is not None
@@ -317,7 +324,7 @@ class NativeCase:
         assert self.adapter is not None
         # pi-H3 1.5 含 DiT 权重覆盖层，INT8 必须 :fold；纯低秩 LoRA（AnyFlow / Pika / Turbo）
         # 使用 :branch 跳过 20 GiB 反量化+重量化，切 LoRA 时走 WeightAction::rebranch。
-        mode = "fold" if (self.use_piflow and not int4) else "branch"
+        mode = "branch" if self.uses_branch_lora else "fold"
         sampler = "piflow" if self.use_piflow else "euler"
         return [*opts, f"sampler={sampler}", f"lora={self.adapter.name}:1.0:{mode}"]
 
@@ -606,7 +613,21 @@ class NativeEngine:
         assets.prepare_weights(self.models, next_case.weights(), [], progress, hf_token=hf_token)
         fetch_s = round(time.monotonic() - fetch_start, 3)
 
-        progress("原地热切换参数（复用已驻留权重）", None)
+        ckpt_changed = next_case.checkpoint != self.case.checkpoint
+        adapter_changed = (
+            next_case.adapter != self.case.adapter or next_case.is_dwd != self.case.is_dwd
+        )
+        if ckpt_changed:
+            progress(
+                f"正在切换 DiT 主干（卸载旧主干并载入 {next_case.checkpoint.name}，复用编码器）…",
+                None,
+            )
+        elif adapter_changed and next_case.uses_branch_lora and self.case.uses_branch_lora:
+            progress("正在热切换 LoRA 分支适配器（同主干零重载，约 6s）…", None)
+        elif adapter_changed:
+            progress("正在同主干重新融合加速适配器…", None)
+        else:
+            progress("原地热切换参数（复用已驻留权重）", None)
         reconf_start = time.monotonic()
         full_opts = [
             "reset",
