@@ -9,6 +9,7 @@ const stages: [RecipeField, string][] = [
   ["spectral", "分辨率策略"],
   ["decoder", "视频解码"],
   ["refiner", "文本精炼器驻留"],
+  ["upscaler", "视频超分"],
 ];
 export const selectClass =
   "h-8 w-full min-w-0 rounded-md border border-input bg-background px-1.5 text-xs text-foreground focus-visible:ring-2 focus-visible:ring-ring";

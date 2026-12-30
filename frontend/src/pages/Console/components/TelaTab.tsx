@@ -49,6 +49,8 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit, catalog, e
   if (!cuda) problem = "请连接 Linux CUDA 实例";
   else if (!catalog || !recipe) problem = error || "正在获取技术组合…";
   else if (!catalog.choices.some((r) => matches(r, recipe))) problem = "组合不可用，请恢复默认";
+  else if (recipe.upscaler === "relayvsr-x2" && resolution !== "720p")
+    problem = "RelayVSR ×2 仅支持 720p 输出";
   else if (prompts.length > 10 || prompts.some((s) => s.length > 4000 || s.includes("\0")))
     problem = "每批最多 10 条，每条最多 4000 字，不支持空字符";
   else problem = noiseProblem(draft, system?.hardware);
@@ -153,10 +155,11 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit, catalog, e
         {problem && <p className="text-xs text-destructive" role="alert">{problem}</p>}
         {catalog && recipe && (
           <details className="rounded-lg border bg-muted/20 p-3 text-xs">
-            <summary className="cursor-pointer">自定义技术组合 · {catalog.labels[recipe.model]} · {catalog.labels[recipe.encoder]} · {catalog.labels[recipe.decoder]}</summary>
-            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+            <summary className="cursor-pointer">自定义技术组合 · {catalog.labels[recipe.model]} · {catalog.labels[recipe.encoder]} · {catalog.labels[recipe.decoder]} · {catalog.labels[recipe.upscaler]}</summary>
+            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-8">
               <StageSelectors catalog={catalog} recipe={recipe} onChange={r => onChange({ ...draft, recipe: r })} />
             </div>
+            {recipe.upscaler === "relayvsr-x2" && <p className="mt-2 text-muted-foreground">先生成 640×384，再放大至 1280×768。首次使用额外下载约 4.93 GiB，每条都需切换超分模型。</p>}
             <Button className="mt-2" variant="outline" size="xs" onClick={() => onChange({ ...draft, recipe: catalog.default_tela, customRecipe: custom })}>恢复默认组合</Button>
           </details>
         )}

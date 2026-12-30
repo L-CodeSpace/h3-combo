@@ -136,6 +136,7 @@ class TelaVideoRequest(TelaNoise):
         self.validate_seeds(1)
         if self.recipe.model == "hyperflow" or self.recipe not in SUPPORTED:
             raise ValueError("仅支持兼容的 Tela 组合")
+        self.recipe.validate_resolution(self.resolution)
         if "\x00" in self.prompt:
             raise ValueError("提示词不支持空字符")
         return self
@@ -184,6 +185,7 @@ class BenchmarkRequest(BaseModel):
             for i, recipe in enumerate(self.combinations, 1):
                 if recipe not in SUPPORTED:
                     raise ValueError(f"第 {i} 组的推理阶段不兼容")
+                recipe.validate_resolution(self.resolution)
         elif self.combinations is not None or self.resolution is not None:
             raise ValueError("仅自定义测试可设置组合或分辨率")
         elif self.profile not in COMPARISONS:

@@ -26,6 +26,7 @@ const base: VideoRecipe = {
   spectral: "off",
   decoder: "vae-int8",
   refiner: "auto",
+  upscaler: "none",
 };
 const presets: Record<string, VideoRecipe[]> = {
   双引擎对比: [
@@ -37,6 +38,7 @@ const presets: Record<string, VideoRecipe[]> = {
       spectral: "off",
       decoder: "light_12l",
       refiner: "auto",
+      upscaler: "none",
     },
     base,
   ],
@@ -102,11 +104,14 @@ export function BenchmarkLab({ active, cuda, jobs, cache, onCancel, onSubmit }: 
   );
   const full = groups.length >= catalog.max_groups;
   const activeJob = history.some((job) => job.status === "running" || job.status === "queued");
+  const relay = catalog.choices.find(r => r.upscaler === "relayvsr-x2");
   let problem = "";
   if (duplicate >= 0) problem = "第 " + (duplicate + 1) + " 组与前面重复，请调整或移除。";
   else if (runs > 5 || prompts.some((s) => s.length > 4000))
     problem = "最多 5 个场景，每条提示词上限 4000 字。";
   else if (new Set(prompts).size !== prompts.length) problem = "每行请使用不同的提示词。";
+  else if (resolution !== "720p" && groups.some(r => r.upscaler === "relayvsr-x2"))
+    problem = "RelayVSR ×2 仅支持 720p 输出";
   else if (groups.some((r) => !catalog.choices.some((c) => matches(c, r))))
     problem = "组合已不可用，请重新选择。";
   else if (!cuda) problem = "请连接 CUDA 实例后提交。";
@@ -161,6 +166,10 @@ export function BenchmarkLab({ active, cuda, jobs, cache, onCancel, onSubmit }: 
                 {name}
               </Button>
             ))}
+            {relay && <Button size="sm" variant="outline" onClick={() => {
+              setResolution("720p");
+              setGroups([catalog.fast_tela, relay]);
+            }}>原生对比 RelayVSR ×2</Button>}
           </div>
         </div>
         <div className="mt-5 space-y-3">
@@ -210,7 +219,7 @@ export function BenchmarkLab({ active, cuda, jobs, cache, onCancel, onSubmit }: 
                   </Button>
                 </div>
               </div>
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-8">
                 <StageSelectors
                   recipe={recipe}
                   baseline={groups[0]}

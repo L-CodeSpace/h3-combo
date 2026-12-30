@@ -9,7 +9,7 @@ import math
 import os
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,7 +20,7 @@ from h3_combo import tela_assets as assets
 from h3_combo.benchmark import _inspect
 from h3_combo.benchmark_recipes import ImageRecipe, TelaAttention, VideoRecipe
 from h3_combo.pipelines.media_io import align_h3_num_frames, mux_video_and_audio_mp4
-from h3_combo.tela_native import Inputs, Outputs, load_library, open_engine, render
+from h3_combo.tela_native import Inputs, Outputs, load_library, open_engine, relay_timing, render
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,7 @@ class NativeCase:
     text_encoder: assets.Weight = assets.TEXT
     video_decoder: assets.Weight = assets.VIDEO
     host_refiner: bool = False
+    relay_x2: bool = False
 
     @classmethod
     def from_image(cls, recipe: ImageRecipe, width: int, height: int) -> NativeCase:
@@ -53,6 +54,7 @@ class NativeCase:
     def from_recipe(cls, recipe: VideoRecipe, resolution: str) -> NativeCase:
         if recipe.attention == "auto":
             raise ValueError("Tela 需要明确的注意力模式")
+        recipe.validate_resolution(resolution)
         width, height = {"480p": (832, 480), "720p": (1280, 768)}[resolution]
         checkpoint = {"tela-int8": assets.INT8, "tela-w4a8": assets.INT4}[recipe.model]
         adapter = {
@@ -72,6 +74,7 @@ class NativeCase:
             text_encoder=assets.TEXT_INT4 if recipe.encoder == "text-w4a8" else assets.TEXT,
             video_decoder=assets.VIDEO_FP16 if recipe.decoder == "vae-fp16" else assets.VIDEO,
             host_refiner=recipe.refiner == "host",
+            relay_x2=recipe.upscaler == "relayvsr-x2",
         )
 
     def weights(self) -> list[tuple[str, assets.Weight]]:
@@ -84,6 +87,8 @@ class NativeCase:
             files.append(("vae", assets.AUDIO))
             if self.adapter not in assets.DWD.values():
                 files.append(("vae", self.video_decoder))
+            if self.relay_x2:
+                files.extend([("diffusion_models", assets.RELAY_DIT), ("vae", assets.RELAY_VAE)])
         return files
 
     def options(self) -> list[str]:
@@ -111,6 +116,9 @@ class NativeCase:
             ]
         opts.extend(["shift=12/3", "audio=generate"])
         if self.adapter in assets.DWD.values():
+            if self.relay_x2:
+                # 640×384 的 token 数低于 Tela 默认的 12288 行门槛。
+                opts.extend(["spark-min-rows=0", "upscaler=relayvsr-x2"])
             if self.attention == "spark-full":
                 # Tela 默认 ceil(0.2 × 2) 会让第一步走 Dense。
                 opts.extend(["spark-warmup=0", "spark-topk=0.2"])
@@ -170,10 +178,10 @@ def _metrics(out: Outputs, steps: int) -> dict[str, Any]:
     }
 
 
-def _write_media(out: Outputs, inputs: Inputs, path: Path) -> None:
+def _write_media(out: Outputs, inputs: Inputs, path: Path, *, scale: int = 1) -> None:
     if not out.rgb or (out.width, out.height, out.frames) != (
-        inputs.width,
-        inputs.height,
+        inputs.width * scale,
+        inputs.height * scale,
         inputs.frames,
     ):
         raise ValueError("Tela RGB 输出为空或规格与请求不符")
@@ -216,26 +224,41 @@ class NativeEngine:
         variation_strength: int = 0,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         case = self.case
+        scale = 2 if case.relay_x2 else 1
         inputs = Inputs(
             prompt=prompt.encode("utf-8"),
-            width=case.width,
-            height=case.height,
+            width=case.width // scale,
+            height=case.height // scale,
             frames=self.frames,
             cfg=1.0,
             seed=variation_seed if variation_strength == 100 else seed,
         )
-        progress(f"原生推理 · {case.steps} 步 · {case.width}×{case.height}", None)
+        size = f"{inputs.width}×{inputs.height}"
+        if case.relay_x2:
+            size += f" → RelayVSR ×2 · {case.width}×{case.height}"
+        progress(f"原生推理 · {case.steps} 步 · {size}", None)
+        if 0 < variation_strength < 100 and variation_seed is None:
+            raise ValueError("缺少变化种子")
         start = time.monotonic()
-        if 0 < variation_strength < 100:
-            if variation_seed is None:
-                raise ValueError("缺少变化种子")
-            out = render(self.lib, self.handle, inputs, variation_seed, variation_strength)
-        else:
-            out = render(self.lib, self.handle, inputs)
+        timing = relay_timing(self.lib, self.handle) if case.relay_x2 else nullcontext()
+        with timing as marks:
+            if 0 < variation_strength < 100:
+                out = render(self.lib, self.handle, inputs, variation_seed, variation_strength)
+            else:
+                out = render(self.lib, self.handle, inputs)
         rendered = time.monotonic()
-        metrics = _metrics(out, case.steps)
+        # C ABI 合并两个阶段的计时，最后一个 step 是 RelayVSR 的关键帧 DiT。
+        metrics = _metrics(out, case.steps + int(case.relay_x2))
+        if marks is not None:
+            metrics["relayvsr"] = {
+                "input": [inputs.width, inputs.height],
+                "h3_s": round(marks[0] - start, 4),
+                "switch_s": round(marks[1] - marks[0], 4),
+                "upscale_s": round(rendered - marks[1], 4),
+                "dit_step_s": metrics["step_s"].pop(),
+            }
         progress("正在封装成片", None)
-        _write_media(out, inputs, path)
+        _write_media(out, inputs, path, scale=scale)
         end = time.monotonic()
         metrics.update(elapsed_s=round(end - start, 4), render_s=round(rendered - start, 4))
         image = self.frames == 1

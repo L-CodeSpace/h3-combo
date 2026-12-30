@@ -19,7 +19,9 @@ export function readTelaRecipe(value: unknown) {
       typeof sampler === "string" && typeof attention === "string" &&
       typeof spectral === "string" && typeof decoder === "string" &&
       typeof refiner === "string") {
-    return { model, encoder, sampler, attention, spectral, decoder, refiner };
+    const upscaler = r.upscaler ?? "none";
+    if (typeof upscaler !== "string") return;
+    return { model, encoder, sampler, attention, spectral, decoder, refiner, upscaler };
   }
 }
 

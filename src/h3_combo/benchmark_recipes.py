@@ -44,6 +44,11 @@ class VideoRecipe(BaseModel):
     spectral: Literal["off", "on"]
     decoder: Literal["vae-int8", "vae-fp16", "dwd", "light_12l", "sol_24l", "stock_36l"]
     refiner: Literal["auto", "host"] = "auto"
+    upscaler: Literal["none", "relayvsr-x2"] = "none"
+
+    def validate_resolution(self, resolution: str) -> None:
+        if self.upscaler == "relayvsr-x2" and resolution != "720p":
+            raise ValueError("RelayVSR ×2 需要 720p 输出（640×384 → 1280×768）")
 
     @property
     def steps(self) -> int:
@@ -79,6 +84,8 @@ LABELS = {
     "on": "Spectral",
     "off": "原分辨率",
     "dwd": "DWD 直出",
+    "none": "不超分",
+    "relayvsr-x2": "RelayVSR ×2",
     "vae-int8": "VAE INT8",
     "vae-fp16": "VAE FP16",
     "stock_36l": "原版 36 层",
@@ -139,9 +146,6 @@ def _supported() -> tuple[VideoRecipe, ...]:
     return tuple(variants)
 
 
-SUPPORTED = _supported()
-
-
 QUALITY_TELA = VideoRecipe(
     model="tela-int8",
     encoder="text-w4a8",
@@ -161,6 +165,7 @@ FAST_TELA = VideoRecipe(
 )
 
 DEFAULT_TELA = FAST_TELA
+SUPPORTED = (*_supported(), FAST_TELA.model_copy(update={"upscaler": "relayvsr-x2"}))
 
 
 class RecipeCatalog(BaseModel):
@@ -185,6 +190,7 @@ class RecipeCatalog(BaseModel):
         "Sol VAE": "https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE",
         "VAE 精度对照": "https://huggingface.co/indhic-ai/MiniMax-H3-CrispVAE",
         "π-Flow": "https://huggingface.co/Lakonik/pi-H3",
+        "RelayVSR ×2": "https://huggingface.co/Comfy-Org/RelayVSR",
         "π-H3 两步全程 Spark": "https://github.com/Lakonik/ComfyUI-piFlow/blob/main/workflows/pi-H3-1_5-DWD.json",
         "Turbo": "https://huggingface.co/lightx2v/Minimax-h3-Turbo",
     }

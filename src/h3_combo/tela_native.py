@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as ct
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -86,6 +87,27 @@ def open_engine(lib: ct.CDLL, options: list[str]) -> Iterator[int]:
         yield engine
     finally:
         lib.tela_close(engine)
+
+
+@contextmanager
+def relay_timing(lib: ct.CDLL, engine: int) -> Iterator[list[float]]:
+    """ABI 5 的进度事件首字段是 stage。只记录 H3 解码结束与超分编码开始。"""
+    marks: list[float] = []
+
+    def observe(_ctx: int | None, event: ct._Pointer[ct.c_int]) -> None:
+        if event and ((not marks and event[0] == 6) or (len(marks) == 1 and event[0] == 0)):
+            marks.append(time.monotonic())
+
+    lib.tela_set_progress.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_void_p]
+    lib.tela_set_progress.restype = None
+    callback = ct.CFUNCTYPE(None, ct.c_void_p, ct.POINTER(ct.c_int))(observe)
+    lib.tela_set_progress(engine, callback, None)
+    try:
+        yield marks
+        if len(marks) != 2:
+            raise ValueError("Tela 未报告完整的 H3 → RelayVSR 阶段切换")
+    finally:
+        lib.tela_set_progress(engine, None, None)
 
 
 def render(

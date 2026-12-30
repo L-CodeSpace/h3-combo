@@ -142,6 +142,10 @@ Linux x86_64 CUDA 创作台默认打开 **Tela 视频**。两个档位均使用 
 | **极速（默认）** | π-H3 1.5 两步，Spark 全程稀疏 + Spectral，DWD 直出 | 优先缩短连续生成时间。输出可能包含额外的人声或配乐。 |
 | **高质量** | AnyFlow 2.0 四步，Spectral，INT8 VAE | 对动作、构图和声音要求高时优先对照此档。仍需检查音轨。 |
 
+**可选超分**　在极速档的「自定义技术组合 → 视频超分」选择 **RelayVSR ×2**，或在视频组合测试中点「原生对比 RelayVSR ×2」。只支持 720p。API 使用 `/benchmarks/options` 的 `fast_tela` 配方，把 `upscaler` 从默认的 `none` 改成 `relayvsr-x2`，用于 `/jobs/video/tela` 的 `recipe` 或 `/jobs/benchmark` 的 `combinations`。其余配方和 480p 请求启用超分会返回 422。
+
+启用后先用 640×384 生成，设 `spark-min-rows=0`，再由 [Tela 原生链路](https://github.com/sfumato-ai/tela/blob/v0.6.1/native/src/engine/engine.cpp) 切换至 [RelayVSR INT8 和 Flash VAE](https://huggingface.co/Comfy-Org/RelayVSR/tree/202c35eb0a5bb64b7017d5a09ea9acea87b7a081)，输出 1280×768，沿用 H3 的音轨，最后统一封装一次。首次需多下载约 4.93 GiB。引擎复用仍有逐条显存切换开销。低分辨率生成会改变构图，细纹理和运动细节需看成片。
+
 L4 抽样使用雨夜电车、抛接面团、雪豹跃岩三条不同英文提示词，种子 1729，720p。各组后两条复用引擎，均未命中文本缓存。下表取这两条的平均秒数，生成包含编码、推理和封装。普通 Spark 与高质量档沿用同卡同参数的历史样本。
 
 | 两步注意力配置 | 首步 | 次步 | DiT 总计 | 生成 |
@@ -255,6 +259,7 @@ Tela 创作和含 Tela 的对比方案按驱动选择 [Tela 0.6.1](https://githu
 **读报告。** API 导出的 ZIP 使用分组前缀文件名，例如 `A-01-output.mp4`，独立入口按分组建目录。ZIP 包含 `report.json`、`summary.csv` 和各组所有通过校验的成片。预检失败可能仅有 JSON。单组失败会记录错误，空闲条件仍满足时继续后续组，最终标记整体失败并导出已有结果。每轮的提示词、种子与成片文件名见 `groups[].results[]`。建议按同轮比较运动连续性、细节、音画同步和耗时，自动校验只覆盖媒体规格及可解码性。
 
 - `groups[].results[].metrics` 保留每轮推理至封装的耗时、阶段计时、逐步时间和缓存状态。Diffusers 的 `step_s` 是进度回调间隔，Tela 是原生步骤计时。Tela 的 `decode` 为音视频合计，`mux` 含 RGB/PCM 转换与 MP4 编码。Diffusers 能观测到的独立音视频解码调用耗时保存在 `call_wall_s`。
+- 超分组的 `stage_wall_s` 按 Tela ABI 合并两个模型的同类耗时。`step_s` 仅列 H3 两步，`relayvsr.dit_step_s` 单列超分 DiT。按原生进度事件分段，`relayvsr.h3_s` 截至 H3 解码完成，`switch_s` 截至超分编码开始，`upscale_s` 包含后续权重准备、超分和释放。三项合计为 `render_s`，不可再叠加阶段计时。
 - Tela 的 `fetch_s` 是权重准备时间，`load_s` 是打开引擎的时间。Diffusers 的 `fetch_s` 是已观测到的组件预下载调用总耗时，可能包含缓存检查，部分包含在加载或生成中。各计时不可直接累加。显存和内存按约 0.5 秒间隔采样整卡和整机，可能漏掉瞬时峰值。
 - `summary.csv` 和任务汇总中的 `first_s` 为首轮生成时间。首轮编码与准备、去噪、解码、混流分别见 `first_encode_s`、`first_dit_s`、`first_decode_s`、`first_mux_s`。HyperFlow 的编码阶段包含主干换入，细分见 `dit_prepare_s.resident_transfer`。`release_s` 从最后一条成片校验通过算到父进程观察到子进程退出，包含资源释放、进程退出与轮询等待。`total_s` 为整组墙钟用时。
 - `warm_median_s` 排除首轮，单轮时留空，两轮时只取第二轮。仅 E0→E、E→F 对完整通过且各热轮缓存命中状态一致的组计算热轮耗时变化，反映请求的加速选项组合。其他组用于比较整体方案，不能归因于某个引擎或算子。Diffusers 0.44.0 与 Tela 的剪枝权重布局不同，未做相同二进制权重的跨引擎对照。

@@ -483,7 +483,7 @@ export interface ArtifactMeta {
 
 type JobPriority = "HIGH" | "NORMAL" | "LOW";
 
-export type RecipeField = "model" | "encoder" | "sampler" | "attention" | "spectral" | "decoder" | "refiner";
+export type RecipeField = "model" | "encoder" | "sampler" | "attention" | "spectral" | "decoder" | "refiner" | "upscaler";
 export type VideoRecipe = Record<RecipeField, string>;
 export interface ImageRecipe {
   model: "tela-image";

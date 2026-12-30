@@ -176,6 +176,16 @@ class Weight:
 
 
 H3 = "Comfy-Org/MiniMax-H3"
+RELAY_REV = "202c35eb0a5bb64b7017d5a09ea9acea87b7a081"
+RELAY_DIT = Weight(
+    "Comfy-Org/RelayVSR",
+    RELAY_REV,
+    "diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors",
+    5163295248,
+)
+RELAY_VAE = Weight(
+    "Comfy-Org/RelayVSR", RELAY_REV, "vae/relayvsr_flash_vae_x2_fp32.safetensors", 127759464
+)
 REV = "7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e"
 TEXT = Weight(H3, REV, "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", 27141342152)
 VIDEO = Weight(H3, REV, "vae/minimax_h3_video_vae_int8_convrot.safetensors", 2811065184)
