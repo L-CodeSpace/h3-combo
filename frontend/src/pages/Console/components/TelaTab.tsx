@@ -1,5 +1,6 @@
 import {
   Clapperboard,
+  Clock,
   Film,
   Image as ImageIcon,
   Repeat2,
@@ -14,6 +15,10 @@ import { TabsContent } from "@/components/ui/tabs";
 import { inferVideoQualityPreset } from "../constants";
 import { releaseTela, submitTelaVideo } from "../services/h3Api";
 import { readDynamicPrompt, readNoise } from "../services/jobStorage";
+import {
+  expandWildcardsToDynamicSyntax,
+  listWildcards,
+} from "../services/promptTemplates";
 import type {
   CachedArtifactSummary,
   DynamicPromptMode,
@@ -83,6 +88,7 @@ export interface TelaControls {
   system: SystemStatusResponse | null;
   refresh: () => void;
   onUseResidentModel?: (model: ResidentModelInfo) => void;
+  submitEstimateHint?: string | null;
   onSubmit: (
     job: JobProgressSnapshot,
     prompt: string,
@@ -153,6 +159,7 @@ export function TelaTab({
   system,
   refresh,
   onUseResidentModel,
+  submitEstimateHint,
   onSubmit,
   catalog,
   error,
@@ -423,10 +430,14 @@ export function TelaTab({
         }
       }
 
+      const wildcards = draft.dynamicPrompts ? listWildcards() : [];
       for (const text of prompts) {
         const noise = noiseParams(draft, count);
+        const submitPrompt = draft.dynamicPrompts
+          ? expandWildcardsToDynamicSyntax(text, wildcards)
+          : text;
         const jobs = await submitTelaVideo({
-          prompt: text,
+          prompt: submitPrompt,
           mode: videoMode,
           recipe,
           width,
@@ -787,6 +798,12 @@ export function TelaTab({
             mode={draft.dynamicPromptMode}
             batchCount={totalJobs}
             unitLabel="条"
+            category="video"
+            showTemplatesAlways
+            onApplyTemplate={(nextPrompt) =>
+              onChange({ ...draft, prompt: nextPrompt })
+            }
+            onInsertSnippet={insertPromptTag}
             onEnabledChange={(enabled) =>
               onChange({ ...draft, dynamicPrompts: enabled })
             }
@@ -958,6 +975,15 @@ export function TelaTab({
             target={videoRecipeToSwitchTarget(recipe)}
             onUseResidentModel={onUseResidentModel}
           />
+
+          {submitEstimateHint && (
+            <div className="flex items-center gap-1.5 rounded-lg border border-border/75 bg-background/85 px-2.5 py-1.5 text-[11px] text-muted-foreground tabular-nums">
+              <Clock className="size-3.5 shrink-0 text-primary/80" />
+              <span className="min-w-0 flex-1 truncate" title={submitEstimateHint}>
+                {submitEstimateHint}
+              </span>
+            </div>
+          )}
 
           <Button
             type="button"

@@ -1,5 +1,5 @@
 import { Download, ExternalLink, FileAudio, Loader2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -18,6 +18,49 @@ import {
 import type { LightboxMediaItem } from "../types";
 import { formatLocalizedTimestamp } from "./JobCardPrimitives";
 
+type ImageBackdropMode = "default" | "checkerboard" | "black" | "white" | "chroma";
+
+const BACKDROP_OPTIONS: ReadonlyArray<{
+  id: Exclude<ImageBackdropMode, "default">;
+  label: string;
+  swatchClass: string;
+  swatchStyle?: CSSProperties;
+}> = [
+  {
+    id: "checkerboard",
+    label: "棋盘格",
+    swatchClass: "border border-border/80",
+    swatchStyle: {
+      backgroundColor: "#e2e8f0",
+      backgroundImage:
+        "conic-gradient(#94a3b8 90deg, transparent 90deg 180deg, #94a3b8 180deg 270deg, transparent 270deg)",
+      backgroundSize: "6px 6px",
+    },
+  },
+  {
+    id: "black",
+    label: "纯黑",
+    swatchClass: "bg-black border border-white/30",
+  },
+  {
+    id: "white",
+    label: "纯白",
+    swatchClass: "bg-white border border-border",
+  },
+  {
+    id: "chroma",
+    label: "绿幕",
+    swatchClass: "bg-[#00b140] border border-emerald-900/30",
+  },
+];
+
+const CHECKERBOARD_STAGE_STYLE: CSSProperties = {
+  backgroundColor: "var(--muted)",
+  backgroundImage:
+    "conic-gradient(rgba(148,163,184,0.34) 90deg, transparent 90deg 180deg, rgba(148,163,184,0.34) 180deg 270deg, transparent 270deg)",
+  backgroundSize: "18px 18px",
+};
+
 interface ArtifactLightboxProps {
   artifact: LightboxMediaItem | null;
   onClose: () => void;
@@ -27,9 +70,25 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
   const isImage = Boolean(artifact?.content_type.startsWith("image/"));
   const isVideo = Boolean(artifact?.content_type.startsWith("video/"));
   const isAudio = Boolean(artifact?.content_type.startsWith("audio/"));
+  const isTransparentImage = Boolean(
+    isImage && artifact?.filename.toLowerCase().includes("transparent")
+  );
 
   const [resolvedMediaUrl, setResolvedMediaUrl] = useState<string | null>(null);
   const [isLoadingMedia, setIsLoadingMedia] = useState(false);
+  const [backdropMode, setBackdropMode] = useState<ImageBackdropMode>("default");
+
+  useEffect(() => {
+    if (!artifact || !isImage) {
+      setBackdropMode("default");
+      return;
+    }
+    setBackdropMode(
+      artifact.filename.toLowerCase().includes("transparent")
+        ? "checkerboard"
+        : "default"
+    );
+  }, [artifact, isImage]);
 
   useEffect(() => {
     if (!artifact || (!isVideo && !isAudio)) {
@@ -67,6 +126,22 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
   const generatedLabel = artifact
     ? formatLocalizedTimestamp(artifact.generated_at)
     : null;
+
+  const imageStageBgClass =
+    backdropMode === "black"
+      ? "bg-black"
+      : backdropMode === "white"
+        ? "bg-white"
+        : backdropMode === "chroma"
+          ? "bg-[#00b140]"
+          : backdropMode === "checkerboard"
+            ? ""
+            : "bg-black/90";
+
+  const imageStageStyle: CSSProperties | undefined =
+    isImage && backdropMode === "checkerboard"
+      ? CHECKERBOARD_STAGE_STYLE
+      : undefined;
 
   return (
     <Dialog
@@ -107,18 +182,50 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
               </DialogDescription>
             </DialogHeader>
 
+            {isImage && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-muted-foreground">
+                  {isTransparentImage
+                    ? "透明通道预览 · 切换底色检查抠图边缘"
+                    : "预览底色"}
+                </span>
+                <div
+                  className="inline-flex items-center rounded-full border border-border/80 bg-muted/40 p-0.5"
+                  role="group"
+                  aria-label="预览背景模式"
+                >
+                  {BACKDROP_OPTIONS.map((opt) => {
+                    const active = backdropMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setBackdropMode(opt.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                          active
+                            ? "bg-background text-foreground shadow-2xs ring-1 ring-border/70"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          style={opt.swatchStyle}
+                          className={`size-2.5 shrink-0 rounded-full ${opt.swatchClass}`}
+                        />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div
-              style={
-                isImage
-                  ? {
-                      backgroundColor: "var(--muted)",
-                      backgroundImage:
-                        "conic-gradient(rgba(148,163,184,0.28) 90deg, transparent 90deg 180deg, rgba(148,163,184,0.28) 180deg 270deg, transparent 270deg)",
-                      backgroundSize: "18px 18px",
-                    }
-                  : undefined
-              }
-              className="flex max-h-[70vh] items-center justify-center overflow-hidden rounded-lg border border-border bg-black/90"
+              style={imageStageStyle}
+              className={`flex max-h-[70vh] items-center justify-center overflow-hidden rounded-lg border border-border ${
+                isImage ? imageStageBgClass : "bg-black/90"
+              }`}
             >
               {isImage ? (
                 <img

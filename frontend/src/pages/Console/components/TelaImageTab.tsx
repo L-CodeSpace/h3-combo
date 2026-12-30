@@ -1,5 +1,24 @@
-import { Eraser, Info, Sparkles, Wand2 } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Clock,
+  Eraser,
+  GripVertical,
+  ImagePlus,
+  Info,
+  Plus,
+  Sparkles,
+  Wand2,
+  X,
+} from "lucide-react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -7,6 +26,7 @@ import { TabsContent } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
   DIMENSION_STEP,
+  formatBytes,
   IDEOGRAM_DIMENSION_STEP,
   IDEOGRAM_DIM_MAX,
   IDEOGRAM_RESOLUTION_OPTIONS,
@@ -16,6 +36,10 @@ import {
 } from "../constants";
 import { releaseTela, submitTelaImages } from "../services/h3Api";
 import { readDynamicPrompt, readNoise } from "../services/jobStorage";
+import {
+  expandWildcardsToDynamicSyntax,
+  listWildcards,
+} from "../services/promptTemplates";
 import type {
   CachedArtifactSummary,
   DynamicPromptMode,
@@ -27,7 +51,7 @@ import {
   imageRecipeToSwitchTarget,
 } from "./BackboneSwitchNotice";
 import { DynamicPromptBar } from "./DynamicPromptBar";
-import { FileDropZone } from "./FileDropZone";
+import { IdeogramQuickTemplates } from "./IdeogramQuickTemplates";
 import { ParameterSlider } from "./ParameterSlider";
 import {
   PromptMentionTextarea,
@@ -98,6 +122,7 @@ export function TelaImageTab({
   onSubmit,
   refresh,
   onUseResidentModel,
+  submitEstimateHint,
   resolveAssetId,
   enhanceAction,
   ideogramUploadedMentions,
@@ -106,7 +131,12 @@ export function TelaImageTab({
 }: Props) {
   const [busy, setBusy] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [isDroppingRefFiles, setIsDroppingRefFiles] = useState(false);
+  const [draggedRefIdx, setDraggedRefIdx] = useState<number | null>(null);
+  const [dragOverRefIdx, setDragOverRefIdx] = useState<number | null>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
+  const ideogramInputRef = useRef<HTMLInputElement>(null);
+  const ideogramInputId = useId();
   const {
     modelFamily,
     width,
@@ -120,6 +150,23 @@ export function TelaImageTab({
     mattingModel,
     refFiles,
   } = draft;
+
+  const refPreviews = useMemo(
+    () =>
+      refFiles.map((file) => ({
+        file,
+        url: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
+      })),
+    [refFiles]
+  );
+
+  useEffect(() => {
+    return () => {
+      for (const item of refPreviews) {
+        if (item.url) URL.revokeObjectURL(item.url);
+      }
+    };
+  }, [refPreviews]);
   const isIdeogram = modelFamily === "ideogram-4.6";
   const queue = system?.queue;
   const pixels = width * height;
@@ -223,6 +270,47 @@ export function TelaImageTab({
     onChange({ ...draft, prompt: `${current}${sep}${tag} ` });
   }
 
+  function updateRefFiles(nextFiles: File[]) {
+    onChange({
+      ...draft,
+      refFiles: nextFiles.slice(0, 4),
+      matchRefSize: nextFiles.length > 0 ? matchRefSize : false,
+    });
+  }
+
+  function addIdeogramRefFiles(incoming: FileList | null) {
+    if (!incoming || incoming.length === 0) return;
+    const picked = Array.from(incoming).filter(
+      (f) => !f.type || f.type.startsWith("image/")
+    );
+    if (picked.length === 0) return;
+    updateRefFiles([...refFiles, ...picked].slice(0, 4));
+    if (ideogramInputRef.current) {
+      ideogramInputRef.current.value = "";
+    }
+  }
+
+  function reorderRefFiles(fromIdx: number, toIdx: number) {
+    if (
+      fromIdx === toIdx ||
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= refFiles.length ||
+      toIdx >= refFiles.length
+    ) {
+      return;
+    }
+    const next = [...refFiles];
+    const [moved] = next.splice(fromIdx, 1);
+    if (!moved) return;
+    next.splice(toIdx, 0, moved);
+    updateRefFiles(next);
+  }
+
+  function removeRefFileAt(index: number) {
+    updateRefFiles(refFiles.filter((_, idx) => idx !== index));
+  }
+
   async function submit() {
     if (busy || !recipe || !prompt || problem) return;
     setBusy(true);
@@ -235,8 +323,11 @@ export function TelaImageTab({
       }
       const noise = noiseParams(draft, count);
       const useMatchRef = Boolean(isIdeogram && matchRefSize && refAssetIds.length > 0);
+      const submitPrompt = draft.dynamicPrompts
+        ? expandWildcardsToDynamicSyntax(prompt, listWildcards())
+        : prompt;
       const jobs = await submitTelaImages({
-        prompt,
+        prompt: submitPrompt,
         ...noise,
         count,
         width,
@@ -431,23 +522,205 @@ export function TelaImageTab({
             </div>
           ) : (
             <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
-              <FileDropZone
-                label="参考图片（可选 · 最多 4 张，上传后自动进入多图编辑/融合）"
-                hint="最多 4 张 · <Picture 1..4>"
-                accept="image/*"
-                multiple
-                maxFiles={4}
-                tagPrefix="Picture"
-                onInsertTag={insertPromptTag}
-                files={refFiles}
-                onChange={(nextFiles) =>
-                  onChange({
-                    ...draft,
-                    refFiles: nextFiles,
-                    matchRefSize: nextFiles.length > 0 ? matchRefSize : false,
-                  })
-                }
-              />
+              <div className="min-w-0 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor={ideogramInputId}
+                    className="truncate text-xs font-medium text-muted-foreground"
+                  >
+                    参考图片（可选 · 最多 4 张，上传后自动进入多图编辑/融合）
+                  </label>
+                  <span className="shrink-0 text-[11px] text-muted-foreground/80">
+                    最多 4 张 · &lt;Picture 1..4&gt;
+                  </span>
+                </div>
+
+                <div
+                  onDragOver={(e) => {
+                    if (draggedRefIdx !== null) return;
+                    e.preventDefault();
+                    setIsDroppingRefFiles(true);
+                  }}
+                  onDragLeave={() => setIsDroppingRefFiles(false)}
+                  onDrop={(e) => {
+                    if (draggedRefIdx !== null) return;
+                    e.preventDefault();
+                    setIsDroppingRefFiles(false);
+                    addIdeogramRefFiles(e.dataTransfer.files);
+                  }}
+                  className={`min-w-0 rounded-lg border border-dashed p-2.5 transition-colors ${
+                    isDroppingRefFiles
+                      ? "border-primary bg-primary/5"
+                      : "border-input bg-[var(--surface-subtle)] hover:border-primary/50"
+                  }`}
+                >
+                  <input
+                    ref={ideogramInputRef}
+                    id={ideogramInputId}
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    onChange={(e) => addIdeogramRefFiles(e.target.files)}
+                    className="sr-only"
+                  />
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => ideogramInputRef.current?.click()}
+                      disabled={refFiles.length >= 4}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-background px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-foreground shadow-2xs ring-1 ring-border transition-colors hover:bg-muted disabled:opacity-50"
+                    >
+                      <ImagePlus className="size-3.5 text-primary" />
+                      <span>
+                        {refFiles.length > 0 ? "继续添加参考图" : "选择或拖拽参考图"}
+                      </span>
+                    </button>
+
+                    <span className="text-[11px] whitespace-nowrap text-muted-foreground tabular-nums">
+                      {refFiles.length > 0
+                        ? `已选 ${refFiles.length} / 4 张${
+                            refFiles.length > 1 ? " · 支持拖拽或 ←/→ 排序" : ""
+                          }`
+                        : "最多 4 张"}
+                    </span>
+                  </div>
+
+                  {refPreviews.length > 0 && (
+                    <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      {refPreviews.map((item, idx) => {
+                        const tag = `<Picture ${idx + 1}>`;
+                        const isBeingDragged = draggedRefIdx === idx;
+                        const isDropTarget =
+                          dragOverRefIdx === idx &&
+                          draggedRefIdx !== null &&
+                          draggedRefIdx !== idx;
+                        return (
+                          <div
+                            key={`${item.file.name}-${item.file.size}-${idx}`}
+                            draggable={refPreviews.length > 1}
+                            onDragStart={(e) => {
+                              setDraggedRefIdx(idx);
+                              setDragOverRefIdx(idx);
+                              e.dataTransfer.effectAllowed = "move";
+                              e.dataTransfer.setData(
+                                "application/x-h3-ideogram-ref",
+                                String(idx)
+                              );
+                            }}
+                            onDragOver={(e) => {
+                              if (draggedRefIdx === null) return;
+                              e.preventDefault();
+                              e.dataTransfer.dropEffect = "move";
+                              if (dragOverRefIdx !== idx) {
+                                setDragOverRefIdx(idx);
+                              }
+                            }}
+                            onDrop={(e) => {
+                              if (draggedRefIdx === null) return;
+                              e.preventDefault();
+                              e.stopPropagation();
+                              reorderRefFiles(draggedRefIdx, idx);
+                              setDraggedRefIdx(null);
+                              setDragOverRefIdx(null);
+                            }}
+                            onDragEnd={() => {
+                              setDraggedRefIdx(null);
+                              setDragOverRefIdx(null);
+                            }}
+                            className={`group relative flex min-w-0 flex-col gap-1.5 rounded-lg border bg-background p-1.5 text-xs shadow-2xs transition-all ${
+                              refPreviews.length > 1 ? "cursor-grab active:cursor-grabbing" : ""
+                            } ${
+                              isBeingDragged
+                                ? "border-primary/60 opacity-50"
+                                : isDropTarget
+                                  ? "border-primary ring-2 ring-primary/40"
+                                  : "border-border"
+                            }`}
+                          >
+                            <div className="relative aspect-square w-full overflow-hidden rounded-md bg-muted/40 ring-1 ring-border/60">
+                              {item.url ? (
+                                <img
+                                  src={item.url}
+                                  alt={item.file.name}
+                                  draggable={false}
+                                  className="size-full object-cover"
+                                />
+                              ) : (
+                                <div className="flex size-full items-center justify-center text-[10px] text-muted-foreground">
+                                  图片
+                                </div>
+                              )}
+                              <span className="absolute top-1 left-1 inline-flex items-center gap-0.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">
+                                {refPreviews.length > 1 && (
+                                  <GripVertical className="size-2.5 opacity-80" />
+                                )}
+                                #{idx + 1}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => removeRefFileAt(idx)}
+                                aria-label={`移除 ${item.file.name}`}
+                                className="absolute top-1 right-1 rounded bg-black/70 p-0.5 text-white/90 transition-colors hover:bg-destructive hover:text-white"
+                              >
+                                <X className="size-3" />
+                              </button>
+                            </div>
+
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex items-center justify-between gap-1">
+                                <span
+                                  className="min-w-0 flex-1 truncate text-[10px] font-medium text-foreground"
+                                  title={`${item.file.name} (${formatBytes(item.file.size)})`}
+                                >
+                                  {item.file.name}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => insertPromptTag(tag)}
+                                  title={`点击插入 ${tag} 到提示词`}
+                                  className="inline-flex min-w-0 items-center gap-0.5 rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium whitespace-nowrap text-primary transition-colors hover:bg-primary/20"
+                                >
+                                  <Plus className="size-2.5 shrink-0" />
+                                  <span className="truncate">{tag}</span>
+                                </button>
+
+                                {refPreviews.length > 1 && (
+                                  <div className="flex shrink-0 items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0}
+                                      onClick={() => reorderRefFiles(idx, idx - 1)}
+                                      aria-label={`将 ${tag} 前移`}
+                                      title={`前移为 <Picture ${idx}>`}
+                                      className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-30"
+                                    >
+                                      <ArrowLeft className="size-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={idx === refPreviews.length - 1}
+                                      onClick={() => reorderRefFiles(idx, idx + 1)}
+                                      aria-label={`将 ${tag} 后移`}
+                                      title={`后移为 <Picture ${idx + 2}>`}
+                                      className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-30"
+                                    >
+                                      <ArrowRight className="size-3" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
 
               {hasRefs && (
                 <div className="grid gap-2 sm:grid-cols-2">
@@ -500,6 +773,17 @@ export function TelaImageTab({
             </div>
           )}
 
+          {isIdeogram && (
+            <IdeogramQuickTemplates
+              currentPrompt={draft.prompt}
+              refCount={refFiles.length}
+              onApplyPrompt={(nextPrompt, label) => {
+                onChange({ ...draft, prompt: nextPrompt });
+                toast.success(`已插入「${label}」修图模板`);
+              }}
+            />
+          )}
+
           {isIdeogram ? (
             <PromptMentionTextarea
               id="tela-image-prompt-ideogram"
@@ -532,6 +816,7 @@ export function TelaImageTab({
                 {enhanceAction}
               </div>
               <Textarea
+                ref={promptRef}
                 aria-label="Tela 生图提示词"
                 className="min-h-40 bg-background text-sm leading-6"
                 placeholder="描述画面主体、构图比例、材质细节、光线氛围与摄影风格…"
@@ -547,6 +832,12 @@ export function TelaImageTab({
             mode={draft.dynamicPromptMode}
             batchCount={count}
             unitLabel="张"
+            category="image"
+            showTemplatesAlways
+            onApplyTemplate={(nextPrompt) =>
+              onChange({ ...draft, prompt: nextPrompt })
+            }
+            onInsertSnippet={insertPromptTag}
             onEnabledChange={(enabled) =>
               onChange({ ...draft, dynamicPrompts: enabled })
             }
@@ -670,6 +961,15 @@ export function TelaImageTab({
             target={imageRecipeToSwitchTarget(recipe)}
             onUseResidentModel={onUseResidentModel}
           />
+
+          {submitEstimateHint && (
+            <div className="flex items-center gap-1.5 rounded-lg border border-border/75 bg-background/85 px-2.5 py-1.5 text-[11px] text-muted-foreground tabular-nums">
+              <Clock className="size-3.5 shrink-0 text-primary/80" />
+              <span className="min-w-0 flex-1 truncate" title={submitEstimateHint}>
+                {submitEstimateHint}
+              </span>
+            </div>
+          )}
 
           <Button
             type="button"
