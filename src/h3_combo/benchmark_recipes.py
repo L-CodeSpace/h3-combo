@@ -23,6 +23,7 @@ class ImageRecipe(BaseModel):
     encoder: Literal["text-w4a8", "text-int8"] = "text-w4a8"
     attention: Literal["dense", "spark"] = "dense"
     spectral: Literal["off", "on"] = "off"
+    decoder: Literal["ostris", "h3-image-fp16"] = "ostris"
 
     @property
     def label(self) -> str:
@@ -39,7 +40,7 @@ class VideoRecipe(BaseModel):
 
     model: Literal["tela-int8", "tela-w4a8", "hyperflow"]
     encoder: Literal["text-w4a8", "text-int8", "8b_clipproj", "4b_clipproj"]
-    sampler: Literal["anyflow4", "anyflow6", "turbo4", "piflow2", "flash4", "flash6"]
+    sampler: Literal["anyflow4", "anyflow6", "turbo4", "piflow2", "piflow4", "flash4", "flash6"]
     attention: TelaAttention | Literal["auto"]
     spectral: Literal["off", "on"]
     decoder: Literal["vae-int8", "vae-fp16", "dwd", "light_12l", "sol_24l", "stock_36l"]
@@ -52,9 +53,15 @@ class VideoRecipe(BaseModel):
 
     @property
     def steps(self) -> int:
-        return {"anyflow4": 4, "anyflow6": 6, "turbo4": 4, "piflow2": 2, "flash4": 4, "flash6": 6}[
-            self.sampler
-        ]
+        return {
+            "anyflow4": 4,
+            "anyflow6": 6,
+            "turbo4": 4,
+            "piflow2": 2,
+            "piflow4": 4,
+            "flash4": 4,
+            "flash6": 6,
+        }[self.sampler]
 
     @property
     def label(self) -> str:
@@ -76,6 +83,9 @@ LABELS = {
     "anyflow4": "AnyFlow 4 步",
     "anyflow6": "AnyFlow 6 步",
     "piflow2": "π-Flow 2 步",
+    "piflow4": "π-Flow 4 步",
+    "ostris": "Ostris FP16",
+    "h3-image-fp16": "H3 原版 FP16",
     "auto": "自动",
     "host": "主机内存",
     "spark": "Spark",
@@ -100,17 +110,17 @@ def _supported() -> tuple[VideoRecipe, ...]:
     for model, encoder, sampler, attention, spectral, decoder, refiner in product(
         ("tela-int8", "tela-w4a8"),
         ("text-w4a8", "text-int8"),
-        ("anyflow4", "anyflow6", "turbo4", "piflow2"),
+        ("anyflow4", "anyflow6", "turbo4", "piflow2", "piflow4"),
         ("spark", "dense", "spark-full"),
         ("off", "on"),
         ("vae-int8", "vae-fp16", "dwd"),
         ("auto", "host"),
     ):
-        if (sampler == "piflow2") != (decoder == "dwd"):
+        if (sampler in ("piflow2", "piflow4")) != (decoder == "dwd"):
             continue
         if attention == "spark-full" and sampler != "piflow2":
             continue
-        if sampler == "piflow2":
+        if sampler in ("piflow2", "piflow4"):
             if model != "tela-int8" or refiner != "auto":
                 continue
             if spectral == "on" and attention != "spark-full":

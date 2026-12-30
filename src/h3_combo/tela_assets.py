@@ -230,6 +230,9 @@ IMAGE = Weight(
     "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
     20979314802,
 )
+IMAGE_VAE = Weight(
+    IMAGE.repo, IMAGE.revision, "vae/minimax_h3_image_vae_fp16.safetensors", 1168505312
+)
 OSTRIS = Weight(
     "ostris/ostris_h3_image_vae",
     "98d01c458011fb20f48c27a81ec260729daf4a3f",

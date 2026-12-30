@@ -104,7 +104,7 @@ Cell 3 的 `PRELOAD_FEATURES`、`COMPONENT_REPO_OVERRIDES` 也可通过同名 Se
 
 在 Linux CUDA 工作台选择 **Tela 生图**，填写提示词、尺寸和起始种子，用滑块选择 1～10 张。每张图都是独立任务，输出 PNG。参考图编辑、遮罩、LoRA、Qwen、FLUX 和原有 Diffusers H3-Image 保留在 **更多图片**。首次使用请先卸载模型池中的模型并等待预下载结束。
 
-主干为 H3-Image Pruned INT8，Euler 6 步，CFG 1，Ostris FP16 VAE。自定义组合可切换 32B W4A8 / INT8 文本编码器、Dense / Spark 注意力和原分辨率 / Spectral。Spark 至少需要 17 个 64-token 视觉块，1024×1024 只有 16 个，界面会禁用该选项。大图使用 `spark-min-rows=0` 放开默认行数门槛，实际稀疏路径仍由原生内核按步判定。两种技术的原理及参数参见 [Tela 0.6.1](https://github.com/sfumato-ai/tela/blob/v0.6.1/docs/cli.md)。
+主干为 H3-Image Pruned INT8，Euler 6 步，CFG 1。沿用权重内的 PDD 时间表，避免显式传入 `steps=6` 时被 Tela 的通用时间表覆盖。解码可选 Ostris FP16 或 H3-Image 原版 FP16。自定义组合可切换 32B W4A8 / INT8 文本编码器、Dense / Spark 注意力和原分辨率 / Spectral。Spark 至少需要 17 个 64-token 视觉块，1024×1024 只有 16 个，界面会禁用该选项。大图使用 `spark-min-rows=0` 放开默认行数门槛，实际稀疏路径仍由原生内核按步判定。两种技术的原理及参数参见 [Tela 0.6.1](https://github.com/sfumato-ai/tela/blob/v0.6.1/docs/cli.md)。
 
 **极速** 使用 W4A8 文本编码器和 Spectral。达到 `image_fast_large_pixels`（12,582,912 像素）再叠加 Spark。切换阈值参考 Tela 的 12,288 行默认值，按目标图像估算，未对所有长宽比逐一测速。**高质量** 使用同一编码器和 Dense，全程原分辨率去噪。Spectral 可能改变构图，适合先快速选图。
 
@@ -116,7 +116,7 @@ L4 单图抽样，种子 1729，均未命中文本缓存。下面的秒数为 Di
 | 2048² 渔船 | 10.26 / 14.58 | 6.30 / 10.83 | 10.15 / 14.93 | 6.82 / 16.43 |
 | 4096² 木屋 | 56.76 / 67.95 | 31.75 / 42.35 | 47.46 / 58.70 | 26.26 / 36.94 |
 
-1K Spectral 和 2K 叠加样本的文本编码分别为 6.77 秒、6.66 秒，其他样本大多约 1.7 秒。小图极速按去噪优势选取，单次总耗时可能受首次编码影响。4K 叠加样本 Tela 峰值 21.23 GiB，L4 不建议并行装载其它模型。
+上表为修正 PDD 时间表之前的历史测速。1K Spectral 和 2K 叠加样本的文本编码分别为 6.77 秒、6.66 秒，其他样本大多约 1.7 秒。小图极速按去噪优势选取，单次总耗时可能受首次编码影响。4K 叠加样本 Tela 峰值 21.23 GiB，L4 不建议并行装载其它模型。
 
 图片和视频共用单卡队列。同一用户的相同图片组合可跨尺寸复用引擎及会话内的文本缓存。切换组合、切换图视频、空闲到期或主动释放时回收引擎和临时缓存。切换用户时图片会话也会重建。主动释放使用 `POST /models/tela/unload`。
 
@@ -198,6 +198,7 @@ DiT 总计含步间开销。三组 Tela 峰值均为 19.38 GiB，极速档整卡
 | 引擎与主干 | 文本编码 | 采样 | 注意力及驻留 | 解码 |
 | --- | --- | --- | --- | --- |
 | Tela INT8 或 W4A8（C++ / CUDA） | 32B INT8 或 W4A8 | AnyFlow 4 / 6 步、Turbo 4 步 | Dense / Spark，可叠加 Spectral。文本精炼器自动放置或放在主机 | 原版 INT8 / FP16 |
+| Tela INT8 | 32B INT8 或 W4A8 | π-Flow 4 步 | Dense / Spark，关闭 Spectral，自动驻留 | DWD 四步适配器直出 |
 | Tela INT8 | 32B INT8 或 W4A8 | π-Flow 2 步 | Dense / Spark / Spark 全程稀疏（仅此项可叠加 Spectral），自动驻留 | DWD 直出 |
 | HyperFlow 14B（Diffusers） | ClipProj 4B / 8B | Flash 4 / 6 步 | 自动 | Light 12 层、Sol 24 层、原版 36 层 |
 

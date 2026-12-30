@@ -487,6 +487,7 @@ export type RecipeField = "model" | "encoder" | "sampler" | "attention" | "spect
 export type VideoRecipe = Record<RecipeField, string>;
 export interface ImageRecipe {
   model: "tela-image";
+  decoder: "ostris" | "h3-image-fp16";
   encoder: "text-w4a8" | "text-int8";
   attention: "dense" | "spark";
   spectral: "off" | "on";

@@ -36,6 +36,7 @@ class NativeCase:
     video_decoder: assets.Weight = assets.VIDEO
     host_refiner: bool = False
     relay_x2: bool = False
+    image_decoder: assets.Weight = assets.OSTRIS
 
     @classmethod
     def from_image(cls, recipe: ImageRecipe, width: int, height: int) -> NativeCase:
@@ -46,6 +47,7 @@ class NativeCase:
             assets.IMAGE,
             None,
             attention=recipe.attention,
+            image_decoder=assets.IMAGE_VAE if recipe.decoder == "h3-image-fp16" else assets.OSTRIS,
             spectral=recipe.spectral == "on",
             text_encoder=assets.TEXT_INT4 if recipe.encoder == "text-w4a8" else assets.TEXT,
         )
@@ -62,6 +64,7 @@ class NativeCase:
             "anyflow6": assets.ANYFLOW,
             "turbo4": assets.TURBO,
             "piflow2": assets.DWD[2],
+            "piflow4": assets.DWD[4],
         }[recipe.sampler]
         return cls(
             width,
@@ -82,7 +85,7 @@ class NativeCase:
         if self.adapter:
             files.append(("loras", self.adapter))
         if self.checkpoint == assets.IMAGE:
-            files.append(("vae", assets.OSTRIS))
+            files.append(("vae", self.image_decoder))
         else:
             files.append(("vae", assets.AUDIO))
             if self.adapter not in assets.DWD.values():
@@ -101,10 +104,11 @@ class NativeCase:
             "preview=off",
             "spark=off" if self.attention == "dense" else "spark=on",
             "spectral=on" if self.spectral else "spectral=off",
-            f"steps={self.steps}",
             "one-shot=off",
         ]
         if self.checkpoint == assets.IMAGE:
+            # Tela 0.6.1 仅在未指定 steps/knots 时采用权重内的六步 PDD 时间表。
+            # 显式 steps=6 会改用通用 shift=12，跳过训练时的低噪声区间。
             if self.attention == "spark":
                 opts.append("spark-min-rows=0")
             return [
@@ -112,9 +116,9 @@ class NativeCase:
                 "audio=none",
                 "lora=none",
                 "sampler=euler",
-                f"image-vae={assets.OSTRIS.name}",
+                f"image-vae={self.image_decoder.name}",
             ]
-        opts.extend(["shift=12/3", "audio=generate"])
+        opts.extend([f"steps={self.steps}", "shift=12/3", "audio=generate"])
         if self.adapter in assets.DWD.values():
             if self.relay_x2:
                 # 640×384 的 token 数低于 Tela 默认的 12288 行门槛。

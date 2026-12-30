@@ -125,7 +125,7 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit, catalog, e
                 onClick={() => onChange({ ...draft, recipe: custom })}>我的组合</Button>
             )}
             <span className="text-xs text-muted-foreground">
-              {recipe.sampler === "piflow2" ? "可能出现额外人声或配乐" : "切换组合后首条需重新装载"}
+              {recipe.decoder === "dwd" ? "可能出现额外人声或配乐" : "切换组合后首条需重新装载"}
             </span>
           </div>
         )}

@@ -27,10 +27,11 @@ export function readTelaRecipe(value: unknown) {
 
 export function readImageRecipe(value: unknown): ImageRecipe | undefined {
   if (!value || typeof value !== "object") return;
-  const { model, encoder, attention, spectral } = Object.fromEntries(Object.entries(value));
+  const { model, encoder, attention, spectral, decoder = "ostris" } = Object.fromEntries(Object.entries(value));
   if (model === "tela-image" && (encoder === "text-w4a8" || encoder === "text-int8") &&
       (attention === "spark" || attention === "dense") && (spectral === "on" || spectral === "off")) {
-    return { model, encoder, attention, spectral };
+    if (decoder !== "ostris" && decoder !== "h3-image-fp16") return;
+    return { model, encoder, attention, spectral, decoder };
   }
 }
 

@@ -80,7 +80,7 @@ export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit
     }
   }
 
-  function options<K extends "attention" | "encoder" | "spectral">(
+  function options<K extends keyof Omit<ImageRecipe, "model">>(
     key: K, title: string, values: ImageRecipe[K][],
   ) {
     if (!recipe || !catalog) return null;
@@ -104,7 +104,7 @@ export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit
         <div className="min-w-0 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold">H3-Image · INT8</h3>
-            <span className="text-xs text-muted-foreground">6 步 · CFG 1 · Ostris VAE · PNG</span>
+            <span className="text-xs text-muted-foreground">PDD 6 步 · CFG 1 · {recipe && catalog?.labels[recipe.decoder]} · PNG</span>
           </div>
           <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -121,6 +121,7 @@ export function TelaImageTab({ draft, onChange, catalog, error, system, onSubmit
                 {options("encoder", "文本编码", ["text-w4a8", "text-int8"])}
                 {options("attention", "注意力", ["dense", "spark"])}
                 {options("spectral", "空间调度", ["off", "on"])}
+                {options("decoder", "图像解码", ["ostris", "h3-image-fp16"])}
                 {!canSpark && <p className="text-xs text-muted-foreground">当前图片不足 17 个稀疏块，建议使用 Dense。</p>}
               </>
             ) : recipe && catalog && (
