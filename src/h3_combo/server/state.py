@@ -8,6 +8,7 @@ from h3_combo.config import AppSettings, HardwareProfile, probe_hardware
 from h3_combo.pipelines import AssetStore, PromptLlmService
 from h3_combo.scheduler import ServerActivityTracker, VramPriorityJobQueue
 from h3_combo.server.log_store import InMemoryFileLogStore
+from h3_combo.tela_assets import TelaWeightPrefetcher
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,7 @@ class AppContainer:
     activity: ServerActivityTracker
     prompt_llm: PromptLlmService
     queue: VramPriorityJobQueue
+    prefetcher: TelaWeightPrefetcher
     admission_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -41,15 +43,17 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
     assets = AssetStore(cfg.upload_dir)
     activity = ServerActivityTracker(max_events=30)
     prompt_llm = PromptLlmService(cfg)
+    hf_token = cfg.resolved_hf_token()
     queue = VramPriorityJobQueue(
         hardware=hardware,
         output_root=cfg.output_dir,
         tela_idle_s=cfg.tela_idle_s,
-        hf_token=cfg.resolved_hf_token(),
+        hf_token=hf_token,
         output_ttl_hours=cfg.output_ttl_hours,
         output_max_gb=cfg.output_max_gb,
         activity=activity,
     )
+    prefetcher = TelaWeightPrefetcher(hf_token=hf_token)
     return AppContainer(
         settings=cfg,
         hardware=hardware,
@@ -58,4 +62,5 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         activity=activity,
         prompt_llm=prompt_llm,
         queue=queue,
+        prefetcher=prefetcher,
     )

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -450,3 +451,202 @@ def prepare_weights(
             }
         )
         progress(f"{label} · 已校验大小", None)
+
+
+@dataclass(frozen=True)
+class WeightBundle:
+    """可供用户提前预下载到 HuggingFace 本地缓存的 Tela 权重组合。"""
+
+    bundle_id: str
+    name: str
+    description: str
+    category: str
+    weights: tuple[tuple[str, Weight], ...]
+
+    @property
+    def gated(self) -> bool:
+        return any(w.gated for _, w in self.weights)
+
+
+WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
+    WeightBundle(
+        bundle_id="pih3_vae",
+        name="π-H3 1.5 高质量视频（Video VAE FP16）",
+        description=(
+            "默认视频主力档：H3 INT8 主干 + 32B W4A8 文本编码器 + "
+            "π-H3 4 步适配器 + FP16 视频与立体声 VAE"
+        ),
+        category="video",
+        weights=(
+            ("diffusion_models", INT8),
+            ("text_encoders", TEXT_INT4),
+            ("loras", PI_VAE[4]),
+            ("vae", AUDIO),
+            ("vae", VIDEO_FP16),
+        ),
+    ),
+    WeightBundle(
+        bundle_id="pih3_dwd",
+        name="π-H3 1.5 极速/均衡视频（DWD 免解码）",
+        description=(
+            "省去视频 VAE 解码，覆盖 2 步极速与 4 步均衡档"
+            "（与高质量档共享主干、文本编码器与音频 VAE）"
+        ),
+        category="video",
+        weights=(
+            ("diffusion_models", INT8),
+            ("text_encoders", TEXT_INT4),
+            ("loras", DWD[2]),
+            ("loras", DWD[4]),
+            ("vae", AUDIO),
+        ),
+    ),
+    WeightBundle(
+        bundle_id="h3_image",
+        name="MiniMax H3-Image 4K 生图",
+        description=(
+            "H3-Image INT8 主干 + 共享 32B W4A8 文本编码器 + H3 原版 FP16 解码器（最高 16.82 MP）"
+        ),
+        category="image",
+        weights=(
+            ("diffusion_models", IMAGE),
+            ("text_encoders", TEXT_INT4),
+            ("vae", IMAGE_VAE),
+        ),
+    ),
+    WeightBundle(
+        bundle_id="ideogram_46",
+        name="Ideogram 4.6 dev 排版与多图编辑",
+        description=(
+            "9.3B INT8 主干 + Qwen3-VL 8B INT8 + Flux.2 VAE（门控仓库，首次需配置 HF_TOKEN）"
+        ),
+        category="image",
+        weights=(
+            ("diffusion_models", IDEOGRAM_DIT),
+            ("text_encoders", IDEOGRAM_TEXT),
+            ("vae", IDEOGRAM_VAE),
+        ),
+    ),
+)
+
+WEIGHT_BUNDLE_MAP: dict[str, WeightBundle] = {b.bundle_id: b for b in WEIGHT_BUNDLES}
+
+
+def inspect_weight_bundles(hf_token: str | None = None) -> tuple[bool, list[dict[str, Any]]]:
+    """查询各 Tela 权重包的本地 HF 缓存命中状态（不触发网络请求，无 GPU 消耗）。"""
+    token_ok = bool(_resolve_hf_token(hf_token))
+    hub: Any | None
+    try:
+        hub = importlib.import_module("huggingface_hub")
+    except ModuleNotFoundError:
+        hub = None
+
+    items: list[dict[str, Any]] = []
+    for bundle in WEIGHT_BUNDLES:
+        total_bytes = 0
+        cached_bytes = 0
+        cached_files = 0
+        for _, weight in bundle.weights:
+            total_bytes += weight.size
+            hit = False
+            if hub is not None:
+                try:
+                    found = hub.try_to_load_from_cache(
+                        weight.repo, weight.path, revision=weight.revision
+                    )
+                    hit = isinstance(found, str)
+                except Exception:
+                    hit = False
+            if hit:
+                cached_bytes += weight.size
+                cached_files += 1
+        missing_bytes = max(0, total_bytes - cached_bytes)
+        items.append(
+            {
+                "bundle_id": bundle.bundle_id,
+                "name": bundle.name,
+                "description": bundle.description,
+                "category": bundle.category,
+                "gated": bundle.gated,
+                "total_files": len(bundle.weights),
+                "cached_files": cached_files,
+                "total_gib": round(total_bytes / 2**30, 2),
+                "cached_gib": round(cached_bytes / 2**30, 2),
+                "missing_gib": round(missing_bytes / 2**30, 2),
+                "ready": missing_bytes == 0,
+            }
+        )
+    return token_ok, items
+
+
+class TelaWeightPrefetcher:
+    """单并发后台权重预下载器，将选定 Tela 权重包提前拉入 HF 缓存，不占用显存。"""
+
+    def __init__(self, *, hf_token: str | None = None) -> None:
+        self._hf_token = hf_token
+        self._lock = threading.Lock()
+        self._active_bundle_id: str | None = None
+        self._message: str = ""
+        self._progress: float | None = None
+        self._last_error: str | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        token_ok, bundles = inspect_weight_bundles(self._hf_token)
+        with self._lock:
+            return {
+                "hf_token_configured": token_ok,
+                "downloading": self._active_bundle_id is not None,
+                "active_bundle_id": self._active_bundle_id,
+                "message": self._message,
+                "progress": self._progress,
+                "last_error": self._last_error,
+                "bundles": bundles,
+            }
+
+    def start(self, bundle_id: str) -> dict[str, Any]:
+        bundle = WEIGHT_BUNDLE_MAP.get(bundle_id)
+        if bundle is None:
+            raise KeyError(f"未知权重包: {bundle_id}")
+        with self._lock:
+            if self._active_bundle_id is not None:
+                raise RuntimeError(f"正在预下载 {self._active_bundle_id}，请等待完成后再发起。")
+            self._active_bundle_id = bundle_id
+            self._message = f"准备预下载 {bundle.name}..."
+            self._progress = 0.0
+            self._last_error = None
+
+        thread = threading.Thread(
+            target=self._run,
+            args=(bundle,),
+            name=f"tela-prefetch-{bundle_id}",
+            daemon=True,
+        )
+        thread.start()
+        return self.snapshot()
+
+    def _run(self, bundle: WeightBundle) -> None:
+        def on_progress(msg: str, frac: float | None) -> None:
+            with self._lock:
+                self._message = msg
+                if frac is not None:
+                    self._progress = round(frac, 4)
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="h3-prefetch-") as tmp:
+                prepare_weights(
+                    Path(tmp),
+                    list(bundle.weights),
+                    [],
+                    on_progress,
+                    hf_token=self._hf_token,
+                )
+            with self._lock:
+                self._message = f"{bundle.name} 已全部缓存就绪"
+                self._progress = 1.0
+        except Exception as exc:
+            with self._lock:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                self._message = f"预下载失败：{exc}"
+        finally:
+            with self._lock:
+                self._active_bundle_id = None

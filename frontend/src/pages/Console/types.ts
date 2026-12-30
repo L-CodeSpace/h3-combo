@@ -386,3 +386,33 @@ export interface LogQueryResponse {
   has_more_after: boolean;
   entries: LogEntry[];
 }
+
+export type TelaWeightBundleId =
+  | "pih3_vae"
+  | "pih3_dwd"
+  | "h3_image"
+  | "ideogram_46";
+
+export interface TelaWeightBundleStatus {
+  bundle_id: TelaWeightBundleId;
+  name: string;
+  description: string;
+  category: "video" | "image";
+  gated: boolean;
+  total_files: number;
+  cached_files: number;
+  total_gib: number;
+  cached_gib: number;
+  missing_gib: number;
+  ready: boolean;
+}
+
+export interface TelaWeightsStatusResponse {
+  hf_token_configured: boolean;
+  downloading: boolean;
+  active_bundle_id: string | null;
+  message: string;
+  progress: number | null;
+  last_error: string | null;
+  bundles: TelaWeightBundleStatus[];
+}

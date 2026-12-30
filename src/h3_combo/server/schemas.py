@@ -49,6 +49,46 @@ class TelaReleaseResponse(BaseModel):
     message: str = Field(description="中文操作说明。")
 
 
+class TelaWeightBundleStatus(BaseModel):
+    """单个 Tela 权重包的本地缓存状态。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    bundle_id: str
+    name: str
+    description: str
+    category: Literal["video", "image"]
+    gated: bool
+    total_files: int
+    cached_files: int
+    total_gib: float
+    cached_gib: float
+    missing_gib: float
+    ready: bool
+
+
+class TelaWeightsStatusResponse(BaseModel):
+    """所有 Tela 权重包的缓存情况与当前预下载进度。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    hf_token_configured: bool
+    downloading: bool
+    active_bundle_id: str | None = None
+    message: str = ""
+    progress: float | None = None
+    last_error: str | None = None
+    bundles: list[TelaWeightBundleStatus]
+
+
+class TelaWeightPrefetchRequest(BaseModel):
+    """发起指定 Tela 权重包的后台预下载。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    bundle_id: Literal["pih3_vae", "pih3_dwd", "h3_image", "ideogram_46"]
+
+
 class TelaNoise(BaseModel):
     """0% 使用主种子，100% 使用变化种子，中间值做球面插值（H3-Video / H3-Image on SM89）。"""
 

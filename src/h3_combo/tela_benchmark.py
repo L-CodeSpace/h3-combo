@@ -187,8 +187,6 @@ class NativeCase:
                 f"vae={self.image_decoder.name}",
                 f"steps={self.steps}",
                 "sampler=euler",
-                "audio=none",
-                "lora=none",
                 "preview=off",
                 "one-shot=off",
                 f"snapback={'on' if self.snapback else 'off'}",

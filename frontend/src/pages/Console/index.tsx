@@ -17,6 +17,7 @@ import { JobsPanel } from "./components/JobsPanel";
 import { LogsPage } from "./components/LogsPage";
 import { PromptLlmCard } from "./components/PromptLlmCard";
 import { ServerActivityBar } from "./components/ServerActivityBar";
+import { TelaWeightsModal } from "./components/TelaWeightsModal";
 import {
   WorkbenchCard,
   type WorkbenchHandle,
@@ -32,6 +33,7 @@ interface ConsolePageProps {
 export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
   const workbenchRef = useRef<WorkbenchHandle>(null);
   const [activeView, setActiveView] = useState<ConsoleViewMode>("studio");
+  const [weightsDialogOpen, setWeightsDialogOpen] = useState(false);
   const [llmDialogOpen, setLlmDialogOpen] = useState(false);
 
   const consoleData = useConsoleData();
@@ -51,6 +53,7 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
           void consoleData.refreshAll(false);
           void jobMonitor.syncServerJobs();
         }}
+        onOpenWeightsDialog={() => setWeightsDialogOpen(true)}
         onOpenLlmDialog={() => setLlmDialogOpen(true)}
         theme={theme}
         onThemeChange={onThemeChange}
@@ -133,6 +136,11 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
           />
         </div>
       </main>
+
+      <TelaWeightsModal
+        open={weightsDialogOpen}
+        onOpenChange={setWeightsDialogOpen}
+      />
 
       <Dialog open={llmDialogOpen} onOpenChange={setLlmDialogOpen}>
         <DialogContent className="max-w-xl p-0 overflow-hidden">

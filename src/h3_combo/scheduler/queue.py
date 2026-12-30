@@ -859,8 +859,7 @@ class VramPriorityJobQueue:
             logger.info("Tela [%s] %s", rec.job_id[:8], message)
             with self._lock:
                 rec.stage_progress = fraction
-                step_num = round(fraction * rec.total_steps) if fraction is not None else rec.step
-                report(JobStage.TELA, step_num, rec.total_steps, message)
+                report(JobStage.TELA, 0, rec.total_steps, message)
 
         image = isinstance(recipe, ImageRecipe)
         output = rec.output_dir / ("output.png" if image else "output.mp4")

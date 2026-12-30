@@ -1,4 +1,5 @@
 import {
+  CloudDownload,
   Cpu,
   FlaskConical,
   Monitor,
@@ -33,6 +34,7 @@ interface ConsoleHeaderProps {
   onViewChange: (view: ConsoleViewMode) => void;
   isRefreshing: boolean;
   onRefresh: () => void;
+  onOpenWeightsDialog: () => void;
   onOpenLlmDialog: () => void;
   theme: ThemeMode;
   onThemeChange: (mode: ThemeMode) => void;
@@ -55,6 +57,7 @@ export function ConsoleHeader({
   onViewChange,
   isRefreshing,
   onRefresh,
+  onOpenWeightsDialog,
   onOpenLlmDialog,
   theme,
   onThemeChange,
@@ -109,6 +112,17 @@ export function ConsoleHeader({
                 )}
               </Badge>
             )}
+
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={onOpenWeightsDialog}
+              className="h-7 gap-1.5 rounded-full px-3 text-xs font-medium"
+            >
+              <CloudDownload className="size-3.5" />
+              <span>权重预下载</span>
+            </Button>
 
             <Button
               type="button"

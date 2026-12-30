@@ -14,6 +14,8 @@ import type {
   RecipeCatalog,
   ServerActivitySnapshot,
   SystemStatusResponse,
+  TelaWeightBundleId,
+  TelaWeightsStatusResponse,
   VideoRecipe,
 } from "../types";
 import { getAdminSecret, getOrInitUserId } from "./clientIdentity";
@@ -186,6 +188,25 @@ export async function submitComparison(
 
 export async function getSystemStatus(): Promise<SystemStatusResponse> {
   const { data } = await apiRequest<SystemStatusResponse>("/system/status");
+  return data;
+}
+
+export async function getTelaWeightsStatus(): Promise<TelaWeightsStatusResponse> {
+  const { data } = await apiRequest<TelaWeightsStatusResponse>("/system/weights");
+  return data;
+}
+
+export async function prefetchTelaWeights(
+  bundleId: TelaWeightBundleId
+): Promise<TelaWeightsStatusResponse> {
+  const { data } = await apiRequest<TelaWeightsStatusResponse>(
+    "/system/weights/prefetch",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bundle_id: bundleId }),
+    }
+  );
   return data;
 }
 

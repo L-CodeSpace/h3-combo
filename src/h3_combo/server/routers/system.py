@@ -21,6 +21,8 @@ from h3_combo.server.schemas import (
     ServerActivitySnapshot,
     SystemStatusResponse,
     TelaReleaseResponse,
+    TelaWeightPrefetchRequest,
+    TelaWeightsStatusResponse,
 )
 
 WEB_DIR = Path(__file__).resolve().parent.parent.parent / "web"
@@ -115,6 +117,38 @@ def release_tela_session(container: ContainerDep) -> TelaReleaseResponse:
         released=released,
         message="已释放驻留的 Tela 引擎并归还显存。" if released else "当前无驻留的 Tela 引擎。",
     )
+
+
+@router.get(
+    "/system/weights",
+    response_model=TelaWeightsStatusResponse,
+    operation_id="getTelaWeightsStatus",
+    summary="查看各 Tela 权重包的本地缓存与预下载进度",
+    tags=["系统状态"],
+)
+def get_tela_weights_status(container: ContainerDep) -> TelaWeightsStatusResponse:
+    return TelaWeightsStatusResponse.model_validate(container.prefetcher.snapshot())
+
+
+@router.post(
+    "/system/weights/prefetch",
+    response_model=TelaWeightsStatusResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    operation_id="prefetchTelaWeights",
+    summary="后台预下载指定 Tela 权重包到本地缓存（不占用显存）",
+    tags=["系统状态"],
+)
+def prefetch_tela_weights(
+    body: TelaWeightPrefetchRequest,
+    container: ContainerDep,
+) -> TelaWeightsStatusResponse:
+    try:
+        snap = container.prefetcher.start(body.bundle_id)
+    except KeyError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    return TelaWeightsStatusResponse.model_validate(snap)
 
 
 @router.get("/", include_in_schema=False)
