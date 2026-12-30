@@ -5,16 +5,26 @@ import subprocess
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, Literal
 
 import psutil
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sse_starlette.sse import EventSourceResponse
 
+from h3_combo.benchmark_recipes import (
+    DEFAULT_TELA,
+    IMAGE_QUALITY,
+    REF2VA_DEFAULT,
+    ImageRecipe,
+    VideoRecipe,
+)
+from h3_combo.catalog import FeatureId
 from h3_combo.config import device_used_mib, sample_live_memory
 from h3_combo.deployment import current_commit
+from h3_combo.scheduler import JobStatus
+from h3_combo.scheduler.eta import TransitionKind
 from h3_combo.server.deps import ClientIdentityDep, ContainerDep, model_admission
 from h3_combo.server.log_store import LogQueryResponse
 from h3_combo.server.schemas import (
@@ -51,6 +61,182 @@ class ResourceSnapshot(BaseModel):
     host_available_mib: int
     device_used_mib: int | None
     warnings: list[str]
+
+
+class QueueItemView(BaseModel):
+    """实时队列中单条运行中或排队任务的脱敏视图。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    job_id: str
+    feature_id: FeatureId
+    display_name: str
+    prompt_preview: str
+    status: JobStatus
+    queue_position: int | None
+    queue_wait_seconds: float | None
+    estimated_load_seconds: float | None
+    eta_seconds: float | None
+    missing_weights_gib: float | None
+    owner_id: str | None
+    is_mine: bool
+    can_cancel: bool
+
+
+class LiveQueueResponse(BaseModel):
+    """按真实亲和执行顺序返回的实时队列视图。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    estimated_queue_remaining_seconds: float | None
+    running: QueueItemView | None
+    queued: list[QueueItemView]
+
+
+class QueueEstimateRequest(BaseModel):
+    """提交前无副作用耗时与换模预估请求体。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tab: Literal["image_tela", "tela"]
+    recipe: dict[str, Any] | None = None
+    video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None
+    width: int = Field(default=1024, ge=0, le=8192)
+    height: int = Field(default=1024, ge=0, le=8192)
+    duration_sec: float = Field(default=5.0, ge=0.5, le=60.0)
+    steps: int | None = Field(default=None, ge=1, le=64)
+    count: int = Field(default=1, ge=1, le=10)
+    remove_background: bool = False
+    matting_model: Literal["ben2", "birefnet"] = "ben2"
+
+
+class QueueEstimateResponse(BaseModel):
+    """提交前无副作用耗时与换模预估结果。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    will_switch_model: bool
+    transition: TransitionKind
+    queue_position: int
+    queue_wait_seconds: float
+    estimated_load_seconds: float
+    estimated_infer_seconds: float
+    eta_seconds: float
+    missing_weights_gib: float | None
+    summary: str
+
+
+def _format_duration_zh(seconds: float) -> str:
+    secs = max(1, round(seconds))
+    if secs < 60:
+        return f"{secs} 秒"
+    mins, rem = divmod(secs, 60)
+    if rem == 0:
+        return f"{mins} 分钟"
+    return f"{mins} 分 {rem} 秒"
+
+
+def _build_estimate_summary(
+    *,
+    transition: TransitionKind,
+    load_s: float,
+    wait_s: float,
+    eta_s: float,
+    missing_gib: float | None,
+) -> str:
+    if transition == "reuse":
+        prefix = "免换模"
+    elif transition == "park_resume":
+        prefix = f"热恢复 (+约 {max(1, round(load_s))}s)"
+    elif transition == "lora_switch":
+        prefix = f"切适配器 (+约 {max(1, round(load_s))}s)"
+    else:
+        prefix = f"需切模 (+约 {max(1, round(load_s))}s)"
+
+    if wait_s >= 1.0:
+        body = (
+            f"{prefix} · 预计排队 {_format_duration_zh(wait_s)} · 共约 {_format_duration_zh(eta_s)}"
+        )
+    else:
+        body = f"{prefix} · 预计约 {_format_duration_zh(eta_s)}"
+
+    if missing_gib is not None and missing_gib > 0.01:
+        body += f" · 需下载 {missing_gib:.1f} GiB"
+    return body
+
+
+@router.get(
+    "/system/queue",
+    response_model=LiveQueueResponse,
+    operation_id="getLiveQueue",
+    summary="查看实时队列（按真实亲和执行顺位排列，并按用户身份脱敏）",
+    tags=["系统状态"],
+)
+def get_live_queue(
+    container: ContainerDep,
+    identity: ClientIdentityDep,
+) -> LiveQueueResponse:
+    raw = container.queue.get_live_queue_view(
+        viewer_user_id=identity.user_id,
+        is_admin=identity.is_admin,
+    )
+    return LiveQueueResponse.model_validate(raw)
+
+
+@router.post(
+    "/system/queue/estimate",
+    response_model=QueueEstimateResponse,
+    operation_id="estimateSubmission",
+    summary="提交前无副作用预估换模开销、排队顺位与完成时间",
+    tags=["系统状态"],
+)
+def estimate_submission(
+    body: QueueEstimateRequest,
+    container: ContainerDep,
+) -> QueueEstimateResponse:
+    recipe: ImageRecipe | VideoRecipe
+    try:
+        if body.tab == "image_tela":
+            recipe = (
+                ImageRecipe.model_validate(body.recipe)
+                if body.recipe is not None
+                else IMAGE_QUALITY
+            )
+        else:
+            if body.recipe is not None:
+                recipe = VideoRecipe.model_validate(body.recipe)
+            else:
+                recipe = REF2VA_DEFAULT if body.video_mode == "ref2va" else DEFAULT_TELA
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"配方参数无效：{exc}",
+        ) from exc
+
+    payload: dict[str, Any] = {
+        "width": body.width,
+        "height": body.height,
+        "duration_sec": body.duration_sec,
+        "steps": body.steps if body.steps is not None else recipe.steps,
+        "remove_background": body.remove_background,
+        "matting_model": body.matting_model,
+    }
+    if body.video_mode is not None:
+        payload["mode"] = body.video_mode
+
+    est = container.queue.estimate_submission(
+        recipe=recipe,
+        payload=payload,
+        count=body.count,
+    )
+    summary = _build_estimate_summary(
+        transition=est["transition"],
+        load_s=float(est["estimated_load_seconds"]),
+        wait_s=float(est["queue_wait_seconds"]),
+        eta_s=float(est["eta_seconds"]),
+        missing_gib=est["missing_weights_gib"],
+    )
+    return QueueEstimateResponse(**est, summary=summary)
 
 
 @router.get(

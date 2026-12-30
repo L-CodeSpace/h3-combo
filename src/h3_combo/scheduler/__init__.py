@@ -16,6 +16,7 @@ from h3_combo.scheduler.eta import (
     DEFAULT_AFFINITY_JUMP_BUDGET_S,
     QueueTimingEstimator,
 )
+from h3_combo.scheduler.prewarmer import WeightPageCachePrewarmer
 from h3_combo.scheduler.queue import (
     ArtifactMeta,
     BenchmarkResult,
@@ -48,4 +49,5 @@ __all__ = [
     "ServerActivitySnapshot",
     "ServerActivityTracker",
     "VramPriorityJobQueue",
+    "WeightPageCachePrewarmer",
 ]

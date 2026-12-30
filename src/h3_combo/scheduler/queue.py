@@ -62,6 +62,7 @@ from h3_combo.scheduler.history_store import (
     load_snapshot_from_disk,
     persist_snapshot_meta,
 )
+from h3_combo.scheduler.prewarmer import WeightPageCachePrewarmer
 from h3_combo.tela_session import TelaSession
 
 logger = logging.getLogger(__name__)
@@ -413,6 +414,7 @@ class VramPriorityJobQueue:
         jump_budget_s: float = DEFAULT_AFFINITY_JUMP_BUDGET_S,
         missing_weights_fn: Callable[[VideoRecipe | ImageRecipe, dict[str, Any]], float]
         | None = None,
+        prewarmer: WeightPageCachePrewarmer | None = None,
     ) -> None:
         self._hardware = hardware
         self._output_root = output_root
@@ -427,7 +429,11 @@ class VramPriorityJobQueue:
         self._activity = activity
         self._jump_budget_s = max(0.0, float(jump_budget_s))
         self._missing_weights_fn = missing_weights_fn
-        self._estimator = QueueTimingEstimator()
+        ema_storage = (cache_dir / "timing_ema.json") if cache_dir is not None else None
+        self._estimator = QueueTimingEstimator(storage_path=ema_storage)
+        self._prewarmer = prewarmer or WeightPageCachePrewarmer(
+            mock=hardware.effective_engine == EngineMode.MOCK
+        )
         self._last_queue_broadcast_ts = 0.0
         self._mock_last_affinity: AffinityState | None = None
 
@@ -539,6 +545,7 @@ class VramPriorityJobQueue:
             self._worker.start()
 
     def stop(self, timeout_s: float = 5.0) -> None:
+        self._prewarmer.stop()
         with self._lock:
             self._stop_event.set()
             if self._running_job_id and self._running_job_id in self._jobs:
@@ -1221,6 +1228,170 @@ class VramPriorityJobQueue:
                 estimated_queue_remaining_seconds=est_total_rem,
             )
 
+    def get_live_queue_view(
+        self,
+        *,
+        viewer_user_id: str | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        """返回按真实亲和执行顺序排列的运行中与排队任务视图（含隐私脱敏与取消权限）。"""
+        clean_viewer = viewer_user_id.strip() if viewer_user_id and viewer_user_id.strip() else None
+        with self._lock:
+            running_rec = (
+                self._jobs[self._running_job_id]
+                if self._running_job_id and self._running_job_id in self._jobs
+                else None
+            )
+            if running_rec is None and not self._pending_ids:
+                return {
+                    "estimated_queue_remaining_seconds": None,
+                    "running": None,
+                    "queued": [],
+                }
+
+            estimates, est_total_rem = self._simulate_queue_locked()
+
+            def _format_item(rec: _JobRecord, est: JobEstimate | None) -> dict[str, Any]:
+                is_mine = (
+                    rec.owner_id is not None
+                    and clean_viewer is not None
+                    and rec.owner_id == clean_viewer
+                )
+                can_cancel = bool(is_admin or rec.owner_id is None or is_mine)
+                should_redact = (not is_mine) and (rec.owner_id is not None) and (not is_admin)
+                return {
+                    "job_id": f"{rec.job_id[:8]}..." if should_redact else rec.job_id,
+                    "feature_id": rec.feature_id,
+                    "display_name": rec.display_name,
+                    "prompt_preview": "其他用户的任务" if should_redact else rec.prompt_preview,
+                    "status": rec.status,
+                    "queue_position": est.queue_position if est is not None else None,
+                    "queue_wait_seconds": (
+                        0.0
+                        if rec.status == JobStatus.RUNNING
+                        else (est.queue_wait_seconds if est is not None else None)
+                    ),
+                    "estimated_load_seconds": (
+                        est.estimated_load_seconds if est is not None else None
+                    ),
+                    "eta_seconds": est.eta_seconds if est is not None else None,
+                    "missing_weights_gib": (est.missing_weights_gib if est is not None else None),
+                    "owner_id": rec.owner_id,
+                    "is_mine": is_mine,
+                    "can_cancel": can_cancel,
+                }
+
+            running_view = (
+                _format_item(running_rec, estimates.get(running_rec.job_id))
+                if running_rec is not None
+                else None
+            )
+            queued_pairs: list[tuple[int, dict[str, Any]]] = []
+            for fallback_idx, jid in enumerate(self._pending_ids, start=1):
+                rec = self._jobs.get(jid)
+                if rec is None:
+                    continue
+                est = estimates.get(jid)
+                pos = (
+                    est.queue_position
+                    if (est is not None and est.queue_position is not None)
+                    else fallback_idx
+                )
+                queued_pairs.append((pos, _format_item(rec, est)))
+            queued_pairs.sort(key=lambda item: item[0])
+
+            return {
+                "estimated_queue_remaining_seconds": est_total_rem,
+                "running": running_view,
+                "queued": [item for _, item in queued_pairs],
+            }
+
+    def estimate_submission(
+        self,
+        *,
+        recipe: VideoRecipe | ImageRecipe,
+        payload: dict[str, Any],
+        count: int = 1,
+    ) -> dict[str, Any]:
+        """无副作用地模拟向当前实时队列追加 count 条任务，返回切换状态、排队位次与耗时预估。"""
+        eff_count = max(1, int(count))
+        with self._lock:
+            running_rec = (
+                self._jobs[self._running_job_id]
+                if self._running_job_id and self._running_job_id in self._jobs
+                else None
+            )
+            running_elapsed = 0.0
+            if running_rec is not None and running_rec.started_at is not None:
+                running_elapsed = max(
+                    0.0, (datetime.now(UTC) - running_rec.started_at).total_seconds()
+                )
+            pending_specs = [
+                QueuedJobSpec(
+                    job_id=jid,
+                    recipe=self._jobs[jid].tela_recipe,
+                    payload=self._jobs[jid].payload,
+                    skipped_budget_s=self._jobs[jid].skipped_budget_s,
+                )
+                for jid in self._pending_ids
+                if jid in self._jobs
+            ]
+            hyp_ids = [f"__estimate_{idx}__" for idx in range(eff_count)]
+            for hid in hyp_ids:
+                pending_specs.append(
+                    QueuedJobSpec(
+                        job_id=hid,
+                        recipe=recipe,
+                        payload=dict(payload),
+                        skipped_budget_s=0.0,
+                    )
+                )
+
+            estimates, _ = simulate_queue(
+                running_job_id=running_rec.job_id if running_rec is not None else None,
+                running_recipe=running_rec.tela_recipe if running_rec is not None else None,
+                running_payload=running_rec.payload if running_rec is not None else None,
+                running_elapsed_s=running_elapsed,
+                running_step=running_rec.step if running_rec is not None else 0,
+                running_total_steps=running_rec.total_steps if running_rec is not None else 0,
+                running_step_duration_s=(
+                    running_rec.step_duration_s if running_rec is not None else None
+                ),
+                running_load_s=running_rec.planned_load_s if running_rec is not None else 0.0,
+                resident_state=self._current_resident_affinity_locked(),
+                pending=pending_specs,
+                estimator=self._estimator,
+                jump_budget_s=self._jump_budget_s,
+                missing_gib_fn=self._missing_weights_fn,
+            )
+
+        first_est = estimates[hyp_ids[0]]
+        last_est = estimates[hyp_ids[-1]]
+        transition: TransitionKind = first_est.transition or "reuse"
+        will_switch_model = transition in (
+            "lora_switch",
+            "backbone_switch",
+            "cold_ideogram",
+            "cold_h3",
+        )
+        total_load_s = round(sum(estimates[hid].estimated_load_seconds for hid in hyp_ids), 1)
+        total_infer_s = round(sum(estimates[hid].estimated_infer_seconds for hid in hyp_ids), 1)
+        queue_wait_s = round(first_est.queue_wait_seconds, 1)
+        eta_s = round(last_est.eta_seconds, 1)
+        missing_gib = first_est.missing_weights_gib
+        queue_pos = first_est.queue_position or 1
+
+        return {
+            "will_switch_model": will_switch_model,
+            "transition": transition,
+            "queue_position": queue_pos,
+            "queue_wait_seconds": queue_wait_s,
+            "estimated_load_seconds": total_load_s,
+            "estimated_infer_seconds": total_infer_s,
+            "eta_seconds": eta_s,
+            "missing_weights_gib": missing_gib,
+        }
+
     async def subscribe(self, job_id: str) -> AsyncIterator[JobProgressSnapshot]:
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[JobProgressSnapshot] = asyncio.Queue()
@@ -1675,8 +1846,37 @@ class VramPriorityJobQueue:
             rec.metrics = result.metrics
         self._finish_single_job(rec, result.artifacts, result.error)
 
+    def _find_next_prewarm_recipe_locked(
+        self,
+        running_rec: _JobRecord,
+        estimates: dict[str, JobEstimate],
+    ) -> VideoRecipe | ImageRecipe | None:
+        """根据模拟执行顺序定位下一条排队任务；若其主干或进程组异于当前任务，返回预热配方。"""
+        if running_rec.tela_recipe is None or not self._pending_ids:
+            return None
+        next_jid: str | None = None
+        for jid in self._pending_ids:
+            est = estimates.get(jid)
+            if est is not None and est.queue_position == 1:
+                next_jid = jid
+                break
+        if next_jid is None:
+            return None
+        next_rec = self._jobs.get(next_jid)
+        if next_rec is None or next_rec.tela_recipe is None:
+            return None
+        curr_aff = recipe_affinity(running_rec.tela_recipe)
+        next_aff = recipe_affinity(next_rec.tela_recipe)
+        if (
+            next_aff.process_group != curr_aff.process_group
+            or next_aff.backbone != curr_aff.backbone
+        ):
+            return next_rec.tela_recipe
+        return None
+
     def _worker_loop(self) -> None:
         while True:
+            prewarm_recipe: VideoRecipe | ImageRecipe | None = None
             with self._lock:
                 while not self._pending_ids and not self._stop_event.is_set():
                     self._tela.expire()
@@ -1694,6 +1894,8 @@ class VramPriorityJobQueue:
                     rec.started_at = datetime.now(UTC)
                 rec.message = "正在准备对比测试..." if rec.benchmark else "准备 Tela 生成"
                 estimates, _ = self._simulate_queue_locked()
+                if self._pending_ids:
+                    prewarm_recipe = self._find_next_prewarm_recipe_locked(rec, estimates)
                 self._publish_locked(self._build_snapshot_locked(rec, estimates=estimates))
                 self._broadcast_queued_snapshots_locked(force=True)
                 self._publish_inference_activity(rec)
@@ -1705,6 +1907,9 @@ class VramPriorityJobQueue:
                         job_id=rec.job_id,
                         message=f"开始执行任务 {rec.job_id[:8]}（{rec.display_name}）",
                     )
+
+            if prewarm_recipe is not None:
+                self._prewarmer.schedule(prewarm_recipe)
 
             try:
                 if rec.tela_recipe is not None:

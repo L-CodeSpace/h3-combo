@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import logging
+import math
+import os
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
+
+logger = logging.getLogger(__name__)
 
 Recipe = ImageRecipe | VideoRecipe
 TransitionKind = Literal[
@@ -136,15 +145,92 @@ class JobEstimate:
     estimated_infer_seconds: float
     eta_seconds: float
     missing_weights_gib: float | None = None
+    transition: TransitionKind | None = None
 
 
 class QueueTimingEstimator:
-    """轻量权重载入 + 推理耗时估算器（实测基准 + 指数滑动平均 EMA 自校准）。"""
+    """轻量权重载入 + 推理耗时估算器（实测基准 + 指数滑动平均 EMA 自校准 + 可选落盘持久化）。"""
 
-    def __init__(self, *, alpha: float = 0.3) -> None:
+    def __init__(
+        self,
+        *,
+        alpha: float = 0.3,
+        storage_path: Path | None = None,
+    ) -> None:
         self._alpha = alpha
+        self._storage_path = storage_path
         self._load_ema: dict[TransitionKind, float] = dict(_DEFAULT_LOAD_S)
         self._infer_ema: dict[str, float] = dict(_DEFAULT_INFER_S)
+        if self._storage_path is not None:
+            self._load_from_disk()
+
+    def _load_from_disk(self) -> None:
+        path = self._storage_path
+        if path is None or not path.is_file():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            logger.debug("忽略损坏或不可读的 EMA 校准文件（%s）：%s", path, exc)
+            return
+        if not isinstance(raw, dict):
+            return
+
+        load_raw = raw.get("load_ema")
+        if isinstance(load_raw, dict):
+            for load_key in _DEFAULT_LOAD_S:
+                val = load_raw.get(load_key)
+                if (
+                    isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and math.isfinite(val)
+                    and 0.0 <= float(val) <= 600.0
+                ):
+                    self._load_ema[load_key] = round(float(val), 2)
+
+        infer_raw = raw.get("infer_ema")
+        if isinstance(infer_raw, dict):
+            for infer_key in _DEFAULT_INFER_S:
+                val = infer_raw.get(infer_key)
+                if (
+                    isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and math.isfinite(val)
+                    and 0.5 <= float(val) <= 3600.0
+                ):
+                    self._infer_ema[infer_key] = round(float(val), 2)
+
+    def _save_to_disk(self) -> None:
+        path = self._storage_path
+        if path is None:
+            return
+        payload = {
+            "version": 1,
+            "load_ema": dict(self._load_ema),
+            "infer_ema": dict(self._infer_ema),
+        }
+        tmp_path: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+            os.replace(tmp_path, path)
+            tmp_path = None
+        except OSError as exc:
+            logger.debug("持久化 EMA 耗时校准文件失败（%s）：%s", path, exc)
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
 
     def estimate_load_s(self, transition: TransitionKind) -> float:
         return round(max(0.0, self._load_ema.get(transition, 30.0)), 1)
@@ -234,9 +320,11 @@ class QueueTimingEstimator:
     ) -> None:
         """基于真实 CUDA 完成指标对载入与推理基准做轻量 EMA 平滑校准。"""
         a = self._alpha
+        updated = False
         if transition != "reuse" and 0.2 <= load_s <= 300.0:
             old_load = self._load_ema.get(transition, load_s)
             self._load_ema[transition] = round((1.0 - a) * old_load + a * load_s, 2)
+            updated = True
 
         if 1.0 <= elapsed_s <= 900.0:
             # 反推基准尺寸/步数下的归一化耗时再更新 EMA，避免不同分辨率互相污染
@@ -248,6 +336,10 @@ class QueueTimingEstimator:
                 ratio = min(max(elapsed_s / est_now, 0.4), 2.5)
                 target_base = old_base * ratio
                 self._infer_ema[bucket] = round((1.0 - a) * old_base + a * target_base, 2)
+                updated = True
+
+        if updated:
+            self._save_to_disk()
 
 
 def pick_next_index(
@@ -376,9 +468,11 @@ def simulate_queue(
         chosen = sim_pending.pop(pick_idx)
         position += 1
 
+        trans_out: TransitionKind | None = None
         if chosen.recipe is not None:
             next_aff = recipe_affinity(chosen.recipe, parked=False)
             trans = classify_transition(sim_state, next_aff)
+            trans_out = trans
             load_s = estimator.estimate_load_s(trans)
             cold_enc = trans in ("cold_ideogram", "cold_h3")
             infer_s = estimator.estimate_infer_s(
@@ -412,6 +506,7 @@ def simulate_queue(
             estimated_infer_seconds=round(infer_s, 1),
             eta_seconds=eta_s,
             missing_weights_gib=round(miss_gib, 2) if miss_gib > 0.01 else None,
+            transition=trans_out,
         )
         cursor_s = eta_s
 
