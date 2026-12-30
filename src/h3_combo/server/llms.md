@@ -1,8 +1,8 @@
 # H3-Combo v__VERSION__ — AI Agent Guide
 
-> Zero-PyTorch native C++/CUDA Tela image & video generation service (FastAPI + OpenAPI).
+> Zero-PyTorch native C++/CUDA Tela image & video generation service (FastAPI + OpenAPI + stdio MCP).
 > Repository: https://github.com/L-CodeSpace/h3-combo/
-> Full machine-readable schema: `/openapi.json` | Swagger UI: `/docs` | ReDoc: `/redoc`
+> Full machine-readable schema: `/openapi.json` | Swagger UI: `/docs` | ReDoc: `/redoc` | MCP Server: `h3-combo-mcp`
 
 ## Live Runtime
 - Engine: `__ENGINE__` | Device: `__DEVICE__`
@@ -28,17 +28,29 @@
      - Single-branch `{literal}` without `|` or `$$` passes through verbatim.
    - Batch behavior: every item in `count` expands independently (`random` deduplicates within batch; `combinatorial` yields lazy Cartesian combinations). Each returned job stores the resolved prompt in `prompt_preview` and preserves the original template in `params_summary.dynamic_prompt_template`.
 
+4. **Prompt Refinement (`POST /prompts/enhance`)**
+   - Skills-free structured invocation parameter forwarding: pass `target_model`, `video_mode`, `width`, `height`, `duration_sec`, `steps`, `audio_mode`, `has_first_frame`, `has_last_frame`, `ref_video_count`, `ref_audio_count`, `remove_background`, `recipe`, plus optional multimodal reference images; returns `{"prompt", "negative_prompt", "provider", "model", "used_vision"}`.
+5. **Batch Artifact Operations & Stdio MCP Server**
+   - `POST /jobs/batch-zip`: bundle 1..50 completed jobs' artifacts (excluding `thumb.webp`, optional `include_transparent_only: true`) into a zero-recompression `ZIP_STORED` archive.
+   - `POST /jobs/batch-remove-background`: run sequential CPU ONNX matting (`ben2` / `birefnet`) across 1..20 completed image jobs with double-matting guard.
+   - `h3-combo-mcp` (`python -m h3_combo.mcp_server`): zero-extra-dependency stdio JSON-RPC 2.0 MCP server (`protocolVersion: "2024-11-05"`, `H3_COMBO_URL` / `H3_OWNER_ID` / `H3_ADMIN_SECRET`) exposing `h3_status`, `h3_generate_image`, `h3_generate_video`, `h3_get_job`, `h3_search_artifacts`, and `h3_remove_background`.
+
 ## Standard Call Workflow
-1. **Check status & resident model**: `GET /system/status` (check `queue.resident_model` to reuse the already-loaded model with zero reload latency).
+1. **Check status, live queue & pre-submit ETA**:
+   - `GET /system/status` (check `queue.resident_model` to reuse the already-loaded model with zero reload latency).
+   - `GET /system/queue` (inspect affinity-ordered running/queued jobs with privacy redaction for other users).
+   - `POST /system/queue/estimate` (side-effect-free pre-submit estimation of model switching, queue wait, load/infer ETA, and missing weights).
 2. **(Optional) Upload or reuse assets**:
    - Upload new file: `POST /assets/upload` (multipart `file`, returns `asset_id`).
    - Zero-upload reuse from an existing job artifact or archived reference: `POST /assets/from-artifact` (`{"job_id", "filename", "source": "artifact" | "reference", "extract_frame": "none" | "first" | "last"}`).
 3. **Submit job(s)**: `POST /jobs/image/tela` or `POST /jobs/video/tela` -> returns `202 Accepted` with `list[JobProgressSnapshot]`.
-4. **Track progress & queue ETA**: poll `GET /jobs/{job_id}` or subscribe to SSE `GET /jobs/{job_id}/events` until `status` is `"completed" | "failed" | "cancelled"`. The queue uses 120s time-budget same-backbone affinity scheduling (anti-starvation) and streams live `queue_position`, `queue_wait_seconds`, `estimated_load_seconds`, `eta_seconds`, and `missing_weights_gib` (if weights are not cached locally).
-5. **Download outputs & references**:
+4. **Track progress & queue ETA**: poll `GET /jobs/{job_id}` or subscribe to SSE `GET /jobs/{job_id}/events` until `status` is `"completed" | "failed" | "cancelled"`. The queue uses 120s time-budget same-backbone affinity scheduling (anti-starvation), background Linux Page Cache prewarming (>= 15 GiB free RAM headroom) for the next planned backbone, persistent EMA calibration (`timing_ema.json`), and streams live `queue_position`, `queue_wait_seconds`, `estimated_load_seconds`, `eta_seconds`, and `missing_weights_gib`.
+5. **Download outputs, batch ZIP & cutout**:
    - Artifacts: `GET /jobs/{job_id}/artifacts/{filename}`
    - Archived inputs: `GET /jobs/{job_id}/references/{filename}`
-   - Post-hoc transparent PNG cutout on any generated image: `POST /jobs/{job_id}/artifacts/{filename}/remove-background` (`{"matting_model": "ben2" | "birefnet"}`)
+   - Post-hoc transparent PNG cutout on any generated image: `POST /jobs/{job_id}/artifacts/{filename}/remove-background` (`{"model": "ben2" | "birefnet"}`)
+   - Batch cutout (1..20 jobs): `POST /jobs/batch-remove-background` (`{"job_ids": [...], "matting_model": "ben2" | "birefnet"}`)
+   - Batch ZIP download (1..50 jobs): `POST /jobs/batch-zip` (`{"job_ids": [...], "include_transparent_only": false}`)
 6. **Search historical jobs & artifacts**:
    - Flat artifact search: `GET /artifacts?job_id=...&media_type=image|video&started_after=<unix_or_iso>&started_before=<unix_or_iso>&q=...`
    - Job search: `GET /jobs?job_id=...&media_type=image|video&started_after=...&started_before=...&q=...`
@@ -46,7 +58,7 @@
 
 ## Headers & Visibility
 - No login required for generation.
-- `X-H3-Owner-Id`: optional user identifier. **Omit it** to create public artifacts visible to everyone; set it to isolate your jobs.
+- `X-H3-User-Id`: optional user identifier. **Omit it** to create public artifacts visible to everyone; set it to isolate your jobs.
 - `X-H3-Admin-Secret`: optional admin secret for cross-user listing, `GET /system/resources`, and deployment endpoints (`POST /system/update`, `/restart`, `/stop`, `/rollback`).
 
 ## Example: Batch Image Generation with Dynamic Prompts
@@ -64,6 +76,8 @@ POST /jobs/image/tela
 ```
 
 ## Operational Endpoints
+- `GET /system/queue` — inspect live affinity-ordered running & queued tasks (with privacy redaction and `can_cancel`).
+- `POST /system/queue/estimate` — side-effect-free pre-submit model switch, wait, and ETA estimate.
 - `GET /benchmarks/options` — list all supported video/image presets and valid `recipe` combinations.
 - `GET /system/weights` & `POST /system/weights/prefetch` — inspect or pre-download weight bundles (`pih3_vae`, `ref2va`, `pih3_dwd`, `h3_image`, `ideogram_46`, `matting_ben2`, `matting_birefnet`).
 - `POST /system/tela/release` — free VRAM (`{"mode": "vram"}` hot-parks in RAM for fast resume; `{"mode": "full"}` exits worker).

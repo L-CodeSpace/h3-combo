@@ -11,6 +11,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from h3_combo.config import AppSettings
 from h3_combo.server.routers import (
     assets_prompts_router,
+    batch_router,
     jobs_router,
     system_router,
 )
@@ -21,7 +22,8 @@ OPENAPI_TAGS: list[dict[str, str]] = [
     {
         "name": "系统状态",
         "description": (
-            "硬件探测、实时显存/内存遥测、显存驻留模型、权重预下载、"
+            "硬件探测、实时显存/内存遥测、显存驻留模型、实时亲和队列视图（/system/queue）、"
+            "提交前无副作用耗时预估（/system/queue/estimate）、权重预下载、"
             "Tela 热停泊释放、运行日志与 Agent 引导文档（/llms.txt）。"
         ),
     },
@@ -49,7 +51,8 @@ OPENAPI_TAGS: list[dict[str, str]] = [
         "name": "产物获取",
         "description": (
             "凭 job_id 获取生成产物（PNG/MP4）、归档参考素材、"
-            "按时间戳/类型筛选扁平产物（/artifacts）以及一键 ONNX 抠图。"
+            "按时间戳/类型筛选扁平产物（/artifacts）、单条/批量 ONNX 抠图"
+            "（/jobs/batch-remove-background）与批量 ZIP 打包下载（/jobs/batch-zip）。"
         ),
     },
 ]
@@ -91,7 +94,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             level="INFO",
             logger_name="h3_combo.server",
             message=(
-                f"H3-Combo v0.5.11 服务已启动（引擎={container.hardware.effective_engine.value}，"
+                f"H3-Combo v0.6.0 服务已启动（引擎={container.hardware.effective_engine.value}，"
                 f"设备={container.hardware.device_name}，日志={container.log_store.log_file}）"
             ),
         )
@@ -105,12 +108,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：纯 Tela 原生视频与图像创作引擎",
-        version="0.5.11",
+        version="0.6.0",
         description=(
             "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务（项目仓库："
             "https://github.com/L-CodeSpace/h3-combo/ ）。\n\n"
             "> **AI Agent 快速接入**：直接读取 [`GET /llms.txt`](/llms.txt) 获取精简 Markdown"
-            " 调用指南，或读取 [`/openapi.json`](/openapi.json) 获取完整 Schema。\n\n"
+            " 调用指南，读取 [`/openapi.json`](/openapi.json) 获取完整 Schema，"
+            "或直接通过零额外依赖标准 MCP 服务 `h3-combo-mcp`（stdio JSON-RPC 2.0）接入。\n\n"
             "### 核心能力\n"
             "- **Tela 视频生成**（`POST /jobs/video/tela`，1～4 条批量）：支持文生视频 `t2v`"
             "（π-H3 1.5 / AnyFlow 2.0）、首尾帧图生 `fl2va`（支持首尾同图循环）与多模态参考"
@@ -125,24 +129,29 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             "字符，单条展开后校验 `1..4000` 字符；批量生成逐条独立展开（`random` 批内去重 / "
             "`combinatorial` 顺序组合），`prompt_preview` 记录实际展开文本，"
             "`params_summary.dynamic_prompt_template` 保留原模板。\n"
-            "- **零 PyTorch 透明通道 PNG 抠图**：ONNX Runtime CPU 推理（不抢占 Tela 显存），"
-            "支持 `ben2`（极速 213MB）与 `birefnet`（发丝精细 897MB）；生图可设 "
-            "`remove_background=true` 自动附带透明 PNG（保留原图），也可对已有图片调用 "
-            "`POST /jobs/{job_id}/artifacts/{filename}/remove-background`。\n"
+            "- **零 PyTorch 透明通道 PNG 抠图与批量产物操作**：ONNX Runtime CPU 推理"
+            "（不抢占 Tela 显存），支持 `ben2`（极速 213MB）与 `birefnet`（发丝精细 897MB）；"
+            "生图可设 `remove_background=true` 自动附带透明 PNG（保留原图），支持单条去背景 "
+            "`POST /jobs/{job_id}/artifacts/{filename}/remove-background`、批量去背景 "
+            "`POST /jobs/batch-remove-background` 与批量 ZIP 打包下载 `POST /jobs/batch-zip`。\n"
+            "- **结构化参数透传提示词润色（无硬编码 Skills）**：`POST /prompts/enhance` 直接将"
+            "目标模型、模式、分辨率、步数、参考素材与配方以结构化 JSON 透传给润色模型，"
+            "原生适配多模态参考图。\n"
             "- **参考素材归档、时间戳筛选与零上传复用**：`GET /artifacts` 与 `GET /jobs` 支持按"
             " `job_id`、`started_after`/`started_before`（Unix 秒/毫秒或 ISO-8601）、"
             "`media_type`（`image`/`video`）与 `q` 组合检索；`POST /assets/from-artifact` 支持"
             "复用产物或归档参考素材。\n"
-            "- **显存驻留感知、120s 亲和排队与等待预估**：`GET /system/status` 返回 "
-            "`queue.resident_model`（同家族直出免重载）与 "
-            "`queue.estimated_queue_remaining_seconds`；单卡队列采用 120s "
-            "时间预算同主干亲和防饿死调度，并在 `JobProgressSnapshot` 与 SSE 流实时推送 "
-            "`queue_position`、`queue_wait_seconds`、`estimated_load_seconds`、`eta_seconds` "
-            "及缺失权重提示 `missing_weights_gib`；`POST /system/tela/release` 支持热停泊归还显存"
-            "（`mode=vram`）或彻底释放（`mode=full`）。\n\n"
+            "- **显存驻留感知、120s 亲和排队、Page Cache 预热与持久化 EMA 预估**："
+            "`GET /system/status` 返回 `queue.resident_model`（同家族直出免重载）与 "
+            "`queue.estimated_queue_remaining_seconds`；`GET /system/queue` 返回真实亲和执行顺位"
+            "并自动脱敏其他用户隐私；`POST /system/queue/estimate` 提供提交前无副作用换模与"
+            "排队预估；后台在内存安全冗余 ≥15 GiB 时自动对下一主干权重进行 Linux Page Cache "
+            "预热，并将实测载入/推理耗时 EMA 持久化至 `timing_ema.json`；"
+            "`POST /system/tela/release` 支持热停泊归还显存（`mode=vram`）"
+            "或彻底释放（`mode=full`）。\n\n"
             "### 身份隔离与请求头\n"
-            "- **普通调用免登录**：不传 `X-H3-Owner-Id` 提交的任务归为公开产物"
-            "（`owner_id=null`，所有访客可见且可删）；传入 `X-H3-Owner-Id` 则仅本人可见/可删。\n"
+            "- **普通调用免登录**：不传 `X-H3-User-Id` 提交的任务归为公开产物"
+            "（`owner_id=null`，所有访客可见且可删）；传入 `X-H3-User-Id` 则仅本人可见/可删。\n"
             "- **管理员密钥**：传入 `X-H3-Admin-Secret` 可查看/管理全部任务、采集资源并调用"
             "热更新接口（`POST /system/update`）。"
         ),
@@ -172,6 +181,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     app.include_router(system_router)
     app.include_router(deployment_router)
     app.include_router(assets_prompts_router)
+    app.include_router(batch_router)
     app.include_router(jobs_router)
 
     return app

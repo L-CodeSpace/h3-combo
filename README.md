@@ -4,14 +4,15 @@
 
 面向 **Google Colab CUDA 环境** 的 **零 PyTorch / 零 Diffusers 纯 Tela 原生引擎视频与图像创作套件**（FastAPI + OpenAPI + 单文件 Vite/React 创作台，普通创作免登录，服务管理需管理员密钥）。
 
-- **在线 AI Agent 接入指南**：服务启动后可直接访问 `GET /llms.txt`（精简 Markdown 接入说明）与 `GET /openapi.json`（完整 Schema）。
+- **在线 AI Agent 接入指南**：服务启动后可直接访问 `GET /llms.txt`（精简 Markdown 接入说明）、`GET /openapi.json`（完整 Schema），或运行零额外依赖标准 MCP 服务 `h3-combo-mcp`（stdio JSON-RPC 2.0）。
 - **仓库 Coding Agent 指南**：参见 [AGENTS.md](AGENTS.md)。
 
 ## 核心特性
 
-### 1. 纯 Tela 零 PyTorch 原生架构
+### 1. 纯 Tela 零 PyTorch 原生架构与亲和排队
 - 核心推理完全运行在原生 C++/CUDA 库 **[Tela 0.6.1](https://github.com/sfumato-ai/tela/releases/tag/v0.6.1)**（`libtela.so` + SM 8.9 `libtela-slerp.so`）之上，Python 端零 `torch` / `diffusers` / `transformers` / `peft` 依赖。
-- **驻留子进程与显存热停泊**：单卡工作台支持空闲自动热停泊（`tela_free_vram` 将显存归还至 ~0.2 GB、权重保留主机内存，下次秒级恢复），支持 `POST /system/tela/release` 手动热停泊或彻底释放；顶部状态栏直接展示**当前显存驻留/热停泊模型**并支持一键切换复用。
+- **驻留子进程、显存热停泊与 Page Cache 后台预热**：单卡工作台支持空闲自动热停泊（`tela_free_vram` 将显存归还至 ~0.2 GB、权重保留主机内存，下次秒级恢复），并在 Linux 可用内存 ≥ 15 GiB 时自动预热下一主干权重到 Page Cache；支持 `POST /system/tela/release` 手动热停泊或彻底释放；顶部状态栏直接展示**当前显存驻留/热停泊模型**并支持一键切换复用。
+- **120s 亲和排队、持久化 EMA 与实时队列抽屉**：单卡队列按同主干亲和防饿死调度，并将实测载入/推理耗时 EMA 持久化到 `timing_ema.json`；前端支持点击顶部排队/运行胶囊查看实时队列抽屉（`GET /system/queue`，隐私脱敏 + 一键取消排队），并在提交前无副作用实时预估换模与等待耗时（`POST /system/queue/estimate`）。
 - **权重预下载管理**：内置 7 组按需权重包（`pih3_vae` / `ref2va` / `pih3_dwd` / `h3_image` / `ideogram_46` / `matting_ben2` / `matting_birefnet`），支持状态查看与后台预拉取。
 
 ### 2. Tela 视频创作（T2V / FL2VA / Ref2VA）
@@ -24,23 +25,26 @@
 
 ### 3. Tela 图像创作（H3-Image + Ideogram 4.6 dev + ONNX 透明抠图）
 - **MiniMax H3-Image**：6 步 PDD 极速生图，最高支持 **16.82 MP（4K）**，支持高质量（≥4MP 超采降噪）/ 均衡 / 极速（Spectral + 大图 Spark）三档与 `0%～100%` SLERP 随机度，单次最多 10 张连抽。
-- **Ideogram 4.6 dev**：9.3B INT8-ConvRot + FLUX.2 VAE，精准文字排版与 **1～4 张参考图** 多图融合/局部编辑（`--snapback` 背景锁定、`match_ref_size` 自动跟随主参考图尺寸）。
+- **Ideogram 4.6 dev**：9.3B INT8-ConvRot + FLUX.2 VAE，精准文字排版与 **1～4 张参考图** 多图融合/局部编辑（`--snapback` 背景锁定、`match_ref_size` 自动跟随主参考图尺寸、快捷编辑模板与参考图拖拽/`←`/`→` 换序）。
   - > 注意：`Ideogram/ideogram-4.6-dev` 为 HuggingFace 门控仓库，首次下载前需在页面同意许可并配置 `HF_TOKEN`。
-- **零 PyTorch 透明通道 PNG 抠图**：基于 **ONNX Runtime CPU**（不抢占 Tela 显存），支持 **BEN2**（默认极速 213 MB）与 **BiRefNet**（发丝/半透明精细 897 MB）；生图面板可直接勾选「输出透明背景（RGBA PNG）」（同时保留原图），也可在历史卡片一键对已有图片抠图。
+- **零 PyTorch 透明通道 PNG 抠图与灯箱 Alpha 检查**：基于 **ONNX Runtime CPU**（不抢占 Tela 显存），支持 **BEN2**（默认极速 213 MB）与 **BiRefNet**（发丝/半透明精细 897 MB）；生图面板可直接勾选「输出透明背景（RGBA PNG）」（同时保留原图），支持历史单条/批量抠图（`POST /jobs/batch-remove-background`），灯箱内置 `棋盘格 / 纯黑 / 纯白 / 绿幕` 4 模背景切换检查边缘。
 
-### 4. Dynamic Prompts（动态提示词）
+### 4. Dynamic Prompts（动态提示词）、模板词库与结构化提示词润色
 - 图像与视频提交接口默认开启（`dynamic_prompts=true`），支持最高 **16,000 字符**模板（单条展开后校验 `1..4000` 字符）：
   - 基础选项（支持多行与空分支）：`{埃及法老|黄金巨龙|幸运女神}`、`{|发光}`
   - 权重抽签：`{3::黄金盔甲|1::丝绒礼服}`、`{0.5::雨夜|2::晴空}`
   - 固定/范围多选与自定义分隔符：`{2$$A|B|C}`、`{1-3$$A|B|C|D}`、`{2$$、$$金光|符文|星辰}`
   - 任意深度嵌套与转义：`{华丽{黄金|银色}盔甲|长袍}`、`\{` `\}` `\|` `\\`
-- 批量生成（图片 1～10 / 视频 1～4）逐条独立展开，支持 `random`（批内去重）与 `combinatorial`（惰性顺序组合）；前端自动展示变量组数、组合空间、高亮抽签预览；点「**同款**」回填展开后提示词，点「**再拍**」回填原动态模板继续抽卡。
+- 批量生成（图片 1～10 / 视频 1～4）逐条独立展开，支持 `random`（批内去重）与 `combinatorial`（惰性顺序组合）；前端内置 **本地模板收藏夹与 `__词库__`（Wildcards）**，自动展示变量组数、组合空间、高亮抽签预览；点「**同款**」回填展开后提示词，点「**再拍**」回填原动态模板继续抽卡。
+- **无硬编码 Skills 的结构化提示词润色（`POST /prompts/enhance`）**：直接向外部 LLM 透传目标模型、模式、分辨率、步数、音频/抠图与参考图等结构化调用参数，原生输出适配模型的高质量提示词。
 
-### 5. 作品库体验、参考归档与多条件检索
+### 5. 作品库体验、批量 ZIP、参考归档、MCP 与多条件检索
+- **批量操作**：作品库批量工具栏支持一键 **打包下载 ZIP**（`POST /jobs/batch-zip`，`ZIP_STORED` 零重压）、**批量抠图 (BEN2 / BiRefNet)** 与批量删除。
+- **零额外依赖 MCP Server（`h3-combo-mcp`）**：仅用 Python 标准库 + `httpx` 实现 stdio JSON-RPC 2.0 MCP 服务（`H3_COMBO_URL` / `H3_OWNER_ID` / `H3_ADMIN_SECRET`），开箱提供 `h3_status`、`h3_generate_image`、`h3_generate_video`、`h3_get_job`、`h3_search_artifacts`、`h3_remove_background` 6 个工具。
 - **参考素材自包含归档**：自动硬链接归档首尾帧与全部参考图/视频/音频，卡片内展示缩略图条并支持灯箱放大/试听，点「同款 / 再拍」零上传自动回填参考素材。
 - **浏览器持久化视频缓存**：基于 Cache Storage（`h3-combo-media-v1`）与不可变缓存头，跨筛选与整页刷新秒开播放。
 - **Unix 生成时间戳与多条件检索**：`GET /artifacts` 与 `GET /jobs` 支持按 `job_id`、开始时间范围（Unix 秒/毫秒或 ISO-8601）、媒体类型（`image`/`video`）与关键词组合筛选；前端按本地时区国际化渲染。
-- **公开与多用户隔离**：不传 `X-H3-Owner-Id` 的任务直接公开（所有访客可见/可删）；传入后按用户隔离；配置 `ADMIN_SECRET` 可开启管理员全员视角与真删除。
+- **公开与多用户隔离**：不传 `X-H3-User-Id` 的任务直接公开（所有访客可见/可删）；传入后按用户隔离；配置 `ADMIN_SECRET` 可开启管理员全员视角与真删除。
 
 ## Google Colab CUDA 一键部署
 
@@ -72,10 +76,13 @@
 | `POST /jobs/image/tela` | 提交 H3-Image / Ideogram 4.6 生图（1～10 张），支持 Dynamic Prompts、多图参考与 ONNX 透明抠图。 |
 | `POST /jobs/video/tela` | 提交 Tela 视频（1～4 条），覆盖 `t2v` / `fl2va` / `ref2va`（8图/4视频/4音频）与 Dynamic Prompts。 |
 | `POST /jobs/{job_id}/artifacts/{filename}/remove-background` | 对任意已生成图片产物执行 ONNX CPU 透明背景抠图（`ben2` / `birefnet`）。 |
+| `POST /jobs/batch-zip` / `POST /jobs/batch-remove-background` | 批量将 1～50 条已完成任务产物打包为 ZIP，或对 1～20 条图片任务执行批量 ONNX 抠图。 |
+| `POST /prompts/enhance` | 无硬编码 Skills 的结构化调用参数透传提示词润色（支持多模态参考图）。 |
 | `GET /artifacts` / `GET /jobs` | 按 `job_id`、时间范围（Unix/ISO）、`media_type` 与关键词检索产物或任务。 |
 | `GET /jobs/{job_id}/references/{filename}` | 读取任务归档的参考图/视频/音频。 |
 | `POST /assets/upload` / `POST /assets/from-artifact` | 上传素材或零上传复用已有产物/归档参考素材。 |
-| `GET /system/status` / `POST /system/tela/release` | 查询硬件、显存驻留模型（`queue.resident_model`）并支持热停泊/彻底释放显存。 |
+| `GET /system/status` / `GET /system/queue` / `POST /system/queue/estimate` | 查询硬件与驻留模型、查看亲和排队视图（隐私脱敏）与提交前无副作用耗时/换模预估。 |
+| `POST /system/tela/release` | 热停泊归还显存（`mode=vram`）或彻底释放 Tela 驻留子进程（`mode=full`）。 |
 | `GET /system/weights` / `POST /system/weights/prefetch` | 查询 7 组权重缓存状态并发起后台预下载。 |
 | `GET /benchmarks/options` / `POST /jobs/benchmark` | 查询合法 Tela 配方与提交多组横向对比测试。 |
 | `POST /system/update` / `restart` / `stop` / `rollback` | 需 `X-H3-Admin-Secret` 的监管进程无中断热更新与紧急重启接口。 |
