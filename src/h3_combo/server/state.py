@@ -49,6 +49,7 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         output_root=cfg.output_dir,
         tela_idle_s=cfg.tela_idle_s,
         hf_token=hf_token,
+        cache_dir=cfg.cache_dir,
         output_ttl_hours=cfg.output_ttl_hours,
         output_max_gb=cfg.output_max_gb,
         activity=activity,

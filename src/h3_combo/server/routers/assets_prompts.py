@@ -32,13 +32,19 @@ router = APIRouter()
     response_model=AssetRecord,
     status_code=status.HTTP_201_CREATED,
     operation_id="uploadReferenceAsset",
-    summary="上传参考图片或参考视频素材（供 FL2VA、Ref2VA 与 Ideogram 4.6 使用）",
+    summary="上传参考图片、视频或音频素材（供 FL2VA、Ref2VA 与 Ideogram 4.6 使用）",
     tags=["素材上传"],
 )
 def upload_reference_asset(
     container: ContainerDep,
     file: Annotated[
-        UploadFile, File(description="待上传的参考图片（PNG/JPG/WebP）或参考视频（MP4/MOV/WebM）。")
+        UploadFile,
+        File(
+            description=(
+                "待上传的参考图片（PNG/JPG/WebP）、参考视频（MP4/MOV/WebM）"
+                "或参考音频（WAV/MP3/FLAC/M4A）。"
+            )
+        ),
     ],
 ) -> AssetRecord:
     data = file.file.read()

@@ -157,6 +157,7 @@ export async function submitTelaVideo(payload: {
   last_frame_asset_id?: string | null;
   reference_image_asset_ids?: string[];
   reference_video_asset_ids?: string[];
+  reference_audio_asset_ids?: string[];
   steps?: number | null;
   count: number;
   seed: number;
@@ -172,15 +173,27 @@ export async function submitTelaVideo(payload: {
   ).data;
 }
 
-export async function releaseTela(): Promise<{
+export async function releaseTela(
+  mode: "vram" | "full" = "vram"
+): Promise<{
   released: boolean;
+  parked: boolean;
+  mode: "vram" | "full";
+  unload_s: number;
   message: string;
 }> {
   return (
-    await apiRequest<{ released: boolean; message: string }>(
-      "/system/tela/release",
-      { method: "POST" }
-    )
+    await apiRequest<{
+      released: boolean;
+      parked: boolean;
+      mode: "vram" | "full";
+      unload_s: number;
+      message: string;
+    }>("/system/tela/release", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    })
   ).data;
 }
 

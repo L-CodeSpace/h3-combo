@@ -57,6 +57,7 @@ export interface TelaDraft extends NoiseDraft {
   lastFrameFiles: File[];
   refImageFiles: File[];
   refVideoFiles: File[];
+  refAudioFiles: File[];
   batch: boolean;
 }
 
@@ -104,7 +105,7 @@ const VIDEO_MODES: ReadonlyArray<{
     id: "ref2va",
     label: "多图与视频参考",
     badge: "Ref2VA",
-    desc: "1–4 图 + 1–2 视频主体复用或换角编辑",
+    desc: "1–8 图 · 1–4 视频 · 1–4 音频参考编辑",
     icon: Clapperboard,
   },
 ];
@@ -149,12 +150,17 @@ export function TelaTab({
     lastFrameFiles,
     refImageFiles,
     refVideoFiles,
+    refAudioFiles,
     batch,
   } = draft;
 
   const isRef2va = videoMode === "ref2va";
   const isFl2va = videoMode === "fl2va";
-  const isSingleRefVideo = isRef2va && refVideoFiles.length === 1;
+  const isSingleRefVideo =
+    isRef2va && refVideoFiles.length === 1 && refAudioFiles.length === 0;
+  const isSingleStandaloneAudio =
+    isRef2va && refVideoFiles.length === 0 && refAudioFiles.length === 1;
+  const showAudioStrategy = isSingleRefVideo || isSingleStandaloneAudio;
 
   const fl2vaChoices = catalog
     ? catalog.choices.filter((r) => r.decoder !== "dwd")
@@ -255,7 +261,7 @@ export function TelaTab({
           : 4;
   const totalJobs = effectiveBatch ? prompts.length * count : count;
 
-  const effectiveAudioMode: VideoAudioMode = isSingleRefVideo
+  const effectiveAudioMode: VideoAudioMode = showAudioStrategy
     ? audioMode
     : generateAudio
       ? "generate"
@@ -271,9 +277,11 @@ export function TelaTab({
   } else if (
     isRef2va &&
     refImageFiles.length === 0 &&
-    refVideoFiles.length === 0
+    refVideoFiles.length === 0 &&
+    refAudioFiles.length === 0
   ) {
-    problem = "多图与视频参考模式请至少上传 1 张参考图片或 1 段参考视频";
+    problem =
+      "多图与视频参考模式请至少上传 1 张参考图片、1 段参考视频或 1 段参考音频";
   } else if (
     recipe.upscaler === "relayvsr-x2" &&
     (width % 64 !== 0 || height % 64 !== 0 || width < 512 || height < 512)
@@ -357,6 +365,7 @@ export function TelaTab({
       let lastFrameAssetId: string | null = null;
       const refImageAssetIds: string[] = [];
       const refVideoAssetIds: string[] = [];
+      const refAudioAssetIds: string[] = [];
 
       if (isFl2va) {
         const first = firstFrameFiles[0];
@@ -371,11 +380,14 @@ export function TelaTab({
               : await resolveAssetId(last);
         }
       } else if (isRef2va) {
-        for (const f of refImageFiles.slice(0, 4)) {
+        for (const f of refImageFiles.slice(0, 8)) {
           refImageAssetIds.push(await resolveAssetId(f));
         }
-        for (const vf of refVideoFiles.slice(0, 2)) {
+        for (const vf of refVideoFiles.slice(0, 4)) {
           refVideoAssetIds.push(await resolveAssetId(vf));
+        }
+        for (const af of refAudioFiles.slice(0, 4)) {
+          refAudioAssetIds.push(await resolveAssetId(af));
         }
       }
 
@@ -394,6 +406,7 @@ export function TelaTab({
           last_frame_asset_id: lastFrameAssetId,
           reference_image_asset_ids: refImageAssetIds,
           reference_video_asset_ids: refVideoAssetIds,
+          reference_audio_asset_ids: refAudioAssetIds,
           steps,
           count,
           ...noise,
@@ -412,6 +425,7 @@ export function TelaTab({
             generate_audio: effectiveAudioMode !== "none",
             ref_count: refImageAssetIds.length,
             ref_video_count: refVideoAssetIds.length,
+            ref_audio_count: refAudioAssetIds.length,
             has_first_frame: firstFrameAssetId !== null,
             has_last_frame: lastFrameAssetId !== null,
             ...readNoise(job.params_summary),
@@ -438,10 +452,10 @@ export function TelaTab({
     }
   }
 
-  async function unload() {
+  async function unload(mode: "vram" | "full" = "vram") {
     setBusy(true);
     try {
-      const result = await releaseTela();
+      const result = await releaseTela(mode);
       toast.success(result.message);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "释放失败");
@@ -578,16 +592,16 @@ export function TelaTab({
             </div>
           )}
 
-          {/* Ref2VA 多图 + 参考视频上传区 */}
+          {/* Ref2VA 多图 + 参考视频 + 参考音频上传区 */}
           {isRef2va && (
             <div className="space-y-2.5 rounded-xl border bg-muted/20 p-3">
               <div className="grid gap-3 sm:grid-cols-2">
                 <FileDropZone
                   label="参考图片（主体 / 场景）"
-                  hint="最多 4 张 · <Picture 1..4>"
+                  hint="最多 8 张 · <Picture 1..8>"
                   accept="image/*"
                   multiple
-                  maxFiles={4}
+                  maxFiles={8}
                   tagPrefix="Picture"
                   onInsertTag={insertPromptTag}
                   files={refImageFiles}
@@ -597,10 +611,10 @@ export function TelaTab({
                 />
                 <FileDropZone
                   label="参考视频（动作 / 重拍）"
-                  hint="最多 2 段 · <Video 1..2>"
+                  hint="最多 4 段 · <Video 1..4>"
                   accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm"
                   multiple
-                  maxFiles={2}
+                  maxFiles={4}
                   tagPrefix="Video"
                   onInsertTag={insertPromptTag}
                   files={refVideoFiles}
@@ -609,10 +623,27 @@ export function TelaTab({
                   }
                 />
               </div>
+              <FileDropZone
+                label="参考音频（角色音色 / 克隆配音，可选）"
+                hint="最多 4 段 · <Audio 1..4>"
+                accept="audio/wav,audio/mpeg,audio/mp4,audio/ogg,audio/flac,.wav,.mp3,.m4a,.ogg,.flac"
+                multiple
+                maxFiles={4}
+                tagPrefix="Audio"
+                onInsertTag={insertPromptTag}
+                files={refAudioFiles}
+                onChange={(files) =>
+                  onChange({ ...draft, refAudioFiles: files })
+                }
+              />
               <p className="text-[11px] leading-relaxed text-muted-foreground">
-                点击素材上的 <code className="font-mono text-primary">&lt;Picture N&gt;</code> /{" "}
+                点击素材上的{" "}
+                <code className="font-mono text-primary">&lt;Picture N&gt;</code>{" "}
+                /{" "}
                 <code className="font-mono text-primary">&lt;Video K&gt;</code>{" "}
-                标签可快速插入提示词（例如：用 &lt;Picture 1&gt; 中的人物替换 &lt;Video 1&gt; 的主角）。参考视频会自动按 24fps、长边 ≤1280px、≤15s 安全解码。
+                /{" "}
+                <code className="font-mono text-primary">&lt;Audio M&gt;</code>{" "}
+                可快速插入提示词（例如：&lt;Picture 1&gt; 用 &lt;Audio 1&gt; 的声音对话，并沿用 &lt;Video 1&gt; 的运镜）。视频与音频均自动按 24fps / 32kHz、≤15s 安全解码。
               </p>
             </div>
           )}
@@ -676,7 +707,7 @@ export function TelaTab({
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-muted-foreground">
                 {isRef2va
-                  ? "参考编排提示词（支持 <Picture 1..4> 与 <Video 1..2> 标签）"
+                  ? "参考编排提示词（支持 <Picture 1..8>、<Video 1..4> 与 <Audio 1..4> 标签）"
                   : isFl2va
                     ? "画面动作、镜头演变与音效描述"
                     : "画面、镜头与声音描述"}
@@ -766,11 +797,13 @@ export function TelaTab({
             }
           />
 
-          {isSingleRefVideo ? (
+          {showAudioStrategy ? (
             <div className="space-y-1.5 rounded-lg border border-border/80 bg-background px-3 py-2">
               <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
                 <Volume2 className="size-3.5 text-primary" />
-                <span>参考视频音轨策略</span>
+                <span>
+                  {isSingleRefVideo ? "参考视频音轨策略" : "参考音频音轨策略"}
+                </span>
               </div>
               <div className="grid grid-cols-2 gap-1.5">
                 {AUDIO_MODE_OPTIONS.map((opt) => (
@@ -788,12 +821,16 @@ export function TelaTab({
                     }
                     className="h-7 text-[11px]"
                   >
-                    {opt.label}
+                    {opt.value === "auto" && isSingleStandaloneAudio
+                      ? "自动（克隆音色）"
+                      : opt.label}
                   </Button>
                 ))}
               </div>
               <p className="text-[10px] text-muted-foreground">
-                单段含声参考视频默认保留原声；若原视频无声会自动降级为重配立体声。
+                {isSingleRefVideo
+                  ? "单段含声参考视频默认保留原声；若原视频无声会自动降级为重配立体声。"
+                  : "单段参考音频默认作为音色参考生成新对白；如需原样锁定该音轨（对口型）请选「强制保留原声」。"}
               </p>
             </div>
           ) : (
@@ -871,21 +908,50 @@ export function TelaTab({
           </Button>
 
           {queue && (
-            <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-              {queue.tela_resident && (
-                <Button
-                  type="button"
-                  disabled={queue.tela_idle_remaining_s == null}
-                  variant="outline"
-                  size="xs"
-                  onClick={() => void unload()}
-                >
-                  释放驻留引擎
-                </Button>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+              {queue.tela_resident && !queue.tela_parked && (
+                <>
+                  <Button
+                    type="button"
+                    disabled={queue.tela_idle_remaining_s == null}
+                    variant="outline"
+                    size="xs"
+                    onClick={() => void unload("vram")}
+                    title="显存归零，权重热停泊在主机内存以便下次秒恢复"
+                  >
+                    释放显存（热停泊）
+                  </Button>
+                  <Button
+                    type="button"
+                    disabled={queue.tela_idle_remaining_s == null}
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => void unload("full")}
+                    title="彻底关闭引擎子进程并释放全部主机内存"
+                  >
+                    彻底释放
+                  </Button>
+                </>
+              )}
+              {queue.tela_resident && queue.tela_parked && (
+                <>
+                  <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                    显存已归零 · 内存热停泊
+                  </span>
+                  <Button
+                    type="button"
+                    disabled={queue.tela_idle_remaining_s == null}
+                    variant="outline"
+                    size="xs"
+                    onClick={() => void unload("full")}
+                  >
+                    彻底释放内存
+                  </Button>
+                </>
               )}
               <span>
                 {queue.tela_idle_s > 0
-                  ? `同家族热复用引擎，空闲 ${queue.tela_idle_s}s 后自动释放显存。`
+                  ? `同家族热复用，空闲 ${queue.tela_idle_s}s 后自动停泊显存。`
                   : "队列空闲时自动释放显存。"}
               </span>
             </div>

@@ -212,10 +212,10 @@ export function TelaImageTab({
     }
   }
 
-  async function unload() {
+  async function unload(mode: "vram" | "full" = "vram") {
     setBusy(true);
     try {
-      const res = await releaseTela();
+      const res = await releaseTela(mode);
       toast.success(res.message);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "释放失败");
@@ -533,21 +533,49 @@ export function TelaImageTab({
           </Button>
 
           {queue && (
-            <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-              {queue.tela_resident && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  disabled={queue.tela_idle_remaining_s == null}
-                  onClick={() => void unload()}
-                >
-                  释放驻留引擎
-                </Button>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+              {queue.tela_resident && !queue.tela_parked && (
+                <>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={queue.tela_idle_remaining_s == null}
+                    onClick={() => void unload("vram")}
+                    title="显存归零，权重热停泊在主机内存以便下次秒恢复"
+                  >
+                    释放显存（热停泊）
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={queue.tela_idle_remaining_s == null}
+                    onClick={() => void unload("full")}
+                  >
+                    彻底释放
+                  </Button>
+                </>
+              )}
+              {queue.tela_resident && queue.tela_parked && (
+                <>
+                  <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                    显存已归零 · 内存热停泊
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={queue.tela_idle_remaining_s == null}
+                    onClick={() => void unload("full")}
+                  >
+                    彻底释放内存
+                  </Button>
+                </>
               )}
               <span>
                 {queue.tela_idle_s
-                  ? `同组合热复用引擎，空闲 ${queue.tela_idle_s}s 后自动释放显存。`
+                  ? `同家族热复用，空闲 ${queue.tela_idle_s}s 后自动停泊显存。`
                   : "队列空闲时自动释放显存。"}
               </span>
             </div>

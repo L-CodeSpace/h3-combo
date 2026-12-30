@@ -110,6 +110,12 @@ function snapshotToStoredParams(
   ) {
     params.ref_video_count = raw.ref_video_count;
   }
+  if (
+    typeof raw.ref_audio_count === "number" &&
+    Number.isFinite(raw.ref_audio_count)
+  ) {
+    params.ref_audio_count = raw.ref_audio_count;
+  }
   if (typeof raw.has_first_frame === "boolean") {
     params.has_first_frame = raw.has_first_frame;
   }

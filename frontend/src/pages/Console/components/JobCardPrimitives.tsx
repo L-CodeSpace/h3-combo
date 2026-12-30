@@ -43,8 +43,12 @@ export function JobBackendDetails({ metrics }: { metrics?: InferenceMetrics }) {
         </p>
         <p>
           执行合计 {time(metrics.total_s)}
+          {metrics.resumed_from_park && " · 内存热恢复"}
           {metrics.tela_peak_gib != null &&
             ` · 引擎峰值 ${metrics.tela_peak_gib.toFixed(2)} GiB`}
+          {metrics.diagnostics &&
+            metrics.diagnostics.length > 0 &&
+            ` · 诊断: ${metrics.diagnostics.join(", ")}`}
         </p>
       </details>
     );
@@ -124,6 +128,9 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
   }
   if (typeof params.ref_video_count === "number" && params.ref_video_count > 0) {
     chips.push(`${params.ref_video_count} 段参考视频`);
+  }
+  if (typeof params.ref_audio_count === "number" && params.ref_audio_count > 0) {
+    chips.push(`${params.ref_audio_count} 段参考音频`);
   }
   if (typeof params.seed === "number") {
     chips.push(`Seed ${params.seed}`);

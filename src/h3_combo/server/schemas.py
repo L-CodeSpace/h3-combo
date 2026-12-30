@@ -43,12 +43,29 @@ class SystemStatusResponse(BaseModel):
     )
 
 
+class TelaReleaseRequest(BaseModel):
+    """手动释放空闲 Tela 引擎时的释放级别。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mode: Literal["vram", "full"] = Field(
+        default="vram",
+        description=(
+            "vram：原生 tela_free_vram 热停泊（显存归零，权重留主机内存秒恢复）；"
+            "full：彻底关闭子进程释放内存。"
+        ),
+    )
+
+
 class TelaReleaseResponse(BaseModel):
     """手动释放空闲 Tela 驻留引擎后的结果响应。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    released: bool = Field(description="是否实际释放了已驻留的 Tela 引擎。")
+    released: bool = Field(description="是否实际释放了已驻留的 Tela 引擎显存或进程。")
+    parked: bool = Field(default=False, description="释放后权重是否仍热停泊在主机内存中。")
+    mode: Literal["vram", "full"] = Field(default="vram", description="实际执行的释放模式。")
+    unload_s: float = Field(default=0.0, description="本次释放/停泊操作耗时（秒）。")
     message: str = Field(description="中文操作说明。")
 
 
@@ -230,13 +247,18 @@ class TelaVideoRequest(TelaNoise):
     )
     reference_image_asset_ids: tuple[str, ...] = Field(
         default=(),
-        max_length=4,
-        description="仅 ref2va 模式：最多 4 张参考图片 asset_id（提示词用 <Picture 1..4> 引用）。",
+        max_length=8,
+        description="仅 ref2va 模式：最多 8 张参考图片 asset_id（提示词用 <Picture 1..8> 引用）。",
     )
     reference_video_asset_ids: tuple[str, ...] = Field(
         default=(),
-        max_length=2,
-        description="仅 ref2va 模式：最多 2 段参考视频 asset_id（提示词用 <Video 1..2> 引用）。",
+        max_length=4,
+        description="仅 ref2va 模式：最多 4 段参考视频 asset_id（提示词用 <Video 1..4> 引用）。",
+    )
+    reference_audio_asset_ids: tuple[str, ...] = Field(
+        default=(),
+        max_length=4,
+        description="仅 ref2va 模式：最多 4 段参考音频 asset_id（提示词用 <Audio 1..4> 引用）。",
     )
     steps: int | None = Field(
         default=None, ge=1, le=32, strict=True, description="可选步数覆盖（留空使用配方默认步数）。"
@@ -277,10 +299,11 @@ class TelaVideoRequest(TelaNoise):
                 or self.last_frame_asset_id
                 or self.reference_image_asset_ids
                 or self.reference_video_asset_ids
+                or self.reference_audio_asset_ids
             ):
-                raise ValueError("文生视频模式不支持附带参考图或参考视频，请切换至对应模式")
+                raise ValueError("文生视频模式不支持附带参考素材，请切换至对应模式")
             if self.audio_mode == "forced":
-                raise ValueError("保留原声（forced）仅适用于含参考视频的 Ref2VA 模式")
+                raise ValueError("保留原声（forced）仅适用于含参考视频或参考音频的 Ref2VA 模式")
         elif self.mode == "fl2va":
             if recipe not in SUPPORTED:
                 raise ValueError("首尾帧图生模式请使用标准 FL2VA 配方（π-H3 1.5 / AnyFlow 2.0）")
@@ -288,9 +311,13 @@ class TelaVideoRequest(TelaNoise):
                 raise ValueError("首尾帧图生模式不支持 DWD 免解码，请切换为 Video VAE（高质量档）")
             if not self.first_frame_asset_id:
                 raise ValueError("首尾帧图生模式必须提供首帧图片")
-            if self.reference_image_asset_ids or self.reference_video_asset_ids:
+            if (
+                self.reference_image_asset_ids
+                or self.reference_video_asset_ids
+                or self.reference_audio_asset_ids
+            ):
                 raise ValueError(
-                    "首尾帧图生模式仅支持首帧/尾帧，多图与视频参考请切换至 Ref2VA 模式"
+                    "首尾帧图生模式仅支持首帧/尾帧，多图、视频与音频参考请切换至 Ref2VA 模式"
                 )
             if self.audio_mode == "forced":
                 raise ValueError("首尾帧图生模式不支持保留原声（forced）")
@@ -301,10 +328,23 @@ class TelaVideoRequest(TelaNoise):
                 )
             if self.first_frame_asset_id or self.last_frame_asset_id:
                 raise ValueError("多图与视频参考模式不支持首尾帧槽位，请使用参考图槽位")
-            if not self.reference_image_asset_ids and not self.reference_video_asset_ids:
-                raise ValueError("多图与视频参考模式需要至少上传 1 张参考图片或 1 段参考视频")
-            if self.audio_mode == "forced" and len(self.reference_video_asset_ids) != 1:
-                raise ValueError("保留原声（forced）仅在恰好附带 1 段参考视频时可用")
+            if (
+                not self.reference_image_asset_ids
+                and not self.reference_video_asset_ids
+                and not self.reference_audio_asset_ids
+            ):
+                raise ValueError(
+                    "多图与视频参考模式需要至少上传 1 张参考图片、1 段参考视频或 1 段参考音频"
+                )
+            can_force_audio = (
+                len(self.reference_video_asset_ids) == 1
+                and len(self.reference_audio_asset_ids) == 0
+            ) or (
+                len(self.reference_video_asset_ids) == 0
+                and len(self.reference_audio_asset_ids) == 1
+            )
+            if self.audio_mode == "forced" and not can_force_audio:
+                raise ValueError("保留原声（forced）仅在单独附带 1 段参考视频或 1 段参考音频时可用")
 
         w, h = self.resolved_size
         if recipe.upscaler == "relayvsr-x2" and (w % 64 != 0 or h % 64 != 0 or w < 512 or h < 512):
@@ -457,7 +497,7 @@ class PromptEnhanceRequest(BaseModel):
     height: int | None = Field(default=None, ge=64, le=8192, description="目标画幅高度（像素）。")
     duration_sec: int | None = Field(default=None, ge=1, le=60, description="目标视频时长（秒）。")
     generate_audio: bool | None = Field(default=None, description="是否开启同步立体声音效。")
-    ref_image_count: int = Field(default=0, ge=0, le=4, description="已上传的参考图片数量。")
+    ref_image_count: int = Field(default=0, ge=0, le=8, description="已上传的参考图片数量。")
     existing_negative_prompt: str = Field(default="", max_length=2000)
     visual_inputs: tuple[PromptEnhanceVisualItem, ...] = Field(default=(), max_length=4)
 
@@ -555,6 +595,7 @@ __all__ = [
     "SystemStatusResponse",
     "TelaImageRequest",
     "TelaNoise",
+    "TelaReleaseRequest",
     "TelaReleaseResponse",
     "TelaVideoRequest",
 ]

@@ -166,6 +166,64 @@ def decode_reference_video_for_tela(
     )
 
 
+@dataclass(frozen=True)
+class DecodedReferenceAudio:
+    """经安全重采样后的独立参考音频内存缓冲（供 Tela C ABI `tela_audio_ref` 直传）。"""
+
+    pcm_bytes: bytes
+    samples: int
+    rate: int = 32000
+    channels: int = 2
+
+
+def decode_reference_audio_for_tela(
+    audio_path: Path,
+    *,
+    max_duration_sec: float = 15.0,
+    audio_rate: int = 32000,
+) -> DecodedReferenceAudio:
+    """安全解码参考音频（WAV/MP3/FLAC/OGG/M4A/MP4）为 32kHz float32 立体声 PCM（≤15s）。"""
+    av_mod = importlib.import_module("av")
+    np_mod = importlib.import_module("numpy")
+
+    max_samples = max(1, round(max_duration_sec * audio_rate))
+    pcm_parts: list[Any] = []
+    total_samples = 0
+
+    with av_mod.open(str(audio_path)) as container:
+        if not container.streams.audio:
+            raise ValueError(f"参考音频 '{audio_path.name}' 不包含有效音频轨。")
+        resampler = av_mod.audio.resampler.AudioResampler(
+            format="flt", layout="stereo", rate=audio_rate
+        )
+        for a_frame in container.decode(audio=0):
+            for resampled in resampler.resample(a_frame):
+                arr = resampled.to_ndarray()
+                flat = np_mod.asarray(arr, dtype=np_mod.float32).reshape(-1, 2)
+                if flat.shape[0] == 0:
+                    continue
+                pcm_parts.append(flat)
+                total_samples += int(flat.shape[0])
+            if total_samples >= max_samples:
+                break
+
+    if not pcm_parts:
+        raise ValueError(f"参考音频 '{audio_path.name}' 未解码出任何有效采样。")
+    merged = np_mod.concatenate(pcm_parts, axis=0)
+    if merged.shape[0] > max_samples:
+        merged = merged[:max_samples]
+    merged = np_mod.ascontiguousarray(np_mod.clip(merged, -1.0, 1.0), dtype=np_mod.float32)
+    samples = int(merged.shape[0])
+    if samples <= 0:
+        raise ValueError(f"参考音频 '{audio_path.name}' 有效采样数为 0。")
+    return DecodedReferenceAudio(
+        pcm_bytes=merged.tobytes(),
+        samples=samples,
+        rate=audio_rate,
+        channels=2,
+    )
+
+
 def build_artifact_metadata(
     *,
     job_id: str,

@@ -1,4 +1,4 @@
-"""单卡队列独占的 Tela 会话：独立子进程托管 CUDA，同族支持 tela_set 原地热切换。"""
+"""单卡队列独占的 Tela 会话：持久编码缓存、tela_free_vram 热停泊、tela_set 热切换与诊断。"""
 
 from __future__ import annotations
 
@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
-from h3_combo.pipelines.media_io import DecodedReferenceVideo, decode_reference_video_for_tela
+from h3_combo.pipelines.media_io import (
+    DecodedReferenceAudio,
+    DecodedReferenceVideo,
+    decode_reference_audio_for_tela,
+    decode_reference_video_for_tela,
+)
 
 Recipe = ImageRecipe | VideoRecipe
 RequestedAudioMode = Literal["auto", "generate", "forced", "none"]
@@ -35,23 +40,59 @@ def _resolve_audio_mode(
     *,
     generate_audio: bool,
     decoded_videos: tuple[DecodedReferenceVideo, ...],
+    decoded_audios: tuple[DecodedReferenceAudio, ...] = (),
 ) -> ResolvedAudioMode:
-    """根据用户偏好与参考视频音轨状态，安全确定 Tela 原生 audio 选项。"""
+    """根据用户偏好、参考视频与独立参考音频状态，安全确定 Tela 原生 audio 选项。"""
     if requested == "none":
         return "none"
     if requested == "generate":
         return "generate"
-    single_has_audio = len(decoded_videos) == 1 and bool(
-        decoded_videos[0].audio_bytes and decoded_videos[0].audio_samples > 0
+    single_vid_audio = (
+        len(decoded_videos) == 1
+        and len(decoded_audios) == 0
+        and bool(decoded_videos[0].audio_bytes and decoded_videos[0].audio_samples > 0)
+    )
+    single_standalone_audio = (
+        len(decoded_videos) == 0
+        and len(decoded_audios) == 1
+        and bool(decoded_audios[0].pcm_bytes and decoded_audios[0].samples > 0)
     )
     if requested == "forced":
-        if single_has_audio:
+        if single_vid_audio or single_standalone_audio:
             return "forced"
         return "generate" if generate_audio else "none"
-    # requested == "auto"
-    if single_has_audio:
+    # requested == "auto": 单段含声参考视频默认保留原声；附带独立参考音频默认重配音色生成
+    if single_vid_audio:
         return "forced"
     return "generate" if generate_audio else "none"
+
+
+def _diagnose_timings(
+    metrics: dict[str, Any],
+    *,
+    engine_reused: bool,
+    resumed_from_park: bool,
+    reconfigure_s: float,
+    load_s: float,
+) -> list[str]:
+    """根据实测分段耗时与缓存状态生成诊断标签，便于发现配置漂移或慢盘回退。"""
+    notes: list[str] = []
+    stages = metrics.get("stage_wall_s") or {}
+    encode_s = float(stages.get("encode") or 0.0)
+    restore_s = float(stages.get("restore") or 0.0)
+    if metrics.get("cache_hit"):
+        notes.append("prompt_cache_hit")
+    elif encode_s >= 15.0:
+        notes.append("cold_text_encoder_read")
+    if resumed_from_park:
+        notes.append(f"resumed_from_ram_park({restore_s:.2f}s)")
+    elif not engine_reused and load_s >= 25.0:
+        notes.append("cold_disk_dit_load")
+    if engine_reused and reconfigure_s >= 25.0:
+        notes.append("full_dit_reload_or_fold")
+    elif engine_reused and 0.0 < reconfigure_s < 10.0:
+        notes.append("fast_hot_reconfigure")
+    return notes
 
 
 def _build_case(
@@ -99,6 +140,7 @@ def _worker(
 
     with channel:
         try:
+            worker_t0 = time.monotonic()
             root = Path.home() / ".cache/h3-combo/tela"
             root.mkdir(parents=True, exist_ok=True)
             lock = importlib.import_module("fcntl")
@@ -106,12 +148,34 @@ def _worker(
                 lock.flock(handle, lock.LOCK_EX | lock.LOCK_NB)
                 progress("准备 Tela 运行环境")
                 report: dict[str, Any] = {
-                    # 按 owner_id 隔离会话目录，安全启用文本编码缓存（不开启 preload-codecs，
-                    # 避免 Colab 启动阶段预读 14 GiB 编解码器拖慢冷装载 2 倍以上）。
+                    # 持久化按 owner_id 隔离的编码缓存，卸载/切家族后同提示词依然秒命中。
                     "prompt_mode": "cache",
                     "preload_codecs": False,
                 }
-                binary = prepare_runtime(root, report, creation=True)
+                persistent_cache = init_params.get("tela_cache_dir")
+                if persistent_cache:
+                    report["tela_cache_dir"] = str(persistent_cache)
+
+                cached_rt = init_params.get("cached_runtime")
+                binary: Path | None = None
+                if isinstance(cached_rt, dict):
+                    cand_bin = Path(str(cached_rt.get("binary", "")))
+                    cand_slerp = cached_rt.get("slerp_library")
+                    if cand_bin.is_file() and (not cand_slerp or Path(str(cand_slerp)).is_file()):
+                        binary = cand_bin
+                        if cand_slerp:
+                            report["slerp_library"] = Path(str(cand_slerp))
+                if binary is None:
+                    binary = prepare_runtime(root, report, creation=True)
+
+                runtime_cache_payload = {
+                    "binary": str(binary),
+                    "slerp_library": (
+                        str(report["slerp_library"]) if "slerp_library" in report else None
+                    ),
+                }
+                runtime_prep_s = round(time.monotonic() - worker_t0, 3)
+
                 hf_token: str | None = init_params.get("hf_token")
                 init_first = init_params.get("first_frame_path")
                 init_last = init_params.get("last_frame_path")
@@ -132,10 +196,19 @@ def _worker(
                 ) as engine:
                     current = engine
                     count = 0
+                    parked = False
                     while True:
                         request = channel.recv()
                         if request is None:
                             return
+                        if isinstance(request, tuple) and request and request[0] == "park":
+                            ok, unload_s = current.park_vram()
+                            parked = ok
+                            channel.send(
+                                ("parked", {"parked": ok, "unload_s": unload_s}, None, None)
+                            )
+                            continue
+
                         (
                             req_recipe,
                             prompt,
@@ -148,22 +221,31 @@ def _worker(
                             variation_strength,
                             ref_paths_raw,
                             ref_video_paths_raw,
+                            ref_audio_paths_raw,
                             first_frame_raw,
                             last_frame_raw,
                             req_audio_mode,
                         ) = request
                         req_w, req_h = size
                         ref_video_paths = tuple(Path(p) for p in ref_video_paths_raw)
+                        ref_audio_paths = tuple(Path(p) for p in ref_audio_paths_raw)
                         decoded_videos: tuple[DecodedReferenceVideo, ...] = ()
                         if ref_video_paths:
                             progress(f"正在解码 {len(ref_video_paths)} 段参考视频…")
                             decoded_videos = tuple(
                                 decode_reference_video_for_tela(vp) for vp in ref_video_paths
                             )
+                        decoded_audios: tuple[DecodedReferenceAudio, ...] = ()
+                        if ref_audio_paths:
+                            progress(f"正在解码 {len(ref_audio_paths)} 段参考音频…")
+                            decoded_audios = tuple(
+                                decode_reference_audio_for_tela(ap) for ap in ref_audio_paths
+                            )
                         resolved_audio = _resolve_audio_mode(
                             req_audio_mode,
                             generate_audio=generate_audio,
                             decoded_videos=decoded_videos,
+                            decoded_audios=decoded_audios,
                         )
                         next_case = _build_case(
                             req_recipe,
@@ -186,6 +268,8 @@ def _worker(
                             current, active_opts, reconf_fetch_s, reconfigure_s = (
                                 current.reconfigure(next_case, progress, hf_token=hf_token)
                             )
+                        resumed_from_park = parked
+                        parked = False
                         output = folder / ("output.png" if next_case.is_image else "output.mp4")
                         ref_paths = tuple(Path(p) for p in ref_paths_raw)
                         metrics, media = current.generate(
@@ -197,8 +281,10 @@ def _worker(
                             variation_strength,
                             reference_paths=ref_paths,
                             decoded_videos=decoded_videos,
+                            decoded_audios=decoded_audios,
                             step_progress=step_progress,
                         )
+                        eff_load_s = report["load_s"] if not count else reconfigure_s
                         metrics.update(
                             slerp_available=(
                                 "slerp_library" in report and not next_case.is_ideogram
@@ -206,10 +292,20 @@ def _worker(
                             media=media,
                             options=active_opts,
                             engine_reused=count > 0,
+                            resumed_from_park=resumed_from_park,
+                            runtime_prep_s=runtime_prep_s if not count else 0.0,
                             fetch_s=report["fetch_s"] if not count else reconf_fetch_s,
-                            load_s=report["load_s"] if not count else reconfigure_s,
+                            load_s=eff_load_s,
                             reconfigure_s=reconfigure_s,
                             session_run=count + 1,
+                            _runtime_cache=runtime_cache_payload,
+                        )
+                        metrics["diagnostics"] = _diagnose_timings(
+                            metrics,
+                            engine_reused=count > 0,
+                            resumed_from_park=resumed_from_park,
+                            reconfigure_s=reconfigure_s,
+                            load_s=eff_load_s,
                         )
                         channel.send(("done", metrics, None, None))
                         count += 1
@@ -246,14 +342,33 @@ def _receive(
     raise InterruptedError("Tela 任务已取消")
 
 
-class TelaSession:
-    """仅队列 worker 在执行中操作会话，空闲释放由队列锁保护。"""
+def _owner_cache_dir(cache_dir: Path | None, owner_id: str | None) -> str | None:
+    if cache_dir is None:
+        return None
+    slug = re.sub(r"[^a-zA-Z0-9._-]", "_", (owner_id or "").strip())[:64] or "_anon"
+    target = cache_dir / "tela-cache" / slug
+    target.mkdir(parents=True, exist_ok=True)
+    return str(target)
 
-    def __init__(self, idle_s: int, *, hf_token: str | None = None) -> None:
+
+class TelaSession:
+    """仅队列 worker 在执行中操作会话，空闲软停泊/彻底释放由队列锁保护。"""
+
+    def __init__(
+        self,
+        idle_s: int,
+        *,
+        hf_token: str | None = None,
+        cache_dir: Path | None = None,
+    ) -> None:
         self.idle_s = idle_s
         self.hf_token = hf_token
+        self.cache_dir = cache_dir
         self.last_used = 0.0
         self.key: tuple[Any, ...] | None = None
+        self._parked = False
+        self._parked_at = 0.0
+        self._runtime_cache: dict[str, Any] | None = None
         self._process: mp.process.BaseProcess | None = None
         self._channel: Connection | None = None
         self._scratch: tempfile.TemporaryDirectory[str] | None = None
@@ -262,13 +377,59 @@ class TelaSession:
     def ready(self) -> bool:
         return self.key is not None and self._process is not None and self._process.is_alive()
 
+    @property
+    def parked(self) -> bool:
+        return self.ready and self._parked
+
     def expire(self) -> None:
-        if self.key and (time.monotonic() - self.last_used >= self.idle_s or not self.ready):
+        if not self.key:
+            return
+        if not self.ready:
+            self.close()
+            return
+        now = time.monotonic()
+        if not self._parked:
+            if now - self.last_used >= self.idle_s:
+                ok, _ = self.park()
+                if not ok:
+                    self.close()
+        elif now - self._parked_at >= self.idle_s:
+            # 停泊后再空闲一个周期则彻底释放主机内存
             self.close()
 
-    def close(self, *, abort: bool = False) -> None:
+    def park(self) -> tuple[bool, float]:
+        """软卸载：通过原生 tela_free_vram 归还显存，权重热停泊在主机内存以便下次秒恢复。"""
+        if not self.ready or self._channel is None:
+            return False, 0.0
+        if self._parked:
+            return True, 0.0
+        t0 = time.monotonic()
+        try:
+            self._channel.send(("park",))
+            if not self._channel.poll(30.0):
+                logger.warning("tela_free_vram 响应超时，回退彻底释放")
+                unload_s = self.close(abort=True)
+                return False, unload_s
+            packet = self._channel.recv()
+            if packet[0] == "parked" and isinstance(packet[1], dict) and packet[1].get("parked"):
+                self._parked = True
+                self._parked_at = time.monotonic()
+                unload_s = float(packet[1].get("unload_s", round(time.monotonic() - t0, 3)))
+                logger.info("已热停泊 Tela 引擎（显存已归零，耗时 %.3fs）", unload_s)
+                return True, unload_s
+            return False, round(time.monotonic() - t0, 3)
+        except Exception as exc:
+            logger.warning("Tela 软停泊失败，将回退彻底释放：%s", exc)
+            unload_s = self.close(abort=True)
+            return False, unload_s
+
+    def close(self, *, abort: bool = False) -> float:
+        t0 = time.monotonic()
         process, channel = self._process, self._channel
+        had_proc = process is not None
         self.key = None
+        self._parked = False
+        self._parked_at = 0.0
         if channel:
             if not abort:
                 try:
@@ -285,10 +446,13 @@ class TelaSession:
                 process.join()
             process.close()
             self._process = None
-            logger.info("已释放 Tela 引擎")
         if self._scratch:
             self._scratch.cleanup()
             self._scratch = None
+        unload_s = round(time.monotonic() - t0, 3)
+        if had_proc:
+            logger.info("已彻底释放 Tela 引擎（含主机内存，耗时 %.3fs）", unload_s)
+        return unload_s
 
     def _start(self, recipe: Recipe, init_params: dict[str, Any]) -> None:
         ctx = mp.get_context("spawn")
@@ -322,6 +486,7 @@ class TelaSession:
         variation_strength: int = 0,
         reference_paths: tuple[Path, ...] = (),
         reference_video_paths: tuple[Path, ...] = (),
+        reference_audio_paths: tuple[Path, ...] = (),
         first_frame_path: Path | None = None,
         last_frame_path: Path | None = None,
         audio_mode: RequestedAudioMode = "auto",
@@ -349,14 +514,23 @@ class TelaSession:
             "last_frame_path": str(last_frame_path) if last_frame_path else None,
             "steps": eff_steps,
             "hf_token": self.hf_token,
+            "tela_cache_dir": _owner_cache_dir(self.cache_dir, owner_id),
+            "cached_runtime": self._runtime_cache,
         }
+        prev_unload_s = 0.0
+        spawn_t0 = time.monotonic()
+        spawned_new = False
         try:
             if not self.ready or self.key != key:
-                self.close()
+                prev_unload_s = self.close()
                 notify("首次装载或切换 Tela 引擎家族", None, 0)
                 self._start(recipe, init_params)
+                spawned_new = True
+            elif self._parked:
+                notify("从主机内存热恢复 Tela 引擎（跳过磁盘重读）", None, 0)
             else:
                 notify("复用已驻留的 Tela 引擎", None, 0)
+            spawn_s = round(time.monotonic() - spawn_t0, 3) if spawned_new else 0.0
             channel = self._channel
             assert channel and self._scratch
             channel.send(
@@ -372,12 +546,16 @@ class TelaSession:
                     variation_strength,
                     tuple(str(p) for p in reference_paths),
                     tuple(str(p) for p in reference_video_paths),
+                    tuple(str(p) for p in reference_audio_paths),
                     str(first_frame_path) if first_frame_path else None,
                     str(last_frame_path) if last_frame_path else None,
                     audio_mode,
                 )
             )
             result = _receive(channel, cancel, start, notify)
+            rt_cache = result.pop("_runtime_cache", None)
+            if isinstance(rt_cache, dict) and rt_cache.get("binary"):
+                self._runtime_cache = rt_cache
             filename = "output.png" if image else "output.mp4"
             shutil.move(Path(self._scratch.name) / filename, output)
         except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
@@ -388,6 +566,11 @@ class TelaSession:
             raise
         else:
             self.key = key
+            self._parked = False
+            self._parked_at = 0.0
             self.last_used = time.monotonic()
+            result["spawn_s"] = spawn_s
+            if prev_unload_s > 0.0:
+                result["prev_unload_s"] = prev_unload_s
             result["total_s"] = round(self.last_used - start, 4)
             return result

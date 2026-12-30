@@ -86,6 +86,7 @@ export function WorkbenchCard({
     lastFrameFiles: [],
     refImageFiles: [],
     refVideoFiles: [],
+    refAudioFiles: [],
     batch: false,
   });
 
@@ -399,27 +400,27 @@ export function WorkbenchCard({
             toast.success("已零上传设为图生视频尾帧");
           } else if (target === "video-ref-image") {
             setTela((prev) => {
-              if (prev.refImageFiles.length >= 4) {
-                toast.warning("Ref2VA 最多支持 4 张参考图");
+              if (prev.refImageFiles.length >= 8) {
+                toast.warning("Ref2VA 最多支持 8 张参考图");
                 return { ...prev, videoMode: "ref2va" };
               }
               return {
                 ...prev,
                 videoMode: "ref2va",
-                refImageFiles: [...prev.refImageFiles, file].slice(0, 4),
+                refImageFiles: [...prev.refImageFiles, file].slice(0, 8),
               };
             });
             toast.success("已加入 Ref2VA 参考图片槽位");
           } else if (target === "video-ref-video") {
             setTela((prev) => {
-              if (prev.refVideoFiles.length >= 2) {
-                toast.warning("Ref2VA 最多支持 2 段参考视频");
+              if (prev.refVideoFiles.length >= 4) {
+                toast.warning("Ref2VA 最多支持 4 段参考视频");
                 return { ...prev, videoMode: "ref2va" };
               }
               return {
                 ...prev,
                 videoMode: "ref2va",
-                refVideoFiles: [...prev.refVideoFiles, file].slice(0, 2),
+                refVideoFiles: [...prev.refVideoFiles, file].slice(0, 4),
               };
             });
             toast.success("已零上传加入 Ref2VA 参考视频槽位");

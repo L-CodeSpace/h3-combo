@@ -20,8 +20,10 @@ from h3_combo import tela_assets as assets
 from h3_combo.benchmark import _inspect
 from h3_combo.benchmark_recipes import ImageRecipe, TelaAttention, VideoRecipe
 from h3_combo.pipelines.media_io import (
+    DecodedReferenceAudio,
     DecodedReferenceVideo,
     align_h3_num_frames,
+    decode_reference_audio_for_tela,
     decode_reference_video_for_tela,
     mux_video_and_audio_mp4,
 )
@@ -30,10 +32,12 @@ from h3_combo.tela_native import (
     STAGE_ENCODE_START,
     STAGE_SAMPLE_START,
     STAGE_STEP_X0,
+    AudioRef,
     Inputs,
     Outputs,
     Picture,
     Video,
+    free_vram,
     load_library,
     open_engine,
     render,
@@ -311,7 +315,9 @@ class NativeCase:
         if self.host_refiner:
             opts.append("refiner-residency=host")
         assert self.adapter is not None
-        mode = "branch" if int4 else "fold"
+        # pi-H3 1.5 含 DiT 权重覆盖层，INT8 必须 :fold；纯低秩 LoRA（AnyFlow / Pika / Turbo）
+        # 使用 :branch 跳过 20 GiB 反量化+重量化，切 LoRA 时走 WeightAction::rebranch。
+        mode = "fold" if (self.use_piflow and not int4) else "branch"
         sampler = "piflow" if self.use_piflow else "euler"
         return [*opts, f"sampler={sampler}", f"lora={self.adapter.name}:1.0:{mode}"]
 
@@ -524,6 +530,26 @@ def _load_video_buffers(
     return keep_alive, array_type(*items)
 
 
+def _load_audio_buffers(
+    decoded_audios: tuple[DecodedReferenceAudio, ...],
+) -> tuple[list[bytes], Any]:
+    """将已解码的独立参考音频列表组装为 ctypes AudioRef 数组（<Audio 1..4>）。"""
+    keep_alive: list[bytes] = []
+    items: list[AudioRef] = []
+    for da in decoded_audios:
+        keep_alive.append(da.pcm_bytes)
+        items.append(
+            AudioRef(
+                pcm=ct.cast(ct.c_char_p(da.pcm_bytes), ct.c_void_p),
+                samples=da.samples,
+                rate=da.rate,
+                channels=da.channels,
+            )
+        )
+    array_type = AudioRef * len(items)
+    return keep_alive, array_type(*items)
+
+
 Progress = Callable[[str, float | None], None]
 StepProgress = Callable[[str, float | None, int | None], None]
 
@@ -604,6 +630,12 @@ class NativeEngine:
         )
         return updated, next_opts, fetch_s, reconfigure_s
 
+    def park_vram(self) -> tuple[bool, float]:
+        """调用原生 tela_free_vram 将权重停泊至主机内存并释放全部显存。"""
+        t0 = time.monotonic()
+        ok = free_vram(self.lib, self.handle)
+        return ok, round(time.monotonic() - t0, 3)
+
     def generate(
         self,
         prompt: str,
@@ -614,7 +646,9 @@ class NativeEngine:
         variation_strength: int = 0,
         reference_paths: tuple[Path, ...] = (),
         reference_video_paths: tuple[Path, ...] = (),
+        reference_audio_paths: tuple[Path, ...] = (),
         decoded_videos: tuple[DecodedReferenceVideo, ...] = (),
+        decoded_audios: tuple[DecodedReferenceAudio, ...] = (),
         step_progress: StepProgress | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         case = self.case
@@ -647,6 +681,21 @@ class NativeEngine:
             guides_ptr = ct.cast(vid_array, ct.c_void_p)
             guide_count = len(eff_decoded_videos)
 
+        aud_buffers: list[bytes] = []
+        aud_array: Any = None
+        audio_refs_ptr: Any = None
+        audio_ref_count = 0
+        eff_decoded_audios = decoded_audios
+        if not eff_decoded_audios and reference_audio_paths:
+            progress(f"正在解码 {len(reference_audio_paths)} 段参考音频…", None)
+            eff_decoded_audios = tuple(
+                decode_reference_audio_for_tela(ap) for ap in reference_audio_paths
+            )
+        if eff_decoded_audios:
+            aud_buffers, aud_array = _load_audio_buffers(eff_decoded_audios)
+            audio_refs_ptr = ct.cast(aud_array, ct.c_void_p)
+            audio_ref_count = len(eff_decoded_audios)
+
         inputs = Inputs(
             prompt=prompt.encode("utf-8"),
             width=width,
@@ -658,6 +707,8 @@ class NativeEngine:
             sheet_count=sheet_count,
             guides=guides_ptr,
             guide_count=guide_count,
+            audio_refs=audio_refs_ptr,
+            audio_ref_count=audio_ref_count,
         )
         size = f"{inputs.width}×{inputs.height}" if inputs.width > 0 else "跟随参考图尺寸"
         if case.relay_x2:
@@ -672,6 +723,8 @@ class NativeEngine:
             size += f" · {sheet_count} 参考图"
         if guide_count:
             size += f" · {guide_count} 参考视频"
+        if audio_ref_count:
+            size += f" · {audio_ref_count} 参考音频"
         progress(f"原生推理 · {case.steps} 步 · {size}", None)
         if 0 < variation_strength < 100 and variation_seed is None:
             raise ValueError("缺少变化种子")
@@ -713,8 +766,8 @@ class NativeEngine:
                 out = render(self.lib, self.handle, inputs, on_progress=on_native_event)
             else:
                 out = render(self.lib, self.handle, inputs)
-        # 显式保持参考图与参考视频 buffer 引用直到 render 结束
-        del ref_buffers, ref_array, vid_buffers, vid_array
+        # 显式保持参考图、参考视频与参考音频 buffer 引用直到 render 结束
+        del ref_buffers, ref_array, vid_buffers, vid_array, aud_buffers, aud_array
         rendered = time.monotonic()
         metrics = _metrics(out, case.steps)
         if case.relay_x2:
@@ -806,7 +859,14 @@ def native_session(
     if preload_codecs:
         options.append("preload-codecs=on")
     report.update(options=options, request=body, weights=[])
-    cache = models.parent / "tela-cache" if cache_test else binary.parents[2] / "cache"
+    custom_cache = report.get("tela_cache_dir")
+    if cache_test and custom_cache:
+        cache = Path(custom_cache)
+    elif cache_test:
+        cache = models.parent / "tela-cache"
+    else:
+        cache = binary.parents[2] / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
     os.environ.update(TELA_OFFLINE="1", TELA_CACHE=str(cache))
     release = binary.parents[1]
     lib_path = (

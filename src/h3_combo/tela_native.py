@@ -48,6 +48,17 @@ class Video(ct.Structure):
     ]
 
 
+class AudioRef(ct.Structure):
+    """独立参考音频（<Audio 1..4>），32kHz float32 PCM [samples, channels]。"""
+
+    _fields_ = [
+        ("pcm", ct.c_void_p),
+        ("samples", ct.c_int),
+        ("rate", ct.c_int),
+        ("channels", ct.c_int),
+    ]
+
+
 class Inputs(ct.Structure):
     """Tela C ABI 渲染输入结构，未使用的参考视频/音轨字段保持零初始化。"""
 
@@ -149,6 +160,10 @@ def load_library(path: Path) -> ct.CDLL:
     lib = ct.CDLL(str(path))
     lib.tela_inputs_bytes.restype = lib.tela_outputs_bytes.restype = ct.c_size_t
     lib.tela_picture_bytes.restype = lib.tela_video_bytes.restype = ct.c_size_t
+    audio_ref_ok = True
+    if hasattr(lib, "tela_audio_ref_bytes"):
+        lib.tela_audio_ref_bytes.restype = ct.c_size_t
+        audio_ref_ok = lib.tela_audio_ref_bytes() == ct.sizeof(AudioRef)
     layout = (
         lib.tela_abi_version(),
         lib.tela_inputs_bytes(),
@@ -156,13 +171,19 @@ def load_library(path: Path) -> ct.CDLL:
         lib.tela_picture_bytes(),
         lib.tela_video_bytes(),
     )
-    if layout != (5, ct.sizeof(Inputs), ct.sizeof(Outputs), ct.sizeof(Picture), ct.sizeof(Video)):
+    if (
+        layout != (5, ct.sizeof(Inputs), ct.sizeof(Outputs), ct.sizeof(Picture), ct.sizeof(Video))
+        or not audio_ref_ok
+    ):
         raise RuntimeError(f"Tela ABI 或输入输出结构不兼容 {layout}")
     lib.tela_open.argtypes = [ct.POINTER(ct.c_char_p), ct.c_int]
     lib.tela_open.restype = ct.c_void_p
     if hasattr(lib, "tela_set"):
         lib.tela_set.argtypes = [ct.c_void_p, ct.POINTER(ct.c_char_p), ct.c_int]
         lib.tela_set.restype = ct.c_int
+    if hasattr(lib, "tela_free_vram"):
+        lib.tela_free_vram.argtypes = [ct.c_void_p]
+        lib.tela_free_vram.restype = ct.c_int
     if hasattr(lib, "tela_set_progress") and hasattr(lib, "tela_progress_event_bytes"):
         lib.tela_progress_event_bytes.restype = ct.c_size_t
         if lib.tela_progress_event_bytes() == ct.sizeof(ProgressEvent):
@@ -198,6 +219,16 @@ def set_options(lib: ct.CDLL, engine: int, options: list[str]) -> None:
     error = lib.tela_set(engine, args, len(args))
     if error:
         raise RuntimeError(lib.tela_error(engine).decode(errors="replace"))
+
+
+def free_vram(lib: ct.CDLL, engine: int) -> bool:
+    """调用原生 tela_free_vram 将 DiT 权重热停泊至主机内存并归还全部显存。"""
+    if not hasattr(lib, "tela_free_vram"):
+        return False
+    error = lib.tela_free_vram(engine)
+    if error:
+        raise RuntimeError(lib.tela_error(engine).decode(errors="replace"))
+    return True
 
 
 @contextmanager

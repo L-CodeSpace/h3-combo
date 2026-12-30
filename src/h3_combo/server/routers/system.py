@@ -20,6 +20,7 @@ from h3_combo.server.log_store import LogQueryResponse
 from h3_combo.server.schemas import (
     ServerActivitySnapshot,
     SystemStatusResponse,
+    TelaReleaseRequest,
     TelaReleaseResponse,
     TelaWeightPrefetchRequest,
     TelaWeightsStatusResponse,
@@ -101,21 +102,37 @@ def service_version(container: ContainerDep) -> Version:
     "/system/tela/release",
     response_model=TelaReleaseResponse,
     operation_id="releaseTelaSession",
-    summary="释放当前空闲驻留的 Tela CUDA 引擎并归还显存",
+    summary="释放当前空闲驻留的 Tela 显存（默认热停泊到主机内存，支持 full 彻底释放）",
     tags=["系统状态"],
 )
-def release_tela_session(container: ContainerDep) -> TelaReleaseResponse:
-    """若当前无运行或排队中的 Tela 任务，立即结束 Tela 子进程以释放整卡显存。"""
+def release_tela_session(
+    container: ContainerDep,
+    body: TelaReleaseRequest | None = None,
+) -> TelaReleaseResponse:
+    """mode=vram 时调用 tela_free_vram 归还显存并保留主机内存热停泊；mode=full 彻底退出子进程。"""
+    req_mode = body.mode if body is not None else "vram"
     with model_admission(container, tela=True):
         if container.queue.tela_active:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 "Tela 任务正在生成或排队，请等待完成后再释放引擎。",
             )
-        released = container.queue.release_idle_tela()
+        released, parked, unload_s = container.queue.release_idle_tela(mode=req_mode)
+    if not released:
+        msg = "当前无驻留的 Tela 引擎。"
+    elif parked:
+        msg = (
+            f"已归还全部显存（耗时 {unload_s:.2f}s），"
+            "权重热停泊在主机内存，下次同家族生成可秒级恢复。"
+        )
+    else:
+        msg = f"已彻底释放 Tela 引擎与主机内存（耗时 {unload_s:.2f}s）。"
     return TelaReleaseResponse(
         released=released,
-        message="已释放驻留的 Tela 引擎并归还显存。" if released else "当前无驻留的 Tela 引擎。",
+        parked=parked,
+        mode="vram" if parked else "full",
+        unload_s=unload_s,
+        message=msg,
     )
 
 

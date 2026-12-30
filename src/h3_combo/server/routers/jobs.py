@@ -208,6 +208,11 @@ def submit_tela_video(
         if body.reference_video_asset_ids
         else []
     )
+    ref_audio_paths = (
+        resolve_assets_or_404(container, body.reference_audio_asset_ids)
+        if body.reference_audio_asset_ids
+        else []
+    )
 
     with model_admission(container, tela=True):
         try:
@@ -233,8 +238,10 @@ def submit_tela_video(
                         "has_last_frame": last_frame_path is not None,
                         "reference_image_paths": ref_image_paths,
                         "reference_video_paths": ref_video_paths,
+                        "reference_audio_paths": ref_audio_paths,
                         "ref_count": len(ref_image_paths),
                         "ref_video_count": len(ref_video_paths),
+                        "ref_audio_count": len(ref_audio_paths),
                     },
                 )
                 for noise in body.noise_batch(body.count)

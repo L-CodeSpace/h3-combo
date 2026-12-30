@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from PIL import Image, ImageDraw
 from pydantic import BaseModel, ConfigDict, Field
@@ -123,6 +123,7 @@ class QueueSummary(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     tela_resident: bool = False
+    tela_parked: bool = False
     tela_idle_s: int = 0
     tela_idle_remaining_s: float | None = None
     total_queued: int = Field(description="当前总排队任务数。")
@@ -274,6 +275,7 @@ class VramPriorityJobQueue:
         *,
         tela_idle_s: int = 600,
         hf_token: str | None = None,
+        cache_dir: Path | None = None,
         output_ttl_hours: float = 0.0,
         output_max_gb: float = 0.0,
         activity: ServerActivityTracker | None = None,
@@ -281,7 +283,7 @@ class VramPriorityJobQueue:
         self._hardware = hardware
         self._output_root = output_root
         self._output_root.mkdir(parents=True, exist_ok=True)
-        self._tela = TelaSession(tela_idle_s, hf_token=hf_token)
+        self._tela = TelaSession(tela_idle_s, hf_token=hf_token, cache_dir=cache_dir)
         self._output_ttl_hours = output_ttl_hours
         self._output_max_gb = output_max_gb
         self._activity = activity
@@ -423,6 +425,7 @@ class VramPriorityJobQueue:
             "match_ref_size",
             "ref_count",
             "ref_video_count",
+            "ref_audio_count",
             "has_first_frame",
             "has_last_frame",
         ):
@@ -450,12 +453,24 @@ class VramPriorityJobQueue:
                 return True
             return any(self._jobs[j].tela_recipe is not None for j in self._pending_ids)
 
-    def release_idle_tela(self) -> bool:
+    def release_idle_tela(
+        self, *, mode: Literal["vram", "full"] = "vram"
+    ) -> tuple[bool, bool, float]:
+        """释放空闲 Tela 引擎：vram 模式热停泊至主机内存（显存归零、秒恢复）；full 模式彻底关闭。"""
         with self._lock:
             if self.tela_active or not self._tela.key:
-                return False
-            self._tela.close()
-            return True
+                return False, False, 0.0
+            if mode == "vram":
+                parked, unload_s = self._tela.park()
+                if parked:
+                    return True, True, unload_s
+                # 若底层库不支持 tela_free_vram，则回退彻底释放
+                if not self._tela.ready:
+                    return True, False, unload_s
+                full_s = self._tela.close()
+                return True, False, round(unload_s + full_s, 3)
+            unload_s = self._tela.close()
+            return True, False, unload_s
 
     def submit_job(
         self,
@@ -750,11 +765,13 @@ class VramPriorityJobQueue:
             )
             tela_active = self.tela_active
             resident = bool(self._tela.key) if tela_active else self._tela.ready
+            parked = (not tela_active) and self._tela.parked
             remaining = None
             if resident and not tela_active:
                 remaining = max(0.0, self._tela.idle_s - (time.monotonic() - self._tela.last_used))
             return QueueSummary(
                 tela_resident=resident,
+                tela_parked=parked,
                 tela_idle_remaining_s=remaining,
                 tela_idle_s=self._tela.idle_s,
                 total_queued=len(self._pending_ids),
@@ -958,6 +975,7 @@ class VramPriorityJobQueue:
         steps_override = rec.payload.get("steps")
         ref_paths = tuple(Path(p) for p in rec.payload.get("reference_image_paths", ()))
         ref_video_paths = tuple(Path(p) for p in rec.payload.get("reference_video_paths", ()))
+        ref_audio_paths = tuple(Path(p) for p in rec.payload.get("reference_audio_paths", ()))
         first_frame_raw = rec.payload.get("first_frame_path")
         last_frame_raw = rec.payload.get("last_frame_path")
         audio_mode_raw = rec.payload.get("audio_mode", "auto")
@@ -978,6 +996,7 @@ class VramPriorityJobQueue:
                 variation_strength=int(rec.payload.get("variation_strength", 0)),
                 reference_paths=ref_paths,
                 reference_video_paths=ref_video_paths,
+                reference_audio_paths=ref_audio_paths,
                 first_frame_path=Path(first_frame_raw) if first_frame_raw else None,
                 last_frame_path=Path(last_frame_raw) if last_frame_raw else None,
                 audio_mode=audio_mode_raw,
@@ -988,12 +1007,13 @@ class VramPriorityJobQueue:
             self._finish_single_job(rec, [])
             return
         logger.info(
-            "Tela [%s] 会话第 %s 条 · 装载 %ss · 生成 %ss · 阶段 %s",
+            "Tela [%s] 会话第 %s 条 · 装载/切参 %ss · 生成 %ss · 阶段 %s · 诊断 %s",
             rec.job_id[:8],
             metrics.get("session_run"),
             metrics.get("load_s"),
             metrics.get("elapsed_s"),
             metrics.get("stage_wall_s"),
+            metrics.get("diagnostics", []),
         )
         with self._lock:
             rec.metrics = metrics

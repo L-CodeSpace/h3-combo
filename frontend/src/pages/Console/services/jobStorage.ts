@@ -174,6 +174,12 @@ function parseParams(value: unknown): StoredJobParams | undefined {
   ) {
     params.ref_video_count = r.ref_video_count;
   }
+  if (
+    typeof r.ref_audio_count === "number" &&
+    Number.isFinite(r.ref_audio_count)
+  ) {
+    params.ref_audio_count = r.ref_audio_count;
+  }
   if (typeof r.has_first_frame === "boolean") {
     params.has_first_frame = r.has_first_frame;
   }

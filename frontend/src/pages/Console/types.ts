@@ -98,6 +98,7 @@ export interface LiveMemoryTelemetry {
 
 export interface QueueSummary {
   tela_resident: boolean;
+  tela_parked?: boolean;
   tela_idle_s: number;
   tela_idle_remaining_s: number | null;
   total_queued: number;
@@ -188,11 +189,15 @@ export interface InferenceMetrics {
   engine?: string;
   cache_hit?: boolean;
   engine_reused?: boolean;
+  resumed_from_park?: boolean;
   session_run?: number;
+  spawn_s?: number;
   load_s?: number;
+  reconfigure_s?: number;
   elapsed_s?: number;
   total_s?: number;
   tela_peak_gib?: number;
+  diagnostics?: string[];
   stage_wall_s?: Record<string, number>;
   summary?: {
     case: string;
@@ -268,6 +273,7 @@ export interface StoredJobParams {
   match_ref_size?: boolean;
   ref_count?: number;
   ref_video_count?: number;
+  ref_audio_count?: number;
   has_first_frame?: boolean;
   has_last_frame?: boolean;
   seed?: number;
