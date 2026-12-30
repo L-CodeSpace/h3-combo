@@ -159,7 +159,7 @@ export function TelaTab({ draft, onChange, system, refresh, onSubmit, catalog, e
             <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-8">
               <StageSelectors catalog={catalog} recipe={recipe} onChange={r => onChange({ ...draft, recipe: r })} />
             </div>
-            {recipe.upscaler === "relayvsr-x2" && <p className="mt-2 text-muted-foreground">先生成 640×384，再放大至 1280×768。首次使用额外下载约 4.93 GiB，每条都需切换超分模型。</p>}
+            {recipe.upscaler === "relayvsr-x2" && <p className="mt-2 text-muted-foreground">先生成 640×384，再放大至 1280×768。首次使用额外下载约 4.93 GiB，连续生成复用两个引擎。</p>}
             <Button className="mt-2" variant="outline" size="xs" onClick={() => onChange({ ...draft, recipe: catalog.default_tela, customRecipe: custom })}>恢复默认组合</Button>
           </details>
         )}

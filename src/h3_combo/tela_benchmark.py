@@ -20,7 +20,7 @@ from h3_combo import tela_assets as assets
 from h3_combo.benchmark import _inspect
 from h3_combo.benchmark_recipes import ImageRecipe, TelaAttention, VideoRecipe
 from h3_combo.pipelines.media_io import align_h3_num_frames, mux_video_and_audio_mp4
-from h3_combo.tela_native import Inputs, Outputs, load_library, open_engine, relay_timing, render
+from h3_combo.tela_native import Inputs, Outputs, load_library, open_engine, render
 
 
 @dataclass(frozen=True)
@@ -118,7 +118,7 @@ class NativeCase:
         if self.adapter in assets.DWD.values():
             if self.relay_x2:
                 # 640×384 的 token 数低于 Tela 默认的 12288 行门槛。
-                opts.extend(["spark-min-rows=0", "upscaler=relayvsr-x2"])
+                opts.extend(["spark-min-rows=0", "vram-budget=16gb"])
             if self.attention == "spark-full":
                 # Tela 默认 ceil(0.2 × 2) 会让第一步走 Dense。
                 opts.extend(["spark-warmup=0", "spark-topk=0.2"])
@@ -178,13 +178,17 @@ def _metrics(out: Outputs, steps: int) -> dict[str, Any]:
     }
 
 
-def _write_media(out: Outputs, inputs: Inputs, path: Path, *, scale: int = 1) -> None:
+def _check_rgb(out: Outputs, inputs: Inputs, scale: int) -> None:
     if not out.rgb or (out.width, out.height, out.frames) != (
         inputs.width * scale,
         inputs.height * scale,
         inputs.frames,
     ):
         raise ValueError("Tela RGB 输出为空或规格与请求不符")
+
+
+def _write_media(out: Outputs, inputs: Inputs, path: Path, *, scale: int = 1) -> None:
+    _check_rgb(out, inputs, scale)
     size = (out.width, out.height)
     stride = out.width * out.height * 3
     frames = [
@@ -213,6 +217,7 @@ class NativeEngine:
     handle: int
     case: NativeCase
     frames: int
+    relay_handle: int | None = None
 
     def generate(
         self,
@@ -240,23 +245,40 @@ class NativeEngine:
         if 0 < variation_strength < 100 and variation_seed is None:
             raise ValueError("缺少变化种子")
         start = time.monotonic()
-        timing = relay_timing(self.lib, self.handle) if case.relay_x2 else nullcontext()
-        with timing as marks:
-            if 0 < variation_strength < 100:
-                out = render(self.lib, self.handle, inputs, variation_seed, variation_strength)
-            else:
-                out = render(self.lib, self.handle, inputs)
+        if 0 < variation_strength < 100:
+            out = render(self.lib, self.handle, inputs, variation_seed, variation_strength)
+        else:
+            out = render(self.lib, self.handle, inputs)
         rendered = time.monotonic()
-        # C ABI 合并两个阶段的计时，最后一个 step 是 RelayVSR 的关键帧 DiT。
-        metrics = _metrics(out, case.steps + int(case.relay_x2))
-        if marks is not None:
+        metrics = _metrics(out, case.steps)
+        if case.relay_x2:
+            if not self.relay_handle:
+                raise RuntimeError("RelayVSR 引擎未就绪")
+            _check_rgb(out, inputs, 1)
+            progress("RelayVSR ×2 · 正在放大 124 帧", None)
+            # 两个独立句柄分别持有 RGB 与 PCM，直到封装完成都不再次渲染或释放。
+            guide = Inputs(
+                guide=out.rgb,
+                guide_shape=(out.frames, out.width, out.height),
+                guide_fps=24.0,
+                seed=inputs.seed,
+            )
+            relay_start = time.monotonic()
+            scaled = render(self.lib, self.relay_handle, guide)
+            relay_end = time.monotonic()
+            relay = _metrics(scaled, 1)
             metrics["relayvsr"] = {
                 "input": [inputs.width, inputs.height],
-                "h3_s": round(marks[0] - start, 4),
-                "switch_s": round(marks[1] - marks[0], 4),
-                "upscale_s": round(rendered - marks[1], 4),
-                "dit_step_s": metrics["step_s"].pop(),
+                "h3_s": round(rendered - start, 4),
+                "switch_s": round(relay_start - rendered, 4),
+                "upscale_s": round(relay_end - relay_start, 4),
+                "dit_step_s": relay["step_s"][0],
+                "stage_wall_s": relay["stage_wall_s"],
             }
+            metrics["tela_peak_gib"] = max(metrics["tela_peak_gib"], relay["tela_peak_gib"])
+            scaled.audio, scaled.rate, scaled.samples = out.audio, out.rate, out.samples
+            out = scaled
+            rendered = relay_end
         progress("正在封装成片", None)
         _write_media(out, inputs, path, scale=scale)
         end = time.monotonic()
@@ -304,10 +326,16 @@ def native_session(
         check_idle()
     progress("正在初始化 Tela 引擎", None)
     start = time.monotonic()
-    with open_engine(lib, opts) as engine:
+    # Tela 0.6.1 内联超分在移走 spill ranges 后才读取帧数，可能得到 0。
+    # 使用独立的常驻超分句柄，限制两个引擎的显存，避免逐条卸载 H3。
+    relay_opts = ["upscaler=relayvsr-x2", "vram-budget=3gb", "one-shot=off"]
+    if case.relay_x2:
+        report["relay_options"] = relay_opts
+    relay = open_engine(lib, [f"models={models}", *relay_opts]) if case.relay_x2 else nullcontext()
+    with open_engine(lib, opts) as engine, relay as relay_handle:
         report["load_s"] = round(time.monotonic() - start, 3)
         print(f"Tela 就绪 {report['load_s']} 秒", flush=True)
-        yield NativeEngine(lib, engine, case, frames)
+        yield NativeEngine(lib, engine, case, frames, relay_handle)
 
 
 def run_native(
