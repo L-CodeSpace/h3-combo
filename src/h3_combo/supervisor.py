@@ -19,7 +19,9 @@ from uuid import uuid4
 import httpx
 import psutil
 
-from h3_combo.deployment import Action, Deployment, Phase, git, remote_main
+from h3_combo import source_archive
+from h3_combo.deployment import Action, Deployment, Phase, checkout_source, git
+from h3_combo.source_archive import remote_main
 
 logger = logging.getLogger(__name__)
 UV_RUN = ["uv", "run", "--locked", "--extra", "colab"]
@@ -41,7 +43,12 @@ def _alive(process: psutil.Process) -> bool:
         return False
 
 
-def _validate_checkout(path: Path, target: str) -> None:
+def _validate_checkout(path: Path, repo: str, target: str) -> None:
+    if (path / source_archive.MARKER).is_file():
+        source_archive.validate(path, repo, target)
+        return
+    if not (path / ".git").exists():
+        raise RuntimeError("源码版本记录已丢失")
     if git(path, "rev-parse", "HEAD") != target or git(path, "status", "--porcelain"):
         raise RuntimeError("目标目录存在本地改动或版本不符")
 
@@ -57,8 +64,8 @@ class Supervisor:
         self.process: subprocess.Popen[bytes] | None = None
         self.task: asyncio.Task[None] | None = None
         self.inflight = 0
-        self.origin = git(root, "remote", "get-url", "origin")
-        self.state = Deployment(phase="starting", commit=git(root, "rev-parse", "HEAD"))
+        self.repo, commit = checkout_source(root)
+        self.state = Deployment(phase="starting", commit=commit)
 
     def publish(self, phase: Phase, **changes: Any) -> None:
         self.state = Deployment.model_validate(
@@ -156,9 +163,7 @@ class Supervisor:
         raise RuntimeError("仍有推理进程未退出，停止启动新实例")
 
     async def command(self, path: Path, args: list[str], timeout: float) -> None:
-        proc = subprocess.Popen(
-            args, cwd=path, start_new_session=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-        )
+        proc = subprocess.Popen(args, cwd=path, start_new_session=True)
         try:
             async with asyncio.timeout(timeout):
                 while proc.poll() is None:
@@ -170,7 +175,7 @@ class Supervisor:
                 kill_group(proc)
 
     async def update_target(self, expected: str | None) -> str:
-        target = await asyncio.to_thread(remote_main, self.root)
+        target = await asyncio.to_thread(remote_main, self.repo)
         if expected and expected != target:
             raise RuntimeError("main 不再是期望提交")
         return target
@@ -181,24 +186,12 @@ class Supervisor:
         return self.previous, self.state.previous_commit
 
     async def prepare(self, path: Path, target: str) -> None:
+        # 独立进程便于紧急停止时中断下载，避免清理目录后后台线程继续解压。
         await self.command(
             self.root,
-            [
-                "git",
-                "clone",
-                "--depth",
-                "1",
-                "--single-branch",
-                "--branch",
-                "main",
-                "--",
-                self.origin,
-                str(path),
-            ],
+            [sys.executable, source_archive.__file__, str(path), self.repo, target],
             180,
         )
-        if git(path, "rev-parse", "HEAD") != target:
-            raise RuntimeError("拉取期间 main 已变更，请重新检查版本")
         await self.command(path, ["uv", "sync", "--locked", "--extra", "colab"], 1200)
         await self.command(path, [*UV_RUN, "python", "-m", "h3_combo.colab"], 300)
 
@@ -239,7 +232,7 @@ class Supervisor:
             elif action == "rollback":
                 candidate, target = self.rollback_target()
             if action != "stop":
-                await asyncio.to_thread(_validate_checkout, candidate, target)
+                await asyncio.to_thread(_validate_checkout, candidate, self.repo, target)
                 await self.drain()
             self.publish("switching")
             await self.stop(force=action == "stop")

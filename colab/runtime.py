@@ -35,7 +35,9 @@ def _stop(proc: subprocess.Popen[bytes] | None) -> None:
 class ColabRuntime:
     server_log = Path("/content/h3_combo_server.log")
 
-    def __init__(self) -> None:
+    def __init__(self, source: tempfile.TemporaryDirectory[str] | None = None) -> None:
+        # 保持本次解压目录有效，uv 的虚拟环境不能在同步后搬迁。
+        self.source = source
         self.server: subprocess.Popen[bytes] | None = None
         self.tunnel: subprocess.Popen[bytes] | None = None
         self.port = 0

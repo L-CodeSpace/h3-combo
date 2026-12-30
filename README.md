@@ -25,17 +25,19 @@
 
 ## Google Colab CUDA 一键部署
 
-打开 [Colab Notebook](colab/H3_Combo_Colab.ipynb)，连接 GPU 运行时。项目直接使用 GitHub `main` 分支源码，代码和依赖从同一提交读取。
+打开 [Colab Notebook](colab/H3_Combo_Colab.ipynb)，连接 GPU 运行时。Notebook 直接通过 HTTPS 下载 [GitHub main 源码压缩包](https://codeload.github.com/L-CodeSpace/h3-combo/tar.gz/refs/heads/main)，代码和锁文件来自同一提交。Colab 启动和后续更新均无需安装 Git。选择其他公开仓库时，请只填写你信任的 GitHub `owner/repo`，Notebook 会执行其中的代码。
 
 | 单元 | 操作 |
 | --- | --- |
 | Cell 1 | 选择本地磁盘或 Google Drive，设置模型缓存、输出目录和可选的 Hugging Face 令牌。 |
-| Cell 2 | 首次浅克隆 `main` 到 `/content/h3-combo`，再次运行时快进到远端最新提交。打印提交号，按 `uv.lock` 同步环境并检查推理接口及 Flash 音视频采样时间表。 |
+| Cell 2 | 每次下载最新 `main.tar.gz` 到独立的 `/content/h3-source-*` 目录，读取归档 PAX 提交号，校验源码和必要文件，按 `uv.lock` 同步依赖并检查推理接口及 Flash 音视频采样时间表。准备成功才会尝试停止旧服务，忙碌时保留原服务。 |
 | Cell 3 | 应用端口、推理引擎、下载、预加载、清理和提示词配置，启动服务并等待就绪。日志位于 `/content/h3_combo_server.log`。 |
 | Cell 4 | 按需打开 Cloudflare、Gradio、Colab 内置代理或 ngrok。首次使用 Cloudflare 时会下载客户端。 |
 | Cell 5 | 运行原有 CUDA 单项测试或选择 Tela 独立对比，自动预览并下载 ZIP。仅测试时可跳过 Cell 4。 |
 
-**首次启用管理 API** 或更新监管进程本身时，等任务结束后重新运行 Cell 2、3，按需重跑 Cell 4、5。Cell 2 检查仓库来源、分支和本地修改，只允许快进。Cell 3 启动独立监管进程，它监听原端口，推理服务通过私有 Unix socket 接入。后续更新推理代码使用下方管理 API，Cell 4 隧道无需重开，Cell 5 再次运行时跟随当前生效版本。缓存、上传和产物目录与代码分开，沿用原有清理策略。Colab 回收实例后需要重新运行 Notebook。
+**从旧版迁移** 时，旧监管进程可用原有更新 API 升级推理进程，仍沿用它启动时的更新方式。要让监管进程也改用压缩包，请在空闲时使用新版 Notebook 重新运行 Cell 2、3。旧的 `/content/h3-combo` 工作区不会被覆盖或删除。若换了 Colab 运行时先运行 Cell 1。Cell 3 启动独立监管进程监听原端口，推理服务通过私有 Unix socket 接入。以后只有更换监管进程本身时才需要重跑启动单元格。
+
+**公网入口和测试**。重新运行启动单元后按需运行 Cell 4。带 FRP 的自定义 Notebook 会将新 Gradio 地址写入 `/content/tunnel_url.json`，原有 8001 重定向服务每次请求都会读取它。新运行时还要执行 FRP 单元格，映射远端 8888。仓库版不包含个人 FRP 配置。日常 API 更新不重建隧道，Cell 5 一键测试跟随当前生效版本。缓存、上传和产物目录与源码分开。
 
 项目使用 [.python-version](.python-version) 选择 Python，由 [pyproject.toml](pyproject.toml) 维护 `colab` 依赖组和 HyperFlow 固定提交，由 [uv.lock](uv.lock) 固定解析结果。Notebook 内核负责交互、预览、下载和 Colab 内置代理。服务、外部代理、环境检查与测试命令均使用项目的 `.venv`。需要访问 GitHub 和 Python 包索引，首次同步可能下载 PyTorch 与 CUDA 依赖。锁文件缺失或与项目声明不一致时停止启动。
 
@@ -57,8 +59,8 @@ uv run --locked --extra colab h3-combo
 | --- | --- |
 | `GET /system/version` | 查看推理进程启动时间、提交号及队列、加载、预取是否忙碌。独立启动时提交号为空。 |
 | `GET /system/resources` | 管理员按需采集 GPU 0 整卡显存、系统可用内存、推理进程和子进程的 RSS（MiB）。普通状态中的 PyTorch 显存不包含独立 Tela 进程。整卡统计包含驱动和其他程序，无法读取时为 `null`。 |
-| `GET /system/update/check` | 查看当前提交和 Cell 2 指定仓库的远端 main 提交。 |
-| `POST /system/update` | 暂停接单，等待在途和排队任务完成后更新。可传 `{"expected_commit":"完整的 40 位提交号"}`，若 main 已变化则停止更新。同版本不重启。 |
+| `GET /system/update/check` | 从 Cell 2 指定仓库的 main 压缩包头读取最新提交号，与当前提交比较。 |
+| `POST /system/update` | 暂停接单，等待在途和排队任务完成。可传 `{"expected_commit":"完整的 40 位提交号"}`，与查询到的 main 不符则退出。同版本不重启。按确定的提交号下载 tar.gz 并核对 PAX 提交号，避免更新过程中分支移动导致版本混用。 |
 | `POST /system/restart` | 等现有工作完成，按原配置重启当前版本。 |
 | `POST /system/stop` | **紧急强制重启**。即使推理进程卡死，也直接中断运行、排队、预加载、预取和正在进行的更新。终止当前实例的推理和测试子进程，释放其内存及显存，启动最后通过检查的版本，本次跳过预加载。 |
 | `POST /system/rollback` | 等现有工作完成，切换到本次会话保留的上一版。 |

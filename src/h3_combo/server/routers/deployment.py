@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import subprocess
+import tarfile
+from http.client import HTTPException as HTTPProtocolError
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 
-from h3_combo.deployment import Action, Commit, Deployment, remote_main
+from h3_combo.deployment import Action, Commit, Deployment
 from h3_combo.server.deps import valid_admin_secret
+from h3_combo.source_archive import remote_main
 from h3_combo.supervisor import Supervisor
 
 
@@ -44,8 +46,8 @@ router = APIRouter(prefix="/system", tags=["服务更新"])
 @router.get("/update/check", operation_id="checkServiceUpdate", response_model=UpdateCheck)
 async def check_update(control: Control) -> UpdateCheck:
     try:
-        latest = await asyncio.to_thread(remote_main, control.root)
-    except (OSError, subprocess.SubprocessError) as exc:
+        latest = await asyncio.to_thread(remote_main, control.repo)
+    except (OSError, ValueError, EOFError, HTTPProtocolError, tarfile.TarError) as exc:
         raise HTTPException(502, "查询 GitHub main 提交失败，请检查网络和服务日志。") from exc
     current = control.state.commit
     return UpdateCheck(commit=current, latest=latest, available=latest != current)

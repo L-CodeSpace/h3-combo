@@ -15,7 +15,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from h3_combo.catalog import FeatureId, StorageTier
 from h3_combo.config import device_used_mib, sample_live_memory
-from h3_combo.deployment import git
+from h3_combo.deployment import current_commit
 from h3_combo.server.deps import ClientIdentityDep, ContainerDep
 from h3_combo.server.log_store import LogQueryResponse
 from h3_combo.server.schemas import (
@@ -32,7 +32,7 @@ router = APIRouter()
 
 
 _STARTED = datetime.now(UTC)
-_COMMIT = git(Path.cwd(), "rev-parse", "HEAD") if os.getenv("H3_SERVICE_SOCKET") else None
+_COMMIT = current_commit(Path.cwd()) if os.getenv("H3_SERVICE_SOCKET") else None
 
 
 class Version(BaseModel):
