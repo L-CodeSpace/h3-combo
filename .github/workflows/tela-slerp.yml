@@ -36,8 +36,8 @@ jobs:
         run: |
           cmake -S tela/native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES=89 -DTELA_TESTS=OFF -DTELA_ROOFLINE_BENCH=OFF \
-            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
-          cmake --build build --target tela --parallel 4
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          cmake --build build --target libtela.so --parallel 4
           mkdir dist
           cp build/libtela.so dist/libtela-slerp.so
           strip --strip-unneeded dist/libtela-slerp.so
