@@ -1,4 +1,5 @@
-import { Download, ExternalLink, FileAudio } from "lucide-react";
+import { Download, ExternalLink, FileAudio, Loader2 } from "lucide-react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -9,6 +10,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { buildArtifactDownloadUrl, formatBytes } from "../constants";
+import {
+  buildVersionedMediaUrl,
+  ensureCachedMediaUrl,
+  peekCachedMediaUrl,
+} from "../services/mediaCache";
 import type { LightboxMediaItem } from "../types";
 
 interface ArtifactLightboxProps {
@@ -20,6 +26,43 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
   const isImage = Boolean(artifact?.content_type.startsWith("image/"));
   const isVideo = Boolean(artifact?.content_type.startsWith("video/"));
   const isAudio = Boolean(artifact?.content_type.startsWith("audio/"));
+
+  const [resolvedMediaUrl, setResolvedMediaUrl] = useState<string | null>(null);
+  const [isLoadingMedia, setIsLoadingMedia] = useState(false);
+
+  useEffect(() => {
+    if (!artifact || (!isVideo && !isAudio)) {
+      setResolvedMediaUrl(null);
+      setIsLoadingMedia(false);
+      return;
+    }
+    const immediate = peekCachedMediaUrl(
+      artifact.download_url,
+      artifact.sha256
+    );
+    if (immediate) {
+      setResolvedMediaUrl(immediate);
+      setIsLoadingMedia(false);
+      return;
+    }
+    let active = true;
+    setIsLoadingMedia(true);
+    setResolvedMediaUrl(null);
+    void ensureCachedMediaUrl(artifact.download_url, artifact.sha256)
+      .then((url) => {
+        if (active) setResolvedMediaUrl(url);
+      })
+      .finally(() => {
+        if (active) setIsLoadingMedia(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [artifact, isVideo, isAudio]);
+
+  const imgSrc = artifact
+    ? buildVersionedMediaUrl(artifact.download_url, artifact.sha256)
+    : "";
 
   return (
     <Dialog
@@ -67,17 +110,24 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
             >
               {isImage ? (
                 <img
-                  src={artifact.download_url}
+                  src={imgSrc}
                   alt={artifact.filename}
                   className="max-h-[68vh] w-auto object-contain"
                 />
               ) : isVideo ? (
-                <video
-                  controls
-                  autoPlay
-                  src={artifact.download_url}
-                  className="max-h-[68vh] w-full object-contain"
-                />
+                isLoadingMedia || !resolvedMediaUrl ? (
+                  <div className="flex h-60 w-full flex-col items-center justify-center gap-2 text-xs text-white/80">
+                    <Loader2 className="size-5 animate-spin text-primary" />
+                    <span>正在加载并缓存视频到浏览器…</span>
+                  </div>
+                ) : (
+                  <video
+                    controls
+                    autoPlay
+                    src={resolvedMediaUrl}
+                    className="max-h-[68vh] w-full object-contain"
+                  />
+                )
               ) : isAudio ? (
                 <div className="flex w-full flex-col items-center justify-center gap-3 bg-muted/30 p-8">
                   <div className="flex size-12 items-center justify-center rounded-full bg-amber-500/15 text-amber-500">
@@ -86,7 +136,7 @@ export function ArtifactLightbox({ artifact, onClose }: ArtifactLightboxProps) {
                   <audio
                     controls
                     autoPlay
-                    src={artifact.download_url}
+                    src={resolvedMediaUrl ?? artifact.download_url}
                     className="w-full max-w-md"
                   />
                 </div>

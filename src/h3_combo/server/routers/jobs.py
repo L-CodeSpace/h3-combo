@@ -457,11 +457,13 @@ def download_job_artifact(
     try:
         path, content_type = container.queue.resolve_artifact_path(job_id, filename)
         disposition = "attachment" if download else "inline"
+        headers = None if download else {"Cache-Control": "public, max-age=31536000, immutable"}
         return FileResponse(
             path=path,
             media_type=content_type,
             filename=path.name,
             content_disposition_type=disposition,
+            headers=headers,
         )
     except (JobNotFoundError, ArtifactNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -482,11 +484,13 @@ def download_job_reference(
     try:
         path, content_type = container.queue.resolve_reference_path(job_id, filename)
         disposition = "attachment" if download else "inline"
+        headers = None if download else {"Cache-Control": "public, max-age=31536000, immutable"}
         return FileResponse(
             path=path,
             media_type=content_type,
             filename=path.name,
             content_disposition_type=disposition,
+            headers=headers,
         )
     except (JobNotFoundError, ArtifactNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

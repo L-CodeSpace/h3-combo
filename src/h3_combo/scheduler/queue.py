@@ -1289,7 +1289,20 @@ class VramPriorityJobQueue:
                 raise
             self._finish_single_job(rec, [])
             return
-        final_outputs = _maybe_run_matting(metrics, [output])
+        base_outputs = [output]
+        if not image and output.is_file():
+            thumb_path = rec.output_dir / "thumb.webp"
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    frame_png = Path(tmp_dir) / "cover.png"
+                    extract_video_frame(output, frame_png, position="first", allow_mock=False)
+                    with Image.open(frame_png) as frame_img:
+                        save_thumbnail_webp(frame_img.convert("RGB"), thumb_path)
+                if thumb_path.is_file():
+                    base_outputs.append(thumb_path)
+            except Exception as exc:
+                logger.debug("生成视频封面缩略图失败（job=%s）：%s", rec.job_id[:8], exc)
+        final_outputs = _maybe_run_matting(metrics, base_outputs)
         logger.info(
             "Tela [%s] 会话第 %s 条 · 装载/切参 %ss · 生成 %ss · 阶段 %s · 诊断 %s",
             rec.job_id[:8],

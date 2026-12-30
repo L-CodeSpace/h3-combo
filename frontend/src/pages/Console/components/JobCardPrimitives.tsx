@@ -13,10 +13,17 @@ import {
   User,
   Wand2,
 } from "lucide-react";
+import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { JOB_STAGE_LABELS, formatBytes } from "../constants";
+import {
+  buildVersionedMediaUrl,
+  ensureCachedMediaUrl,
+  lookupCachedMediaUrl,
+  peekCachedMediaUrl,
+} from "../services/mediaCache";
 import type {
   ArtifactMeta,
   ArtifactReuseTarget,
@@ -351,6 +358,78 @@ export function JobMediaBox({
 }) {
   const isImage = artifact.content_type.startsWith("image/");
   const isVideo = artifact.content_type.startsWith("video/");
+  const versionedUrl = buildVersionedMediaUrl(
+    artifact.download_url,
+    artifact.sha256
+  );
+
+  const [cachedBlobUrl, setCachedBlobUrl] = useState<string | null>(() =>
+    isVideo ? peekCachedMediaUrl(artifact.download_url, artifact.sha256) : null
+  );
+  const [isCachingVideo, setIsCachingVideo] = useState(false);
+
+  useEffect(() => {
+    if (!isVideo) {
+      setCachedBlobUrl(null);
+      return;
+    }
+    const immediate = peekCachedMediaUrl(
+      artifact.download_url,
+      artifact.sha256
+    );
+    if (immediate) {
+      setCachedBlobUrl(immediate);
+      return;
+    }
+    let active = true;
+    void lookupCachedMediaUrl(artifact.download_url, artifact.sha256).then(
+      (hit) => {
+        if (active && hit) {
+          setCachedBlobUrl(hit);
+        }
+      }
+    );
+    return () => {
+      active = false;
+    };
+  }, [isVideo, artifact.download_url, artifact.sha256]);
+
+  const handleCoverPlayClick = async () => {
+    if (cachedBlobUrl) {
+      onStartPlay(artifact.filename);
+      return;
+    }
+    setIsCachingVideo(true);
+    try {
+      const resolved = await ensureCachedMediaUrl(
+        artifact.download_url,
+        artifact.sha256
+      );
+      if (resolved.startsWith("blob:")) {
+        setCachedBlobUrl(resolved);
+      }
+    } finally {
+      setIsCachingVideo(false);
+      onStartPlay(artifact.filename);
+    }
+  };
+
+  const handleNativeVideoPlay = () => {
+    if (cachedBlobUrl || isCachingVideo) return;
+    setIsCachingVideo(true);
+    void ensureCachedMediaUrl(artifact.download_url, artifact.sha256)
+      .then((resolved) => {
+        if (resolved.startsWith("blob:")) {
+          setCachedBlobUrl(resolved);
+        }
+      })
+      .finally(() => {
+        setIsCachingVideo(false);
+      });
+  };
+
+  const videoSrc = cachedBlobUrl ?? versionedUrl;
+  const isLocallyCached = Boolean(cachedBlobUrl);
 
   return (
     <div
@@ -363,7 +442,7 @@ export function JobMediaBox({
       {isImage ? (
         <>
           <img
-            src={artifact.download_url}
+            src={versionedUrl}
             alt={artifact.filename}
             loading="lazy"
             onClick={() => onPreviewArtifact(artifact)}
@@ -383,8 +462,9 @@ export function JobMediaBox({
         !isPlaying && coverThumbUrl ? (
           <button
             type="button"
-            onClick={() => onStartPlay(artifact.filename)}
-            aria-label={`点击按需加载并播放 ${artifact.filename}`}
+            disabled={isCachingVideo}
+            onClick={() => void handleCoverPlayClick()}
+            aria-label={`点击播放并缓存 ${artifact.filename}`}
             className="relative h-full w-full"
           >
             <img
@@ -393,24 +473,48 @@ export function JobMediaBox({
               loading="lazy"
               className="h-full w-full object-contain"
             />
+            {isLocallyCached && (
+              <span className="absolute top-2 left-2 rounded-full bg-emerald-600/85 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-xs">
+                已缓存
+              </span>
+            )}
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-black/35 transition-colors hover:bg-black/20">
               <span className="flex size-10 items-center justify-center rounded-full bg-primary/90 text-primary-foreground shadow-md">
-                <Play className="ml-0.5 size-4 fill-current" />
+                {isCachingVideo ? (
+                  <Loader2 className="size-4 animate-spin" />
+                ) : (
+                  <Play className="ml-0.5 size-4 fill-current" />
+                )}
               </span>
               <span className="rounded bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white">
-                点击播放 ({formatBytes(artifact.size_bytes)})
+                {isCachingVideo
+                  ? "正在缓存到浏览器…"
+                  : isLocallyCached
+                    ? `秒开播放 · 已缓存 (${formatBytes(artifact.size_bytes)})`
+                    : `点击播放并缓存 (${formatBytes(artifact.size_bytes)})`}
               </span>
             </div>
           </button>
         ) : (
-          <video
-            controls
-            autoPlay={isPlaying}
-            preload="none"
-            poster={coverThumbUrl ?? undefined}
-            src={artifact.download_url}
-            className="h-full w-full object-contain"
-          />
+          <div className="relative flex h-full w-full items-center justify-center">
+            {isLocallyCached && (
+              <span
+                title="已缓存在本地浏览器，刷新或切换视图无需重新下载"
+                className="pointer-events-none absolute top-2 left-2 z-10 rounded-full bg-emerald-600/85 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-xs"
+              >
+                已缓存
+              </span>
+            )}
+            <video
+              controls
+              autoPlay={isPlaying}
+              preload="metadata"
+              poster={coverThumbUrl ?? undefined}
+              src={videoSrc}
+              onPlay={handleNativeVideoPlay}
+              className="h-full w-full object-contain"
+            />
+          </div>
         )
       ) : (
         <div className="p-4 text-xs text-muted-foreground">

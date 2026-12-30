@@ -29,6 +29,7 @@ import {
   upsertStoredJob,
   writeStoredJobs,
 } from "../services/jobStorage";
+import { evictCachedMediaForJob } from "../services/mediaCache";
 import { generateImageThumbnail } from "../services/thumbnailCache";
 import type {
   CachedArtifactSummary,
@@ -609,6 +610,7 @@ export function useJobMonitor(onJobTerminal: () => void) {
       for (const jid of idSet) {
         closeStream(jid);
         cachedThumbJobsRef.current.delete(jid);
+        void evictCachedMediaForJob(jid);
       }
       setJobCache((prev) => {
         const next = { ...prev };

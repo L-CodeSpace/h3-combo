@@ -76,7 +76,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             level="INFO",
             logger_name="h3_combo.server",
             message=(
-                f"H3-Combo v0.5.4 服务已启动（引擎={container.hardware.effective_engine.value}，"
+                f"H3-Combo v0.5.5 服务已启动（引擎={container.hardware.effective_engine.value}，"
                 f"设备={container.hardware.device_name}，日志={container.log_store.log_file}）"
             ),
         )
@@ -90,7 +90,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：纯 Tela 原生视频与图像创作引擎",
-        version="0.5.4",
+        version="0.5.5",
         description=(
             "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务："
             "集成 MiniMax-H3 视频（文生 π-H3 1.5 / 首尾帧 FL2VA / 多图与视频参考 Ref2VA + "
