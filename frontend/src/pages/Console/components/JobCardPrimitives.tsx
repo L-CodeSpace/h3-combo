@@ -319,33 +319,48 @@ export function formatLocalizedTimestamp(
     date.getMonth() === now.getMonth() &&
     date.getDate() === now.getDate();
 
-  const short = new Intl.DateTimeFormat(
-    undefined,
-    sameDay
-      ? { hour: "2-digit", minute: "2-digit", hour12: false }
-      : sameYear
-        ? {
-            month: "2-digit",
-            day: "2-digit",
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: false,
-          }
-        : {
-            year: "numeric",
-            month: "2-digit",
-            day: "2-digit",
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: false,
-          }
-  ).format(date);
+  let short: string;
+  let full: string;
+  try {
+    short = new Intl.DateTimeFormat(
+      undefined,
+      sameDay
+        ? { hour: "2-digit", minute: "2-digit", hour12: false }
+        : sameYear
+          ? {
+              month: "2-digit",
+              day: "2-digit",
+              hour: "2-digit",
+              minute: "2-digit",
+              hour12: false,
+            }
+          : {
+              year: "numeric",
+              month: "2-digit",
+              day: "2-digit",
+              hour: "2-digit",
+              minute: "2-digit",
+              hour12: false,
+            }
+    ).format(date);
 
-  const full = new Intl.DateTimeFormat(undefined, {
-    dateStyle: "medium",
-    timeStyle: "medium",
-    timeZoneName: "short",
-  }).format(date);
+    full = new Intl.DateTimeFormat(undefined, {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+      timeZoneName: "short",
+    }).format(date);
+  } catch {
+    short = date.toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    full = date.toLocaleString();
+  }
 
   return { short, full };
 }
