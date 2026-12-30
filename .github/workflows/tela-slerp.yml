@@ -1,0 +1,58 @@
+name: Build Tela H3 SLERP
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: sfumato-ai/tela
+          ref: f606750be9eb8a3dc5a6f14f314ebca2c767b374
+          path: tela
+          persist-credentials: false
+      - name: Verify noise endpoints, interpolation and repeatability
+        run: |
+          python3 native/tela/prepare.py tela
+          g++ -std=c++20 -O3 -Itela/native/src tela/test_slerp.cpp -o test_slerp
+          ./test_slerp
+      - uses: ./tela/.github/actions/install-apt
+        with:
+          add-toolchain-ppa: 'true'
+          cuda-ubuntu-repo: ubuntu2204
+          packages: ninja-build gcc-13 g++-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8
+      - name: Compile shared library for L4
+        env:
+          CC: gcc-13
+          CXX: g++-13
+          CUDAHOSTCXX: g++-13
+          CUDACXX: /usr/local/cuda-12.8/bin/nvcc
+        run: |
+          cmake -S tela/native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=89 -DTELA_TESTS=OFF -DTELA_ROOFLINE_BENCH=OFF \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          cmake --build build --target tela --parallel 4
+          mkdir dist
+          cp build/libtela.so dist/libtela-slerp.so
+          strip --strip-unneeded dist/libtela-slerp.so
+          export LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64
+          python3 - <<'PY'
+          import ctypes
+          lib = ctypes.CDLL("./dist/libtela-slerp.so")
+          assert lib.tela_abi_version() == 5
+          assert lib.tela_render_slerp(None, None, None, 0, 50) != 0
+          PY
+          cp tela/LICENSE tela/THIRD_PARTY_NOTICES.txt dist/
+          cd dist
+          sha256sum libtela-slerp.so > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tela-slerp
+          path: dist/
+          retention-days: 3
