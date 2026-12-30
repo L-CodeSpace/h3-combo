@@ -16,6 +16,7 @@ def main() -> None:
     settings = AppSettings()
     uvicorn.run(
         create_app(settings),
+        uds=os.environ.get("H3_SERVICE_SOCKET") or None,
         host=settings.host,
         port=settings.port,
         log_level="info",
