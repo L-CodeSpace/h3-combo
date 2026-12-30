@@ -101,6 +101,12 @@ function snapshotToStoredParams(
   if (typeof raw.match_ref_size === "boolean") {
     params.match_ref_size = raw.match_ref_size;
   }
+  if (typeof raw.remove_background === "boolean") {
+    params.remove_background = raw.remove_background;
+  }
+  if (raw.matting_model === "ben2" || raw.matting_model === "birefnet") {
+    params.matting_model = raw.matting_model;
+  }
   if (typeof raw.ref_count === "number" && Number.isFinite(raw.ref_count)) {
     params.ref_count = raw.ref_count;
   }

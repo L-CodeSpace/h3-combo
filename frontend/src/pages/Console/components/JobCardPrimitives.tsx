@@ -1,8 +1,10 @@
 import {
   Clapperboard,
   Clock,
+  Eraser,
   Film,
   Image as ImageIcon,
+  Loader2,
   Maximize2,
   Play,
   User,
@@ -19,6 +21,7 @@ import type {
   InferenceMetrics,
   JobProgressSnapshot,
   JobStatus,
+  MattingModelId,
   StoredJobParams,
 } from "../types";
 
@@ -44,6 +47,8 @@ export function JobBackendDetails({ metrics }: { metrics?: InferenceMetrics }) {
         <p>
           执行合计 {time(metrics.total_s)}
           {metrics.resumed_from_park && " · 内存热恢复"}
+          {metrics.matting_s != null &&
+            ` · 抠图 ${time(metrics.matting_s)}${metrics.matting_model ? ` (${metrics.matting_model.toUpperCase()})` : ""}`}
           {metrics.tela_peak_gib != null &&
             ` · 引擎峰值 ${metrics.tela_peak_gib.toFixed(2)} GiB`}
           {metrics.diagnostics &&
@@ -122,6 +127,11 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
   }
   if (typeof params.steps === "number") {
     chips.push(`Steps ${params.steps}`);
+  }
+  if (params.remove_background) {
+    chips.push(
+      `透明 PNG · ${(params.matting_model ?? "ben2") === "birefnet" ? "BiRefNet" : "BEN2"}`
+    );
   }
   if (typeof params.ref_count === "number" && params.ref_count > 0) {
     chips.push(`${params.ref_count} 张参考图`);
@@ -293,6 +303,8 @@ export function JobReuseActions({
   summary,
   compact,
   onAddArtifactRef,
+  onRemoveBackground,
+  mattingBusyModel,
 }: {
   jobId: string;
   artifact: ArtifactMeta;
@@ -303,14 +315,54 @@ export function JobReuseActions({
     artifact: CachedArtifactSummary,
     target: ArtifactReuseTarget
   ) => Promise<void>;
+  onRemoveBackground?: (model: MattingModelId) => Promise<void>;
+  mattingBusyModel?: MattingModelId | null;
 }) {
   const isImage = artifact.content_type.startsWith("image/");
   const isVideo = artifact.content_type.startsWith("video/");
-  if (!onAddArtifactRef || (!isImage && !isVideo)) return null;
+  if ((!onAddArtifactRef && !onRemoveBackground) || (!isImage && !isVideo)) {
+    return null;
+  }
 
   return (
     <div className="flex flex-wrap items-center gap-1">
-      {isImage && (
+      {isImage && onRemoveBackground && (
+        <>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={mattingBusyModel != null}
+            onClick={() => void onRemoveBackground("ben2")}
+            title="使用 BEN2 ONNX（213MB · CPU）极速抠出透明背景 RGBA PNG"
+            className="h-6 gap-1 px-1.5 text-[11px]"
+          >
+            {mattingBusyModel === "ben2" ? (
+              <Loader2 className="size-3 animate-spin text-primary" />
+            ) : (
+              <Eraser className="size-3 text-primary" />
+            )}
+            {compact ? "去背景" : "一键去背景 (BEN2)"}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={mattingBusyModel != null}
+            onClick={() => void onRemoveBackground("birefnet")}
+            title="使用 BiRefNet Matting ONNX（897MB · CPU）精细抠出发丝与半透明边缘"
+            className="h-6 gap-1 px-1.5 text-[11px]"
+          >
+            {mattingBusyModel === "birefnet" ? (
+              <Loader2 className="size-3 animate-spin text-primary" />
+            ) : (
+              <Eraser className="size-3 text-sky-500" />
+            )}
+            {compact ? "发丝精抠" : "发丝精抠 (BiRefNet)"}
+          </Button>
+        </>
+      )}
+      {isImage && onAddArtifactRef && (
         <>
           <Button
             type="button"
@@ -351,7 +403,7 @@ export function JobReuseActions({
           </Button>
         </>
       )}
-      {isVideo && (
+      {isVideo && onAddArtifactRef && (
         <>
           <Button
             type="button"

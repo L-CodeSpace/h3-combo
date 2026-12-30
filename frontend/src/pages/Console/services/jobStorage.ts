@@ -165,6 +165,12 @@ function parseParams(value: unknown): StoredJobParams | undefined {
     params.audio_mode = r.audio_mode;
   }
   if (typeof r.match_ref_size === "boolean") params.match_ref_size = r.match_ref_size;
+  if (typeof r.remove_background === "boolean") {
+    params.remove_background = r.remove_background;
+  }
+  if (r.matting_model === "ben2" || r.matting_model === "birefnet") {
+    params.matting_model = r.matting_model;
+  }
   if (typeof r.ref_count === "number" && Number.isFinite(r.ref_count)) {
     params.ref_count = r.ref_count;
   }

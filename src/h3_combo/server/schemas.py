@@ -106,7 +106,15 @@ class TelaWeightPrefetchRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    bundle_id: Literal["pih3_vae", "ref2va", "pih3_dwd", "h3_image", "ideogram_46"]
+    bundle_id: Literal[
+        "pih3_vae",
+        "ref2va",
+        "pih3_dwd",
+        "h3_image",
+        "ideogram_46",
+        "matting_ben2",
+        "matting_birefnet",
+    ]
 
 
 class TelaNoise(BaseModel):
@@ -158,6 +166,16 @@ class TelaImageRequest(TelaNoise):
     match_ref_size: bool = Field(
         default=False,
         description="仅 Ideogram 4.6 附带参考图时生效：输出尺寸自动对齐第一张参考图。",
+    )
+    remove_background: bool = Field(
+        default=False,
+        description="出图后自动使用 ONNX Runtime CPU 抠图生成透明通道 RGBA PNG（同时保留原图）。",
+    )
+    matting_model: Literal["ben2", "birefnet"] = Field(
+        default="ben2",
+        description=(
+            "透明通道抠图引擎：ben2（默认极速 213MB）或 birefnet（发丝/半透明精细 897MB）。"
+        ),
     )
     recipe: ImageRecipe | None = None
 
@@ -543,6 +561,17 @@ class JobListResponse(BaseModel):
     owners: tuple[JobOwnerSummary, ...] = ()
 
 
+class RemoveBackgroundRequest(BaseModel):
+    """对历史图片产物执行按需 ONNX 透明通道抠图。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model: Literal["ben2", "birefnet"] = Field(
+        default="ben2",
+        description="透明通道抠图引擎：ben2（默认极速）或 birefnet（复杂发丝/半透明边缘更精细）。",
+    )
+
+
 class BatchDeleteJobsRequest(BaseModel):
     """批量真删除历史任务及其磁盘产物。job_ids 省略时清空当前权限范围内所有已结束任务。"""
 
@@ -591,6 +620,7 @@ __all__ = [
     "PromptLlmModelsResponse",
     "PromptLlmTestRequest",
     "PromptLlmTestResponse",
+    "RemoveBackgroundRequest",
     "ServerActivitySnapshot",
     "SystemStatusResponse",
     "TelaImageRequest",

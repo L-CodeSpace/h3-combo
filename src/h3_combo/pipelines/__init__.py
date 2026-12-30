@@ -9,6 +9,11 @@ from h3_combo.pipelines.media_io import (
     save_png_with_metadata,
     save_thumbnail_webp,
 )
+from h3_combo.pipelines.onnx_matting import (
+    MattingModelId,
+    MattingResult,
+    OnnxMattingService,
+)
 from h3_combo.pipelines.prompt_llm import (
     PromptLlmConfigPublic,
     PromptLlmError,
@@ -18,6 +23,9 @@ from h3_combo.pipelines.prompt_llm import (
 __all__ = [
     "AssetRecord",
     "AssetStore",
+    "MattingModelId",
+    "MattingResult",
+    "OnnxMattingService",
     "PromptLlmConfigPublic",
     "PromptLlmError",
     "PromptLlmService",

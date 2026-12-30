@@ -29,6 +29,7 @@ from h3_combo.pipelines.media_io import (
     save_png_with_metadata,
     save_thumbnail_webp,
 )
+from h3_combo.pipelines.onnx_matting import MattingModelId, OnnxMattingService
 from h3_combo.scheduler.activity import (
     ActivityEventLevel,
     ActivityPhase,
@@ -276,6 +277,7 @@ class VramPriorityJobQueue:
         tela_idle_s: int = 600,
         hf_token: str | None = None,
         cache_dir: Path | None = None,
+        matting: OnnxMattingService | None = None,
         output_ttl_hours: float = 0.0,
         output_max_gb: float = 0.0,
         activity: ServerActivityTracker | None = None,
@@ -284,6 +286,10 @@ class VramPriorityJobQueue:
         self._output_root = output_root
         self._output_root.mkdir(parents=True, exist_ok=True)
         self._tela = TelaSession(tela_idle_s, hf_token=hf_token, cache_dir=cache_dir)
+        self._matting = matting or OnnxMattingService(
+            mock=hardware.effective_engine == EngineMode.MOCK,
+            hf_token=hf_token,
+        )
         self._output_ttl_hours = output_ttl_hours
         self._output_max_gb = output_max_gb
         self._activity = activity
@@ -428,6 +434,8 @@ class VramPriorityJobQueue:
             "ref_audio_count",
             "has_first_frame",
             "has_last_frame",
+            "remove_background",
+            "matting_model",
         ):
             val = payload.get(key)
             if val is not None and isinstance(val, (int, float, bool, str)):
@@ -751,6 +759,43 @@ class VramPriorityJobQueue:
                 raise ArtifactNotFoundError(job_id, filename)
             return path, guess_mime(path.name)
 
+    def assert_job_access(
+        self,
+        job_id: str,
+        *,
+        owner_id: str | None = None,
+        is_admin: bool = False,
+    ) -> None:
+        """校验调用方是否有权对指定任务的产物执行衍生操作（如一键去背景）。"""
+        clean_owner = owner_id.strip() if owner_id else None
+        with self._lock:
+            rec = self._jobs.get(job_id) or self._load_job_from_disk_locked(job_id)
+            if rec is None:
+                raise JobNotFoundError(job_id)
+            if not is_admin and rec.owner_id is not None and rec.owner_id != clean_owner:
+                raise PermissionError("无权操作其他用户的任务产物。")
+
+    def register_derived_artifact(
+        self,
+        job_id: str,
+        path: Path,
+        *,
+        prepend: bool = True,
+        matting_meta: dict[str, Any] | None = None,
+    ) -> JobProgressSnapshot:
+        """将后处理衍生产物（如透明通道 PNG）登记到已有任务并持久化 meta.json。"""
+        with self._lock:
+            rec = self._jobs.get(job_id) or self._load_job_from_disk_locked(job_id)
+            if rec is None:
+                raise JobNotFoundError(job_id)
+            self._register_artifact_locked(rec, path, prepend=prepend)
+            if matting_meta:
+                rec.metrics.update(matting_meta)
+            self._persist_job_meta_locked(rec)
+            snap = self._build_snapshot_locked(rec)
+            self._publish_locked(snap)
+            return snap
+
     def get_queue_summary(self) -> QueueSummary:
         with self._lock:
             by_feat: dict[FeatureId, int] = {}
@@ -955,10 +1000,38 @@ class VramPriorityJobQueue:
 
         image = isinstance(recipe, ImageRecipe)
         output = rec.output_dir / ("output.png" if image else "output.mp4")
+        want_matting = image and bool(rec.payload.get("remove_background"))
+        matting_model_raw = str(rec.payload.get("matting_model") or "ben2")
+        matting_model: MattingModelId = "birefnet" if matting_model_raw == "birefnet" else "ben2"
+
+        def _maybe_run_matting(
+            base_metrics: dict[str, Any], base_outputs: list[Path]
+        ) -> list[Path]:
+            if not want_matting or not output.is_file():
+                return base_outputs
+            notify(f"正在 ONNX 透明抠图（{matting_model.upper()} · CPU）…", 0.96, rec.total_steps)
+            transparent_path = rec.output_dir / "output_transparent.png"
+            m_res = self._matting.remove_background(
+                output,
+                transparent_path,
+                model=matting_model,
+                progress=lambda msg, frac: notify(
+                    msg, 0.96 if frac is None else 0.95 + 0.04 * frac, rec.total_steps
+                ),
+            )
+            base_metrics["matting_model"] = m_res.model
+            base_metrics["matting_s"] = m_res.elapsed_s
+            base_metrics["matting_provider"] = m_res.provider
+            stages = base_metrics.get("stage_wall_s")
+            if isinstance(stages, dict):
+                stages["matting"] = m_res.elapsed_s
+            # 透明 PNG 置顶预览，同时保留原图 output.png
+            return [transparent_path, *base_outputs]
 
         if self._hardware.effective_engine == EngineMode.MOCK:
             try:
                 metrics, outputs = _render_mock_tela(rec, recipe, output, mock_notify)
+                outputs = _maybe_run_matting(metrics, outputs)
             except InterruptedError:
                 if not rec.cancel_event.is_set():
                     raise
@@ -1006,6 +1079,7 @@ class VramPriorityJobQueue:
                 raise
             self._finish_single_job(rec, [])
             return
+        final_outputs = _maybe_run_matting(metrics, [output])
         logger.info(
             "Tela [%s] 会话第 %s 条 · 装载/切参 %ss · 生成 %ss · 阶段 %s · 诊断 %s",
             rec.job_id[:8],
@@ -1017,7 +1091,7 @@ class VramPriorityJobQueue:
         )
         with self._lock:
             rec.metrics = metrics
-        self._finish_single_job(rec, [output])
+        self._finish_single_job(rec, final_outputs)
 
     def _run_benchmark(self, rec: _JobRecord, run: BenchmarkRunner) -> None:
         report = self._make_progress_reporter(rec)

@@ -364,6 +364,65 @@ IDEOGRAM_VAE = Weight(
     gated=True,
 )
 
+# 零 PyTorch ONNX Runtime 透明通道抠图权重（MIT 开源非门控，CPU 独立推理零显存占抢）
+BEN2_ONNX = Weight(
+    "PramaLLC/BEN2",
+    "e48a20765fb421d19dcdb0bf3cc61e802ca5ec8f",
+    "BEN2_Base.onnx",
+    222932053,
+)
+BIREFNET_MATTING_ONNX = Weight(
+    "emrikol/birefnet-matting-onnx",
+    "0d58d809b3a360b44c556223d2f5812aeace9ba3",
+    "birefnet-matting.onnx",
+    940840787,
+)
+
+
+def resolve_onnx_weight(
+    weight: Weight,
+    *,
+    hf_token: str | None = None,
+    progress: Callable[[str, float | None], None] | None = None,
+) -> Path:
+    """按需从 HuggingFace 缓存获取或下载单个 ONNX 抠图模型，并校验精确字节大小。"""
+    hub = importlib.import_module("huggingface_hub")
+    cache = Path(importlib.import_module("huggingface_hub.constants").HF_HUB_CACHE)
+    cache.mkdir(parents=True, exist_ok=True)
+    token = _resolve_hf_token(hf_token)
+    cached = hub.try_to_load_from_cache(weight.repo, weight.path, revision=weight.revision)
+    hit = isinstance(cached, str)
+    if not hit:
+        free = shutil.disk_usage(cache).free
+        if weight.size + 1 * 2**30 > free:
+            raise OSError(
+                f"下载抠图模型 {weight.name} 需要 {weight.size / 2**20:.0f} MiB，"
+                f"缓存盘剩余 {free / 2**30:.1f} GiB，空间不足。"
+            )
+    if progress is not None:
+        action = "命中缓存" if hit else "下载抠图模型"
+        progress(f"{action} {weight.name}（{weight.size / 2**20:.0f} MiB）", None)
+
+    def _on_bytes(_name: str, current: float, total: float, _elapsed: float) -> None:
+        if progress is not None and total > 0:
+            progress(
+                f"下载 {weight.name} · {current / 2**20:.0f}/{total / 2**20:.0f} MiB",
+                min(1.0, max(0.0, current / total)),
+            )
+
+    path = Path(
+        hub.hf_hub_download(
+            weight.repo,
+            weight.path,
+            revision=weight.revision,
+            token=token,
+            tqdm_class=make_byte_progress_class(_on_bytes, 1.5),
+        )
+    )
+    if path.stat().st_size != weight.size:
+        raise ValueError(f"ONNX 权重大小异常 {weight.name}（实测 {path.stat().st_size}）")
+    return path
+
 
 def _resolve_hf_token(explicit: str | None = None) -> str | None:
     for cand in (
@@ -560,6 +619,25 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
             ("text_encoders", IDEOGRAM_TEXT),
             ("vae", IDEOGRAM_VAE),
         ),
+    ),
+    WeightBundle(
+        bundle_id="matting_ben2",
+        name="BEN2 极速透明抠图（ONNX · 213 MB）",
+        description=(
+            "默认透明通道 PNG 抠图引擎，纯 ONNX Runtime CPU 独立推理，零显存占用（按需下载）"
+        ),
+        category="image",
+        weights=(("onnx", BEN2_ONNX),),
+    ),
+    WeightBundle(
+        bundle_id="matting_birefnet",
+        name="BiRefNet Matting 发丝精细抠图（ONNX · 897 MB）",
+        description=(
+            "高精度连续 Alpha 抠图引擎，擅长复杂发丝与玻璃/轻纱等半透明边缘，"
+            "CPU 独立运行（按需下载）"
+        ),
+        category="image",
+        weights=(("onnx", BIREFNET_MATTING_ONNX),),
     ),
 )
 

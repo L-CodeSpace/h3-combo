@@ -24,11 +24,13 @@ import {
   buildArtifactDownloadUrl,
   formatBytes,
 } from "../constants";
+import { removeArtifactBackground } from "../services/h3Api";
 import type {
   ArtifactMeta,
   ArtifactReuseTarget,
   CachedArtifactSummary,
   JobCacheEntry,
+  MattingModelId,
   StoredJobEntry,
 } from "../types";
 import { ErrorJobCard, UnfetchedJobCard } from "./JobCardFallbackViews";
@@ -88,6 +90,9 @@ export function JobCard({
   const [copied, setCopied] = useState(false);
   const [sharedCopied, setSharedCopied] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [selectedFilename, setSelectedFilename] = useState<string | null>(null);
+  const [mattingBusyModel, setMattingBusyModel] =
+    useState<MattingModelId | null>(null);
   const [playingVideos, setPlayingVideos] = useState<Record<string, boolean>>(
     {}
   );
@@ -196,7 +201,60 @@ export function JobCard({
   const displayArtifacts = hasVideo
     ? snap.artifacts.filter((a) => a.filename !== "thumb.webp")
     : snap.artifacts;
-  const primaryArtifact = displayArtifacts[0] ?? null;
+  const primaryArtifact =
+    (selectedFilename
+      ? displayArtifacts.find((a) => a.filename === selectedFilename)
+      : undefined) ??
+    displayArtifacts[0] ??
+    null;
+
+  const originalImageArtifact =
+    displayArtifacts.find(
+      (a) =>
+        a.content_type.startsWith("image/") &&
+        !a.filename.includes("_transparent")
+    ) ??
+    (primaryArtifact?.content_type.startsWith("image/")
+      ? primaryArtifact
+      : null);
+
+  const canRemoveBackground = Boolean(!isActive && originalImageArtifact);
+
+  const artifactShortLabel = (filename: string): string => {
+    const lower = filename.toLowerCase();
+    if (lower.includes("_transparent_birefnet")) return "透明 (BiRefNet)";
+    if (lower.includes("_transparent_ben2")) return "透明 (BEN2)";
+    if (lower.includes("_transparent")) return "透明 PNG";
+    if (lower.startsWith("output.")) return "原图";
+    return filename;
+  };
+
+  const handleRemoveBackground = async (model: MattingModelId) => {
+    if (!originalImageArtifact || mattingBusyModel !== null) return;
+    setMattingBusyModel(model);
+    const engineLabel = model === "birefnet" ? "BiRefNet 精细" : "BEN2 极速";
+    try {
+      const updated = await removeArtifactBackground(
+        jobId,
+        originalImageArtifact.filename,
+        model
+      );
+      const newest = updated.artifacts[0]?.filename ?? null;
+      if (newest) {
+        setSelectedFilename(newest);
+      }
+      await onRefresh(jobId);
+      const rawMatting = updated.metrics?.matting_s;
+      const elapsedSuffix =
+        typeof rawMatting === "number" ? `（耗时 ${rawMatting.toFixed(1)}s）` : "";
+      toast.success(`已完成 ${engineLabel} 透明抠图${elapsedSuffix}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "抠图失败";
+      toast.error(`${engineLabel} 抠图失败：${message}`);
+    } finally {
+      setMattingBusyModel(null);
+    }
+  };
 
   const coverThumbUrl =
     snap.thumbnail_url ??
@@ -242,6 +300,29 @@ export function JobCard({
               onStartPlay={handleStartPlay}
               onPreviewArtifact={onPreviewArtifact}
             />
+            {displayArtifacts.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1 border-t border-border/60 bg-[var(--surface-subtle)] px-2 py-1">
+                {displayArtifacts.map((art) => {
+                  const active = art.filename === primaryArtifact.filename;
+                  return (
+                    <button
+                      key={art.filename}
+                      type="button"
+                      onClick={() => setSelectedFilename(art.filename)}
+                      title={`${art.filename} (${formatBytes(art.size_bytes)})`}
+                      className={cn(
+                        "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                        active
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-muted/70 text-muted-foreground hover:bg-muted hover:text-foreground"
+                      )}
+                    >
+                      {artifactShortLabel(art.filename)}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -301,6 +382,10 @@ export function JobCard({
               summary={primarySummary}
               compact
               onAddArtifactRef={onAddArtifactRef}
+              onRemoveBackground={
+                canRemoveBackground ? handleRemoveBackground : undefined
+              }
+              mattingBusyModel={mattingBusyModel}
             />
           )}
 
@@ -452,6 +537,29 @@ export function JobCard({
             onStartPlay={handleStartPlay}
             onPreviewArtifact={onPreviewArtifact}
           />
+          {displayArtifacts.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1 border-t border-border/60 bg-[var(--surface-subtle)] px-2 py-1">
+              {displayArtifacts.map((art) => {
+                const active = art.filename === primaryArtifact.filename;
+                return (
+                  <button
+                    key={art.filename}
+                    type="button"
+                    onClick={() => setSelectedFilename(art.filename)}
+                    title={`${art.filename} (${formatBytes(art.size_bytes)})`}
+                    className={cn(
+                      "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                      active
+                        ? "bg-primary text-primary-foreground"
+                        : "bg-muted/70 text-muted-foreground hover:bg-muted hover:text-foreground"
+                    )}
+                  >
+                    {artifactShortLabel(art.filename)}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2 border-t border-border/60 px-2 py-1.5 text-[11px]">
             <div className="min-w-0 truncate font-mono text-[10px] text-muted-foreground">
               {primaryArtifact.filename} ·{" "}
@@ -648,6 +756,10 @@ export function JobCard({
               summary={primarySummary}
               compact={false}
               onAddArtifactRef={onAddArtifactRef}
+              onRemoveBackground={
+                canRemoveBackground ? handleRemoveBackground : undefined
+              }
+              mattingBusyModel={mattingBusyModel}
             />
             <a
               href={buildArtifactDownloadUrl(primaryArtifact.download_url)}

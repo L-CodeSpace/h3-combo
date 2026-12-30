@@ -101,6 +101,8 @@ export function WorkbenchCard({
     mode: "quality",
     snapback: true,
     matchRefSize: false,
+    removeBackground: false,
+    mattingModel: "ben2",
     refFiles: [],
   });
 
@@ -280,6 +282,8 @@ export function WorkbenchCard({
               !isIdeogram && p?.image_recipe ? p.image_recipe : prev.custom,
             snapback: p?.image_recipe?.snapback !== "off",
             matchRefSize: Boolean(p?.match_ref_size),
+            removeBackground: Boolean(p?.remove_background),
+            mattingModel: p?.matting_model ?? prev.mattingModel,
           }));
           toast.success(
             randomizeSeed ? "已填入同款设置并换随机种子" : "已填入同款图片设置"

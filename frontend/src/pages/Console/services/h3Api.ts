@@ -6,6 +6,7 @@ import type {
   JobListResponse,
   JobProgressSnapshot,
   LogQueryResponse,
+  MattingModelId,
   PromptEnhancePayload,
   PromptEnhanceResponse,
   PromptLlmConfigPublic,
@@ -130,6 +131,8 @@ export async function submitTelaImages(payload: {
   steps?: number | null;
   reference_asset_ids?: string[];
   match_ref_size?: boolean;
+  remove_background?: boolean;
+  matting_model?: MattingModelId;
   seed: number;
   variation_seed?: number;
   variation_strength?: number;
@@ -418,6 +421,22 @@ export async function batchDeleteServerJobs(payload: {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+    }
+  );
+  return data;
+}
+
+export async function removeArtifactBackground(
+  jobId: string,
+  filename: string,
+  model: MattingModelId = "ben2"
+): Promise<JobProgressSnapshot> {
+  const { data } = await apiRequest<JobProgressSnapshot>(
+    `/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(filename)}/remove-background`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model }),
     }
   );
   return data;

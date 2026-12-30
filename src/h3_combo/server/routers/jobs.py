@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from functools import partial
 from typing import Annotated, Literal
@@ -32,6 +33,7 @@ from h3_combo.server.schemas import (
     JobListResponse,
     JobOwnerSummary,
     JobProgressSnapshot,
+    RemoveBackgroundRequest,
     TelaImageRequest,
     TelaVideoRequest,
 )
@@ -160,6 +162,8 @@ def submit_tela_images(
                         "match_ref_size": body.match_ref_size,
                         "ref_count": len(ref_paths),
                         "reference_image_paths": ref_paths,
+                        "remove_background": body.remove_background,
+                        "matting_model": body.matting_model,
                     },
                 )
                 for noise in body.noise_batch(body.count)
@@ -461,3 +465,68 @@ def download_job_artifact(
         )
     except (JobNotFoundError, ArtifactNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post(
+    "/jobs/{job_id}/artifacts/{filename}/remove-background",
+    response_model=JobProgressSnapshot,
+    operation_id="removeArtifactBackground",
+    summary="对已有图片产物执行零 PyTorch ONNX CPU 一键去背景并输出透明通道 RGBA PNG",
+    tags=["产物获取"],
+)
+async def remove_artifact_background(
+    job_id: str,
+    filename: str,
+    container: ContainerDep,
+    identity: ClientIdentityDep,
+    body: RemoveBackgroundRequest | None = None,
+) -> JobProgressSnapshot:
+    req = body or RemoveBackgroundRequest()
+    try:
+        container.queue.assert_job_access(
+            job_id,
+            owner_id=identity.user_id,
+            is_admin=identity.is_admin,
+        )
+        src_path, content_type = container.queue.resolve_artifact_path(job_id, filename)
+    except (JobNotFoundError, ArtifactNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+    if not content_type.startswith("image/"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="一键去背景仅支持图片产物（PNG / JPG / WebP）。",
+        )
+
+    base_stem = src_path.stem
+    for suffix in ("_transparent_ben2", "_transparent_birefnet", "_transparent"):
+        if base_stem.endswith(suffix):
+            base_stem = base_stem[: -len(suffix)] or "output"
+            break
+    out_path = src_path.parent / f"{base_stem}_transparent_{req.model}.png"
+
+    try:
+        result = await asyncio.to_thread(
+            container.matting.remove_background,
+            src_path,
+            out_path,
+            model=req.model,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"ONNX 去背景失败：{exc}",
+        ) from exc
+
+    return container.queue.register_derived_artifact(
+        job_id,
+        result.output_path,
+        prepend=True,
+        matting_meta={
+            "matting_model": result.model,
+            "matting_s": result.elapsed_s,
+            "matting_provider": result.provider,
+        },
+    )

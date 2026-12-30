@@ -185,6 +185,8 @@ export interface ComparisonPayload {
   prompts?: string[];
 }
 
+export type MattingModelId = "ben2" | "birefnet";
+
 export interface InferenceMetrics {
   engine?: string;
   cache_hit?: boolean;
@@ -197,6 +199,9 @@ export interface InferenceMetrics {
   elapsed_s?: number;
   total_s?: number;
   tela_peak_gib?: number;
+  matting_model?: MattingModelId;
+  matting_s?: number;
+  matting_provider?: string;
   diagnostics?: string[];
   stage_wall_s?: Record<string, number>;
   summary?: {
@@ -271,6 +276,8 @@ export interface StoredJobParams {
   steps?: number | null;
   generate_audio?: boolean;
   match_ref_size?: boolean;
+  remove_background?: boolean;
+  matting_model?: MattingModelId;
   ref_count?: number;
   ref_video_count?: number;
   ref_audio_count?: number;
@@ -416,7 +423,9 @@ export type TelaWeightBundleId =
   | "ref2va"
   | "pih3_dwd"
   | "h3_image"
-  | "ideogram_46";
+  | "ideogram_46"
+  | "matting_ben2"
+  | "matting_birefnet";
 
 export interface TelaWeightBundleStatus {
   bundle_id: TelaWeightBundleId;

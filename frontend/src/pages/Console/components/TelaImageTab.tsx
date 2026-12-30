@@ -1,4 +1,4 @@
-import { Info, Sparkles, Wand2 } from "lucide-react";
+import { Eraser, Info, Sparkles, Wand2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -16,7 +16,7 @@ import {
 } from "../constants";
 import { releaseTela, submitTelaImages } from "../services/h3Api";
 import { readNoise } from "../services/jobStorage";
-import type { ImageRecipe } from "../types";
+import type { ImageRecipe, MattingModelId } from "../types";
 import { FileDropZone } from "./FileDropZone";
 import { ParameterSlider } from "./ParameterSlider";
 import { ResolutionControl } from "./ResolutionControl";
@@ -45,6 +45,8 @@ export interface TelaImageDraft extends NoiseDraft {
   custom?: ImageRecipe;
   snapback: boolean;
   matchRefSize: boolean;
+  removeBackground: boolean;
+  mattingModel: MattingModelId;
   refFiles: File[];
 }
 
@@ -84,6 +86,8 @@ export function TelaImageTab({
     mode,
     snapback,
     matchRefSize,
+    removeBackground,
+    mattingModel,
     refFiles,
   } = draft;
   const isIdeogram = modelFamily === "ideogram-4.6";
@@ -187,6 +191,8 @@ export function TelaImageTab({
         steps: isIdeogram ? steps : null,
         reference_asset_ids: refAssetIds,
         match_ref_size: useMatchRef,
+        remove_background: removeBackground,
+        matting_model: mattingModel,
         recipe,
       });
       jobs.forEach((job) =>
@@ -197,6 +203,8 @@ export function TelaImageTab({
           height: useMatchRef ? 0 : height,
           steps: effectiveSteps,
           match_ref_size: useMatchRef,
+          remove_background: removeBackground,
+          matting_model: removeBackground ? mattingModel : undefined,
           ref_count: refAssetIds.length,
           ...readNoise(job.params_summary),
           quality_preset: inferImageQualityPreset(width, height),
@@ -482,6 +490,56 @@ export function TelaImageTab({
             value={count}
             onChange={(n) => onChange({ ...draft, count: n })}
           />
+
+          <div className="space-y-2 rounded-lg border border-border/80 bg-background px-3 py-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <Eraser className="size-3.5 text-primary" />
+                <span>输出透明背景（RGBA PNG）</span>
+              </span>
+              <Switch
+                size="sm"
+                aria-label="输出透明背景"
+                checked={removeBackground}
+                onCheckedChange={(checked) =>
+                  onChange({ ...draft, removeBackground: checked })
+                }
+              />
+            </div>
+            {removeBackground && (
+              <div className="space-y-1.5 pt-0.5">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={mattingModel === "ben2" ? "default" : "outline"}
+                    onClick={() =>
+                      onChange({ ...draft, mattingModel: "ben2" })
+                    }
+                    className="h-7 text-[11px]"
+                  >
+                    BEN2 极速 · 213MB
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={
+                      mattingModel === "birefnet" ? "default" : "outline"
+                    }
+                    onClick={() =>
+                      onChange({ ...draft, mattingModel: "birefnet" })
+                    }
+                    className="h-7 text-[11px]"
+                  >
+                    BiRefNet 精细 · 897MB
+                  </Button>
+                </div>
+                <p className="text-[10px] text-muted-foreground">
+                  ONNX CPU 独立抠图，不抢占 Tela 显存，出图同时保留原图与透明 PNG。
+                </p>
+              </div>
+            )}
+          </div>
 
           <AdvancedParamsCollapsible
             open={advancedOpen}
