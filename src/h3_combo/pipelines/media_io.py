@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import wave
 from collections.abc import Sequence
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal
@@ -43,6 +44,126 @@ def load_rgb_image(path: Path) -> Image.Image:
     """读取图片并统一转换为 RGB 通道格式。"""
     with Image.open(path) as img:
         return img.convert("RGB")
+
+
+@dataclass(frozen=True)
+class DecodedReferenceVideo:
+    """经安全缩放与 24fps 重采样后的参考视频内存缓冲（供 Tela C ABI `tela_video` 直传）。"""
+
+    rgb_bytes: bytes
+    frames: int
+    width: int
+    height: int
+    fps: float
+    audio_bytes: bytes | None = None
+    audio_samples: int = 0
+    audio_rate: int = 32000
+    audio_channels: int = 2
+
+
+def decode_reference_video_for_tela(
+    video_path: Path,
+    *,
+    target_fps: int = 24,
+    max_duration_sec: float = 15.0,
+    max_long_side: int = 1280,
+    audio_rate: int = 32000,
+) -> DecodedReferenceVideo:
+    """安全解码参考视频为 24fps RGB24 帧缓冲与可选 32kHz float32 立体声音轨（≤15s、长边 ≤1280）。"""
+    av_mod = importlib.import_module("av")
+    np_mod = importlib.import_module("numpy")
+
+    max_frames = max(1, round(max_duration_sec * target_fps))
+    rgb_chunks: list[bytes] = []
+    out_w = 0
+    out_h = 0
+
+    with av_mod.open(str(video_path)) as container:
+        if not container.streams.video:
+            raise ValueError(f"参考视频 '{video_path.name}' 不包含有效视频轨。")
+        v_stream = container.streams.video[0]
+        src_w = int(v_stream.codec_context.width or 0)
+        src_h = int(v_stream.codec_context.height or 0)
+        if src_w <= 0 or src_h <= 0:
+            raise ValueError(f"无法读取参考视频 '{video_path.name}' 分辨率。")
+        long_side = max(src_w, src_h)
+        scale = min(1.0, max_long_side / float(long_side))
+        out_w = align_dimension(max(64, round(src_w * scale)), 32)
+        out_h = align_dimension(max(64, round(src_h * scale)), 32)
+
+        avg_rate = float(v_stream.average_rate) if v_stream.average_rate else float(target_fps)
+        time_base = float(v_stream.time_base) if v_stream.time_base else (1.0 / max(1.0, avg_rate))
+
+        next_idx = 0
+        decoded_idx = 0
+        last_bytes: bytes | None = None
+        for frame in container.decode(video=0):
+            if next_idx >= max_frames:
+                break
+            ts = float(frame.pts) * time_base if frame.pts is not None else decoded_idx / avg_rate
+            decoded_idx += 1
+            if ts > max_duration_sec + (1.0 / target_fps):
+                break
+            target_t = next_idx / float(target_fps)
+            if ts + (0.5 / max(avg_rate, float(target_fps))) < target_t:
+                continue
+            resized = frame.reformat(width=out_w, height=out_h, format="rgb24")
+            buf = bytes(resized.to_ndarray().tobytes())
+            last_bytes = buf
+            while next_idx < max_frames and (next_idx / float(target_fps)) <= ts + (
+                0.5 / float(target_fps)
+            ):
+                rgb_chunks.append(buf)
+                next_idx += 1
+        if not rgb_chunks and last_bytes is not None:
+            rgb_chunks.append(last_bytes)
+
+        if not rgb_chunks:
+            raise ValueError(f"参考视频 '{video_path.name}' 未解码出任何有效画面帧。")
+
+        audio_bytes: bytes | None = None
+        audio_samples = 0
+        if container.streams.audio:
+            container.seek(0)
+            resampler = av_mod.audio.resampler.AudioResampler(
+                format="flt", layout="stereo", rate=audio_rate
+            )
+            pcm_parts: list[Any] = []
+            max_samples = round((len(rgb_chunks) / float(target_fps)) * audio_rate)
+            total_samples = 0
+            for a_frame in container.decode(audio=0):
+                for resampled in resampler.resample(a_frame):
+                    arr = resampled.to_ndarray()
+                    # packed flt stereo -> shape (1, samples * 2) or (samples, 2)
+                    flat = np_mod.asarray(arr, dtype=np_mod.float32).reshape(-1, 2)
+                    if flat.shape[0] == 0:
+                        continue
+                    pcm_parts.append(flat)
+                    total_samples += int(flat.shape[0])
+                if total_samples >= max_samples:
+                    break
+            if pcm_parts:
+                merged = np_mod.concatenate(pcm_parts, axis=0)
+                if merged.shape[0] > max_samples:
+                    merged = merged[:max_samples]
+                merged = np_mod.ascontiguousarray(
+                    np_mod.clip(merged, -1.0, 1.0), dtype=np_mod.float32
+                )
+                audio_samples = int(merged.shape[0])
+                if audio_samples > 0:
+                    audio_bytes = merged.tobytes()
+
+    return DecodedReferenceVideo(
+        rgb_bytes=b"".join(rgb_chunks),
+        frames=len(rgb_chunks),
+        width=out_w,
+        height=out_h,
+        fps=float(target_fps),
+        audio_bytes=audio_bytes,
+        audio_samples=audio_samples,
+        audio_rate=audio_rate,
+        audio_channels=2,
+    )
 
 
 def build_artifact_metadata(

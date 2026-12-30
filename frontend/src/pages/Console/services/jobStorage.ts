@@ -17,7 +17,9 @@ export function readTelaRecipe(value: unknown): VideoRecipe | undefined {
   const r: Record<string, unknown> = Object.fromEntries(Object.entries(value));
   const { model, encoder, sampler, attention, spectral, decoder, refiner } = r;
   if (
-    (model === "tela-int8" || model === "tela-w4a8") &&
+    (model === "tela-int8" ||
+      model === "tela-w4a8" ||
+      model === "tela-ref2va-int8") &&
     typeof encoder === "string" &&
     typeof sampler === "string" &&
     typeof attention === "string" &&
@@ -147,9 +149,36 @@ function parseParams(value: unknown): StoredJobParams | undefined {
     params.steps = null;
   }
   if (typeof r.generate_audio === "boolean") params.generate_audio = r.generate_audio;
+  if (
+    r.video_mode === "t2v" ||
+    r.video_mode === "fl2va" ||
+    r.video_mode === "ref2va"
+  ) {
+    params.video_mode = r.video_mode;
+  }
+  if (
+    r.audio_mode === "auto" ||
+    r.audio_mode === "generate" ||
+    r.audio_mode === "forced" ||
+    r.audio_mode === "none"
+  ) {
+    params.audio_mode = r.audio_mode;
+  }
   if (typeof r.match_ref_size === "boolean") params.match_ref_size = r.match_ref_size;
   if (typeof r.ref_count === "number" && Number.isFinite(r.ref_count)) {
     params.ref_count = r.ref_count;
+  }
+  if (
+    typeof r.ref_video_count === "number" &&
+    Number.isFinite(r.ref_video_count)
+  ) {
+    params.ref_video_count = r.ref_video_count;
+  }
+  if (typeof r.has_first_frame === "boolean") {
+    params.has_first_frame = r.has_first_frame;
+  }
+  if (typeof r.has_last_frame === "boolean") {
+    params.has_last_frame = r.has_last_frame;
   }
   if (
     typeof r.quality_preset === "string" &&

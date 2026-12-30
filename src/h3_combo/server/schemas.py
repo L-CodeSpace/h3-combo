@@ -8,10 +8,13 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from h3_combo.benchmark import COMPARISONS, default_runs
 from h3_combo.benchmark_recipes import (
+    ALL_VIDEO_SUPPORTED,
     DEFAULT_TELA,
     IMAGE_QUALITY,
     IMAGE_SPARK_MIN_PIXELS,
     MAX_RECIPES,
+    REF2VA_DEFAULT,
+    REF2VA_SUPPORTED,
     SUPPORTED,
     ImageRecipe,
     VideoRecipe,
@@ -86,7 +89,7 @@ class TelaWeightPrefetchRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    bundle_id: Literal["pih3_vae", "pih3_dwd", "h3_image", "ideogram_46"]
+    bundle_id: Literal["pih3_vae", "ref2va", "pih3_dwd", "h3_image", "ideogram_46"]
 
 
 class TelaNoise(BaseModel):
@@ -188,10 +191,20 @@ class TelaImageRequest(TelaNoise):
 
 
 class TelaVideoRequest(TelaNoise):
-    """Tela 文生视频（pi-H3 1.5 双模式 + AnyFlow 2.0，支持灵活分辨率、时长、音频、步数与批量）。"""
+    """Tela 视频生成：支持文生视频（t2v）、首尾帧图生（fl2va）与多图/视频参考（ref2va）。"""
 
     prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
-    recipe: VideoRecipe = DEFAULT_TELA
+    mode: Literal["t2v", "fl2va", "ref2va"] = Field(
+        default="t2v",
+        description="视频创作模式：t2v（文生视频）、fl2va（首尾帧图生）、ref2va（多图与视频参考）。",
+    )
+    recipe: VideoRecipe | None = Field(
+        default=None,
+        description=(
+            "可选 Tela 配方；省略时按 mode 自动选择默认配方"
+            "（t2v/fl2va=π-H3 1.5，ref2va=AnyFlow 2.0 Ref2VA）。"
+        ),
+    )
     width: int | None = Field(default=None, ge=256, le=1920, multiple_of=32, strict=True)
     height: int | None = Field(default=None, ge=256, le=1920, multiple_of=32, strict=True)
     resolution: Literal["480p", "720p"] | None = Field(
@@ -200,10 +213,41 @@ class TelaVideoRequest(TelaNoise):
     )
     duration_sec: float = Field(default=5.0, ge=3.0, le=15.0, description="视频时长（3～15 秒）。")
     generate_audio: bool = Field(default=True, description="是否同步生成 32kHz 立体声音轨。")
+    audio_mode: Literal["auto", "generate", "forced", "none"] = Field(
+        default="auto",
+        description=(
+            "音轨策略：auto（单段含声参考视频默认保留原声，其余按 generate_audio 决定）、"
+            "generate、forced、none。"
+        ),
+    )
+    first_frame_asset_id: str | None = Field(
+        default=None,
+        description="仅 fl2va 模式：必填首帧图片 asset_id。",
+    )
+    last_frame_asset_id: str | None = Field(
+        default=None,
+        description="仅 fl2va 模式：可选尾帧图片 asset_id（传入与首帧相同 ID 可生成无缝循环）。",
+    )
+    reference_image_asset_ids: tuple[str, ...] = Field(
+        default=(),
+        max_length=4,
+        description="仅 ref2va 模式：最多 4 张参考图片 asset_id（提示词用 <Picture 1..4> 引用）。",
+    )
+    reference_video_asset_ids: tuple[str, ...] = Field(
+        default=(),
+        max_length=2,
+        description="仅 ref2va 模式：最多 2 段参考视频 asset_id（提示词用 <Video 1..2> 引用）。",
+    )
     steps: int | None = Field(
         default=None, ge=1, le=32, strict=True, description="可选步数覆盖（留空使用配方默认步数）。"
     )
     count: int = Field(default=1, ge=1, le=4, strict=True, description="单次批量生成条数（1～4）。")
+
+    @property
+    def resolved_recipe(self) -> VideoRecipe:
+        if self.recipe is not None:
+            return self.recipe
+        return REF2VA_DEFAULT if self.mode == "ref2va" else DEFAULT_TELA
 
     @property
     def resolved_size(self) -> tuple[int, int]:
@@ -214,19 +258,56 @@ class TelaVideoRequest(TelaNoise):
 
     @property
     def resolved_steps(self) -> int:
-        return self.steps if self.steps is not None else self.recipe.steps
+        return self.steps if self.steps is not None else self.resolved_recipe.steps
 
     @model_validator(mode="after")
     def validate_tela(self) -> TelaVideoRequest:
         self.validate_seeds(self.count)
         if (self.width is None) != (self.height is None):
             raise ValueError("width 与 height 必须同时指定或同时省略")
-        if self.recipe not in SUPPORTED:
+        recipe = self.resolved_recipe
+        if recipe not in ALL_VIDEO_SUPPORTED:
             raise ValueError("仅支持兼容的 Tela 组合")
+
+        if self.mode == "t2v":
+            if recipe not in SUPPORTED:
+                raise ValueError("文生视频模式请使用标准 H3 视频配方（非 Ref2VA）")
+            if (
+                self.first_frame_asset_id
+                or self.last_frame_asset_id
+                or self.reference_image_asset_ids
+                or self.reference_video_asset_ids
+            ):
+                raise ValueError("文生视频模式不支持附带参考图或参考视频，请切换至对应模式")
+            if self.audio_mode == "forced":
+                raise ValueError("保留原声（forced）仅适用于含参考视频的 Ref2VA 模式")
+        elif self.mode == "fl2va":
+            if recipe not in SUPPORTED:
+                raise ValueError("首尾帧图生模式请使用标准 FL2VA 配方（π-H3 1.5 / AnyFlow 2.0）")
+            if recipe.decoder == "dwd":
+                raise ValueError("首尾帧图生模式不支持 DWD 免解码，请切换为 Video VAE（高质量档）")
+            if not self.first_frame_asset_id:
+                raise ValueError("首尾帧图生模式必须提供首帧图片")
+            if self.reference_image_asset_ids or self.reference_video_asset_ids:
+                raise ValueError(
+                    "首尾帧图生模式仅支持首帧/尾帧，多图与视频参考请切换至 Ref2VA 模式"
+                )
+            if self.audio_mode == "forced":
+                raise ValueError("首尾帧图生模式不支持保留原声（forced）")
+        else:  # ref2va
+            if recipe not in REF2VA_SUPPORTED:
+                raise ValueError(
+                    "多图与视频参考模式必须使用 Ref2VA 配方（AnyFlow 2.0 / Pika Flex）"
+                )
+            if self.first_frame_asset_id or self.last_frame_asset_id:
+                raise ValueError("多图与视频参考模式不支持首尾帧槽位，请使用参考图槽位")
+            if not self.reference_image_asset_ids and not self.reference_video_asset_ids:
+                raise ValueError("多图与视频参考模式需要至少上传 1 张参考图片或 1 段参考视频")
+            if self.audio_mode == "forced" and len(self.reference_video_asset_ids) != 1:
+                raise ValueError("保留原声（forced）仅在恰好附带 1 段参考视频时可用")
+
         w, h = self.resolved_size
-        if self.recipe.upscaler == "relayvsr-x2" and (
-            w % 64 != 0 or h % 64 != 0 or w < 512 or h < 512
-        ):
+        if recipe.upscaler == "relayvsr-x2" and (w % 64 != 0 or h % 64 != 0 or w < 512 or h < 512):
             raise ValueError("RelayVSR ×2 需要宽高均为 64 的倍数且不小于 512 px")
         if "\x00" in self.prompt:
             raise ValueError("提示词不支持空字符")

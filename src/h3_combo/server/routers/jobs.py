@@ -173,14 +173,15 @@ def submit_tela_images(
     response_model=list[JobProgressSnapshot],
     status_code=status.HTTP_202_ACCEPTED,
     operation_id="submitTelaVideo",
-    summary="提交 Tela 视频生成任务（pi-H3 1.5 / AnyFlow 2.0，支持灵活分辨率、时长、音频与批量）",
+    summary="提交 Tela 视频任务（支持文生视频、首尾帧图生 FL2VA 与多图/视频参考 Ref2VA）",
     tags=["任务提交"],
 )
 def submit_tela_video(
     body: TelaVideoRequest, container: ContainerDep, identity: ClientIdentityDep
 ) -> list[JobProgressSnapshot]:
-    """提交 1～4 条纯 Tela 视频任务，支持任意 32 对齐分辨率、3～15s 时长、立体声音轨与步数微调。"""
+    """提交 1～4 条纯 Tela 视频任务，覆盖 t2v、fl2va 首尾帧图生与 ref2va 多图/视频参考。"""
     _check_tela_variation(container, body.variation_strength)
+    recipe = body.resolved_recipe
     width, height = body.resolved_size
     longest = max(width, height)
     if longest >= 1600:
@@ -190,6 +191,24 @@ def submit_tela_video(
     else:
         preset = QualityPreset.P480
 
+    first_frame_path: str | None = None
+    last_frame_path: str | None = None
+    if body.first_frame_asset_id:
+        first_frame_path = resolve_assets_or_404(container, (body.first_frame_asset_id,))[0]
+    if body.last_frame_asset_id:
+        last_frame_path = resolve_assets_or_404(container, (body.last_frame_asset_id,))[0]
+
+    ref_image_paths = (
+        resolve_assets_or_404(container, body.reference_image_asset_ids)
+        if body.reference_image_asset_ids
+        else []
+    )
+    ref_video_paths = (
+        resolve_assets_or_404(container, body.reference_video_asset_ids)
+        if body.reference_video_asset_ids
+        else []
+    )
+
     with model_admission(container, tela=True):
         try:
             return [
@@ -197,15 +216,25 @@ def submit_tela_video(
                     feature_id=FeatureId.VIDEO_TELA,
                     owner_id=identity.user_id,
                     quality_preset=preset,
-                    tela_recipe=body.recipe,
+                    tela_recipe=recipe,
                     payload={
                         "prompt": body.prompt,
+                        "mode": body.mode,
                         **noise,
                         "width": width,
                         "height": height,
                         "duration_sec": body.duration_sec,
                         "steps": body.resolved_steps,
                         "generate_audio": body.generate_audio,
+                        "audio_mode": body.audio_mode,
+                        "first_frame_path": first_frame_path,
+                        "last_frame_path": last_frame_path,
+                        "has_first_frame": first_frame_path is not None,
+                        "has_last_frame": last_frame_path is not None,
+                        "reference_image_paths": ref_image_paths,
+                        "reference_video_paths": ref_video_paths,
+                        "ref_count": len(ref_image_paths),
+                        "ref_video_count": len(ref_video_paths),
                     },
                 )
                 for noise in body.noise_batch(body.count)

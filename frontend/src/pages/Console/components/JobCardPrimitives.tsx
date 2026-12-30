@@ -1,6 +1,8 @@
 import {
+  Clapperboard,
   Clock,
   Film,
+  Image as ImageIcon,
   Maximize2,
   Play,
   User,
@@ -96,6 +98,11 @@ export function formatJobElapsed(
 export function ParameterChips({ params }: { params?: StoredJobParams }) {
   if (!params) return null;
   const chips: string[] = [];
+  if (params.video_mode === "fl2va") {
+    chips.push(params.has_last_frame ? "首尾帧图生" : "首帧图生");
+  } else if (params.video_mode === "ref2va") {
+    chips.push("Ref2VA 参考");
+  }
   if (params.match_ref_size) {
     chips.push("跟随首图尺寸");
   } else if (params.width && params.height) {
@@ -104,7 +111,9 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
   if (typeof params.duration_sec === "number") {
     chips.push(`${params.duration_sec}s`);
   }
-  if (typeof params.generate_audio === "boolean") {
+  if (params.audio_mode === "forced") {
+    chips.push("保留原声");
+  } else if (typeof params.generate_audio === "boolean") {
     chips.push(params.generate_audio ? "立体声" : "静音");
   }
   if (typeof params.steps === "number") {
@@ -112,6 +121,9 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
   }
   if (typeof params.ref_count === "number" && params.ref_count > 0) {
     chips.push(`${params.ref_count} 张参考图`);
+  }
+  if (typeof params.ref_video_count === "number" && params.ref_video_count > 0) {
+    chips.push(`${params.ref_video_count} 段参考视频`);
   }
   if (typeof params.seed === "number") {
     chips.push(`Seed ${params.seed}`);
@@ -292,32 +304,88 @@ export function JobReuseActions({
   return (
     <div className="flex flex-wrap items-center gap-1">
       {isImage && (
-        <Button
-          type="button"
-          size="xs"
-          variant="outline"
-          onClick={() => void onAddArtifactRef(jobId, summary, "ideogram-ref")}
-          title="零上传加入 Ideogram 4.6 参考图进行二创或编辑"
-          className="h-6 gap-1 px-1.5 text-[11px]"
-        >
-          <Wand2 className="size-3 text-primary" />
-          {compact ? "Ideogram 修图" : "发送到 Ideogram 4.6 修图"}
-        </Button>
+        <>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() =>
+              void onAddArtifactRef(jobId, summary, "video-first-frame")
+            }
+            title="零上传设为 FL2VA 首帧图生视频"
+            className="h-6 gap-1 px-1.5 text-[11px]"
+          >
+            <Film className="size-3 text-primary" />
+            {compact ? "图生视频" : "设为首帧图生"}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() =>
+              void onAddArtifactRef(jobId, summary, "video-ref-image")
+            }
+            title="零上传加入 Ref2VA 多图参考槽位"
+            className="h-6 gap-1 px-1.5 text-[11px]"
+          >
+            <Clapperboard className="size-3 text-primary" />
+            {compact ? "Ref2VA 参考" : "加入 Ref2VA 参考图"}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => void onAddArtifactRef(jobId, summary, "ideogram-ref")}
+            title="零上传加入 Ideogram 4.6 参考图进行二创或编辑"
+            className="h-6 gap-1 px-1.5 text-[11px]"
+          >
+            <Wand2 className="size-3 text-primary" />
+            {compact ? "Ideogram 修图" : "Ideogram 4.6 修图"}
+          </Button>
+        </>
       )}
       {isVideo && (
-        <Button
-          type="button"
-          size="xs"
-          variant="outline"
-          onClick={() =>
-            void onAddArtifactRef(jobId, summary, "ideogram-ref-frame")
-          }
-          title="截取视频尾帧并加入 Ideogram 4.6 参考图"
-          className="h-6 gap-1 px-1.5 text-[11px]"
-        >
-          <Film className="size-3 text-primary" />
-          {compact ? "尾帧修图" : "抽尾帧到 Ideogram 4.6"}
-        </Button>
+        <>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() =>
+              void onAddArtifactRef(jobId, summary, "video-first-frame")
+            }
+            title="抽取视频尾帧作为下一段视频的首帧续写"
+            className="h-6 gap-1 px-1.5 text-[11px]"
+          >
+            <ImageIcon className="size-3 text-primary" />
+            {compact ? "尾帧续写" : "抽尾帧续写"}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() =>
+              void onAddArtifactRef(jobId, summary, "video-ref-video")
+            }
+            title="零上传作为 Ref2VA 参考视频进行重拍或主体替换"
+            className="h-6 gap-1 px-1.5 text-[11px]"
+          >
+            <Clapperboard className="size-3 text-primary" />
+            {compact ? "参考重拍" : "Ref2VA 参考视频"}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() =>
+              void onAddArtifactRef(jobId, summary, "ideogram-ref-frame")
+            }
+            title="截取视频尾帧并加入 Ideogram 4.6 参考图"
+            className="h-6 gap-1 px-1.5 text-[11px]"
+          >
+            <Wand2 className="size-3 text-primary" />
+            {compact ? "尾帧修图" : "抽尾帧修图"}
+          </Button>
+        </>
       )}
     </div>
   );

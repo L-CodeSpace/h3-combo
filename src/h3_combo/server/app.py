@@ -21,7 +21,9 @@ OPENAPI_TAGS: list[dict[str, str]] = [
     {"name": "系统状态", "description": "硬件探测、实时显存/内存遥测、Tela 会话释放与运行日志。"},
     {
         "name": "素材上传",
-        "description": "上传参考图片或零上传复用已有产物，供 Ideogram 4.6 多图编辑使用。",
+        "description": (
+            "上传参考图片/视频或零上传复用已有产物，供 FL2VA、Ref2VA 与 Ideogram 4.6 使用。"
+        ),
     },
     {
         "name": "任务提交",
@@ -74,7 +76,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             level="INFO",
             logger_name="h3_combo.server",
             message=(
-                f"H3-Combo v0.2.6 服务已启动（引擎={container.hardware.effective_engine.value}，"
+                f"H3-Combo v0.3.0 服务已启动（引擎={container.hardware.effective_engine.value}，"
                 f"设备={container.hardware.device_name}，日志={container.log_store.log_file}）"
             ),
         )
@@ -88,10 +90,11 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：纯 Tela 原生视频与图像创作引擎",
-        version="0.2.6",
+        version="0.3.0",
         description=(
             "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务："
-            "集成 MiniMax-H3 视频（π-H3 1.5 双模式 + AnyFlow 2.0 + RelayVSR ×2 + 立体声）、"
+            "集成 MiniMax-H3 视频（文生 π-H3 1.5 / 首尾帧 FL2VA / 多图与视频参考 Ref2VA + "
+            "AnyFlow 2.0 + Pika Flex + RelayVSR ×2 + 立体声）、"
             "MiniMax-H3-Image 16.82 MP 极速生图，以及 Ideogram 4.6 dev 排版与多图参考编辑。"
             "支持驻留会话热复用、严格按 job_id 隔离的 SSE 进度监控与产物下载。"
         ),

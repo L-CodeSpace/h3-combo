@@ -23,13 +23,15 @@ export function StageSelectors({
   catalog,
   onChange,
   baseline,
+  choicesOverride,
 }: {
   recipe: VideoRecipe;
   catalog: RecipeCatalog;
   onChange: (r: VideoRecipe) => void;
   baseline?: VideoRecipe;
+  choicesOverride?: VideoRecipe[];
 }) {
-  let choices = catalog.choices;
+  let choices = choicesOverride ?? catalog.choices;
   return stages.map(([key, title], index) => {
     const candidates = choices;
     const values = [...new Set(candidates.map((item) => item[key]))];

@@ -151,6 +151,10 @@ export interface ImageRecipe {
   snapback: "on" | "off";
 }
 
+export type VideoCreationMode = "t2v" | "fl2va" | "ref2va";
+
+export type VideoAudioMode = "auto" | "generate" | "forced" | "none";
+
 export interface RecipeCatalog {
   image_fast: ImageRecipe;
   image_fast_large: ImageRecipe;
@@ -164,7 +168,10 @@ export interface RecipeCatalog {
   balanced_tela: VideoRecipe;
   fast_tela: VideoRecipe;
   anyflow_tela: VideoRecipe;
+  ref2va_default: VideoRecipe;
+  ref2va_pika: VideoRecipe;
   choices: VideoRecipe[];
+  ref2va_choices: VideoRecipe[];
   labels: Record<string, string>;
   max_groups: number;
   sources: Record<string, string>;
@@ -239,10 +246,18 @@ export interface JobProgressSnapshot {
 
 export type WorkbenchTab = "tela" | "image_tela";
 
-export type ArtifactReuseTarget = "ideogram-ref" | "ideogram-ref-frame";
+export type ArtifactReuseTarget =
+  | "ideogram-ref"
+  | "ideogram-ref-frame"
+  | "video-first-frame"
+  | "video-last-frame"
+  | "video-ref-image"
+  | "video-ref-video";
 
 export interface StoredJobParams {
   tab: WorkbenchTab;
+  video_mode?: VideoCreationMode;
+  audio_mode?: VideoAudioMode;
   tela_recipe?: VideoRecipe;
   image_recipe?: ImageRecipe;
   width?: number;
@@ -252,6 +267,9 @@ export interface StoredJobParams {
   generate_audio?: boolean;
   match_ref_size?: boolean;
   ref_count?: number;
+  ref_video_count?: number;
+  has_first_frame?: boolean;
+  has_last_frame?: boolean;
   seed?: number;
   variation_strength?: number;
   variation_seed?: number;
@@ -389,6 +407,7 @@ export interface LogQueryResponse {
 
 export type TelaWeightBundleId =
   | "pih3_vae"
+  | "ref2va"
   | "pih3_dwd"
   | "h3_image"
   | "ideogram_46";

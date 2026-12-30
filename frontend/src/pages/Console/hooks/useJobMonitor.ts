@@ -87,11 +87,34 @@ function snapshotToStoredParams(
   if (typeof raw.generate_audio === "boolean") {
     params.generate_audio = raw.generate_audio;
   }
+  if (raw.mode === "t2v" || raw.mode === "fl2va" || raw.mode === "ref2va") {
+    params.video_mode = raw.mode;
+  }
+  if (
+    raw.audio_mode === "auto" ||
+    raw.audio_mode === "generate" ||
+    raw.audio_mode === "forced" ||
+    raw.audio_mode === "none"
+  ) {
+    params.audio_mode = raw.audio_mode;
+  }
   if (typeof raw.match_ref_size === "boolean") {
     params.match_ref_size = raw.match_ref_size;
   }
   if (typeof raw.ref_count === "number" && Number.isFinite(raw.ref_count)) {
     params.ref_count = raw.ref_count;
+  }
+  if (
+    typeof raw.ref_video_count === "number" &&
+    Number.isFinite(raw.ref_video_count)
+  ) {
+    params.ref_video_count = raw.ref_video_count;
+  }
+  if (typeof raw.has_first_frame === "boolean") {
+    params.has_first_frame = raw.has_first_frame;
+  }
+  if (typeof raw.has_last_frame === "boolean") {
+    params.has_last_frame = raw.has_last_frame;
   }
   if (
     typeof raw.quality_preset === "string" &&

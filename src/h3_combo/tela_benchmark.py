@@ -12,14 +12,19 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from PIL import Image, ImageChops, ImageFilter
 
 from h3_combo import tela_assets as assets
 from h3_combo.benchmark import _inspect
 from h3_combo.benchmark_recipes import ImageRecipe, TelaAttention, VideoRecipe
-from h3_combo.pipelines.media_io import align_h3_num_frames, mux_video_and_audio_mp4
+from h3_combo.pipelines.media_io import (
+    DecodedReferenceVideo,
+    align_h3_num_frames,
+    decode_reference_video_for_tela,
+    mux_video_and_audio_mp4,
+)
 from h3_combo.tela_native import (
     STAGE_DECODE_START,
     STAGE_ENCODE_START,
@@ -28,11 +33,15 @@ from h3_combo.tela_native import (
     Inputs,
     Outputs,
     Picture,
+    Video,
     load_library,
     open_engine,
     render,
     set_options,
 )
+
+PIKA_FLEX_KNOTS = "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0"
+AudioModeOption = Literal["generate", "forced", "none"]
 
 
 @dataclass(frozen=True)
@@ -53,7 +62,11 @@ class NativeCase:
     clean_flat: bool = False
     duration_sec: float = 5.0
     generate_audio: bool = True
+    audio_mode: AudioModeOption = "generate"
+    first_frame_path: str | None = None
+    last_frame_path: str | None = None
     use_piflow: bool = False
+    use_pika_knots: bool = False
     is_dwd: bool = False
     snapback: bool = True
 
@@ -64,6 +77,24 @@ class NativeCase:
     @property
     def is_image(self) -> bool:
         return self.checkpoint in (assets.IMAGE, assets.IDEOGRAM_DIT)
+
+    @property
+    def is_ref2va(self) -> bool:
+        return self.checkpoint == assets.REF2VA_INT8
+
+    @property
+    def needs_video_encoder(self) -> bool:
+        return (
+            self.is_ref2va or self.first_frame_path is not None or self.last_frame_path is not None
+        )
+
+    @property
+    def effective_audio_mode(self) -> AudioModeOption:
+        if self.is_image:
+            return "none"
+        if not self.generate_audio and self.audio_mode == "generate":
+            return "none"
+        return self.audio_mode
 
     def generation_size(self) -> tuple[int, int]:
         if self.width <= 0 or self.height <= 0:
@@ -125,6 +156,9 @@ class NativeCase:
         *,
         duration_sec: float = 5.0,
         generate_audio: bool = True,
+        audio_mode: AudioModeOption | None = None,
+        first_frame_path: str | None = None,
+        last_frame_path: str | None = None,
         steps: int | None = None,
     ) -> NativeCase:
         if isinstance(resolution, tuple):
@@ -137,10 +171,22 @@ class NativeCase:
             recipe.validate_resolution(resolution)
             width, height = {"480p": (832, 480), "720p": (1280, 768)}[resolution]
 
-        checkpoint = {"tela-int8": assets.INT8, "tela-w4a8": assets.INT4}[recipe.model]
+        checkpoint = {
+            "tela-int8": assets.INT8,
+            "tela-w4a8": assets.INT4,
+            "tela-ref2va-int8": assets.REF2VA_INT8,
+        }[recipe.model]
         is_piflow = recipe.sampler in ("piflow2", "piflow4", "piflow8")
         is_dwd = recipe.decoder == "dwd"
-        if is_piflow:
+        if (first_frame_path or last_frame_path) and is_dwd:
+            raise ValueError("首尾帧图生视频不支持 DWD 免解码，请切换为 Video VAE（高质量档）。")
+
+        if recipe.model == "tela-ref2va-int8":
+            adapter = {
+                "anyflow4": assets.ANYFLOW_REF2VA,
+                "pika6": assets.PIKA_FLEX,
+            }[recipe.sampler]
+        elif is_piflow:
             if is_dwd:
                 adapter = assets.DWD[2 if recipe.sampler == "piflow2" else 4]
             else:
@@ -153,6 +199,10 @@ class NativeCase:
             }[recipe.sampler]
 
         eff_steps = steps if steps is not None else recipe.steps
+        use_pika_knots = recipe.sampler == "pika6" and eff_steps == 6
+        resolved_audio: AudioModeOption = (
+            audio_mode if audio_mode is not None else ("generate" if generate_audio else "none")
+        )
         return cls(
             width=width,
             height=height,
@@ -166,8 +216,12 @@ class NativeCase:
             host_refiner=recipe.refiner == "host",
             relay_x2=recipe.upscaler == "relayvsr-x2",
             duration_sec=duration_sec,
-            generate_audio=generate_audio,
+            generate_audio=resolved_audio != "none",
+            audio_mode=resolved_audio,
+            first_frame_path=first_frame_path,
+            last_frame_path=last_frame_path,
             use_piflow=is_piflow,
+            use_pika_knots=use_pika_knots,
             is_dwd=is_dwd,
         )
 
@@ -181,10 +235,13 @@ class NativeCase:
         if self.is_image:
             files.append(("vae", self.image_decoder))
         else:
-            if self.generate_audio:
+            if self.effective_audio_mode != "none":
                 files.append(("vae", assets.AUDIO))
             if not self.is_dwd:
                 files.append(("vae", self.video_decoder))
+            # VIDEO_FP16 仅含解码器；首尾帧图生或 Ref2VA 编码参考图/视频时必须挂载完整 Video VAE
+            if self.needs_video_encoder and (self.is_dwd or self.video_decoder != assets.VIDEO):
+                files.append(("vae", assets.VIDEO))
             if self.relay_x2:
                 files.extend([("diffusion_models", assets.RELAY_DIT), ("vae", assets.RELAY_VAE)])
         return files
@@ -227,8 +284,15 @@ class NativeCase:
                 f"image-vae={self.image_decoder.name}",
             ]
 
-        audio_opt = "audio=generate" if self.generate_audio else "audio=none"
-        opts.extend([f"steps={self.steps}", "shift=12/3", audio_opt])
+        audio_opt = f"audio={self.effective_audio_mode}"
+        if self.use_pika_knots:
+            opts.extend([f"knots={PIKA_FLEX_KNOTS}", audio_opt])
+        else:
+            opts.extend([f"steps={self.steps}", "shift=12/3", audio_opt])
+        if self.first_frame_path:
+            opts.append(f"first-frame={self.first_frame_path}")
+        if self.last_frame_path:
+            opts.append(f"last-frame={self.last_frame_path}")
         if self.is_dwd:
             assert self.adapter is not None
             if self.relay_x2:
@@ -353,6 +417,7 @@ def _write_media(
     image_size: tuple[int, int] | None = None,
     clean_flat: bool = False,
     expect_audio: bool = True,
+    forced_audio: bool = False,
 ) -> tuple[int, int]:
     _check_rgb(out, inputs, scale)
     size = (out.width, out.height)
@@ -373,7 +438,10 @@ def _write_media(
     pcm: Any = None
     rate = 32000
     if expect_audio:
-        if (
+        if forced_audio:
+            if not out.audio or out.samples <= 0 or out.rate <= 0:
+                raise ValueError(f"Tela 保留音轨采样异常 {out.samples} / {out.rate} Hz")
+        elif (
             not out.audio
             or out.rate != 32000
             or abs(out.samples / out.rate - out.frames / 24) > 0.25
@@ -392,6 +460,8 @@ def _write_media(
 
 def _load_picture_buffers(
     reference_paths: tuple[Path, ...],
+    *,
+    megapixels: float = 0.0,
 ) -> tuple[list[bytes], Any]:
     """将多张参考图片读取为 RGB24 连续字节并组装为 ctypes Picture 数组。"""
     buffers: list[bytes] = []
@@ -407,12 +477,51 @@ def _load_picture_buffers(
                 rgb=ct.cast(ct.c_char_p(data), ct.c_void_p),
                 width=w,
                 height=h,
-                megapixels=0.0,
+                megapixels=megapixels,
                 window_mask=0,
             )
         )
     array_type = Picture * len(pics)
     return buffers, array_type(*pics)
+
+
+def _load_video_buffers(
+    decoded_videos: tuple[DecodedReferenceVideo, ...],
+    *,
+    megapixels: float = 0.0,
+) -> tuple[list[bytes], Any]:
+    """将已解码的参考视频列表组装为 ctypes Video 数组，并保持底层字节缓冲存活。"""
+    keep_alive: list[bytes] = []
+    items: list[Video] = []
+    for dv in decoded_videos:
+        keep_alive.append(dv.rgb_bytes)
+        audio_ptr: Any = None
+        audio_samples = 0
+        audio_rate = 0
+        audio_channels = 0
+        if dv.audio_bytes and dv.audio_samples > 0:
+            keep_alive.append(dv.audio_bytes)
+            audio_ptr = ct.cast(ct.c_char_p(dv.audio_bytes), ct.c_void_p)
+            audio_samples = dv.audio_samples
+            audio_rate = dv.audio_rate
+            audio_channels = dv.audio_channels
+        items.append(
+            Video(
+                rgb=ct.cast(ct.c_char_p(dv.rgb_bytes), ct.c_void_p),
+                frames=dv.frames,
+                width=dv.width,
+                height=dv.height,
+                fps=dv.fps,
+                megapixels=megapixels,
+                audio=audio_ptr,
+                audio_samples=audio_samples,
+                audio_rate=audio_rate,
+                audio_channels=audio_channels,
+                window_mask=0,
+            )
+        )
+    array_type = Video * len(items)
+    return keep_alive, array_type(*items)
 
 
 Progress = Callable[[str, float | None], None]
@@ -504,6 +613,8 @@ class NativeEngine:
         variation_seed: int | None = None,
         variation_strength: int = 0,
         reference_paths: tuple[Path, ...] = (),
+        reference_video_paths: tuple[Path, ...] = (),
+        decoded_videos: tuple[DecodedReferenceVideo, ...] = (),
         step_progress: StepProgress | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         case = self.case
@@ -517,9 +628,24 @@ class NativeEngine:
         sheets_ptr: Any = None
         sheet_count = 0
         if reference_paths:
-            ref_buffers, ref_array = _load_picture_buffers(reference_paths)
+            ref_buffers, ref_array = _load_picture_buffers(reference_paths, megapixels=0.0)
             sheets_ptr = ct.cast(ref_array, ct.c_void_p)
             sheet_count = len(reference_paths)
+
+        vid_buffers: list[bytes] = []
+        vid_array: Any = None
+        guides_ptr: Any = None
+        guide_count = 0
+        eff_decoded_videos = decoded_videos
+        if not eff_decoded_videos and reference_video_paths:
+            progress(f"正在解码 {len(reference_video_paths)} 段参考视频…", None)
+            eff_decoded_videos = tuple(
+                decode_reference_video_for_tela(vp) for vp in reference_video_paths
+            )
+        if eff_decoded_videos:
+            vid_buffers, vid_array = _load_video_buffers(eff_decoded_videos, megapixels=0.0)
+            guides_ptr = ct.cast(vid_array, ct.c_void_p)
+            guide_count = len(eff_decoded_videos)
 
         inputs = Inputs(
             prompt=prompt.encode("utf-8"),
@@ -530,14 +656,22 @@ class NativeEngine:
             seed=variation_seed if variation_strength == 100 else seed,
             sheets=sheets_ptr,
             sheet_count=sheet_count,
+            guides=guides_ptr,
+            guide_count=guide_count,
         )
         size = f"{inputs.width}×{inputs.height}" if inputs.width > 0 else "跟随参考图尺寸"
         if case.relay_x2:
             size += f" → RelayVSR ×2 · {case.width}×{case.height}"
         elif inputs.width > 0 and (width, height) != (case.width, case.height):
             size += f" → 缩小至 {case.width}×{case.height}"
+        if case.first_frame_path and case.last_frame_path:
+            size += " · 首尾帧"
+        elif case.first_frame_path:
+            size += " · 首帧图生"
         if sheet_count:
             size += f" · {sheet_count} 参考图"
+        if guide_count:
+            size += f" · {guide_count} 参考视频"
         progress(f"原生推理 · {case.steps} 步 · {size}", None)
         if 0 < variation_strength < 100 and variation_seed is None:
             raise ValueError("缺少变化种子")
@@ -579,8 +713,8 @@ class NativeEngine:
                 out = render(self.lib, self.handle, inputs, on_progress=on_native_event)
             else:
                 out = render(self.lib, self.handle, inputs)
-        # 显式保持参考图 buffer 引用直到 render 结束
-        del ref_buffers, ref_array
+        # 显式保持参考图与参考视频 buffer 引用直到 render 结束
+        del ref_buffers, ref_array, vid_buffers, vid_array
         rendered = time.monotonic()
         metrics = _metrics(out, case.steps)
         if case.relay_x2:
@@ -612,6 +746,7 @@ class NativeEngine:
             rendered = relay_end
         progress("正在封装成片", None)
         image_size = (case.width, case.height) if self.frames == 1 and case.width > 0 else None
+        expect_audio = case.effective_audio_mode != "none"
         final_w, final_h = _write_media(
             out,
             inputs,
@@ -619,7 +754,8 @@ class NativeEngine:
             scale=scale,
             image_size=image_size,
             clean_flat=case.clean_flat,
-            expect_audio=case.generate_audio,
+            expect_audio=expect_audio,
+            forced_audio=case.effective_audio_mode == "forced",
         )
         end = time.monotonic()
         metrics.update(elapsed_s=round(end - start, 4), render_s=round(rendered - start, 4))
@@ -638,7 +774,7 @@ class NativeEngine:
             final_h,
             0 if image else 24,
             expected_frames=None if image else self.frames,
-            expect_audio=case.generate_audio,
+            expect_audio=expect_audio,
         )
         return metrics, media
 

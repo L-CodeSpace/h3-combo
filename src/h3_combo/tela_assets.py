@@ -262,6 +262,9 @@ AUDIO = Weight(H3, REV, "vae/minimax_h3_audio_vae_fp32.safetensors", 605254808)
 INT8 = Weight(
     H3, REV, "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors", 20970379616
 )
+REF2VA_INT8 = Weight(
+    H3, REV, "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors", 20970379616
+)
 INT4 = Weight(
     "sfumato-ai/MiniMax-H3-INT4",
     "8d84e5ea06fcb341efb78478c2f5a947452f34d9",
@@ -282,6 +285,18 @@ ANYFLOW = Weight(
     "307aed09492004934638de633180ac1b718b82fb",
     "anyflow2_h3_t2va_33b_4step_bf16.safetensors",
     2781163424,
+)
+ANYFLOW_REF2VA = Weight(
+    "sfumato-ai/AnyFlow2-H3-safetensors",
+    "307aed09492004934638de633180ac1b718b82fb",
+    "anyflow2_h3_ref2va_33b_4step_bf16.safetensors",
+    2781163424,
+)
+PIKA_FLEX = Weight(
+    H3,
+    REV,
+    "loras/pika_h3_flex_ref2va_v1_bf16.safetensors",
+    1956172304,
 )
 
 PI_H3_REPO = "Lakonik/pi-H3"
@@ -482,6 +497,25 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
             ("text_encoders", TEXT_INT4),
             ("loras", PI_VAE[4]),
             ("vae", AUDIO),
+            ("vae", VIDEO),
+            ("vae", VIDEO_FP16),
+        ),
+    ),
+    WeightBundle(
+        bundle_id="ref2va",
+        name="MiniMax-H3 Ref2VA 多图与视频参考生视频",
+        description=(
+            "Ref2VA INT8 主干 + AnyFlow 2.0 4 步 / Pika Flex 6 步 LoRA + "
+            "视频编解码 VAE（与主力档共享 32B W4A8 编码器与音频 VAE）"
+        ),
+        category="video",
+        weights=(
+            ("diffusion_models", REF2VA_INT8),
+            ("text_encoders", TEXT_INT4),
+            ("loras", ANYFLOW_REF2VA),
+            ("loras", PIKA_FLEX),
+            ("vae", AUDIO),
+            ("vae", VIDEO),
             ("vae", VIDEO_FP16),
         ),
     ),

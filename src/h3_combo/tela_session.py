@@ -13,11 +13,14 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
+from h3_combo.pipelines.media_io import DecodedReferenceVideo, decode_reference_video_for_tela
 
 Recipe = ImageRecipe | VideoRecipe
+RequestedAudioMode = Literal["auto", "generate", "forced", "none"]
+ResolvedAudioMode = Literal["generate", "forced", "none"]
 
 if sys.platform == "win32":
     from multiprocessing.connection import PipeConnection as Connection
@@ -27,6 +30,30 @@ else:
 logger = logging.getLogger(__name__)
 
 
+def _resolve_audio_mode(
+    requested: RequestedAudioMode,
+    *,
+    generate_audio: bool,
+    decoded_videos: tuple[DecodedReferenceVideo, ...],
+) -> ResolvedAudioMode:
+    """根据用户偏好与参考视频音轨状态，安全确定 Tela 原生 audio 选项。"""
+    if requested == "none":
+        return "none"
+    if requested == "generate":
+        return "generate"
+    single_has_audio = len(decoded_videos) == 1 and bool(
+        decoded_videos[0].audio_bytes and decoded_videos[0].audio_samples > 0
+    )
+    if requested == "forced":
+        if single_has_audio:
+            return "forced"
+        return "generate" if generate_audio else "none"
+    # requested == "auto"
+    if single_has_audio:
+        return "forced"
+    return "generate" if generate_audio else "none"
+
+
 def _build_case(
     recipe: Recipe,
     width: int,
@@ -34,6 +61,10 @@ def _build_case(
     duration_sec: float,
     generate_audio: bool,
     steps: int | None,
+    *,
+    audio_mode: ResolvedAudioMode | None = None,
+    first_frame_path: str | None = None,
+    last_frame_path: str | None = None,
 ) -> Any:
     from h3_combo.tela_benchmark import NativeCase
 
@@ -44,6 +75,9 @@ def _build_case(
         (width, height),
         duration_sec=duration_sec,
         generate_audio=generate_audio,
+        audio_mode=audio_mode,
+        first_frame_path=first_frame_path,
+        last_frame_path=last_frame_path,
         steps=steps,
     )
 
@@ -79,6 +113,9 @@ def _worker(
                 }
                 binary = prepare_runtime(root, report, creation=True)
                 hf_token: str | None = init_params.get("hf_token")
+                init_first = init_params.get("first_frame_path")
+                init_last = init_params.get("last_frame_path")
+                init_audio_mode: ResolvedAudioMode | None = init_params.get("init_audio_mode")
                 init_case = _build_case(
                     recipe,
                     int(init_params.get("width", 1024)),
@@ -86,6 +123,9 @@ def _worker(
                     float(init_params.get("duration_sec", 5.0)),
                     bool(init_params.get("generate_audio", not isinstance(recipe, ImageRecipe))),
                     init_params.get("steps"),
+                    audio_mode=init_audio_mode,
+                    first_frame_path=str(init_first) if init_first else None,
+                    last_frame_path=str(init_last) if init_last else None,
                 )
                 with native_session(
                     binary, folder / "models", init_case, report, progress, hf_token=hf_token
@@ -107,8 +147,24 @@ def _worker(
                             variation_seed,
                             variation_strength,
                             ref_paths_raw,
+                            ref_video_paths_raw,
+                            first_frame_raw,
+                            last_frame_raw,
+                            req_audio_mode,
                         ) = request
                         req_w, req_h = size
+                        ref_video_paths = tuple(Path(p) for p in ref_video_paths_raw)
+                        decoded_videos: tuple[DecodedReferenceVideo, ...] = ()
+                        if ref_video_paths:
+                            progress(f"正在解码 {len(ref_video_paths)} 段参考视频…")
+                            decoded_videos = tuple(
+                                decode_reference_video_for_tela(vp) for vp in ref_video_paths
+                            )
+                        resolved_audio = _resolve_audio_mode(
+                            req_audio_mode,
+                            generate_audio=generate_audio,
+                            decoded_videos=decoded_videos,
+                        )
                         next_case = _build_case(
                             req_recipe,
                             req_w,
@@ -116,11 +172,17 @@ def _worker(
                             duration_sec,
                             generate_audio,
                             req_steps,
+                            audio_mode=resolved_audio,
+                            first_frame_path=first_frame_raw,
+                            last_frame_path=last_frame_raw,
                         )
                         reconf_fetch_s = 0.0
                         reconfigure_s = 0.0
                         active_opts = list(report["options"])
-                        if count > 0:
+                        if (
+                            count > 0
+                            or tuple(current.build_options(next_case)) != current.active_options
+                        ):
                             current, active_opts, reconf_fetch_s, reconfigure_s = (
                                 current.reconfigure(next_case, progress, hf_token=hf_token)
                             )
@@ -134,6 +196,7 @@ def _worker(
                             variation_seed,
                             variation_strength,
                             reference_paths=ref_paths,
+                            decoded_videos=decoded_videos,
                             step_progress=step_progress,
                         )
                         metrics.update(
@@ -258,6 +321,10 @@ class TelaSession:
         variation_seed: int | None = None,
         variation_strength: int = 0,
         reference_paths: tuple[Path, ...] = (),
+        reference_video_paths: tuple[Path, ...] = (),
+        first_frame_path: Path | None = None,
+        last_frame_path: Path | None = None,
+        audio_mode: RequestedAudioMode = "auto",
     ) -> dict[str, Any]:
         start = time.monotonic()
         image = isinstance(recipe, ImageRecipe)
@@ -267,11 +334,19 @@ class TelaSession:
         # 同模型家族（H3 家族共用 libtela-slerp.so，Ideogram 4.6 独立 libtela.so）
         # 且同用户会话内复用子进程，通过 tela_set 原地热切换参数（未变权重零重载）。
         key: tuple[Any, ...] = (is_ideogram, relay_x2, owner_id)
+        init_audio_mode: ResolvedAudioMode = (
+            "none"
+            if image or audio_mode == "none" or (audio_mode == "auto" and not generate_audio)
+            else "generate"
+        )
         init_params: dict[str, Any] = {
             "width": size[0],
             "height": size[1],
             "duration_sec": duration_sec,
             "generate_audio": generate_audio,
+            "init_audio_mode": init_audio_mode,
+            "first_frame_path": str(first_frame_path) if first_frame_path else None,
+            "last_frame_path": str(last_frame_path) if last_frame_path else None,
             "steps": eff_steps,
             "hf_token": self.hf_token,
         }
@@ -296,6 +371,10 @@ class TelaSession:
                     variation_seed,
                     variation_strength,
                     tuple(str(p) for p in reference_paths),
+                    tuple(str(p) for p in reference_video_paths),
+                    str(first_frame_path) if first_frame_path else None,
+                    str(last_frame_path) if last_frame_path else None,
+                    audio_mode,
                 )
             )
             result = _receive(channel, cancel, start, notify)

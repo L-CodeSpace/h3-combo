@@ -30,6 +30,24 @@ class Picture(ct.Structure):
     ]
 
 
+class Video(ct.Structure):
+    """单段参考视频（<Video 1..K>），RGB24 [frames, height, width] + 可选 32kHz 立体声 PCM。"""
+
+    _fields_ = [
+        ("rgb", ct.c_void_p),
+        ("frames", ct.c_int),
+        ("width", ct.c_int),
+        ("height", ct.c_int),
+        ("fps", ct.c_float),
+        ("megapixels", ct.c_double),
+        ("audio", ct.c_void_p),
+        ("audio_samples", ct.c_int),
+        ("audio_rate", ct.c_int),
+        ("audio_channels", ct.c_int),
+        ("window_mask", ct.c_uint64),
+    ]
+
+
 class Inputs(ct.Structure):
     """Tela C ABI 渲染输入结构，未使用的参考视频/音轨字段保持零初始化。"""
 
@@ -130,14 +148,15 @@ PROGRESS_CB_TYPE = ct.CFUNCTYPE(None, ct.c_void_p, ct.POINTER(ProgressEvent))
 def load_library(path: Path) -> ct.CDLL:
     lib = ct.CDLL(str(path))
     lib.tela_inputs_bytes.restype = lib.tela_outputs_bytes.restype = ct.c_size_t
-    lib.tela_picture_bytes.restype = ct.c_size_t
+    lib.tela_picture_bytes.restype = lib.tela_video_bytes.restype = ct.c_size_t
     layout = (
         lib.tela_abi_version(),
         lib.tela_inputs_bytes(),
         lib.tela_outputs_bytes(),
         lib.tela_picture_bytes(),
+        lib.tela_video_bytes(),
     )
-    if layout != (5, ct.sizeof(Inputs), ct.sizeof(Outputs), ct.sizeof(Picture)):
+    if layout != (5, ct.sizeof(Inputs), ct.sizeof(Outputs), ct.sizeof(Picture), ct.sizeof(Video)):
         raise RuntimeError(f"Tela ABI 或输入输出结构不兼容 {layout}")
     lib.tela_open.argtypes = [ct.POINTER(ct.c_char_p), ct.c_int]
     lib.tela_open.restype = ct.c_void_p

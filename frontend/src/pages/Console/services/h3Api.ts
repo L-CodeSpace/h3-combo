@@ -17,6 +17,8 @@ import type {
   SystemStatusResponse,
   TelaWeightBundleId,
   TelaWeightsStatusResponse,
+  VideoAudioMode,
+  VideoCreationMode,
   VideoRecipe,
 } from "../types";
 import { getAdminSecret, getOrInitUserId } from "./clientIdentity";
@@ -144,11 +146,17 @@ export async function submitTelaImages(payload: {
 
 export async function submitTelaVideo(payload: {
   prompt: string;
+  mode?: VideoCreationMode;
   recipe: VideoRecipe;
   width: number;
   height: number;
   duration_sec: number;
   generate_audio: boolean;
+  audio_mode?: VideoAudioMode;
+  first_frame_asset_id?: string | null;
+  last_frame_asset_id?: string | null;
+  reference_image_asset_ids?: string[];
+  reference_video_asset_ids?: string[];
   steps?: number | null;
   count: number;
   seed: number;

@@ -1,5 +1,12 @@
-import { Sparkles, Volume2 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import {
+  Clapperboard,
+  Film,
+  Image as ImageIcon,
+  Repeat2,
+  Sparkles,
+  Volume2,
+} from "lucide-react";
+import { useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -13,8 +20,11 @@ import type {
   RecipeCatalog,
   StoredJobParams,
   SystemStatusResponse,
+  VideoAudioMode,
+  VideoCreationMode,
   VideoRecipe,
 } from "../types";
+import { FileDropZone } from "./FileDropZone";
 import { ParameterSlider } from "./ParameterSlider";
 import { ResolutionControl } from "./ResolutionControl";
 import { matches, StageSelectors } from "./StageSelectors";
@@ -30,15 +40,23 @@ import {
 } from "./WorkbenchPrimitives";
 
 export interface TelaDraft extends NoiseDraft {
+  videoMode: VideoCreationMode;
   prompt: string;
   width: number;
   height: number;
   durationSec: number;
   generateAudio: boolean;
+  audioMode: VideoAudioMode;
   steps: number | null;
   count: number;
   recipe?: VideoRecipe;
   customRecipe?: VideoRecipe;
+  ref2vaRecipe?: VideoRecipe;
+  ref2vaCustomRecipe?: VideoRecipe;
+  firstFrameFiles: File[];
+  lastFrameFiles: File[];
+  refImageFiles: File[];
+  refVideoFiles: File[];
   batch: boolean;
 }
 
@@ -57,8 +75,49 @@ export interface TelaControls {
 interface Props extends TelaControls {
   draft: TelaDraft;
   onChange: (next: TelaDraft) => void;
+  resolveAssetId: (file: File) => Promise<string>;
   enhanceAction?: ReactNode;
 }
+
+const VIDEO_MODES: ReadonlyArray<{
+  id: VideoCreationMode;
+  label: string;
+  badge: string;
+  desc: string;
+  icon: typeof Film;
+}> = [
+  {
+    id: "t2v",
+    label: "文生视频",
+    badge: "π-H3 1.5",
+    desc: "纯提示词直出音画同步视频",
+    icon: Film,
+  },
+  {
+    id: "fl2va",
+    label: "首尾帧图生",
+    badge: "FL2VA",
+    desc: "锁定首帧 / 首尾帧驱动画面与音效",
+    icon: ImageIcon,
+  },
+  {
+    id: "ref2va",
+    label: "多图与视频参考",
+    badge: "Ref2VA",
+    desc: "1–4 图 + 1–2 视频主体复用或换角编辑",
+    icon: Clapperboard,
+  },
+];
+
+const AUDIO_MODE_OPTIONS: ReadonlyArray<{
+  value: VideoAudioMode;
+  label: string;
+}> = [
+  { value: "auto", label: "自动（保留原声）" },
+  { value: "forced", label: "强制保留原声" },
+  { value: "generate", label: "重配立体声" },
+  { value: "none", label: "静音输出" },
+];
 
 export function TelaTab({
   draft,
@@ -68,51 +127,121 @@ export function TelaTab({
   onSubmit,
   catalog,
   error,
+  resolveAssetId,
   enhanceAction,
 }: Props) {
   const [busy, setBusy] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const promptRef = useRef<HTMLTextAreaElement>(null);
   const queue = system?.queue;
 
-  const recipe = draft.recipe ?? catalog?.default_tela;
-  const presets =
-    catalog?.quality_tela && catalog.balanced_tela && catalog.fast_tela
+  const {
+    videoMode,
+    prompt,
+    width,
+    height,
+    durationSec,
+    generateAudio,
+    audioMode,
+    steps,
+    count,
+    firstFrameFiles,
+    lastFrameFiles,
+    refImageFiles,
+    refVideoFiles,
+    batch,
+  } = draft;
+
+  const isRef2va = videoMode === "ref2va";
+  const isFl2va = videoMode === "fl2va";
+  const isSingleRefVideo = isRef2va && refVideoFiles.length === 1;
+
+  const fl2vaChoices = catalog
+    ? catalog.choices.filter((r) => r.decoder !== "dwd")
+    : [];
+  const activeChoices = !catalog
+    ? []
+    : isRef2va
+      ? catalog.ref2va_choices
+      : isFl2va
+        ? fl2vaChoices
+        : catalog.choices;
+
+  const rawRecipe = isRef2va
+    ? (draft.ref2vaRecipe ?? catalog?.ref2va_default)
+    : (draft.recipe ?? catalog?.default_tela);
+  const recipe =
+    rawRecipe && isFl2va && rawRecipe.decoder === "dwd"
+      ? (catalog?.quality_tela ?? rawRecipe)
+      : rawRecipe;
+
+  const presets = !catalog
+    ? []
+    : isRef2va
       ? [
           {
-            name: "高质量",
-            sub: "π-H3 1.5 · 4步 VAE",
-            value: catalog.quality_tela,
+            name: "AnyFlow 2.0",
+            sub: "4 步 · 推荐",
+            value: catalog.ref2va_default,
           },
           {
-            name: "均衡",
-            sub: "π-H3 1.5 · 4步 DWD",
-            value: catalog.balanced_tela,
+            name: "Pika Flex",
+            sub: "6 步 · 强参考",
+            value: catalog.ref2va_pika,
           },
-          {
-            name: "极速",
-            sub: "π-H3 1.5 · 2步",
-            value: catalog.fast_tela,
-          },
-          ...(catalog.anyflow_tela
-            ? [
-                {
-                  name: "电影对照",
-                  sub: "AnyFlow 2.0 · 4步",
-                  value: catalog.anyflow_tela,
-                },
-              ]
-            : []),
         ]
-      : [];
+      : isFl2va
+        ? [
+            {
+              name: "高质量",
+              sub: "π-H3 1.5 · 4步 VAE",
+              value: catalog.quality_tela,
+            },
+            ...(catalog.anyflow_tela
+              ? [
+                  {
+                    name: "电影对照",
+                    sub: "AnyFlow 2.0 · 4步",
+                    value: catalog.anyflow_tela,
+                  },
+                ]
+              : []),
+          ]
+        : [
+            {
+              name: "高质量",
+              sub: "π-H3 1.5 · 4步 VAE",
+              value: catalog.quality_tela,
+            },
+            {
+              name: "均衡",
+              sub: "π-H3 1.5 · 4步 DWD",
+              value: catalog.balanced_tela,
+            },
+            {
+              name: "极速",
+              sub: "π-H3 1.5 · 2步",
+              value: catalog.fast_tela,
+            },
+            ...(catalog.anyflow_tela
+              ? [
+                  {
+                    name: "电影对照",
+                    sub: "AnyFlow 2.0 · 4步",
+                    value: catalog.anyflow_tela,
+                  },
+                ]
+              : []),
+          ];
 
+  const savedCustom = isRef2va ? draft.ref2vaCustomRecipe : draft.customRecipe;
   const custom =
     recipe && !presets.some(({ value }) => matches(value, recipe))
       ? recipe
-      : draft.customRecipe;
+      : savedCustom;
 
-  const { prompt, width, height, durationSec, generateAudio, steps, count, batch } =
-    draft;
-  const prompts = (batch ? prompt.split("\n") : [prompt])
+  const effectiveBatch = !isRef2va && !isFl2va && batch;
+  const prompts = (effectiveBatch ? prompt.split("\n") : [prompt])
     .map((s) => s.trim())
     .filter(Boolean);
 
@@ -121,16 +250,30 @@ export function TelaTab({
       ? 2
       : recipe?.sampler === "piflow8"
         ? 8
-        : recipe?.sampler === "anyflow6"
+        : recipe?.sampler === "anyflow6" || recipe?.sampler === "pika6"
           ? 6
           : 4;
-  const totalJobs = batch ? prompts.length * count : count;
+  const totalJobs = effectiveBatch ? prompts.length * count : count;
+
+  const effectiveAudioMode: VideoAudioMode = isSingleRefVideo
+    ? audioMode
+    : generateAudio
+      ? "generate"
+      : "none";
 
   let problem = "";
   if (!catalog || !recipe) {
     problem = error || "正在获取 Tela 配方目录…";
-  } else if (!catalog.choices.some((r) => matches(r, recipe))) {
+  } else if (!activeChoices.some((r) => matches(r, recipe))) {
     problem = "当前技术组合不可用，请恢复默认组合";
+  } else if (isFl2va && firstFrameFiles.length === 0) {
+    problem = "首尾帧图生模式请先上传首帧图片";
+  } else if (
+    isRef2va &&
+    refImageFiles.length === 0 &&
+    refVideoFiles.length === 0
+  ) {
+    problem = "多图与视频参考模式请至少上传 1 张参考图片或 1 段参考视频";
   } else if (
     recipe.upscaler === "relayvsr-x2" &&
     (width % 64 !== 0 || height % 64 !== 0 || width < 512 || height < 512)
@@ -145,20 +288,112 @@ export function TelaTab({
     problem = noiseProblem(draft, system?.hardware, count, true);
   }
 
+  function updateActiveRecipe(nextRecipe: VideoRecipe) {
+    if (isRef2va) {
+      onChange({
+        ...draft,
+        ref2vaRecipe: nextRecipe,
+        steps: null,
+        ref2vaCustomRecipe: custom,
+      });
+    } else {
+      onChange({
+        ...draft,
+        recipe: nextRecipe,
+        steps: null,
+        customRecipe: custom,
+      });
+    }
+  }
+
+  function switchVideoMode(nextMode: VideoCreationMode) {
+    if (nextMode === videoMode) return;
+    let nextRecipe = draft.recipe;
+    if (
+      nextMode === "fl2va" &&
+      nextRecipe?.decoder === "dwd" &&
+      catalog?.quality_tela
+    ) {
+      nextRecipe = catalog.quality_tela;
+    }
+    onChange({
+      ...draft,
+      videoMode: nextMode,
+      recipe: nextRecipe,
+      steps: null,
+      batch: nextMode === "t2v" ? draft.batch : false,
+    });
+  }
+
+  function insertPromptTag(tag: string) {
+    const el = promptRef.current;
+    const current = draft.prompt;
+    if (el && typeof el.selectionStart === "number") {
+      const start = el.selectionStart;
+      const end = el.selectionEnd ?? start;
+      const prefix = current.slice(0, start);
+      const suffix = current.slice(end);
+      const padLeft = prefix.length > 0 && !/\s$/.test(prefix) ? " " : "";
+      const padRight = suffix.length > 0 && !/^\s/.test(suffix) ? " " : " ";
+      const inserted = `${prefix}${padLeft}${tag}${padRight}${suffix}`;
+      onChange({ ...draft, prompt: inserted });
+      window.requestAnimationFrame(() => {
+        el.focus();
+        const pos = start + padLeft.length + tag.length + padRight.length;
+        el.setSelectionRange(pos, pos);
+      });
+      return;
+    }
+    const sep = current.trim().length > 0 ? " " : "";
+    onChange({ ...draft, prompt: `${current}${sep}${tag} ` });
+  }
+
   async function submit() {
     if (!recipe || busy || problem || !prompts.length) return;
     setBusy(true);
     let submitted = 0;
     try {
+      let firstFrameAssetId: string | null = null;
+      let lastFrameAssetId: string | null = null;
+      const refImageAssetIds: string[] = [];
+      const refVideoAssetIds: string[] = [];
+
+      if (isFl2va) {
+        const first = firstFrameFiles[0];
+        if (first) {
+          firstFrameAssetId = await resolveAssetId(first);
+        }
+        const last = lastFrameFiles[0];
+        if (last) {
+          lastFrameAssetId =
+            last === first && firstFrameAssetId
+              ? firstFrameAssetId
+              : await resolveAssetId(last);
+        }
+      } else if (isRef2va) {
+        for (const f of refImageFiles.slice(0, 4)) {
+          refImageAssetIds.push(await resolveAssetId(f));
+        }
+        for (const vf of refVideoFiles.slice(0, 2)) {
+          refVideoAssetIds.push(await resolveAssetId(vf));
+        }
+      }
+
       for (const text of prompts) {
         const noise = noiseParams(draft, count);
         const jobs = await submitTelaVideo({
           prompt: text,
+          mode: videoMode,
           recipe,
           width,
           height,
           duration_sec: durationSec,
-          generate_audio: generateAudio,
+          generate_audio: effectiveAudioMode !== "none",
+          audio_mode: effectiveAudioMode,
+          first_frame_asset_id: firstFrameAssetId,
+          last_frame_asset_id: lastFrameAssetId,
+          reference_image_asset_ids: refImageAssetIds,
+          reference_video_asset_ids: refVideoAssetIds,
           steps,
           count,
           ...noise,
@@ -167,12 +402,18 @@ export function TelaTab({
           submitted++;
           onSubmit(job, text, {
             tab: "tela",
+            video_mode: videoMode,
+            audio_mode: effectiveAudioMode,
             tela_recipe: recipe,
             width,
             height,
             duration_sec: durationSec,
             steps: job.total_steps,
-            generate_audio: generateAudio,
+            generate_audio: effectiveAudioMode !== "none",
+            ref_count: refImageAssetIds.length,
+            ref_video_count: refVideoAssetIds.length,
+            has_first_frame: firstFrameAssetId !== null,
+            has_last_frame: lastFrameAssetId !== null,
             ...readNoise(job.params_summary),
             quality_preset: inferVideoQualityPreset(width, height),
           });
@@ -216,31 +457,165 @@ export function TelaTab({
         disabled={busy}
         className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1.22fr)_minmax(320px,0.78fr)]"
       >
-        {/* 左侧：配方档位、提示词与高级自定义组合 */}
+        {/* 左侧：三模式切换、参考素材、配方档位与提示词 */}
         <div className="min-w-0 space-y-4">
+          {/* 3-way 视频创作模式切换 */}
+          <div
+            className="grid gap-2 sm:grid-cols-3"
+            role="radiogroup"
+            aria-label="视频创作模式"
+          >
+            {VIDEO_MODES.map(({ id, label, badge, desc, icon: Icon }) => {
+              const active = videoMode === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => switchVideoMode(id)}
+                  className={`flex flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition-colors ${
+                    active
+                      ? "border-primary bg-primary/8 ring-1 ring-primary/30"
+                      : "border-border bg-muted/20 hover:bg-muted/40"
+                  }`}
+                >
+                  <div className="flex w-full items-center justify-between gap-1.5">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold sm:text-sm">
+                      <Icon className="size-3.5 shrink-0 text-primary" />
+                      {label}
+                    </span>
+                    <span className="rounded bg-primary/12 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                      {badge}
+                    </span>
+                  </div>
+                  <span className="text-[11px] leading-snug text-muted-foreground">
+                    {desc}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-              <span>MiniMax-H3 视频 · Tela</span>
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-muted-foreground">
+              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-medium text-primary">
                 {recipe && catalog
                   ? `${catalog.labels[recipe.sampler]} · ${catalog.labels[recipe.decoder]}`
                   : "π-H3 1.5"}
               </span>
-              <span className="text-xs font-normal text-muted-foreground">
-                {durationSec} 秒 · 24 fps · {generateAudio ? "立体声" : "静音"}
+              <span>
+                {durationSec} 秒 · 24 fps ·{" "}
+                {effectiveAudioMode === "none"
+                  ? "静音"
+                  : effectiveAudioMode === "forced"
+                    ? "保留原声"
+                    : effectiveAudioMode === "auto" && isSingleRefVideo
+                      ? "自动保留原声"
+                      : "立体声"}
               </span>
             </div>
-            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground select-none">
-              <input
-                type="checkbox"
-                checked={batch}
-                onChange={(e) =>
-                  onChange({ ...draft, batch: e.target.checked })
-                }
-              />
-              <span>每行生成一条</span>
-            </label>
+            {videoMode === "t2v" && (
+              <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground select-none">
+                <input
+                  type="checkbox"
+                  checked={batch}
+                  onChange={(e) =>
+                    onChange({ ...draft, batch: e.target.checked })
+                  }
+                />
+                <span>每行生成一条</span>
+              </label>
+            )}
           </div>
+
+          {/* 首尾帧图生上传区 */}
+          {isFl2va && (
+            <div className="space-y-2.5 rounded-xl border bg-muted/20 p-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <FileDropZone
+                  label="首帧图片"
+                  hint="必填 · 锁定开场画面"
+                  accept="image/*"
+                  required
+                  files={firstFrameFiles}
+                  onChange={(files) =>
+                    onChange({ ...draft, firstFrameFiles: files })
+                  }
+                />
+                <FileDropZone
+                  label="尾帧图片（可选）"
+                  hint="锁定结尾过渡"
+                  accept="image/*"
+                  files={lastFrameFiles}
+                  onChange={(files) =>
+                    onChange({ ...draft, lastFrameFiles: files })
+                  }
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <span>
+                  复用 FL2VA INT8 + π-H3 1.5 4 步（Video VAE），首次使用会自动补齐 2.62 GiB Video VAE 编码器。
+                </span>
+                {firstFrameFiles.length === 1 && lastFrameFiles.length === 0 && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="h-6 gap-1 text-[11px]"
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        lastFrameFiles: [...firstFrameFiles],
+                      })
+                    }
+                  >
+                    <Repeat2 className="size-3" />
+                    首尾同图（无缝循环）
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Ref2VA 多图 + 参考视频上传区 */}
+          {isRef2va && (
+            <div className="space-y-2.5 rounded-xl border bg-muted/20 p-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <FileDropZone
+                  label="参考图片（主体 / 服装 / 场景）"
+                  hint="最多 4 张 · <Picture 1..4>"
+                  accept="image/*"
+                  multiple
+                  maxFiles={4}
+                  tagPrefix="Picture"
+                  onInsertTag={insertPromptTag}
+                  files={refImageFiles}
+                  onChange={(files) =>
+                    onChange({ ...draft, refImageFiles: files })
+                  }
+                />
+                <FileDropZone
+                  label="参考视频（动作 / 运镜 / 原片编辑）"
+                  hint="最多 2 段 · <Video 1..2>"
+                  accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm"
+                  multiple
+                  maxFiles={2}
+                  tagPrefix="Video"
+                  onInsertTag={insertPromptTag}
+                  files={refVideoFiles}
+                  onChange={(files) =>
+                    onChange({ ...draft, refVideoFiles: files })
+                  }
+                />
+              </div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                点击素材上的 <code className="font-mono text-primary">&lt;Picture N&gt;</code> /{" "}
+                <code className="font-mono text-primary">&lt;Video K&gt;</code>{" "}
+                标签可快速插入提示词（例如：用 &lt;Picture 1&gt; 中的人物替换 &lt;Video 1&gt; 的主角）。参考视频会自动按 24fps、长边 ≤1280px、≤15s 安全解码。
+              </p>
+            </div>
+          )}
 
           {catalog && recipe && (
             <div className="space-y-2 rounded-xl border bg-muted/20 p-3">
@@ -258,14 +633,7 @@ export function TelaTab({
                       size="sm"
                       variant={active ? "default" : "outline"}
                       aria-pressed={active}
-                      onClick={() =>
-                        onChange({
-                          ...draft,
-                          recipe: value,
-                          steps: null,
-                          customRecipe: custom,
-                        })
-                      }
+                      onClick={() => updateActiveRecipe(value)}
                       className="h-8 gap-1.5 text-xs"
                     >
                       <span>{name}</span>
@@ -287,7 +655,7 @@ export function TelaTab({
                     size="sm"
                     variant={matches(custom, recipe) ? "default" : "outline"}
                     aria-pressed={matches(custom, recipe)}
-                    onClick={() => onChange({ ...draft, recipe: custom })}
+                    onClick={() => updateActiveRecipe(custom)}
                     className="h-8 text-xs"
                   >
                     我的组合
@@ -295,9 +663,11 @@ export function TelaTab({
                 )}
               </div>
               <p className="text-[11px] text-muted-foreground">
-                {recipe.decoder === "dwd"
-                  ? "DWD 免视频 VAE 直出速度极快，偶尔可能出现额外人声或背景配乐；追求最佳音画质量推荐「高质量 · VAE FP16」。"
-                  : "同配方变更分辨率或时长无需重新装载权重，直接热复用驻留引擎。"}
+                {isRef2va
+                  ? "Ref2VA 与文生视频共享 32B W4A8 编码器与 VAE；在「权重缓存」弹窗中可提前预下载 Ref2VA 权重包。"
+                  : recipe.decoder === "dwd"
+                    ? "DWD 免视频 VAE 直出速度极快，偶尔可能出现额外人声或背景配乐；追求最佳音画质量推荐「高质量 · VAE FP16」。"
+                    : "同配方变更分辨率或时长无需重新装载权重，直接热复用驻留引擎。"}
               </p>
             </div>
           )}
@@ -305,18 +675,27 @@ export function TelaTab({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-muted-foreground">
-                画面、镜头与声音描述
+                {isRef2va
+                  ? "参考编排提示词（支持 <Picture 1..4> 与 <Video 1..2> 标签）"
+                  : isFl2va
+                    ? "画面动作、镜头演变与音效描述"
+                    : "画面、镜头与声音描述"}
               </span>
               {enhanceAction}
             </div>
             <Textarea
+              ref={promptRef}
               aria-label="Tela 视频提示词"
-              className="min-h-40 bg-background text-sm leading-6"
+              className="min-h-36 bg-background text-sm leading-6"
               value={prompt}
               placeholder={
-                batch
-                  ? "每行描述一个视频场景（最多 10 行），按顺序排队生成…"
-                  : "描述画面主体、动作节奏、运镜方式、光影氛围与立体声音效…"
+                isRef2va
+                  ? "例如：将 <Video 1> 中的主角替换为 <Picture 1> 的人物，保持原本的运镜轨迹、光影与现场声…"
+                  : isFl2va
+                    ? "描述从首帧开始的动作发展、镜头推进与环境声（如有尾帧可描述自然过渡过程）…"
+                    : effectiveBatch
+                      ? "每行描述一个视频场景（最多 10 行），按顺序排队生成…"
+                      : "描述画面主体、动作节奏、运镜方式、光影氛围与立体声音效…"
               }
               onChange={(e) => onChange({ ...draft, prompt: e.target.value })}
             />
@@ -335,9 +714,8 @@ export function TelaTab({
                 <StageSelectors
                   catalog={catalog}
                   recipe={recipe}
-                  onChange={(r) =>
-                    onChange({ ...draft, recipe: r, steps: null })
-                  }
+                  choicesOverride={activeChoices}
+                  onChange={(r) => updateActiveRecipe(r)}
                 />
               </div>
               {recipe.upscaler === "relayvsr-x2" && (
@@ -352,15 +730,14 @@ export function TelaTab({
                 variant="outline"
                 size="xs"
                 onClick={() =>
-                  onChange({
-                    ...draft,
-                    recipe: catalog.default_tela,
-                    steps: null,
-                    customRecipe: custom,
-                  })
+                  updateActiveRecipe(
+                    isRef2va ? catalog.ref2va_default : catalog.default_tela
+                  )
                 }
               >
-                恢复默认组合（π-H3 1.5 · 4步 VAE）
+                {isRef2va
+                  ? "恢复 Ref2VA 默认（AnyFlow 2.0 · 4步）"
+                  : "恢复默认组合（π-H3 1.5 · 4步 VAE）"}
               </Button>
             </details>
           )}
@@ -389,20 +766,52 @@ export function TelaTab({
             }
           />
 
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-3 py-2">
-            <span className="flex items-center gap-2 text-xs font-medium text-foreground">
-              <Volume2 className="size-3.5 text-primary" />
-              <span>同步立体声配音与音效</span>
-            </span>
-            <Switch
-              size="sm"
-              aria-label="同步立体声配音与音效"
-              checked={generateAudio}
-              onCheckedChange={(checked) =>
-                onChange({ ...draft, generateAudio: checked })
-              }
-            />
-          </div>
+          {isSingleRefVideo ? (
+            <div className="space-y-1.5 rounded-lg border border-border/80 bg-background px-3 py-2">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <Volume2 className="size-3.5 text-primary" />
+                <span>参考视频音轨策略</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {AUDIO_MODE_OPTIONS.map((opt) => (
+                  <Button
+                    key={opt.value}
+                    type="button"
+                    size="xs"
+                    variant={audioMode === opt.value ? "default" : "outline"}
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        audioMode: opt.value,
+                        generateAudio: opt.value !== "none",
+                      })
+                    }
+                    className="h-7 text-[11px]"
+                  >
+                    {opt.label}
+                  </Button>
+                ))}
+              </div>
+              <p className="text-[10px] text-muted-foreground">
+                单段含声参考视频默认保留原声；若原视频无声会自动降级为重配立体声。
+              </p>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-3 py-2">
+              <span className="flex items-center gap-2 text-xs font-medium text-foreground">
+                <Volume2 className="size-3.5 text-primary" />
+                <span>同步立体声配音与音效</span>
+              </span>
+              <Switch
+                size="sm"
+                aria-label="同步立体声配音与音效"
+                checked={generateAudio}
+                onCheckedChange={(checked) =>
+                  onChange({ ...draft, generateAudio: checked })
+                }
+              />
+            </div>
+          )}
 
           <BatchCountPicker
             unit="条"
@@ -451,7 +860,13 @@ export function TelaTab({
           >
             <Sparkles className="size-4" />
             <span>
-              {totalJobs > 1 ? `开始生成 ${totalJobs} 条视频` : "开始生成视频"}
+              {totalJobs > 1
+                ? `开始生成 ${totalJobs} 条视频`
+                : isRef2va
+                  ? "开始生成参考视频"
+                  : isFl2va
+                    ? "开始图生视频"
+                    : "开始生成视频"}
             </span>
           </Button>
 
@@ -470,7 +885,7 @@ export function TelaTab({
               )}
               <span>
                 {queue.tela_idle_s > 0
-                  ? `同组合热复用引擎，空闲 ${queue.tela_idle_s}s 后自动释放显存。`
+                  ? `同家族热复用引擎，空闲 ${queue.tela_idle_s}s 后自动释放显存。`
                   : "队列空闲时自动释放显存。"}
               </span>
             </div>

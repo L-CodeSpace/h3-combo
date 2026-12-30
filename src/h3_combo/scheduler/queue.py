@@ -418,8 +418,13 @@ class VramPriorityJobQueue:
             "variation_seed",
             "variation_strength",
             "generate_audio",
+            "audio_mode",
+            "mode",
             "match_ref_size",
             "ref_count",
+            "ref_video_count",
+            "has_first_frame",
+            "has_last_frame",
         ):
             val = payload.get(key)
             if val is not None and isinstance(val, (int, float, bool, str)):
@@ -952,6 +957,10 @@ class VramPriorityJobQueue:
         generate_audio = bool(rec.payload.get("generate_audio", not image))
         steps_override = rec.payload.get("steps")
         ref_paths = tuple(Path(p) for p in rec.payload.get("reference_image_paths", ()))
+        ref_video_paths = tuple(Path(p) for p in rec.payload.get("reference_video_paths", ()))
+        first_frame_raw = rec.payload.get("first_frame_path")
+        last_frame_raw = rec.payload.get("last_frame_path")
+        audio_mode_raw = rec.payload.get("audio_mode", "auto")
         try:
             metrics = self._tela.generate(
                 recipe,
@@ -968,6 +977,10 @@ class VramPriorityJobQueue:
                 variation_seed=rec.payload.get("variation_seed"),
                 variation_strength=int(rec.payload.get("variation_strength", 0)),
                 reference_paths=ref_paths,
+                reference_video_paths=ref_video_paths,
+                first_frame_path=Path(first_frame_raw) if first_frame_raw else None,
+                last_frame_path=Path(last_frame_raw) if last_frame_raw else None,
+                audio_mode=audio_mode_raw,
             )
         except InterruptedError:
             if not rec.cancel_event.is_set():

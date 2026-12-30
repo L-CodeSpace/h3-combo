@@ -226,7 +226,21 @@ class PromptSkillRegistry:
                 ),
             )
 
-        # 3. MiniMax-H3 Tela 视频（pi-H3 1.5 / AnyFlow 2.0）
+        # 3. MiniMax-H3 Ref2VA / 首尾帧图生视频
+        if ctx.mode == "video_edit" or ctx.ref_image_count > 0:
+            return (
+                "video_ref2va",
+                f"Tela Ref2VA / 图生参考 · {dur_short} · {audio_tag}",
+                ("video_base", "video_ref2va"),
+                (
+                    f"Active sub-mode: **Ref2VA / Image-Video Reference** over `{dur_str}s` "
+                    "for MiniMax-H3. Reference uploaded images as `<Picture 1..N>` and videos "
+                    "as `<Video 1..K>` (or describe continuation from opening/closing frames "
+                    "in FL2VA mode). Start directly with `integrated_multimodal_description:`."
+                ),
+            )
+
+        # 4. MiniMax-H3 Tela 文生视频（pi-H3 1.5 / AnyFlow 2.0）
         return (
             "video_t2va",
             f"Tela π-H3 1.5 视频 · {dur_short} · {audio_tag}",

@@ -72,14 +72,20 @@ export function WorkbenchCard({
 
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("tela");
   const [tela, setTela] = useState<TelaDraft>({
+    videoMode: "t2v",
     prompt: "",
     ...noiseDraft(),
     width: 1280,
     height: 768,
     durationSec: 5,
     generateAudio: true,
+    audioMode: "auto",
     steps: null,
     count: 1,
+    firstFrameFiles: [],
+    lastFrameFiles: [],
+    refImageFiles: [],
+    refVideoFiles: [],
     batch: false,
   });
 
@@ -142,17 +148,44 @@ export function WorkbenchCard({
       toast.warning("请先输入简短的画面想法再润色");
       return;
     }
-    setEnhancingMode("video_gen");
+    const mode: PromptEnhanceMode =
+      tela.videoMode === "t2v" ? "video_gen" : "video_edit";
+    setEnhancingMode(mode);
     try {
+      const visualInputs: PromptEnhanceVisualItem[] = [];
+      const refImages =
+        tela.videoMode === "fl2va"
+          ? [...tela.firstFrameFiles, ...tela.lastFrameFiles]
+          : tela.videoMode === "ref2va"
+            ? tela.refImageFiles
+            : [];
+      if (isExternalLlmReady && refImages.length > 0) {
+        for (let i = 0; i < Math.min(refImages.length, 4); i++) {
+          const file = refImages[i];
+          if (!file) continue;
+          const dataUrl = await compressImageFileForVision(file);
+          if (dataUrl) {
+            const label =
+              tela.videoMode === "fl2va"
+                ? i === 0
+                  ? "First Frame"
+                  : "Last Frame"
+                : `<Picture ${i + 1}>`;
+            visualInputs.push({ label, data_url: dataUrl });
+          }
+        }
+      }
       const resp = await enhancePrompt({
         prompt: trimmed,
-        mode: "video_gen",
+        mode,
         language: "auto",
         feature_id: "video_tela",
         width: tela.width,
         height: tela.height,
         duration_sec: tela.durationSec,
         generate_audio: tela.generateAudio,
+        ref_image_count: refImages.length,
+        visual_inputs: visualInputs,
       });
       setTela((prev) => ({ ...prev, prompt: resp.enhanced_prompt }));
       toast.success(
@@ -255,8 +288,12 @@ export function WorkbenchCard({
         }
 
         setActiveTab("tela");
+        const isRef2vaRecipe = p?.tela_recipe?.model === "tela-ref2va-int8";
+        const nextVideoMode =
+          p?.video_mode ?? (isRef2vaRecipe ? "ref2va" : "t2v");
         setTela((prev) => ({
           ...prev,
+          videoMode: nextVideoMode,
           prompt: entry.prompt || prev.prompt,
           ...noiseDraft(p, randomizeSeed),
           width: p?.width && p.width >= 256 ? p.width : prev.width,
@@ -271,8 +308,13 @@ export function WorkbenchCard({
             typeof p?.generate_audio === "boolean"
               ? p.generate_audio
               : prev.generateAudio,
+          audioMode: p?.audio_mode ?? prev.audioMode,
           steps: typeof p?.steps === "number" ? p.steps : null,
-          recipe: p?.tela_recipe ?? prev.recipe,
+          recipe: !isRef2vaRecipe && p?.tela_recipe ? p.tela_recipe : prev.recipe,
+          ref2vaRecipe:
+            isRef2vaRecipe && p?.tela_recipe
+              ? p.tela_recipe
+              : prev.ref2vaRecipe,
           batch: false,
         }));
         toast.success(
@@ -287,8 +329,14 @@ export function WorkbenchCard({
         target: ArtifactReuseTarget
       ) {
         try {
-          const extractFrame =
-            target === "ideogram-ref-frame" ? "last" : "none";
+          const isVideoArtifact = artifact.content_type.startsWith("video/");
+          const needsLastFrame =
+            target === "ideogram-ref-frame" ||
+            (isVideoArtifact &&
+              (target === "video-first-frame" ||
+                target === "video-last-frame" ||
+                target === "video-ref-image"));
+          const extractFrame = needsLastFrame ? "last" : "none";
           let zeroUploadAssetId: string | null = null;
           try {
             const rec = await createAssetFromArtifact(
@@ -301,37 +349,81 @@ export function WorkbenchCard({
             // 服务端未命中时回退前端下载
           }
 
-          let file: File;
-          if (extractFrame === "last" && zeroUploadAssetId) {
-            // 用轻量缩略图作为 UI 预览载体，实际提交走零上传 asset_id
-            const fallback = await fetchArtifactAsFile(artifact, jobId);
-            file = fallback.file;
-          } else {
-            const fetched = await fetchArtifactAsFile(artifact, jobId);
-            file = fetched.file;
-          }
+          const fetched = await fetchArtifactAsFile(artifact, jobId);
+          const file = fetched.file;
 
           if (zeroUploadAssetId) {
             serverAssetMapRef.current.set(file, zeroUploadAssetId);
           }
 
-          setActiveTab("image_tela");
-          setTelaImage((prev) => {
-            if (prev.refFiles.length >= 4) {
-              toast.warning("Ideogram 4.6 最多支持 4 张参考图");
-              return { ...prev, modelFamily: "ideogram-4.6" };
-            }
-            return {
+          if (target === "ideogram-ref" || target === "ideogram-ref-frame") {
+            setActiveTab("image_tela");
+            setTelaImage((prev) => {
+              if (prev.refFiles.length >= 4) {
+                toast.warning("Ideogram 4.6 最多支持 4 张参考图");
+                return { ...prev, modelFamily: "ideogram-4.6" };
+              }
+              return {
+                ...prev,
+                modelFamily: "ideogram-4.6",
+                refFiles: [...prev.refFiles, file].slice(0, 4),
+              };
+            });
+            toast.success(
+              extractFrame === "last"
+                ? "已抽取视频尾帧并加入 Ideogram 4.6 参考图"
+                : "已零上传加入 Ideogram 4.6 参考图"
+            );
+            scrollIntoViewSmooth();
+            return;
+          }
+
+          setActiveTab("tela");
+          if (target === "video-first-frame") {
+            setTela((prev) => ({
               ...prev,
-              modelFamily: "ideogram-4.6",
-              refFiles: [...prev.refFiles, file].slice(0, 4),
-            };
-          });
-          toast.success(
-            extractFrame === "last"
-              ? "已抽取视频尾帧并加入 Ideogram 4.6 参考图"
-              : "已零上传加入 Ideogram 4.6 参考图"
-          );
+              videoMode: "fl2va",
+              firstFrameFiles: [file],
+            }));
+            toast.success(
+              isVideoArtifact
+                ? "已抽取视频尾帧设为首帧（续写）"
+                : "已零上传设为图生视频首帧"
+            );
+          } else if (target === "video-last-frame") {
+            setTela((prev) => ({
+              ...prev,
+              videoMode: "fl2va",
+              lastFrameFiles: [file],
+            }));
+            toast.success("已零上传设为图生视频尾帧");
+          } else if (target === "video-ref-image") {
+            setTela((prev) => {
+              if (prev.refImageFiles.length >= 4) {
+                toast.warning("Ref2VA 最多支持 4 张参考图");
+                return { ...prev, videoMode: "ref2va" };
+              }
+              return {
+                ...prev,
+                videoMode: "ref2va",
+                refImageFiles: [...prev.refImageFiles, file].slice(0, 4),
+              };
+            });
+            toast.success("已加入 Ref2VA 参考图片槽位");
+          } else if (target === "video-ref-video") {
+            setTela((prev) => {
+              if (prev.refVideoFiles.length >= 2) {
+                toast.warning("Ref2VA 最多支持 2 段参考视频");
+                return { ...prev, videoMode: "ref2va" };
+              }
+              return {
+                ...prev,
+                videoMode: "ref2va",
+                refVideoFiles: [...prev.refVideoFiles, file].slice(0, 2),
+              };
+            });
+            toast.success("已零上传加入 Ref2VA 参考视频槽位");
+          }
           scrollIntoViewSmooth();
         } catch (err) {
           toast.error("引用产物失败", {
@@ -376,9 +468,10 @@ export function WorkbenchCard({
             {...telaControls}
             draft={tela}
             onChange={setTela}
+            resolveAssetId={resolveAssetId}
             enhanceAction={
               <EnhancePromptAction
-                mode="video_gen"
+                mode={tela.videoMode === "t2v" ? "video_gen" : "video_edit"}
                 enhancingMode={enhancingMode}
                 isExternalLlmReady={isExternalLlmReady}
                 promptLlmConfig={promptLlmConfig}
