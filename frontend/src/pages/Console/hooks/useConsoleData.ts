@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
+  cancelModelPrewarm,
   getModelResidency,
   getPromptLlmConfig,
   getSystemStatus,
+  prewarmModelToRam,
   subscribeActivityEvents,
   updatePromptLlmConfig,
 } from "../services/h3Api";
@@ -28,6 +30,7 @@ export function useConsoleData() {
   const [lastError, setLastError] = useState<string | null>(null);
 
   const prevPhaseRef = useRef<string | null>(null);
+  const prevPrewarmActiveRef = useRef<boolean>(false);
 
   const refreshAll = useCallback(async (silent = false) => {
     setIsRefreshing(true);
@@ -95,6 +98,54 @@ export function useConsoleData() {
     return () => window.clearInterval(interval);
   }, [activity?.overall_phase, refreshAll]);
 
+  // 后台内存预载进行中时每 2 秒轮询进度与内存页缓存变化，结束后弹出提示
+  const prewarmActive = Boolean(modelResidency?.prewarm?.active);
+  useEffect(() => {
+    const wasActive = prevPrewarmActiveRef.current;
+    prevPrewarmActiveRef.current = prewarmActive;
+    if (wasActive && !prewarmActive) {
+      const doneMsg = modelResidency?.prewarm?.message;
+      if (doneMsg && !doneMsg.includes("取消")) {
+        toast.success(doneMsg);
+      }
+      return;
+    }
+    if (!prewarmActive) return;
+    const interval = window.setInterval(() => {
+      void refreshAll(true);
+    }, 2000);
+    return () => window.clearInterval(interval);
+  }, [prewarmActive, modelResidency?.prewarm?.message, refreshAll]);
+
+  const handlePrewarmModel = useCallback(
+    async (modelId: string, shortLabel: string) => {
+      try {
+        const updated = await prewarmModelToRam(modelId);
+        setModelResidency(updated);
+        if (updated.prewarm?.active) {
+          toast.info(`已开始后台预载 ${shortLabel} 权重到内存（不影响当前生成）`);
+        } else if (updated.prewarm?.message) {
+          toast.info(updated.prewarm.message);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "发起内存预载失败";
+        toast.error(`预载 ${shortLabel} 失败`, { description: msg });
+      }
+    },
+    []
+  );
+
+  const handleCancelPrewarm = useCallback(async () => {
+    try {
+      const updated = await cancelModelPrewarm();
+      setModelResidency(updated);
+      toast.info("已取消后台内存预载");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "取消失败";
+      toast.error("取消内存预载失败", { description: msg });
+    }
+  }, []);
+
   const handleUpdatePromptLlm = useCallback(
     async (payload: PromptLlmConfigUpdatePayload) => {
       try {
@@ -121,5 +172,7 @@ export function useConsoleData() {
     lastError,
     refreshAll,
     handleUpdatePromptLlm,
+    handlePrewarmModel,
+    handleCancelPrewarm,
   };
 }

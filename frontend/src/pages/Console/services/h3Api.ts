@@ -235,6 +235,24 @@ export async function getModelResidency(): Promise<ModelResidencyResponse> {
   return data;
 }
 
+export async function prewarmModelToRam(
+  modelId: string
+): Promise<ModelResidencyResponse> {
+  const { data } = await apiRequest<ModelResidencyResponse>(
+    `/system/models/${encodeURIComponent(modelId)}/prewarm`,
+    { method: "POST" }
+  );
+  return data;
+}
+
+export async function cancelModelPrewarm(): Promise<ModelResidencyResponse> {
+  const { data } = await apiRequest<ModelResidencyResponse>(
+    "/system/models/prewarm/cancel",
+    { method: "POST" }
+  );
+  return data;
+}
+
 export async function fetchLiveQueue(): Promise<LiveQueueResponse> {
   const { data } = await apiRequest<LiveQueueResponse>("/system/queue");
   return data;

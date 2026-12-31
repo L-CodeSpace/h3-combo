@@ -21,7 +21,9 @@ function randomSeed(exclude: number, count: number) {
 }
 
 export function noiseDraft(p?: StoredJobParams, reroll = false): NoiseDraft {
-  const strength = p?.variation_strength ?? 0;
+  // 新建草稿默认开启随机创意度（100% 独立随机变化种子，兼容全模型与 Tela v0.6.3）；
+  // 回填历史作品（传入 p）时保留原任务记录的 variation_strength（缺失则视为 0）。
+  const strength = p === undefined ? 100 : (p.variation_strength ?? 0);
   const seed = p?.seed ?? 42;
   return {
     seed: String(reroll && !strength ? randomSeed(seed, 1) : seed),
@@ -30,7 +32,10 @@ export function noiseDraft(p?: StoredJobParams, reroll = false): NoiseDraft {
     variation: String(
       reroll && strength ? randomSeed(seed, 1) : p?.variation_seed ?? ""
     ),
-    variationLocked: strength > 0 && (reroll || p?.variation_seed != null),
+    variationLocked:
+      p !== undefined &&
+      strength > 0 &&
+      (reroll || p.variation_seed != null),
   };
 }
 
@@ -74,7 +79,7 @@ export function noiseProblem(
 
 export function noiseParams(d: NoiseDraft, count = 1) {
   const seed = d.locked ? Number(d.seed) : randomSeed(Number(d.variation), count);
-  if (!d.strength) return { seed };
+  if (!d.strength) return { seed, variation_strength: 0 };
   return {
     seed,
     variation_strength: d.strength,
@@ -149,11 +154,14 @@ export function TelaNoise({
     );
   }
 
-  let hint = "使用主种子，调高滑块生成微调变体。";
+  let hint = "已锁定主种子严格复现，调高滑块可开启随机创意。";
   if (!slerpSupported) {
-    hint = "Ideogram 4.6 支持 0% 主种子或 100% 变化种子切换。";
+    hint =
+      value.strength === 100
+        ? "默认 100% 每次随机出图；切回 0% 主种子可严格复现。"
+        : "Ideogram 4.6 支持 0% 主种子或 100% 变化种子切换。";
   } else if (value.strength === 100) {
-    hint = "仅使用变化种子。";
+    hint = "默认开启随机创意（每次自动抽新变化种子）；拉回 0% 可锁定主种子严格复现。";
   } else if (value.strength) {
     hint = "锁定主种子，调低比例可减小噪声变化。";
   }

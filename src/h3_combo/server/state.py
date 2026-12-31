@@ -106,6 +106,7 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         missing_weights_fn=_missing_weights_gib,
         prewarmer=prewarmer,
     )
+    prewarmer.set_gpu_busy_fn(lambda: queue.busy)
     return AppContainer(
         settings=cfg,
         hardware=hardware,

@@ -328,11 +328,46 @@ def release_tela_session(
     "/system/models",
     response_model=ModelResidencyResponse,
     operation_id="listModelResidency",
-    summary="查看各模型在显存/内存(热停泊与 Page Cache)/硬盘中的分布与切换预估时长",
+    summary="查看各模型在显存/内存(热停泊与 Page Cache)/硬盘中的分布、切换耗时与内存预载进度",
     tags=["系统状态"],
 )
 def list_model_residency(container: ContainerDep) -> ModelResidencyResponse:
     return container.queue.get_model_residency()
+
+
+@router.post(
+    "/system/models/{model_id}/prewarm",
+    response_model=ModelResidencyResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    operation_id="prewarmModelToRam",
+    summary="手动后台将指定模型权重预载入主机内存（Linux Page Cache，不占显存、支持并行推理）",
+    tags=["系统状态"],
+)
+def prewarm_model_to_ram(
+    model_id: str,
+    container: ContainerDep,
+) -> ModelResidencyResponse:
+    try:
+        return container.queue.start_manual_model_prewarm(model_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+
+
+@router.post(
+    "/system/models/prewarm/cancel",
+    response_model=ModelResidencyResponse,
+    operation_id="cancelModelPrewarm",
+    summary="取消当前正在进行的后台模型权重内存预载",
+    tags=["系统状态"],
+)
+def cancel_model_prewarm(container: ContainerDep) -> ModelResidencyResponse:
+    return container.queue.cancel_model_prewarm()
 
 
 @router.get(

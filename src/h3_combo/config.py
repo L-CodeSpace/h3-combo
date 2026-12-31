@@ -196,8 +196,14 @@ class LiveMemoryTelemetry(BaseModel):
 
     vram_allocated_gb: float = Field(description="当前整卡已用显存（GB，nvidia-smi 口径）。")
     vram_reserved_gb: float = Field(description="当前整卡已用显存（GB，与 allocated 保持同口径）。")
-    ram_used_gb: float = Field(description="当前系统已用内存（GB）。")
-    ram_available_gb: float = Field(description="当前系统可用内存（GB）。")
+    ram_total_gb: float = Field(default=0.0, description="宿主机物理总内存（GB）。")
+    ram_used_gb: float = Field(description="当前系统进程已用内存（GB，不含可回收页缓存）。")
+    ram_cached_gb: float = Field(
+        default=0.0,
+        description="Linux Page Cache + Buffers 页缓存占用（GB，含热缓存模型权重）。",
+    )
+    ram_free_gb: float = Field(default=0.0, description="真正未分配的物理空闲内存（GB）。")
+    ram_available_gb: float = Field(description="当前系统可用内存（GB，含可安全回收页缓存）。")
 
 
 def _probe_nvidia_smi() -> tuple[str, int, int, float] | None:
@@ -319,16 +325,24 @@ def device_used_mib() -> int:
 
 
 def sample_live_memory(cuda_available: bool) -> LiveMemoryTelemetry:
-    """采集实时 CUDA 显存与宿主机系统内存占用。"""
+    """采集实时 CUDA 显存与宿主机系统内存（总容量/进程占用/页缓存/纯空闲/可用）。"""
     vm = psutil.virtual_memory()
+    ram_total_gb = round(vm.total / (1024**3), 2)
     ram_used_gb = round(vm.used / (1024**3), 2)
     ram_available_gb = round(vm.available / (1024**3), 2)
+    raw_cached = int(getattr(vm, "cached", 0) or 0) + int(getattr(vm, "buffers", 0) or 0)
+    ram_cached_gb = round(max(0, raw_cached) / (1024**3), 2)
+    raw_free = int(getattr(vm, "free", vm.available) or 0)
+    ram_free_gb = round(max(0, raw_free) / (1024**3), 2)
 
     if not cuda_available:
         return LiveMemoryTelemetry(
             vram_allocated_gb=0.0,
             vram_reserved_gb=0.0,
+            ram_total_gb=ram_total_gb,
             ram_used_gb=ram_used_gb,
+            ram_cached_gb=ram_cached_gb,
+            ram_free_gb=ram_free_gb,
             ram_available_gb=ram_available_gb,
         )
 
@@ -339,6 +353,9 @@ def sample_live_memory(cuda_available: bool) -> LiveMemoryTelemetry:
     return LiveMemoryTelemetry(
         vram_allocated_gb=used_gb,
         vram_reserved_gb=used_gb,
+        ram_total_gb=ram_total_gb,
         ram_used_gb=ram_used_gb,
+        ram_cached_gb=ram_cached_gb,
+        ram_free_gb=ram_free_gb,
         ram_available_gb=ram_available_gb,
     )

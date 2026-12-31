@@ -12,7 +12,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import psutil
 
@@ -22,10 +22,16 @@ from h3_combo.tela_assets import Weight
 logger = logging.getLogger(__name__)
 
 Recipe = ImageRecipe | VideoRecipe
+PrewarmSource = Literal["auto", "manual"]
 
 DEFAULT_MIN_FREE_RAM_BYTES: int = 12 * 2**30
+DEFAULT_MANUAL_MIN_AVAILABLE_RAM_BYTES: int = 8 * 2**30
+DEFAULT_MANUAL_SKIP_HOT_RATIO: float = 0.90
 DEFAULT_CHUNK_BYTES: int = 8 * 1024 * 1024
+DEFAULT_BUSY_CHUNK_BYTES: int = 4 * 1024 * 1024
 DEFAULT_CHUNK_SLEEP_S: float = 0.005
+DEFAULT_BUSY_CHUNK_SLEEP_S: float = 0.012
+DEFAULT_IDLE_MANUAL_SLEEP_S: float = 0.002
 DEFAULT_DEDUP_TTL_S: float = 120.0
 DEFAULT_HOTNESS_CACHE_TTL_S: float = 3.0
 
@@ -213,23 +219,18 @@ def resolve_cached_weight_paths(recipe: Recipe) -> list[Path]:
 
 
 def _default_available_ram_bytes() -> int:
-    """返回真正未占用（不含可回收 Page Cache）的空闲物理内存，避免预热驱逐当前任务缓存。"""
+    """返回真正未占用（不含可回收 Page Cache）的空闲物理内存，避免自动预热驱逐当前任务缓存。"""
     vm = psutil.virtual_memory()
     return int(getattr(vm, "free", vm.available))
 
 
-class WeightPageCachePrewarmer:
-    """单后台守护线程的 Linux Page Cache 权重预热器。
+def _default_manual_available_ram_bytes() -> int:
+    """返回含可回收页缓存的可用内存（手动预载允许内核按 LRU 淘汰更久未用的旧模型缓存）。"""
+    return int(psutil.virtual_memory().available)
 
-    特性：
-    - 仅在真实 Linux CUDA 环境（`os.name == "posix"` 且 `not mock`）默认启用；
-      Windows 或 mock 模式下为安全 no-op（测试可通过 `enabled=True` 显式开启）。
-    - 预热每个文件前及分块读取期间持续校验可用物理内存 >= 15 GiB，
-      若内存吃紧、出现更新的预热目标或收到停止信号则立即中断。
-    - 优先调用 `os.posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED)` 并配合 8 MiB
-      低优先级限速顺序读入 Page Cache，避免抢占正在进行的 GPU 推理 I/O。
-    - 对 120 秒内已预热过的路径自动去重跳过。
-    """
+
+class WeightPageCachePrewarmer:
+    """单后台守护线程的 Linux Page Cache 权重预热器（支持队列自动预热 + 用户手动预载）。"""
 
     def __init__(
         self,
@@ -237,20 +238,31 @@ class WeightPageCachePrewarmer:
         mock: bool = False,
         enabled: bool | None = None,
         min_free_ram_bytes: int = DEFAULT_MIN_FREE_RAM_BYTES,
+        manual_min_available_ram_bytes: int = DEFAULT_MANUAL_MIN_AVAILABLE_RAM_BYTES,
         chunk_bytes: int = DEFAULT_CHUNK_BYTES,
         chunk_sleep_s: float = DEFAULT_CHUNK_SLEEP_S,
         dedup_ttl_s: float = DEFAULT_DEDUP_TTL_S,
         resolve_paths_fn: Callable[[Recipe], Sequence[Path]] | None = None,
         available_ram_fn: Callable[[], int] | None = None,
+        manual_available_ram_fn: Callable[[], int] | None = None,
+        is_gpu_busy_fn: Callable[[], bool] | None = None,
+        sample_file_ratio_fn: Callable[[Path], float | None] | None = None,
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
+        self._mock = bool(mock)
         self._enabled = (os.name == "posix" and not mock) if enabled is None else bool(enabled)
         self._min_free_ram_bytes = max(0, int(min_free_ram_bytes))
+        self._manual_min_available_ram_bytes = max(0, int(manual_min_available_ram_bytes))
         self._chunk_bytes = max(4096, int(chunk_bytes))
         self._chunk_sleep_s = max(0.0, float(chunk_sleep_s))
         self._dedup_ttl_s = max(0.0, float(dedup_ttl_s))
         self._resolve_paths_fn = resolve_paths_fn or resolve_cached_weight_paths
         self._available_ram_fn = available_ram_fn or _default_available_ram_bytes
+        self._manual_available_ram_fn = (
+            manual_available_ram_fn or _default_manual_available_ram_bytes
+        )
+        self._is_gpu_busy_fn = is_gpu_busy_fn
+        self._sample_file_ratio_fn = sample_file_ratio_fn or sample_file_page_cache_ratio
         self._clock = clock_fn or time.monotonic
 
         self._lock = threading.Lock()
@@ -260,8 +272,25 @@ class WeightPageCachePrewarmer:
 
         self._generation = 0
         self._pending_target: Recipe | None = None
+        self._pending_source: PrewarmSource = "auto"
+        self._pending_model_id: str | None = None
+        self._pending_label: str | None = None
+
         self._active_target: Recipe | None = None
+        self._active_source: PrewarmSource | None = None
+        self._active_model_id: str | None = None
+        self._active_label: str | None = None
+        self._active_gen = 0
         self._warming = False
+
+        self._current_file: str | None = None
+        self._files_done = 0
+        self._files_total = 0
+        self._bytes_done = 0
+        self._bytes_total = 0
+        self._speed_mib_s: float | None = None
+        self._message = ""
+        self._last_error: str | None = None
 
         self._warmed_at: dict[Path, float] = {}
         self._hotness_cache: dict[str, tuple[float, float]] = {}
@@ -269,6 +298,10 @@ class WeightPageCachePrewarmer:
         self._bytes_read = 0
         self._aborted_ram = 0
         self._aborted_superseded = 0
+
+    def set_gpu_busy_fn(self, fn: Callable[[], bool] | None) -> None:
+        with self._lock:
+            self._is_gpu_busy_fn = fn
 
     def get_hotness(self, recipe: Recipe) -> float | None:
         """带 3s TTL 缓存的 Page Cache 驻留率探测（零磁盘读取）。"""
@@ -281,6 +314,7 @@ class WeightPageCachePrewarmer:
         ratio = estimate_recipe_page_cache_hotness(
             recipe,
             resolve_paths_fn=self._resolve_paths_fn,
+            sample_fn=self._sample_file_ratio_fn,
         )
         if ratio is not None:
             with self._lock:
@@ -295,11 +329,55 @@ class WeightPageCachePrewarmer:
     def enabled(self) -> bool:
         return self._enabled
 
+    def status_snapshot(self) -> dict[str, Any]:
+        """返回面向 UI 与 /system/models 的实时内存预载进度快照。"""
+        with self._lock:
+            active_running = self._warming and self._active_gen == self._generation
+            active = active_running or self._pending_target is not None
+            source = (
+                self._active_source
+                if active_running
+                else (self._pending_source if self._pending_target is not None else None)
+            )
+            model_id = (
+                self._active_model_id
+                if active_running
+                else (self._pending_model_id if self._pending_target is not None else None)
+            )
+            label = (
+                self._active_label
+                if active_running
+                else (self._pending_label if self._pending_target is not None else None)
+            )
+            progress: float | None = None
+            if self._bytes_total > 0:
+                progress = round(min(1.0, max(0.0, self._bytes_done / self._bytes_total)), 4)
+            elif active:
+                progress = 0.0
+            return {
+                "active": active,
+                "source": source,
+                "model_id": model_id,
+                "model_label": label,
+                "current_file": self._current_file if active else None,
+                "files_done": self._files_done,
+                "files_total": self._files_total,
+                "bytes_done": self._bytes_done,
+                "bytes_total": self._bytes_total,
+                "progress": progress,
+                "speed_mib_s": (
+                    round(self._speed_mib_s, 1) if (active and self._speed_mib_s) else None
+                ),
+                "message": self._message,
+                "last_error": self._last_error,
+            }
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "enabled": self._enabled,
                 "warming": self._warming,
+                "active_source": self._active_source,
                 "active_target": self._active_target.label if self._active_target else None,
                 "files_warmed": self._files_warmed,
                 "bytes_read": self._bytes_read,
@@ -308,12 +386,25 @@ class WeightPageCachePrewarmer:
                 "dedup_entries": len(self._warmed_at),
             }
 
+    def _ensure_worker_locked(self) -> None:
+        if self._worker is None or not self._worker.is_alive():
+            self._worker = threading.Thread(
+                target=self._worker_loop,
+                name="h3-pagecache-prewarmer",
+                daemon=True,
+            )
+            self._worker.start()
+
     def schedule(self, recipe: Recipe) -> bool:
-        """提交下一模型预热目标；较新目标会自动抢占并取消尚未完成的旧预热。"""
+        """队列自动预热下一异模型；若用户手动预载正在进行则礼让不打断。"""
         if not self._enabled:
             return False
         with self._lock:
             if self._stopped:
+                return False
+            if (self._warming and self._active_source == "manual") or (
+                self._pending_target is not None and self._pending_source == "manual"
+            ):
                 return False
             if self._warming and self._active_target == recipe and self._pending_target is None:
                 return True
@@ -321,21 +412,58 @@ class WeightPageCachePrewarmer:
                 return True
             self._generation += 1
             self._pending_target = recipe
-            if self._worker is None or not self._worker.is_alive():
-                self._worker = threading.Thread(
-                    target=self._worker_loop,
-                    name="h3-pagecache-prewarmer",
-                    daemon=True,
-                )
-                self._worker.start()
+            self._pending_source = "auto"
+            self._pending_model_id = None
+            self._pending_label = recipe.label
+            self._ensure_worker_locked()
             self._cond.notify_all()
             return True
+
+    def schedule_manual(
+        self,
+        recipe: Recipe,
+        *,
+        model_id: str,
+        label: str,
+    ) -> dict[str, Any]:
+        """用户主动触发后台将指定模型权重读入 Linux Page Cache（支持并行推理时自适应节流）。"""
+        if not self._enabled and not self._mock:
+            with self._lock:
+                self._last_error = None
+                self._message = "当前非 Linux 环境，仅在 Linux / Colab CUDA 下支持内存页缓存预载。"
+            return self.status_snapshot()
+        with self._lock:
+            if self._stopped:
+                raise RuntimeError("内存预热器已停止。")
+            self._generation += 1
+            self._pending_target = recipe
+            self._pending_source = "manual"
+            self._pending_model_id = model_id
+            self._pending_label = label
+            self._current_file = None
+            self._files_done = 0
+            self._files_total = 0
+            self._bytes_done = 0
+            self._bytes_total = 0
+            self._speed_mib_s = None
+            self._last_error = None
+            self._message = f"准备预载 {label} 到内存…"
+            self._ensure_worker_locked()
+            self._cond.notify_all()
+        return self.status_snapshot()
 
     def cancel(self) -> None:
         """立即取消当前及待执行的预热任务（保持线程可继续接收后续任务）。"""
         with self._lock:
+            was_active = self._warming or self._pending_target is not None
             self._generation += 1
             self._pending_target = None
+            self._pending_model_id = None
+            self._pending_label = None
+            if was_active:
+                self._message = "已取消后台内存预载。"
+                self._speed_mib_s = None
+                self._current_file = None
             self._cond.notify_all()
 
     def stop(self, timeout_s: float = 2.0) -> None:
@@ -360,12 +488,18 @@ class WeightPageCachePrewarmer:
                 self._cond.wait(timeout=remaining)
             return True
 
-    def _has_ram_headroom(self) -> bool:
+    def _has_ram_headroom(self, source: PrewarmSource) -> bool:
         try:
-            avail = int(self._available_ram_fn())
+            if source == "manual":
+                current = int(self._manual_available_ram_fn())
+                threshold = self._manual_min_available_ram_bytes
+            else:
+                current = int(self._available_ram_fn())
+                threshold = self._min_free_ram_bytes
         except Exception:
             return False
-        return avail >= self._min_free_ram_bytes
+        else:
+            return current >= threshold
 
     def _is_superseded_or_stopped_locked(self, gen: int) -> bool:
         return self._stopped or self._generation != gen
@@ -387,84 +521,223 @@ class WeightPageCachePrewarmer:
                 if self._stopped:
                     self._warming = False
                     self._active_target = None
+                    self._active_source = None
+                    self._active_model_id = None
+                    self._active_label = None
                     self._cond.notify_all()
                     return
                 target = self._pending_target
+                source = self._pending_source
+                model_id = self._pending_model_id
+                label = self._pending_label or (target.label if target is not None else "")
                 self._pending_target = None
+                self._pending_model_id = None
+                self._pending_label = None
                 gen = self._generation
                 self._active_target = target
+                self._active_source = source
+                self._active_model_id = model_id
+                self._active_label = label
+                self._active_gen = gen
                 self._warming = True
 
             try:
                 if target is not None:
-                    self._warm_target(target, gen)
+                    self._warm_target(target, gen, source=source, label=label)
             except Exception as exc:
                 logger.debug("Page Cache 预热异常（已安全忽略）：%s", exc)
+                with self._lock:
+                    if not self._is_superseded_or_stopped_locked(gen):
+                        self._last_error = f"{type(exc).__name__}: {exc}"
+                        self._message = f"预载异常：{exc}"
             finally:
                 with self._lock:
                     self._warming = False
                     self._active_target = None
+                    self._active_source = None
+                    self._active_model_id = None
+                    self._active_label = None
+                    self._current_file = None
+                    self._speed_mib_s = None
                     self._cond.notify_all()
 
-    def _warm_target(self, recipe: Recipe, gen: int) -> None:
+    def _warm_mock_manual(self, gen: int, label: str) -> None:
+        """MOCK 模式下的轻量模拟预载，便于前端与单测验证进度与取消。"""
+        total = 4 * 1024 * 1024 * 1024
+        with self._lock:
+            self._files_total = 2
+            self._files_done = 0
+            self._bytes_total = total
+            self._bytes_done = 0
+            self._speed_mib_s = 512.0
+            self._message = f"正在模拟预载 {label} 到内存…"
+        for step in range(1, 5):
+            with self._lock:
+                if self._is_superseded_or_stopped_locked(gen):
+                    if not self._stopped:
+                        self._aborted_superseded += 1
+                    return
+                self._cond.wait(timeout=0.025)
+                if self._is_superseded_or_stopped_locked(gen):
+                    if not self._stopped:
+                        self._aborted_superseded += 1
+                    return
+                self._bytes_done = (total * step) // 4
+                self._files_done = 1 if step < 4 else 2
+                self._current_file = "mock_dit.safetensors" if step < 4 else "mock_vae.safetensors"
+        with self._lock:
+            if not self._is_superseded_or_stopped_locked(gen):
+                self._message = f"{label} 已模拟预载完成"
+
+    def _warm_target(
+        self,
+        recipe: Recipe,
+        gen: int,
+        *,
+        source: PrewarmSource,
+        label: str,
+    ) -> None:
+        if self._mock and not self._enabled:
+            self._warm_mock_manual(gen, label)
+            return
+
         try:
             paths = list(self._resolve_paths_fn(recipe))
         except Exception as exc:
             logger.debug("解析预热权重路径失败：%s", exc)
             return
 
+        valid_entries: list[tuple[Path, int]] = []
+        for raw_path in paths:
+            try:
+                resolved = raw_path.resolve()
+                if resolved.is_file():
+                    valid_entries.append((resolved, resolved.stat().st_size))
+            except OSError:
+                continue
+
+        total_bytes = sum(sz for _, sz in valid_entries)
+        with self._lock:
+            if self._is_superseded_or_stopped_locked(gen):
+                if not self._stopped:
+                    self._aborted_superseded += 1
+                return
+            self._files_total = len(valid_entries)
+            self._files_done = 0
+            self._bytes_total = total_bytes
+            self._bytes_done = 0
+            if source == "manual":
+                self._message = f"正在后台预载 {label} 到内存…"
+
         t0 = self._clock()
         warmed_files = 0
         warmed_bytes = 0
-        for raw_path in paths:
+        skipped_hot = 0
+        guard_gib = (
+            self._manual_min_available_ram_bytes if source == "manual" else self._min_free_ram_bytes
+        ) / 2**30
+        guard_name = "可用内存" if source == "manual" else "纯空闲内存"
+
+        for resolved, fsize in valid_entries:
             with self._lock:
                 if self._is_superseded_or_stopped_locked(gen):
                     if not self._stopped:
                         self._aborted_superseded += 1
                     return
-            if not self._has_ram_headroom():
+                self._current_file = resolved.name
+
+            # 手动预载时跳过已在 Page Cache >= 90% 的热文件（如共享 32B 文本编码器），避免无谓读盘
+            if source == "manual":
+                ratio = self._sample_file_ratio_fn(resolved)
+                if ratio is not None and ratio >= DEFAULT_MANUAL_SKIP_HOT_RATIO:
+                    skipped_hot += 1
+                    with self._lock:
+                        self._bytes_done = min(total_bytes, self._bytes_done + fsize)
+                        self._files_done += 1
+                    continue
+
+            if not self._has_ram_headroom(source):
                 with self._lock:
                     self._aborted_ram += 1
+                    if source == "manual":
+                        self._message = (
+                            f"预载 {label} 已暂停：{guard_name}低于 {guard_gib:.0f} GiB 安全底线"
+                        )
                 logger.info(
-                    "Page Cache 预热已跳过/停止（%s）：纯空闲内存低于 %.1f GiB 护栏",
-                    recipe.label,
-                    self._min_free_ram_bytes / 2**30,
+                    "Page Cache 预热已跳过/停止（%s，source=%s）：%s低于 %.1f GiB 护栏",
+                    label,
+                    source,
+                    guard_name,
+                    guard_gib,
                 )
                 return
+
             before_bytes = self._bytes_read
-            ok = self._warm_file(raw_path, gen)
-            warmed_bytes += max(0, self._bytes_read - before_bytes)
+            ok = self._warm_file(
+                resolved,
+                gen,
+                source=source,
+                label=label,
+                t0=t0,
+                warmed_bytes_before=warmed_bytes,
+                guard_gib=guard_gib,
+                guard_name=guard_name,
+            )
+            delta = max(0, self._bytes_read - before_bytes)
+            warmed_bytes += delta
             if not ok:
                 return
             warmed_files += 1
+            with self._lock:
+                self._files_done += 1
+            self.invalidate_hotness_cache()
+
+        elapsed = max(0.001, self._clock() - t0)
+        with self._lock:
+            if not self._is_superseded_or_stopped_locked(gen) and source == "manual":
+                if warmed_bytes > 0:
+                    self._message = (
+                        f"{label} 已载入内存（补读 {warmed_bytes / 2**30:.2f} GiB，"
+                        f"耗时 {elapsed:.1f}s）"
+                    )
+                elif skipped_hot > 0:
+                    self._message = f"{label} 权重已全部在内存中，无需重复读盘"
+                else:
+                    self._message = f"{label} 内存预载已完成"
         if warmed_bytes > 0:
             logger.info(
-                "Page Cache 预热完成（%s）：%d 个文件，%.2f GiB，耗时 %.2fs",
-                recipe.label,
+                "Page Cache 预热完成（%s，source=%s）：%d 个文件，%.2f GiB，耗时 %.2fs",
+                label,
+                source,
                 warmed_files,
                 warmed_bytes / 2**30,
-                max(0.0, self._clock() - t0),
+                elapsed,
             )
 
-    def _warm_file(self, raw_path: Path, gen: int) -> bool:
-        try:
-            resolved = raw_path.resolve()
-        except OSError:
-            return True
-        if not resolved.is_file():
-            return True
-
+    def _warm_file(
+        self,
+        resolved: Path,
+        gen: int,
+        *,
+        source: PrewarmSource,
+        label: str,
+        t0: float,
+        warmed_bytes_before: int,
+        guard_gib: float,
+        guard_name: str,
+    ) -> bool:
         now = self._clock()
         with self._lock:
             if self._is_superseded_or_stopped_locked(gen):
                 if not self._stopped:
                     self._aborted_superseded += 1
                 return False
-            if self._recently_warmed_locked(resolved, now):
+            if source == "auto" and self._recently_warmed_locked(resolved, now):
                 return True
 
         fadvise = getattr(os, "posix_fadvise", None)
         willneed = getattr(os, "POSIX_FADV_WILLNEED", None)
+        file_read = 0
 
         try:
             with resolved.open("rb") as fh:
@@ -478,22 +751,57 @@ class WeightPageCachePrewarmer:
                             if not self._stopped:
                                 self._aborted_superseded += 1
                             return False
-                    if not self._has_ram_headroom():
+                        busy_fn = self._is_gpu_busy_fn
+                    if not self._has_ram_headroom(source):
                         with self._lock:
                             self._aborted_ram += 1
+                            if source == "manual":
+                                self._message = (
+                                    f"预载 {label} 已暂停：{guard_name}低于 "
+                                    f"{guard_gib:.0f} GiB 护栏"
+                                )
                         return False
 
-                    chunk = fh.read(self._chunk_bytes)
+                    gpu_busy = False
+                    if busy_fn is not None:
+                        with contextlib.suppress(Exception):
+                            gpu_busy = bool(busy_fn())
+
+                    if source == "manual":
+                        eff_chunk = (
+                            min(self._chunk_bytes, DEFAULT_BUSY_CHUNK_BYTES)
+                            if gpu_busy
+                            else self._chunk_bytes
+                        )
+                        eff_sleep = (
+                            max(self._chunk_sleep_s, DEFAULT_BUSY_CHUNK_SLEEP_S)
+                            if gpu_busy
+                            else min(self._chunk_sleep_s, DEFAULT_IDLE_MANUAL_SLEEP_S)
+                        )
+                    else:
+                        eff_chunk = self._chunk_bytes
+                        eff_sleep = self._chunk_sleep_s
+
+                    chunk = fh.read(eff_chunk)
                     if not chunk:
                         break
+                    clen = len(chunk)
+                    file_read += clen
+                    elapsed = max(0.05, self._clock() - t0)
+                    speed = (warmed_bytes_before + file_read) / (1024 * 1024) / elapsed
                     with self._lock:
-                        self._bytes_read += len(chunk)
-                        if self._chunk_sleep_s > 0.0:
+                        self._bytes_read += clen
+                        self._bytes_done = min(
+                            max(self._bytes_total, self._bytes_done + clen),
+                            self._bytes_done + clen,
+                        )
+                        self._speed_mib_s = speed
+                        if eff_sleep > 0.0:
                             if self._is_superseded_or_stopped_locked(gen):
                                 if not self._stopped:
                                     self._aborted_superseded += 1
                                 return False
-                            self._cond.wait(timeout=self._chunk_sleep_s)
+                            self._cond.wait(timeout=eff_sleep)
         except OSError as exc:
             logger.debug("读取预热权重文件失败（%s）：%s", resolved.name, exc)
             return True

@@ -96,8 +96,13 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
           <ModelResidencyBar
             residency={consoleData.modelResidency}
             memory={consoleData.systemStatus?.memory}
+            hardware={consoleData.systemStatus?.hardware}
             isRefreshing={consoleData.isRefreshing}
             onRefresh={() => void consoleData.refreshAll(true)}
+            onPrewarmModel={(modelId, shortLabel) =>
+              void consoleData.handlePrewarmModel(modelId, shortLabel)
+            }
+            onCancelPrewarm={() => void consoleData.handleCancelPrewarm()}
             onSelectModel={(item) => {
               setActiveView("studio");
               const toastText = item.is_resident_vram

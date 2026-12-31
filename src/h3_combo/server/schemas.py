@@ -120,11 +120,21 @@ class TelaWeightPrefetchRequest(BaseModel):
 
 
 class TelaNoise(BaseModel):
-    """0% 使用主种子，100% 使用变化种子，中间值做球面插值（H3-Video / H3-Image on SM89）。"""
+    """0% 锁定主种子，100%（默认）每次自动使用独立变化种子，1～99% 球面插值（H3 on SM89）。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     seed: int = Field(default=42, ge=0, le=2**53 - 1, strict=True)
-    variation_strength: int = Field(default=0, ge=0, le=100, strict=True)
+    variation_strength: int = Field(
+        default=100,
+        ge=0,
+        le=100,
+        strict=True,
+        description=(
+            "随机创意度（0～100，默认 100 开启随机创意：每次自动使用独立变化种子，"
+            "兼容全部模型与显卡；设为 0 严格按主种子 seed 复现；"
+            "1～99 仅限 L4 SM 8.9 的 H3 模型做 SLERP 球面插值）。"
+        ),
+    )
     variation_seed: int | None = Field(default=None, ge=0, le=2**53 - 1, strict=True)
 
     def validate_seeds(self, count: int) -> None:

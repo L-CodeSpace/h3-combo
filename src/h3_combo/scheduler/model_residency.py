@@ -82,6 +82,7 @@ class ModelResidencyItem(BaseModel):
     )
     is_resident_vram: bool = False
     is_parked_ram: bool = False
+    can_prewarm: bool = False
     ram_cached_pct: float = Field(ge=0.0, le=100.0)
     disk_only_pct: float = Field(ge=0.0, le=100.0)
     ram_cached_gib: float = Field(ge=0.0)
@@ -97,6 +98,26 @@ class ModelResidencyItem(BaseModel):
     components: tuple[ModelWeightComponent, ...] = ()
 
 
+class ModelPrewarmStatus(BaseModel):
+    """后台手动或自动将模型权重预载到 Linux Page Cache 内存的实时进度快照。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    active: bool = False
+    source: Literal["auto", "manual"] | None = None
+    model_id: str | None = None
+    model_label: str | None = None
+    current_file: str | None = None
+    files_done: int = 0
+    files_total: int = 0
+    bytes_done: int = 0
+    bytes_total: int = 0
+    progress: float | None = None
+    speed_mib_s: float | None = None
+    message: str = ""
+    last_error: str | None = None
+
+
 class ModelResidencyResponse(BaseModel):
     """按 显存 → 内存 → 内存+硬盘 → 硬盘 → 未下载 排序的全部可切换模型列表。"""
 
@@ -105,6 +126,7 @@ class ModelResidencyResponse(BaseModel):
     page_cache_probe_supported: bool = Field(
         description="当前系统是否支持 Linux mincore(2) 内存页缓存探测（Windows/Mock 为 false）。"
     )
+    prewarm: ModelPrewarmStatus = Field(default_factory=ModelPrewarmStatus)
     models: tuple[ModelResidencyItem, ...] = ()
 
 
@@ -186,6 +208,14 @@ _DEFAULT_MODEL_SLOTS: tuple[_ModelSlotSpec, ...] = (
 )
 
 
+_MODEL_SLOT_MAP: dict[str, _ModelSlotSpec] = {s.slot_id: s for s in _DEFAULT_MODEL_SLOTS}
+
+
+def resolve_model_slot(slot_id: str) -> _ModelSlotSpec | None:
+    """按模型槽位 ID 返回对应的标准配方定义。"""
+    return _MODEL_SLOT_MAP.get(slot_id)
+
+
 def _match_resident_slot(recipe: Recipe) -> str:
     if isinstance(recipe, ImageRecipe):
         return "ideogram_46" if recipe.model == "ideogram-4.6" else "h3_image"
@@ -256,6 +286,7 @@ def build_model_residency_snapshot(
     tela_resident: bool,
     tela_parked: bool,
     estimator: QueueTimingEstimator,
+    prewarm_status: dict[str, Any] | None = None,
     mock: bool = False,
     lookup_cached_fn: Callable[[Weight], Path | None] | None = None,
     sample_ram_fn: Callable[[Path], float | None] | None = None,
@@ -403,6 +434,7 @@ def build_model_residency_snapshot(
             missing_gib=missing_gib,
         )
 
+        can_prewarm = not is_vram and not is_parked and missing_bytes == 0 and ram_pct < 95.0
         item = ModelResidencyItem(
             id=slot.slot_id,
             name=slot.name,
@@ -416,6 +448,7 @@ def build_model_residency_snapshot(
             state_label=state_label,
             is_resident_vram=is_vram,
             is_parked_ram=is_parked,
+            can_prewarm=can_prewarm,
             ram_cached_pct=ram_pct,
             disk_only_pct=disk_only_pct,
             ram_cached_gib=ram_gib,
@@ -438,7 +471,13 @@ def build_model_residency_snapshot(
         items.append((sort_key, item))
 
     items.sort(key=lambda pair: pair[0])
+    prewarm = (
+        ModelPrewarmStatus.model_validate(prewarm_status)
+        if prewarm_status is not None
+        else ModelPrewarmStatus()
+    )
     return ModelResidencyResponse(
         page_cache_probe_supported=probe_supported,
+        prewarm=prewarm,
         models=tuple(item for _, item in items),
     )

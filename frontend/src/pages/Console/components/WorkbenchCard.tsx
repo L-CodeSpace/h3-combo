@@ -1096,6 +1096,19 @@ export function WorkbenchCard({
           return [w, h];
         };
 
+        // 同 Seed 高清精绘时精确继承原草图实际使用的种子：
+        // 若草图在默认 100% 创意度下由 variation_seed 驱动，将其提升为锁定主种子（strength=0）。
+        const refineNoise =
+          p?.variation_strength === 100 && p.variation_seed != null
+            ? {
+                seed: String(p.variation_seed),
+                locked: true,
+                strength: 0,
+                variation: "",
+                variationLocked: false,
+              }
+            : noiseDraft(p, false);
+
         if (tier === "2k" || tier === "4k") {
           const [nextW, nextH] = scaleToArea(
             tier === "4k" ? 3072 * 3072 : 2048 * 2048,
@@ -1110,8 +1123,7 @@ export function WorkbenchCard({
             modelFamily: "tela-image",
             prompt: entry.prompt || prev.prompt,
             dynamicPrompts: false,
-            ...noiseDraft(p, false),
-            strength: 0,
+            ...refineNoise,
             width: nextW,
             height: nextH,
             count: 1,
@@ -1155,8 +1167,7 @@ export function WorkbenchCard({
           videoMode: nextMode,
           prompt: entry.prompt || prev.prompt,
           dynamicPrompts: false,
-          ...noiseDraft(p, false),
-          strength: 0,
+          ...refineNoise,
           width: nextW,
           height: nextH,
           durationSec: Math.max(5, Math.round(p?.duration_sec ?? 5)),

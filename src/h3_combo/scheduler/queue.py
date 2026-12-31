@@ -66,6 +66,7 @@ from h3_combo.scheduler.history_store import (
 from h3_combo.scheduler.model_residency import (
     ModelResidencyResponse,
     build_model_residency_snapshot,
+    resolve_model_slot,
 )
 from h3_combo.scheduler.prewarmer import WeightPageCachePrewarmer
 from h3_combo.tela_session import TelaSession
@@ -1310,8 +1311,38 @@ class VramPriorityJobQueue:
             tela_resident=resident,
             tela_parked=parked,
             estimator=estimator,
+            prewarm_status=self._prewarmer.status_snapshot(),
             mock=is_mock,
         )
+
+    def start_manual_model_prewarm(self, model_id: str) -> ModelResidencyResponse:
+        """手动触发后台将指定模型权重读入 Linux Page Cache（支持与当前推理任务并行执行）。"""
+        slot = resolve_model_slot(model_id)
+        if slot is None:
+            raise KeyError(f"未知模型槽位：{model_id}")
+        current = self.get_model_residency()
+        matched = next((m for m in current.models if m.id == model_id), None)
+        if matched is not None:
+            if matched.is_resident_vram:
+                raise ValueError(f"{matched.short_label} 当前已在显存中，无需预载到内存。")
+            if matched.is_parked_ram:
+                raise ValueError(f"{matched.short_label} 已完整热停泊在主机内存中，无需重复预载。")
+            if matched.missing_gib > 0.01:
+                raise ValueError(
+                    f"{matched.short_label} 本地磁盘缺失 {matched.missing_gib:.1f} GiB 权重，"
+                    "请先在顶部「权重预下载」中拉取到本地。"
+                )
+        self._prewarmer.schedule_manual(
+            slot.recipe,
+            model_id=slot.slot_id,
+            label=slot.short_label,
+        )
+        return self.get_model_residency()
+
+    def cancel_model_prewarm(self) -> ModelResidencyResponse:
+        """立即取消正在进行的后台内存预载。"""
+        self._prewarmer.cancel()
+        return self.get_model_residency()
 
     def get_live_queue_view(
         self,

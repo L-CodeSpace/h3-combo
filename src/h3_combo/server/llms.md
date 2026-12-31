@@ -12,7 +12,7 @@
 
 ## Capabilities
 1. **Image Generation (`POST /jobs/image/tela`, batch `count: 1..10`)**
-   - `tela-image` (MiniMax H3-Image, default): up to 16.82 MP (width/height multiples of 32), fixed 6 steps, SLERP `variation_strength: 0..100`.
+   - `tela-image` (MiniMax H3-Image, default): up to 16.82 MP (width/height multiples of 32), fixed 6 steps, `variation_strength: 0..100` (default `100`: fresh random `variation_seed` per request; set `0` for strict `seed` reproducibility; `1..99` SLERP on L4 SM89).
    - `ideogram-4.6` (Ideogram 4.6 dev): typography & 1..4 reference image editing (`reference_asset_ids`, `match_ref_size`, `steps: 4..24`, width/height multiples of 16).
    - Optional transparent PNG cutout (zero-PyTorch ONNX Runtime, async GPU/CPU pipeline overlap during batch generation + auto-park CUDA acceleration for idle batch matting): set `remove_background: true` and `matting_model: "ben2" | "birefnet"` (keeps original PNG + outputs `output_transparent.png`).
 2. **Video Generation (`POST /jobs/video/tela`, batch `count: 1..4`; `POST /jobs/batch-fl2va`, batch 1..10 images)**
@@ -90,7 +90,8 @@ POST /jobs/image/tela
 
 ## Operational Endpoints
 - `GET /tips.md` — full Markdown usage tips, L4 benchmarks, and underlying engineering rationale.
-- `GET /system/models` — list all switchable models sorted by VRAM → RAM (hot-parked & Linux Page Cache) → Hybrid (partial RAM / partial Disk) → Disk → Not Downloaded, with per-file RAM % and switch ETA.
+- `GET /system/models` — list all switchable models sorted by VRAM → RAM (hot-parked & Linux Page Cache) → Hybrid (partial RAM / partial Disk) → Disk → Not Downloaded, with per-file RAM %, switch ETA, and live `prewarm` status.
+- `POST /system/models/{model_id}/prewarm` & `POST /system/models/prewarm/cancel` — manually preload a cached model's weights into host RAM (Linux Page Cache, `available >= 8 GiB` guard, adaptive I/O pacing while GPU is busy, skips files already ≥90% in RAM) so you can warm up the next video model while generating images.
 - `GET /system/queue` — inspect live affinity-ordered running & queued tasks (with privacy redaction and `can_cancel`).
 - `POST /system/queue/estimate` — side-effect-free pre-submit model switch, wait, and ETA estimate.
 - `GET /benchmarks/options` — list all supported video/image presets and valid `recipe` combinations.

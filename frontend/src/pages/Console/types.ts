@@ -92,7 +92,10 @@ export interface HardwareProfile {
 export interface LiveMemoryTelemetry {
   vram_allocated_gb: number;
   vram_reserved_gb: number;
+  ram_total_gb?: number;
   ram_used_gb: number;
+  ram_cached_gb?: number;
+  ram_free_gb?: number;
   ram_available_gb: number;
 }
 
@@ -133,6 +136,7 @@ export interface ModelResidencyItem {
   state_label: string;
   is_resident_vram: boolean;
   is_parked_ram: boolean;
+  can_prewarm?: boolean;
   ram_cached_pct: number;
   disk_only_pct: number;
   ram_cached_gib: number;
@@ -146,8 +150,25 @@ export interface ModelResidencyItem {
   components: ModelWeightComponent[];
 }
 
+export interface ModelPrewarmStatus {
+  active: boolean;
+  source: "auto" | "manual" | null;
+  model_id: string | null;
+  model_label: string | null;
+  current_file: string | null;
+  files_done: number;
+  files_total: number;
+  bytes_done: number;
+  bytes_total: number;
+  progress: number | null;
+  speed_mib_s: number | null;
+  message: string;
+  last_error: string | null;
+}
+
 export interface ModelResidencyResponse {
   page_cache_probe_supported: boolean;
+  prewarm?: ModelPrewarmStatus;
   models: ModelResidencyItem[];
 }
 
