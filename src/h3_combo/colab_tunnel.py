@@ -60,20 +60,14 @@ def open_tunnel(port: int, provider: str) -> str:
                 share_server_tls_certificate=None,
             )
         )
-    if provider == "ngrok":
-        ngrok = importlib.import_module("pyngrok.ngrok")
-        token = os.environ.pop("NGROK_AUTHTOKEN", "").strip()
-        if token:
-            ngrok.set_auth_token(token)
-        return str(ngrok.connect(port, bind_tls=True).public_url)
     raise ValueError(f"不支持的反向代理类型 {provider}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("provider", choices=("cloudflare", "gradio", "ngrok"))
+    parser.add_argument("provider", choices=("cloudflare", "gradio"))
     parser.add_argument("port", type=int)
     args = parser.parse_args()
     print("H3_TUNNEL_URL=" + open_tunnel(args.port, args.provider), flush=True)
-    # Gradio 和 ngrok 的客户端会随所属 Python 进程退出。
+    # Gradio 的隧道客户端会随所属 Python 进程退出。
     sys.stdin.readline()

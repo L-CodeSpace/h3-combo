@@ -6,13 +6,11 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from h3_combo.benchmark import COMPARISONS, default_runs
 from h3_combo.benchmark_recipes import (
     ALL_VIDEO_SUPPORTED,
     DEFAULT_TELA,
     IMAGE_QUALITY,
     IMAGE_SPARK_MIN_PIXELS,
-    MAX_RECIPES,
     REF2VA_DEFAULT,
     REF2VA_SUPPORTED,
     SUPPORTED,
@@ -481,70 +479,8 @@ class TelaVideoRequest(TelaNoise):
             if self.audio_mode == "forced" and not can_force_audio:
                 raise ValueError("保留原声（forced）仅在单独附带 1 段参考视频或 1 段参考音频时可用")
 
-        w, h = self.resolved_size
-        if recipe.upscaler == "relayvsr-x2" and (w % 64 != 0 or h % 64 != 0 or w < 512 or h < 512):
-            raise ValueError("RelayVSR ×2 需要宽高均为 64 的倍数且不小于 512 px")
         if "\x00" in self.prompt:
             raise ValueError("提示词不支持空字符")
-        return self
-
-
-class BenchmarkRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    profile: str = Field(default="tela-pih3", json_schema_extra={"enum": [*COMPARISONS, "custom"]})
-    combinations: tuple[VideoRecipe, ...] | None = Field(
-        default=None, min_length=1, max_length=MAX_RECIPES
-    )
-    resolution: Literal["480p", "720p"] | None = None
-    prompt_mode: Literal["varied", "cache"] = Field(
-        default="varied", description="varied 固定种子逐轮换提示词，cache 固定提示词逐轮换种子。"
-    )
-    runs: int = Field(
-        default_factory=lambda data: default_runs(
-            data.get("profile", ""), data.get("prompt_mode", "")
-        ),
-        ge=1,
-        le=5,
-        strict=True,
-        description="custom 默认单轮，其余方案与缓存测试至少两轮。",
-    )
-    prompts: (
-        tuple[
-            Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)],
-            ...,
-        ]
-        | None
-    ) = Field(
-        default=None,
-        min_length=1,
-        max_length=5,
-        description="按轮次填写。缓存模式只填一条，省略使用内置样本。",
-    )
-
-    @model_validator(mode="after")
-    def validate_comparison(self) -> BenchmarkRequest:
-        if self.profile == "custom":
-            if not self.combinations or not self.resolution:
-                raise ValueError("自定义测试需要指定分辨率和组合")
-            if len(set(self.combinations)) != len(self.combinations):
-                raise ValueError("存在重复组合，请修改或移除")
-            for i, recipe in enumerate(self.combinations, 1):
-                if recipe not in SUPPORTED:
-                    raise ValueError(f"第 {i} 组的推理阶段不兼容")
-                recipe.validate_resolution(self.resolution)
-        elif self.combinations is not None or self.resolution is not None:
-            raise ValueError("仅自定义测试可设置组合或分辨率")
-        elif self.profile not in COMPARISONS:
-            raise ValueError("未知的 Tela 对比方案")
-        if self.runs < default_runs(self.profile, self.prompt_mode):
-            raise ValueError("仅 custom 非缓存测试允许每组一轮")
-        if self.prompts is not None:
-            expected = 1 if self.prompt_mode == "cache" else self.runs
-            if len(self.prompts) != expected or len(set(self.prompts)) != expected:
-                raise ValueError(f"当前模式需要 {expected} 条不同的提示词")
-            if any("\x00" in prompt for prompt in self.prompts):
-                raise ValueError("提示词不支持空字符")
         return self
 
 
@@ -809,7 +745,6 @@ __all__ = [
     "AssetRecord",
     "BatchDeleteJobsRequest",
     "BatchDeleteJobsResponse",
-    "BenchmarkRequest",
     "InterpolateVideoRequest",
     "JobArtifactsResponse",
     "JobListResponse",

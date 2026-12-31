@@ -764,8 +764,7 @@ class TelaSession:
         start = time.monotonic()
         image = isinstance(recipe, ImageRecipe)
         is_ideogram = isinstance(recipe, ImageRecipe) and recipe.model == "ideogram-4.6"
-        relay_x2 = isinstance(recipe, VideoRecipe) and recipe.upscaler == "relayvsr-x2"
-        key: tuple[Any, ...] = (is_ideogram, relay_x2, False)
+        key: tuple[Any, ...] = (is_ideogram, False)
         init_params: dict[str, Any] = {
             "hf_token": self.hf_token,
             "tela_cache_dir": _owner_cache_dir(self.cache_dir, None),
@@ -835,7 +834,6 @@ class TelaSession:
         start = time.monotonic()
         image = isinstance(recipe, ImageRecipe)
         is_ideogram = isinstance(recipe, ImageRecipe) and recipe.model == "ideogram-4.6"
-        relay_x2 = isinstance(recipe, VideoRecipe) and recipe.upscaler == "relayvsr-x2"
         eff_steps = steps if steps is not None else recipe.steps
         needs_slerp = (0 < variation_strength < 100) and not is_ideogram
         # 同模型家族跨用户共享常驻 CUDA 子进程与持久化文本编码缓存：
@@ -845,11 +843,11 @@ class TelaSession:
         reuse_existing = (
             self.ready
             and self.key is not None
-            and self.key[:2] == (is_ideogram, relay_x2)
-            and (not needs_slerp or bool(self.key[2]))
+            and self.key[0] == is_ideogram
+            and (not needs_slerp or bool(self.key[1]))
         )
-        eff_slerp = bool(self.key[2]) if (reuse_existing and self.key is not None) else needs_slerp
-        key: tuple[Any, ...] = (is_ideogram, relay_x2, eff_slerp)
+        eff_slerp = bool(self.key[1]) if (reuse_existing and self.key is not None) else needs_slerp
+        key: tuple[Any, ...] = (is_ideogram, eff_slerp)
         init_params: dict[str, Any] = {
             "hf_token": self.hf_token,
             "tela_cache_dir": _owner_cache_dir(self.cache_dir, None),
@@ -957,9 +955,8 @@ def pool_slot_key(recipe: Recipe) -> PoolSlotKey:
         if recipe.model == "ideogram-4.6":
             return ("ideogram", "ideogram-4.6", "vae")
         return ("h3", recipe.model, "vae")
-    proc_group = "h3_relay" if recipe.upscaler == "relayvsr-x2" else "h3"
     dec_kind = "dwd" if recipe.decoder == "dwd" else "vae"
-    return (proc_group, recipe.model, dec_kind)
+    return ("h3", recipe.model, dec_kind)
 
 
 def estimate_slot_parked_ram_gib(recipe: Recipe) -> float:
@@ -970,8 +967,6 @@ def estimate_slot_parked_ram_gib(recipe: Recipe) -> float:
         if recipe.model == "tela-image-w4a8":
             return 11.5
         return 20.0
-    if recipe.upscaler == "relayvsr-x2":
-        return 25.0
     if recipe.model in (
         "tela-w4a8",
         "tela-ref2va-w4a8",
@@ -988,8 +983,6 @@ def _is_tight_vram_job(recipe: Recipe, size: tuple[int, int]) -> bool:
     """高显存峰值任务（22.5 GiB L4 下需收缩多余停泊进程的 0.21 GiB CUDA 上下文）。"""
     if isinstance(recipe, ImageRecipe):
         return recipe.model == "tela-image" and (size[0] * size[1] > 4_200_000)
-    if recipe.upscaler == "relayvsr-x2":
-        return True
     return recipe.model in ("tela-ref2va-int8", "tela-ref2va-singularity-v3")
 
 

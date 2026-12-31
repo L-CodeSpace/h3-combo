@@ -177,18 +177,6 @@ class BatchFl2vaRequest(BaseModel):
             raise ValueError("批量图生视频请使用标准 FL2VA 配方（π-H3 1.5 / AnyFlow 2.0）")
         if recipe.decoder == "dwd":
             raise ValueError("首尾帧图生模式不支持 DWD 免解码，请切换为 Video VAE（高质量档）")
-        if (
-            recipe.upscaler == "relayvsr-x2"
-            and self.width is not None
-            and self.height is not None
-            and (
-                self.width < 512
-                or self.height < 512
-                or self.width % 64 != 0
-                or self.height % 64 != 0
-            )
-        ):
-            raise ValueError("开启 RelayVSR ×2 时，宽高须为 64 的倍数且 ≥ 512 px")
         return self
 
 
@@ -550,8 +538,6 @@ def batch_submit_fl2va(
 ) -> BatchFl2vaResponse:
     """按所选已完成图片任务直接从磁盘零上传入队 FL2VA 视频任务，依托同主干亲和队列连续生成。"""
     recipe = body.resolved_recipe
-    align = 64 if recipe.upscaler == "relayvsr-x2" else 32
-    min_dim = 512 if recipe.upscaler == "relayvsr-x2" else 256
     fixed_size: tuple[int, int] | None = (
         (body.width, body.height)
         if body.width is not None and body.height is not None
@@ -594,8 +580,8 @@ def batch_submit_fl2va(
             w, h = _compute_aspect_aligned_size(
                 input_path,
                 resolution=body.resolution,
-                align=align,
-                min_dim=min_dim,
+                align=32,
+                min_dim=256,
             )
         eligible.append((jid, input_path, w, h))
 

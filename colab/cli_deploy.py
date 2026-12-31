@@ -383,7 +383,6 @@ def main() -> None:
     repo = _env("GITHUB_REPO", "L-CodeSpace/h3-combo")
     port = int(_env("H3_PORT", "8000"))
     tunnel_provider = _env("TUNNEL_PROVIDER", "cloudflare")
-    ngrok_token = _env("NGROK_AUTHTOKEN")
     tunnel_json_path = Path(_env("TUNNEL_JSON_PATH", "/content/tunnel_url.json"))
 
     cache_root = Path(_env("H3_CACHE_DIR", "/content/h3_combo_cache"))
@@ -427,7 +426,7 @@ def main() -> None:
     threading.Thread(target=_watch_exit, daemon=True).start()
     runtime.wait_ready()
 
-    public_url = runtime.open_tunnel(port, tunnel_provider, ngrok_token)
+    public_url = runtime.open_tunnel(port, tunnel_provider)
     _atomic_write_json(
         tunnel_json_path,
         {

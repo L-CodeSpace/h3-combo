@@ -6,7 +6,6 @@ import contextlib
 import importlib
 import json
 import os
-import shutil
 import signal
 import socket
 import subprocess
@@ -15,11 +14,9 @@ import time
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 UV_RUN = ["uv", "run", "--locked", "--extra", "colab"]
-BENCHMARK_DIR = Path("/content/h3_benchmarks")
 TUNNEL_LOG = Path("/content/h3_combo_tunnel.log")
 TUNNEL_URL_JSON = Path("/content/tunnel_url.json")
 
@@ -168,7 +165,7 @@ class ColabRuntime:
         print(self.server_log.read_text(encoding="utf-8", errors="replace")[-2000:])
         raise RuntimeError(f"服务启动失败或超时，请检查 {self.server_log}")
 
-    def open_tunnel(self, port: int, provider: str, token: str = "") -> str:
+    def open_tunnel(self, port: int, provider: str) -> str:
         ui = importlib.import_module("IPython.display")
         _stop(self.tunnel)
         if provider == "colab_proxy":
@@ -179,7 +176,6 @@ class ColabRuntime:
                 self.tunnel = subprocess.Popen(
                     [*UV_RUN, "python", "-m", "h3_combo.colab_tunnel", provider, str(port)],
                     cwd=ROOT,
-                    env={**os.environ, "NGROK_AUTHTOKEN": token} if provider == "ngrok" else None,
                     stdin=subprocess.PIPE,
                     stdout=log,
                     stderr=subprocess.STDOUT,
@@ -222,140 +218,3 @@ class ColabRuntime:
         ]
         ui.display(ui.HTML(" &nbsp; · &nbsp; ".join(links)))
         return base
-
-    def show_benchmark(
-        self, port: int, *, auto_run: bool = False, keep_alive: bool = False, profile_name: str = ""
-    ) -> None:
-        if keep_alive and not auto_run:
-            while True:
-                print(f"保活心跳 {time.strftime('%H:%M:%S')}")
-                time.sleep(60)
-
-        profiles = json.loads(
-            subprocess.check_output(
-                [*UV_RUN, "python", "-m", "h3_combo.colab", "--profiles"],
-                cwd=self.active_root(),
-            )
-        )
-        selected = profile_name.strip() or profiles[0]
-        if selected not in profiles:
-            raise ValueError(f"未知测试方案 {selected}，可选 {profiles}")
-        if auto_run:
-            run_benchmark(port, selected, 2, runtime=self)
-            return
-        ui = importlib.import_module("IPython.display")
-        widgets = importlib.import_module("ipywidgets")
-        profile = widgets.Dropdown(options=profiles, value=selected, description="测试方案")
-        runs = widgets.IntSlider(value=2, min=2, max=5, description="生成轮数")
-
-        button = widgets.Button(description="开始 CUDA 实测", button_style="success")
-        panel = widgets.Output()
-
-        def on_start(_: Any) -> None:
-            button.disabled = True
-            try:
-                with panel:
-                    panel.clear_output()
-                    run_benchmark(port, profile.value, runs.value, runtime=self)
-            finally:
-                button.disabled = False
-
-        button.on_click(on_start)
-        print("请保持服务空闲，首次测试会下载 Tela 权重并消耗 GPU 额度。")
-        print(
-            "推荐先选 tela-pih3（对比 π-H3 1.5 Video VAE vs DWD）"
-            "或 tela-image（H3-Image vs Ideogram 4.6）。"
-        )
-        ui.display(profile, runs, button, panel)
-
-
-def run_benchmark(
-    port: int, profile: str, runs: int, *, runtime: ColabRuntime | None = None
-) -> None:
-    ui = importlib.import_module("IPython.display")
-
-    output = BENCHMARK_DIR / datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
-    # 独立进程与服务使用同一解释器，避免 notebook 内核中已导入的模块影响成绩。
-    env = os.environ.copy()
-    if runtime and runtime.control:
-        env["H3_BENCHMARK_CONTROL"] = runtime.control.name
-    proc = subprocess.run(
-        [
-            *UV_RUN,
-            "python",
-            "-m",
-            "h3_combo.benchmark",
-            "--port",
-            str(port),
-            "--profile",
-            profile,
-            "--runs",
-            str(runs),
-            "--output",
-            str(output),
-        ],
-        cwd=runtime.active_root() if runtime else ROOT,
-        env=env,
-        check=False,
-    )
-    report = next(output.glob("*/report.json"), None)
-    if not report:
-        raise RuntimeError(f"未生成测试报告，子进程退出码 {proc.returncode}，请检查日志。")
-    result = json.loads(report.read_text(encoding="utf-8"))
-    package = shutil.make_archive(str(output), "zip", report.parent)
-    print("报告与成片", package)
-    try:
-        if "groups" in result:
-            for group in result["groups"]:
-                print(f"\n{group['case']} · {group['name']}")
-                if not group["passed"]:
-                    print("未通过", group.get("error", "未完成"))
-                if "load_s" in group:
-                    print("加载等待（秒）", group["load_s"])
-                if "release_s" in group:
-                    print("卸载收尾（秒）", group["release_s"])
-                for row in group["results"]:
-                    if "output" not in row:
-                        continue
-                    print(
-                        f"第 {row['round']} 轮 · {row['metrics']['elapsed_s']} 秒",
-                        row["metrics"]["stage_wall_s"],
-                    )
-                    if row["round"] == 1:
-                        _preview(ui, report.parent / group["case"] / row["output"])
-            for pair in result.get("paired", []):
-                print(
-                    f"{pair['base']} → {pair['case']} · {pair['option']} · "
-                    f"热轮耗时减少 {pair['warm_time_saved_pct']}%"
-                )
-        else:
-            _show_standard(ui, report, result)
-    finally:
-        importlib.import_module("google.colab.files").download(package)
-    if proc.returncode or not result["passed"]:
-        raise RuntimeError(result.get("error", "测试未通过"))
-    print("测试通过。首轮可能包含模型初始化与编译，跨模型差异不能视作引擎提速。")
-
-
-def _preview(ui: Any, path: Path) -> None:
-    if path.suffix == ".mp4":
-        ui.display(ui.Video(str(path), embed=True, width=560))
-    else:
-        ui.display(ui.Image(filename=str(path), width=480))
-
-
-def _show_standard(ui: Any, report: Path, result: dict[str, Any]) -> None:
-    if "load_s" in result:
-        print(f"模型加载等待 {result['load_s']} 秒")
-    for row in result["results"]:
-        if "output" in row:
-            path = report.parent / row["output"]
-            metrics = row["metrics"]
-            print(
-                f"第 {row['round']} 轮 · 推理 {metrics['elapsed_s']} 秒 · "
-                f"显存峰值 {metrics['peak_allocated_gib']} GiB · "
-                f"缓存命中 {metrics['prompt_cache_hits']} · 相对首轮 {row['relative_to_first']} 倍"
-            )
-            print("各阶段耗时（秒）", metrics["stage_wall_s"])
-            print("成片规格", row["media"])
-            _preview(ui, path)

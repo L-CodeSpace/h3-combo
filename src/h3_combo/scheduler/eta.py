@@ -63,7 +63,7 @@ _MATTING_S: dict[str, float] = {
 class AffinityState:
     """Tela 驻留会话的模型亲和指纹，用于判断切换代价与同模型优先调度。"""
 
-    process_group: Literal["ideogram", "h3", "h3_relay"]
+    process_group: Literal["ideogram", "h3"]
     backbone: str
     lora: str
     parked: bool = False
@@ -85,9 +85,8 @@ def recipe_affinity(recipe: Recipe, *, parked: bool = False) -> AffinityState:
             lora="",
             parked=parked,
         )
-    proc_group: Literal["h3", "h3_relay"] = "h3_relay" if recipe.upscaler == "relayvsr-x2" else "h3"
     return AffinityState(
-        process_group=proc_group,
+        process_group="h3",
         backbone=recipe.model,
         lora=f"{recipe.sampler}:{recipe.decoder}",
         parked=parked,
@@ -337,13 +336,7 @@ class QueueTimingEstimator:
         dur = float(payload.get("duration_sec") or 5.0)
         steps = int(payload.get("steps") or recipe.steps)
         base_pixels = 832 * 480
-        # RelayVSR ×2 在半分辨率 (W/2 × H/2) 执行主去噪，再加 1 步轻量超分 (~12s)
-        eff_pixels = (
-            max((width // 2) * (height // 2), 256 * 256)
-            if recipe.upscaler == "relayvsr-x2"
-            else pixels
-        )
-        pix_scale = (eff_pixels / base_pixels) ** 0.85
+        pix_scale = (pixels / base_pixels) ** 0.85
         if bucket == "video_dwd_480_3s":
             dur_scale = dur / 3.0
             step_scale = steps / 2.0
@@ -354,8 +347,6 @@ class QueueTimingEstimator:
             dur_scale = dur / 5.0
             step_scale = steps / 4.0
         est = max(12.0, base * max(0.5, pix_scale) * max(0.5, dur_scale) * max(0.5, step_scale))
-        if recipe.upscaler == "relayvsr-x2":
-            est += 12.0
         if cold_encoder:
             est += 12.0
         return round(est, 1)

@@ -432,7 +432,7 @@ export function TelaImageTab({
   }
 
   function h3OptionRow<
-    K extends "encoder" | "attention" | "spectral" | "decoder" | "canvas" | "cleanup",
+    K extends "attention" | "spectral" | "canvas" | "cleanup",
   >(key: K, title: string, values: ReadonlyArray<ImageRecipe[K]>) {
     if (!recipe || !catalog || recipe.model === "ideogram-4.6") return null;
     const currentRecipe = recipe;
@@ -602,10 +602,8 @@ export function TelaImageTab({
               </div>
               {mode === "custom" ? (
                 <div className="space-y-2">
-                  {h3OptionRow("encoder", "文本编码", ["text-w4a8", "text-int8"])}
                   {h3OptionRow("attention", "注意力", ["dense", "spark"])}
                   {h3OptionRow("spectral", "空间调度", ["off", "on"])}
-                  {h3OptionRow("decoder", "图像解码", ["ostris", "h3-image-fp16"])}
                   {h3OptionRow("canvas", "生成尺寸", ["native", "min-4mp"])}
                   {h3OptionRow("cleanup", "图像降噪", ["raw", "flat"])}
                   {!canSpark && (

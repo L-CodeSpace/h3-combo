@@ -285,7 +285,6 @@ SEEDVR2_VAE = Weight(
     501324814,
 )
 REV = "7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e"
-TEXT = Weight(H3, REV, "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", 27141342152)
 VIDEO = Weight(H3, REV, "vae/minimax_h3_video_vae_int8_convrot.safetensors", 2811065184)
 VIDEO_FP16 = Weight(H3, REV, "vae/minimax_h3_video_vae_fp16.safetensors", 5207808496)
 AUDIO = Weight(H3, REV, "vae/minimax_h3_audio_vae_fp32.safetensors", 605254808)
@@ -339,12 +338,6 @@ IMAGE_INT4 = Weight(
 TEXT_INT4 = Weight(
     INT4.repo, INT4.revision, "text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors", 14725124160
 )
-TURBO = Weight(
-    "lightx2v/Minimax-h3-Turbo",
-    "ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e",
-    "minimax_h3_fl2v_turbo_4step_v1.2_768p_comfyui_bf16.safetensors",
-    1956193000,
-)
 ANYFLOW = Weight(
     "sfumato-ai/AnyFlow2-H3-safetensors",
     "307aed09492004934638de633180ac1b718b82fb",
@@ -396,12 +389,6 @@ IMAGE = Weight(
 )
 IMAGE_VAE = Weight(
     IMAGE.repo, IMAGE.revision, "vae/minimax_h3_image_vae_fp16.safetensors", 1168505312
-)
-OSTRIS = Weight(
-    "ostris/ostris_h3_image_vae",
-    "98d01c458011fb20f48c27a81ec260729daf4a3f",
-    "ostris_h3_image_vae_fp16.safetensors",
-    1168505512,
 )
 
 # Ideogram 4.6 dev (9.3B INT8-ConvRot + Qwen3-VL-8B INT8 + Flux.2 32-ch VAE，门控仓库需 HF_TOKEN)

@@ -38,7 +38,7 @@
 | Cell 3 · `PROMPT_LLM_BASE_URL` / Secret `BASE_URL` | `H3_PROMPT_LLM_BASE_URL` | `H3_PROMPT_LLM_BASE_URL` | 外接 OpenAI 兼容多模态润色服务地址 |
 | Cell 3 · `PROMPT_LLM_API_KEY` / Secret `API_KEY` | `H3_PROMPT_LLM_API_KEY` | `H3_PROMPT_LLM_API_KEY` | 外接润色服务 API Key |
 | Cell 3 · `PROMPT_LLM_MODEL` / Secret `MODEL` | `H3_PROMPT_LLM_MODEL` | `H3_PROMPT_LLM_MODEL` | 外接润色模型 ID |
-| Cell 4 · `TUNNEL_PROVIDER` | —（`colab/cli_deploy.py` 消费） | `TUNNEL_PROVIDER` | 公网隧道：`cloudflare` / `gradio` / `ngrok` |
+| Cell 4 · `TUNNEL_PROVIDER` | —（`colab/cli_deploy.py` 消费） | `TUNNEL_PROVIDER` | 公网隧道：`cloudflare` / `gradio` |
 | FRP Cell · `SERVER_ADDR` 等 | —（`colab/cli_deploy.py` 消费） | `FRP_*` | 固定入口 FRP 客户端与本地 302 转发配置 |
 | 网页「权重预下载」弹窗 | —（`colab/cli_deploy.py` 调 API） | `PREFETCH_STAGE1_BUNDLES` / `STAGE2` | 启动后自动后台两阶段预下载权重 |
 
@@ -102,17 +102,23 @@
 - `PREFETCH_STAGE1_BUNDLES`：第一阶段优先拉取的主力权重包（逗号分隔），推荐 **`h3_image,pih3_vae`**（让主力生图与主力视频最快可用）。
 - `PREFETCH_STAGE2_BUNDLES`：第二阶段在主力包就绪后自动补齐的权重包；填 **`ALL`** 自动补齐其余全部可用包（门控包在未配 `HF_TOKEN` 时自动跳过），也可手写逗号列表，留空表示只拉阶段 1。
 
-全部 10 组可选 `bundle_id` 清单（与 `src/h3_combo/tela_assets.py` 同步）：
+全部 16 组可选 `bundle_id` 清单（与 `src/h3_combo/tela_assets.py` 同步）：
 
 | `bundle_id` | 类别 | 门控 (`HF_TOKEN`) | 说明 |
 | --- | :---: | :---: | --- |
 | `h3_image` | 图像 | 否 | **主力生图**：MiniMax H3-Image INT8 + 共享 32B W4A8 编码器 + H3 FP16 VAE |
+| `h3_image_int4` | 图像 | 否 | MiniMax H3-Image INT4 轻量秒切（10.97 GiB，53 GB 内存支持三模型同驻热停泊） |
 | `pih3_vae` | 视频 | 否 | **主力视频**：π-H3 1.5 INT8 + 4 步适配器 + Video/Audio VAE（与 `h3_image` 共享 32B 编码器） |
-| `pih3_int4` | 视频 | 否 | π-H3 1.5 INT4 轻量主干（10.97 GiB，冷载快 ~2×、支持双模型热停泊秒切） |
+| `pih3_int4` | 视频 | 否 | AnyFlow 2.0 INT4 轻量主干（10.97 GiB，冷载快 ~2×、支持三模型热停泊秒切） |
 | `pih3_dwd` | 视频 | 否 | π-H3 1.5 DWD 免解码 2 步极速 / 4 步均衡适配器 |
 | `ref2va` | 视频 | 否 | Ref2VA INT8 多图/视频/音频参考生视频（AnyFlow 2.0 4 步 + Pika Flex 6 步） |
 | `ref2va_int4` | 视频 | 否 | Ref2VA W4A8 Singularity INT4 轻量版（10.96 GiB，体积直降 44%） |
+| `ref2va_singularity_v3` | 视频 | 否 | Singularity V3 电影动感 Ref2VA INT8（19.53 GiB） |
+| `viggle_remake_int4` | 视频 | 否 | Viggle Remake INT4 角色换人/编辑双主干（Swap + Edit，6 步 W4A8） |
 | `ideogram_46` | 图像 | **是** | Ideogram 4.6 dev 排版与 1–4 图参考编辑（需提前同意 HF 协议并配置 `HF_TOKEN`） |
+| `upscaler_seedvr2_3b` | 视频 | 否 | SeedVR2 3B INT8 ×2 独立图/视频超分（3.69 GiB） |
+| `upscaler_seedvr2_7b` | 视频 | 否 | SeedVR2 7B Sharp INT8 ×2 旗舰图/视频超分（8.23 GiB） |
+| `upscaler_relayvsr_x4` | 视频 | 否 | RelayVSR ×4 极速 4 倍图/视频超分（4.93 GiB） |
 | `matting_ben2` | 图像 | 否 | BEN2 极速透明 PNG 抠图（ONNX · 213 MB） |
 | `matting_birefnet` | 图像 | 否 | BiRefNet Matting 发丝精细透明抠图（ONNX · 897 MB） |
 | `rife_v425` | 视频 | 否 | RIFE 4.25 Lite ONNX GPU 2× 48fps 插帧（22 MB） |
@@ -121,8 +127,7 @@
 
 | 参数名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `TUNNEL_PROVIDER` | `cloudflare` | 公网隧道：`cloudflare`（推荐，`trycloudflare.com` 高速稳定）、`gradio` 或 `ngrok` |
-| `NGROK_AUTHTOKEN` | 空 | 仅 `TUNNEL_PROVIDER=ngrok` 时需要 |
+| `TUNNEL_PROVIDER` | `cloudflare` | 公网隧道：`cloudflare`（推荐，`trycloudflare.com` 高速稳定）或 `gradio` |
 | `TUNNEL_JSON_PATH` | `/content/tunnel_url.json` | 保存最新随机公网链接的 JSON 文件路径，供本地 302 重定向服务动态读取 |
 | `FRP_ENABLED` | `1` | `1` 自动启动独立后台 302 服务与 `frpc`；`0` 禁用 FRP |
 | `FRP_SERVER_ADDR` | 空 | FRP 服务端 IP 或域名（为空时自动跳过 FRP） |

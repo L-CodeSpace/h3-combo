@@ -31,17 +31,14 @@ export function readTelaRecipe(value: unknown): VideoRecipe | undefined {
     typeof decoder === "string" &&
     typeof refiner === "string"
   ) {
-    const upscaler = r.upscaler ?? "none";
-    if (typeof upscaler !== "string") return;
     return {
       model,
-      encoder,
-      sampler,
+      encoder: "text-w4a8",
+      sampler: sampler === "turbo4" ? "anyflow4" : sampler,
       attention,
       spectral,
       decoder,
       refiner,
-      upscaler,
     };
   }
 }
@@ -64,28 +61,24 @@ export function readImageRecipe(value: unknown): ImageRecipe | undefined {
     };
   }
   const {
-    encoder,
     attention,
     spectral,
-    decoder = "ostris",
     canvas = "native",
     cleanup = "raw",
   } = raw;
   if (
     (model === "tela-image" || model === "tela-image-w4a8") &&
-    (encoder === "text-w4a8" || encoder === "text-int8") &&
     (attention === "spark" || attention === "dense") &&
     (spectral === "on" || spectral === "off")
   ) {
-    if (decoder !== "ostris" && decoder !== "h3-image-fp16") return;
     if (canvas !== "native" && canvas !== "min-4mp") return;
     if (cleanup !== "raw" && cleanup !== "flat") return;
     return {
       model,
-      encoder,
+      encoder: "text-w4a8",
       attention,
       spectral,
-      decoder,
+      decoder: "h3-image-fp16",
       canvas,
       cleanup,
       steps: 6,

@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import threading
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -30,7 +27,6 @@ class JobStage(StrEnum):
     """进度遥测中上报的细粒度流水线阶段。"""
 
     QUEUED = "queued"
-    BENCHMARK = "benchmark"
     TELA = "tela"
     DONE = "done"
     FAILED = "failed"
@@ -92,9 +88,9 @@ class JobProgressSnapshot(BaseModel):
     )
     metrics: dict[str, Any] = Field(default_factory=dict, description="Tela 实测指标。")
     status: JobStatus = Field(description="任务状态（queued/running/completed/failed/cancelled）。")
-    stage: JobStage = Field(description="当前执行阶段（queued/tela/benchmark/done）。")
-    step: int = Field(description="已完成去噪步数或对比测试轮次。")
-    total_steps: int = Field(description="总去噪步数或对比测试轮次。")
+    stage: JobStage = Field(description="当前执行阶段（queued/tela/done/failed/cancelled）。")
+    step: int = Field(description="已完成去噪步数。")
+    total_steps: int = Field(description="总去噪步数。")
     progress: float = Field(description="进度百分比（0.0 ~ 1.0）。")
     message: str = Field(description="当前阶段状态描述。")
     queue_position: int | None = Field(description="排队中的实际执行顺位（运行或完成后为 null）。")
@@ -193,15 +189,13 @@ def build_resident_model_info(
     else:
         eff_mode = "fl2va" if video_mode == "fl2va" else "t2v"
         if recipe.model == "tela-w4a8":
-            short = "AnyFlow INT4" if recipe.sampler.startswith("anyflow") else "Turbo INT4"
+            short = "AnyFlow INT4"
         elif recipe.decoder == "dwd":
             short = f"π-H3 1.5 DWD {recipe.steps}步"
         elif recipe.sampler in ("piflow2", "piflow4"):
             short = f"π-H3 1.5 {recipe.steps}步"
-        elif recipe.sampler in ("anyflow4", "anyflow6"):
-            short = f"AnyFlow {recipe.steps}步"
         else:
-            short = "Turbo 4步"
+            short = f"AnyFlow {recipe.steps}步"
     return ResidentModelInfo(
         tab="tela",
         model_id=recipe.model,
@@ -232,15 +226,3 @@ class QueueSummary(BaseModel):
 
 
 ProgressReporter = Callable[[JobStage, int, int, str], None]
-
-
-@dataclass(frozen=True)
-class BenchmarkResult:
-    artifacts: list[Path]
-    metrics: dict[str, Any]
-    error: str | None
-
-
-BenchmarkRunner = Callable[
-    [Path, threading.Event, Callable[[int, str, float | None], None]], BenchmarkResult
-]

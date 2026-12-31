@@ -81,7 +81,7 @@ from pathlib import Path
 # ===== 可通过 colab run/exec 的 --env KEY=VALUE 注入，避免明文写进脚本 =====
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "L-CodeSpace/h3-combo")
 PORT = int(os.environ.get("H3_PORT", "8000"))
-TUNNEL_PROVIDER = os.environ.get("TUNNEL_PROVIDER", "gradio")  # cloudflare | gradio | ngrok
+TUNNEL_PROVIDER = os.environ.get("TUNNEL_PROVIDER", "gradio")  # cloudflare | gradio
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
 ADMIN_SECRET = os.environ.get("ADMIN_SECRET", "")
 PROMPT_LLM_BASE_URL = os.environ.get("PROMPT_LLM_BASE_URL", "")

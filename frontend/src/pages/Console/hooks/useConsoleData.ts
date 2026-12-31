@@ -124,7 +124,7 @@ export function useConsoleData() {
         const updated = await prewarmModelToRam(modelId);
         setModelResidency(updated);
         if (updated.prewarm?.active) {
-          toast.info(`已开始后台预载 ${shortLabel} 权重到内存（不影响当前生成）`);
+          toast.info(`已开始将 ${shortLabel} 热停泊预载至主机内存池（完成后约 3.5～6s 秒切）`);
         } else if (updated.prewarm?.message) {
           toast.info(updated.prewarm.message);
         }

@@ -343,21 +343,16 @@ def list_model_residency(container: ContainerDep) -> ModelResidencyResponse:
     response_model=ModelResidencyResponse,
     status_code=status.HTTP_202_ACCEPTED,
     operation_id="prewarmModelToRam",
-    summary="手动后台预载模型权重到内存（GPU 空闲默认热停泊入池 ~6s 秒切，忙碌走 DiT 优先页缓存）",
+    summary="GPU 空闲时将指定模型预载并热停泊入主机内存池（完成后约 3.5～6s 秒切）",
     tags=["系统状态"],
 )
 def prewarm_model_to_ram(
     model_id: str,
     container: ContainerDep,
     mode: Annotated[
-        Literal["auto", "page_cache", "warm_park"],
-        Query(
-            description=(
-                "预载模式：auto（GPU 空闲默认热停泊入池 ~6s 秒切，忙碌走 DiT 优先页缓存）"
-                " / page_cache（强制纯页缓存） / warm_park（强制热停泊入池，仅空闲可用）。"
-            )
-        ),
-    ] = "auto",
+        Literal["auto", "warm_park"],
+        Query(description="预载模式（仅支持空闲热停泊入池 warm_park，auto 与其等价）。"),
+    ] = "warm_park",
 ) -> ModelResidencyResponse:
     try:
         return container.queue.start_manual_model_prewarm(model_id, mode=mode)

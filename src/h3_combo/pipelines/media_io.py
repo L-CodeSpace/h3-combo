@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import io
 import json
 import logging
 import shutil
@@ -544,3 +545,53 @@ def extract_video_frame(
     draw.text((24, 52), video_path.name, fill=(200, 220, 250))
     placeholder.save(output_path, format="PNG")
     return output_path
+
+
+def inspect_media(
+    data: bytes,
+    width: int,
+    height: int,
+    fps: int,
+    *,
+    expected_frames: int | None = None,
+    expect_audio: bool = True,
+) -> dict[str, Any]:
+    """校验生成产物（PNG 图像或 24fps MP4 视频及可选 32kHz 立体声音轨）的尺寸、帧数与流完整性。"""
+    if not fps:
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+            if image.format != "PNG" or image.size != (width, height):
+                raise ValueError(f"图像格式或尺寸异常 {image.format} {image.size}")
+        return {"width": width, "height": height}
+
+    av = importlib.import_module("av")
+    frames = samples = rate = channels = 0
+    with av.open(io.BytesIO(data)) as container:
+        video = container.streams.video[0]
+        if video.average_rate != fps:
+            raise ValueError(f"视频帧率异常 {video.average_rate}")
+        for frame in container.decode():
+            if isinstance(frame, av.VideoFrame):
+                if (frame.width, frame.height) != (width, height):
+                    raise ValueError(f"视频分辨率异常 {frame.width} × {frame.height}")
+                frames += 1
+            elif isinstance(frame, av.AudioFrame):
+                samples += frame.samples
+                rate = frame.sample_rate
+                channels = len(frame.layout.channels)
+    expected = expected_frames if expected_frames is not None else align_h3_num_frames(5)
+    if frames != expected:
+        raise ValueError(f"解码帧数异常，预期 {expected}，实得 {frames}")
+    if expect_audio and (
+        rate != 32000 or channels != 2 or not samples or abs(samples / rate - frames / fps) > 0.25
+    ):
+        raise ValueError(f"音频流异常 {samples} 采样 / {rate} Hz / {channels} 声道")
+    return {
+        "width": width,
+        "height": height,
+        "frames": frames,
+        "fps": fps,
+        "audio_samples": samples,
+        "audio_rate": rate,
+        "audio_channels": channels,
+    }

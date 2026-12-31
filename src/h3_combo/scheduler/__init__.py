@@ -22,11 +22,9 @@ from h3_combo.scheduler.model_residency import (
     ModelWeightComponent,
     build_model_residency_snapshot,
 )
-from h3_combo.scheduler.prewarmer import WeightPageCachePrewarmer
+from h3_combo.scheduler.prewarmer import PageCacheHotnessProbe
 from h3_combo.scheduler.queue import (
     ArtifactMeta,
-    BenchmarkResult,
-    BenchmarkRunner,
     JobProgressSnapshot,
     JobStage,
     JobStatus,
@@ -42,8 +40,6 @@ __all__ = [
     "ArtifactMeta",
     "ArtifactNotFoundError",
     "BenchmarkBusyError",
-    "BenchmarkResult",
-    "BenchmarkRunner",
     "InferenceActivity",
     "JobNotFoundError",
     "JobProgressSnapshot",
@@ -52,12 +48,12 @@ __all__ = [
     "ModelResidencyItem",
     "ModelResidencyResponse",
     "ModelWeightComponent",
+    "PageCacheHotnessProbe",
     "QueueSummary",
     "QueueTimingEstimator",
     "SchedulerError",
     "ServerActivitySnapshot",
     "ServerActivityTracker",
     "VramPriorityJobQueue",
-    "WeightPageCachePrewarmer",
     "build_model_residency_snapshot",
 ]

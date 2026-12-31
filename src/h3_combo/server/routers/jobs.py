@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -11,7 +10,6 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from fastapi.responses import FileResponse
 from sse_starlette.sse import EventSourceResponse
 
-from h3_combo.benchmark import COMPARISONS
 from h3_combo.benchmark_recipes import RecipeCatalog
 from h3_combo.catalog import FeatureId, QualityPreset
 from h3_combo.config import EngineMode
@@ -35,7 +33,6 @@ from h3_combo.server.schemas import (
     ArtifactSearchResponse,
     BatchDeleteJobsRequest,
     BatchDeleteJobsResponse,
-    BenchmarkRequest,
     InterpolateVideoRequest,
     JobArtifactsResponse,
     JobListResponse,
@@ -54,59 +51,6 @@ router = APIRouter()
 def list_benchmark_options() -> RecipeCatalog:
     """返回纯 Tela 配方目录、推荐档位、显示标签及资料链接。"""
     return RecipeCatalog()
-
-
-@router.get("/benchmarks/profiles", operation_id="listBenchmarkProfiles", tags=["任务提交"])
-def list_benchmark_profiles() -> dict[str, tuple[str, ...]]:
-    """获取可用的固定 Tela 对比测试方案及分组顺序。"""
-    return COMPARISONS
-
-
-@router.post(
-    "/jobs/benchmark",
-    status_code=status.HTTP_202_ACCEPTED,
-    operation_id="submitBenchmarkJob",
-    summary="提交独占 GPU 的纯 Tela 固定方案或自定义组合对比测试",
-    tags=["任务提交"],
-)
-def submit_benchmark_job(
-    body: BenchmarkRequest, container: ContainerDep, identity: ClientIdentityDep
-) -> JobProgressSnapshot:
-    from h3_combo.benchmark_job import run_comparison
-
-    if container.hardware.effective_engine != EngineMode.CUDA:
-        raise HTTPException(status.HTTP_409_CONFLICT, "对比测试需要真实 CUDA 环境。")
-    if body.combinations:
-        count = len(body.combinations)
-        feature_id = FeatureId.VIDEO_TELA
-    else:
-        cases = COMPARISONS[body.profile]
-        count = len(cases)
-        feature_id = FeatureId.IMAGE_T2I if cases[0] in ("I1", "ID") else FeatureId.VIDEO_TELA
-    with model_admission(container):
-        try:
-            return container.queue.submit_job(
-                feature_id=feature_id,
-                owner_id=identity.user_id,
-                payload={
-                    "benchmark_profile": body.profile,
-                    "runs": body.runs,
-                    "prompt_mode": body.prompt_mode,
-                    "steps": count * body.runs,
-                },
-                benchmark=partial(
-                    run_comparison,
-                    body.profile,
-                    body.runs,
-                    container.hardware,
-                    prompt_mode=body.prompt_mode,
-                    prompts=body.prompts,
-                    combinations=body.combinations,
-                    resolution=body.resolution,
-                ),
-            )
-        except BenchmarkBusyError as exc:
-            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
 
 
 def _check_tela_variation(

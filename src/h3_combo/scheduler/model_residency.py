@@ -16,7 +16,6 @@ from h3_combo.benchmark_recipes import (
     IMAGE_INT4_QUALITY,
     IMAGE_QUALITY,
     QUALITY_INT4_TELA,
-    QUALITY_RELAY_TELA,
     QUALITY_TELA,
     REF2VA_DEFAULT,
     REF2VA_FAST,
@@ -210,15 +209,6 @@ _DEFAULT_MODEL_SLOTS: tuple[_ModelSlotSpec, ...] = (
         recipe=QUALITY_INT4_TELA,
     ),
     _ModelSlotSpec(
-        slot_id="pih3_relay",
-        name="π-H3 1.5 · 720p 提速",
-        short_label="π-H3 RelayVSR ×2",
-        category="video",
-        tab="tela",
-        video_mode="t2v",
-        recipe=QUALITY_RELAY_TELA,
-    ),
-    _ModelSlotSpec(
         slot_id="pih3_dwd",
         name="π-H3 1.5 · 2步极速 DWD",
         short_label="π-H3 DWD 2步",
@@ -291,8 +281,6 @@ def _match_resident_slot(recipe: Recipe) -> str:
         return "ref2va_int8"
     if recipe.model == "tela-w4a8":
         return "pih3_int4"
-    if recipe.upscaler == "relayvsr-x2":
-        return "pih3_relay"
     if recipe.decoder == "dwd":
         return "pih3_dwd"
     return "pih3_vae"
@@ -304,7 +292,7 @@ def _weight_role(weight: Weight) -> str:
         return "DiT 主干"
     if "text_encoders" in p or "qwen3vl" in p:
         return "文本编码器"
-    if "loras" in p or "adapter" in p or "anyflow" in p or "turbo" in p:
+    if "loras" in p or "adapter" in p or "anyflow" in p:
         return "适配器"
     if "audio" in p:
         return "音频 VAE"
@@ -568,7 +556,7 @@ def build_model_residency_snapshot(
             missing_gib=missing_gib,
         )
 
-        can_prewarm = not is_vram and not is_parked and missing_bytes == 0 and dit_ram_pct < 95.0
+        can_prewarm = not is_vram and not is_parked and missing_bytes == 0
         can_evict = is_parked
         item = ModelResidencyItem(
             id=slot.slot_id,

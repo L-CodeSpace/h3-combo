@@ -830,30 +830,15 @@ export function WorkbenchCard({
               ? "fl2va"
               : "t2v";
         setActiveTab("tela");
-        setTela((prev) => {
-          let nextW = prev.width;
-          let nextH = prev.height;
-          if (parsedVid?.upscaler === "relayvsr-x2") {
-            if (nextW < 512 || nextH < 512) {
-              nextW = 1280;
-              nextH = 768;
-            } else {
-              nextW = Math.max(512, Math.round(nextW / 64) * 64);
-              nextH = Math.max(512, Math.round(nextH / 64) * 64);
-            }
-          }
-          return {
-            ...prev,
-            videoMode: nextMode,
-            width: nextW,
-            height: nextH,
-            steps: null,
-            recipe: !isRef2va && !isRemake && parsedVid ? parsedVid : prev.recipe,
-            ref2vaRecipe: isRef2va && parsedVid ? parsedVid : prev.ref2vaRecipe,
-            remakeRecipe: isRemake && parsedVid ? parsedVid : prev.remakeRecipe,
-            batch: false,
-          };
-        });
+        setTela((prev) => ({
+          ...prev,
+          videoMode: nextMode,
+          steps: null,
+          recipe: !isRef2va && !isRemake && parsedVid ? parsedVid : prev.recipe,
+          ref2vaRecipe: isRef2va && parsedVid ? parsedVid : prev.ref2vaRecipe,
+          remakeRecipe: isRemake && parsedVid ? parsedVid : prev.remakeRecipe,
+          batch: false,
+        }));
       }
       toast.success(
         customToast ??
@@ -1200,21 +1185,15 @@ export function WorkbenchCard({
           return;
         }
 
-        const useRelay = tier === "720p_relay";
         const [nextW, nextH] = scaleToArea(
           1280 * 768,
-          useRelay ? 64 : 32,
+          32,
           512,
           1920,
           1920 * 1280
         );
         const cat = catalogRef.current;
-        const baseQuality = cat?.quality_tela ?? cat?.default_tela;
-        const upgradedRecipe = baseQuality
-          ? useRelay
-            ? { ...baseQuality, upscaler: "relayvsr-x2" }
-            : baseQuality
-          : undefined;
+        const upgradedRecipe = cat?.quality_tela ?? cat?.default_tela;
         const hasFl2vaRefs = refs.some(
           (r) => r.role === "first_frame" || r.role === "last_frame"
         );

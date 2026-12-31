@@ -4,7 +4,6 @@ import type {
   BatchFl2vaRequest,
   BatchFl2vaResponse,
   BatchMattingResponse,
-  ComparisonPayload,
   DynamicPromptMode,
   ImageRecipe,
   JobListResponse,
@@ -216,17 +215,6 @@ export async function releaseTela(
   ).data;
 }
 
-export async function submitComparison(
-  payload: ComparisonPayload
-): Promise<JobProgressSnapshot> {
-  const { data } = await apiRequest<JobProgressSnapshot>("/jobs/benchmark", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ profile: "custom", ...payload }),
-  });
-  return data;
-}
-
 export async function getSystemStatus(): Promise<SystemStatusResponse> {
   const { data } = await apiRequest<SystemStatusResponse>("/system/status");
   return data;
@@ -238,12 +226,10 @@ export async function getModelResidency(): Promise<ModelResidencyResponse> {
 }
 
 export async function prewarmModelToRam(
-  modelId: string,
-  mode: "auto" | "page_cache" | "warm_park" = "auto"
+  modelId: string
 ): Promise<ModelResidencyResponse> {
-  const qs = mode !== "auto" ? `?mode=${encodeURIComponent(mode)}` : "";
   const { data } = await apiRequest<ModelResidencyResponse>(
-    `/system/models/${encodeURIComponent(modelId)}/prewarm${qs}`,
+    `/system/models/${encodeURIComponent(modelId)}/prewarm`,
     { method: "POST" }
   );
   return data;

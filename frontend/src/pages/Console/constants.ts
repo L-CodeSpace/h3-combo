@@ -101,7 +101,6 @@ export const JOB_STATUS_LABELS: Record<JobStatus, string> = {
 export const JOB_STAGE_LABELS: Record<JobStage, string> = {
   tela: "Tela 推理",
   queued: "等待开始",
-  benchmark: "性能对比",
   done: "成片已就绪",
   failed: "创作中断",
   cancelled: "已取消",

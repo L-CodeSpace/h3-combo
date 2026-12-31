@@ -89,7 +89,6 @@ function ElapsedTime({ startedAt }: { startedAt: string }) {
 function inferenceTitle(
   inference: NonNullable<ServerActivitySnapshot["inference"]>
 ) {
-  if (inference.stage === "benchmark") return inference.feature_name;
   return (
     FEATURE_CREATOR_LABELS[inference.feature_id] ?? inference.feature_name
   );
@@ -110,12 +109,10 @@ export function ServerActivityBar({ activity }: ServerActivityBarProps) {
   const progress = stageProgress ?? activity?.primary_progress ?? null;
   const pct = progress !== null ? Math.round(progress * 100) : null;
   const events = activity?.recent_events ?? [];
-  const isBenchmark = inference?.stage === "benchmark";
   const friendlyHeadline = inference
     ? inferenceTitle(inference)
     : (activity?.headline ?? "正在处理中...");
-  const showSteps = Boolean(inference && isBenchmark);
-  const showProgress = pct !== null && (!inference || showSteps || stageProgress !== null);
+  const showProgress = pct !== null && (!inference || stageProgress !== null);
 
   return (
     <Card className="shadow-xs">
@@ -131,9 +128,7 @@ export function ServerActivityBar({ activity }: ServerActivityBarProps) {
                 )}
               >
                 <PhaseIcon phase={phase} />
-                <span>
-                  {isBenchmark ? "性能对比" : ACTIVITY_PHASE_LABELS[phase]}
-                </span>
+                <span>{ACTIVITY_PHASE_LABELS[phase]}</span>
               </Badge>
               <span
                 id="server-activity-headline"
@@ -147,11 +142,6 @@ export function ServerActivityBar({ activity }: ServerActivityBarProps) {
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               {inference?.started_at && (
                 <ElapsedTime startedAt={inference.started_at} />
-              )}
-              {showSteps && inference && (
-                <span className="text-xs font-medium tabular-nums text-foreground">
-                  已校验 {inference.step}/{inference.total_steps} 轮
-                </span>
               )}
               {showProgress && (
                 <span className="font-mono text-xs font-semibold tabular-nums text-primary">

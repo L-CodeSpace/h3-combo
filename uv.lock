@@ -355,7 +355,7 @@ wheels = [
 
 [[package]]
 name = "h3-combo"
-version = "0.11.2"
+version = "0.12.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
@@ -380,7 +380,6 @@ colab = [
     { name = "onnxruntime", marker = "sys_platform != 'linux'" },
     { name = "onnxruntime-gpu", marker = "sys_platform == 'linux'" },
     { name = "packaging" },
-    { name = "pyngrok" },
 ]
 cuda = [
     { name = "av" },
@@ -416,7 +415,6 @@ requires-dist = [
     { name = "psutil", specifier = ">=7.2.2" },
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "pydantic-settings", specifier = ">=2.16.4" },
-    { name = "pyngrok", marker = "extra == 'colab'", specifier = ">=9.1.5" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=1.5.0" },
     { name = "python-multipart", specifier = ">=0.0.37" },
@@ -1248,18 +1246,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/79/ed/5d12f19e8ad5e6a2ba0e1e10cdb1de6ee77a266065dc893645412aeb82bc/pygments-2.21.1.tar.gz", hash = "sha256:53c6f74de0141a082ac434e208b3f467b4698804b75b40e5e1570f331b04243d", size = 5025033, upload-time = "2026-12-22T15:22:01.358Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/1e/69/7571ad1e4f4bc84a53d917d18e4cf0b75c2c71b2ee5baeb44637a91c47f6/pygments-2.21.1-py3-none-any.whl", hash = "sha256:25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6", size = 1256096, upload-time = "2026-12-22T15:21:59.604Z" },
-]
-
-[[package]]
-name = "pyngrok"
-version = "9.1.5"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pyyaml" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/63/48/fc398da35b281020a1e41e000dea1cf2f697ab117fb48424fd62606df903/pyngrok-9.1.5.tar.gz", hash = "sha256:4919f15bb73630a7d5637c0c50ca0d2a7900912d2116cf7cd5a446a1e42a4a87", size = 48624, upload-time = "2026-12-01T22:05:40.821Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/53/aa/1e5bd1baee12d777303c8c27ae059fb2922aa9a1df21807df46151021121/pyngrok-9.1.5-py3-none-any.whl", hash = "sha256:317967c8f07c35593c5218dee761740a69e4a40db5167c208459c398e7f41f0c", size = 27738, upload-time = "2026-12-01T22:05:39.622Z" },
 ]
 
 [[package]]

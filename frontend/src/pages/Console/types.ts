@@ -66,7 +66,6 @@ export type JobStatus =
 
 export type JobStage =
   | "queued"
-  | "benchmark"
   | "tela"
   | "done"
   | "failed"
@@ -247,17 +246,16 @@ export type RecipeField =
   | "attention"
   | "spectral"
   | "decoder"
-  | "refiner"
-  | "upscaler";
+  | "refiner";
 
 export type VideoRecipe = Record<RecipeField, string>;
 
 export interface ImageRecipe {
   model: "tela-image" | "tela-image-w4a8" | "ideogram-4.6";
-  encoder: "text-w4a8" | "text-int8" | "qwen3vl-8b-int8";
+  encoder: "text-w4a8" | "qwen3vl-8b-int8";
   attention: "dense" | "spark";
   spectral: "off" | "on";
-  decoder: "ostris" | "h3-image-fp16" | "flux2-vae";
+  decoder: "h3-image-fp16" | "flux2-vae";
   canvas: "native" | "min-4mp";
   cleanup: "raw" | "flat";
   steps: 6 | 12;
@@ -288,7 +286,6 @@ export interface RecipeCatalog {
   image_fast_large_pixels: number;
   default_tela: VideoRecipe;
   quality_tela: VideoRecipe;
-  quality_relay_tela?: VideoRecipe;
   quality_int4_tela?: VideoRecipe;
   balanced_tela: VideoRecipe;
   fast_tela: VideoRecipe;
@@ -303,15 +300,7 @@ export interface RecipeCatalog {
   ref2va_choices: VideoRecipe[];
   viggle_choices?: VideoRecipe[];
   labels: Record<string, string>;
-  max_groups: number;
   sources: Record<string, string>;
-}
-
-export interface ComparisonPayload {
-  resolution: "480p" | "720p";
-  combinations: VideoRecipe[];
-  runs: number;
-  prompts?: string[];
 }
 
 export type MattingModelId = "ben2" | "birefnet";
@@ -342,30 +331,6 @@ export interface InferenceMetrics {
   upscale_provider?: string;
   diagnostics?: string[];
   stage_wall_s?: Record<string, number>;
-  summary?: {
-    case: string;
-    name: string;
-    passed: boolean;
-    load_s: number | null;
-    first_encode_s: number | null;
-    first_dit_s: number | null;
-    first_decode_s: number | null;
-    first_mux_s: number | null;
-    first_s: number | null;
-    warm_median_s: number | null;
-    release_s: number | null;
-    total_s: number | null;
-    device_peak_gib: number | null;
-  }[];
-  stacking?: {
-    base: string;
-    singles: string[];
-    case: string;
-    vs_base_pct: number;
-    vs_best_single_pct: number;
-  }[];
-  combinations?: VideoRecipe[];
-  resolution?: "480p" | "720p";
 }
 
 export interface JobProgressSnapshot {
@@ -408,7 +373,7 @@ export type ArtifactReuseTarget =
   | "video-ref-image"
   | "video-ref-video";
 
-export type HdRefineTier = "2k" | "4k" | "720p_vae" | "720p_relay";
+export type HdRefineTier = "2k" | "4k" | "720p_vae";
 
 export type DynamicPromptMode = "random" | "combinatorial";
 

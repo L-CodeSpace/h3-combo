@@ -8,7 +8,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import type { ThemeMode } from "@/hooks/useTheme";
-import { BenchmarkLab } from "./components/BenchmarkLab";
 import {
   ConsoleHeader,
   type ConsoleViewMode,
@@ -77,18 +76,6 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
         )}
 
         <ServerActivityBar activity={consoleData.activity} />
-
-        <BenchmarkLab
-          active={activeView === "lab"}
-          cuda={consoleData.systemStatus?.hardware.effective_engine === "cuda"}
-          jobs={jobMonitor.storedJobs}
-          cache={jobMonitor.jobCache}
-          onCancel={jobMonitor.cancelOneJob}
-          onSubmit={(snap, title) => {
-            jobMonitor.registerSubmittedJob(snap, title);
-            void consoleData.refreshAll(true);
-          }}
-        />
 
         {activeView === "logs" && <LogsPage active={activeView === "logs"} />}
 

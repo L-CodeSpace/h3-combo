@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-import argparse
-import json
 import shutil
 import subprocess
 import tomllib
 from importlib.metadata import distribution, version
 from pathlib import Path
-
-from h3_combo.benchmark import PROFILE_NAMES
 
 
 def _check_dependencies() -> None:
@@ -76,9 +72,4 @@ def check_runtime() -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profiles", action="store_true", help="输出可用测试方案")
-    if parser.parse_args().profiles:
-        print(json.dumps(list(PROFILE_NAMES)))
-    else:
-        check_runtime()
+    check_runtime()

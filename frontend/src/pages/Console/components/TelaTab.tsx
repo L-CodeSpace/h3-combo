@@ -306,15 +306,6 @@ export function TelaTab({
               sub: "π-H3 1.5 · 4步 VAE",
               value: catalog.quality_tela,
             },
-            ...(catalog.quality_relay_tela
-              ? [
-                  {
-                    name: "720p 提速",
-                    sub: "RelayVSR ×2 · 4步 VAE",
-                    value: catalog.quality_relay_tela,
-                  },
-                ]
-              : []),
             ...(catalog.quality_int4_tela
               ? [
                   {
@@ -340,15 +331,6 @@ export function TelaTab({
               sub: "π-H3 1.5 · 4步 VAE",
               value: catalog.quality_tela,
             },
-            ...(catalog.quality_relay_tela
-              ? [
-                  {
-                    name: "720p 提速",
-                    sub: "RelayVSR ×2 · 4步 VAE",
-                    value: catalog.quality_relay_tela,
-                  },
-                ]
-              : []),
             {
               name: "均衡",
               sub: "π-H3 1.5 · 4步 DWD",
@@ -435,11 +417,6 @@ export function TelaTab({
     problem =
       "多图与视频参考模式请至少上传 1 张参考图片、1 段参考视频或 1 段参考音频";
   } else if (
-    recipe.upscaler === "relayvsr-x2" &&
-    (width % 64 !== 0 || height % 64 !== 0 || width < 512 || height < 512)
-  ) {
-    problem = "RelayVSR ×2 需要宽高均为 64 的倍数且不小于 512 px";
-  } else if (
     prompts.length > 10 ||
     prompts.some((s) => s.length > 16000 || s.includes("\0"))
   ) {
@@ -449,17 +426,6 @@ export function TelaTab({
   }
 
   function updateActiveRecipe(nextRecipe: VideoRecipe) {
-    let nextWidth = draft.width;
-    let nextHeight = draft.height;
-    if (nextRecipe.upscaler === "relayvsr-x2") {
-      if (nextWidth < 512 || nextHeight < 512) {
-        nextWidth = 1280;
-        nextHeight = 768;
-      } else {
-        nextWidth = Math.max(512, Math.round(nextWidth / 64) * 64);
-        nextHeight = Math.max(512, Math.round(nextHeight / 64) * 64);
-      }
-    }
     if (isRemake) {
       onChange({
         ...draft,
@@ -469,8 +435,6 @@ export function TelaTab({
     } else if (isRef2va) {
       onChange({
         ...draft,
-        width: nextWidth,
-        height: nextHeight,
         ref2vaRecipe: nextRecipe,
         steps: null,
         ref2vaCustomRecipe: custom,
@@ -478,8 +442,6 @@ export function TelaTab({
     } else {
       onChange({
         ...draft,
-        width: nextWidth,
-        height: nextHeight,
         recipe: nextRecipe,
         steps: null,
         customRecipe: custom,
@@ -1121,12 +1083,11 @@ export function TelaTab({
             <details className="rounded-xl border bg-muted/20 p-3 text-xs">
               <summary className="cursor-pointer font-medium">
                 自定义技术组合 · {catalog.labels[recipe.model]} ·{" "}
-                {catalog.labels[recipe.encoder]} ·{" "}
+                {catalog.labels[recipe.sampler]} ·{" "}
                 {catalog.labels[recipe.attention]} ·{" "}
-                {catalog.labels[recipe.decoder]} ·{" "}
-                {catalog.labels[recipe.upscaler]}
+                {catalog.labels[recipe.decoder]}
               </summary>
-              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
                 <StageSelectors
                   catalog={catalog}
                   recipe={recipe}
@@ -1134,12 +1095,6 @@ export function TelaTab({
                   onChange={(r) => updateActiveRecipe(r)}
                 />
               </div>
-              {recipe.upscaler === "relayvsr-x2" && (
-                <p className="mt-2 text-muted-foreground">
-                  先按半分辨率生成，再经 RelayVSR ×2 放大到目标尺寸（需宽高为 64
-                  的倍数且 ≥ 512 px）。首次使用额外下载约 4.93 GiB。
-                </p>
-              )}
               <Button
                 type="button"
                 className="mt-2.5"

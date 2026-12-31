@@ -1,17 +1,16 @@
-"""独立进程内共享的 Tela 引擎装载、单条推理与组合测试（纯 Tela · Ideogram 4.6 + pi-H3 1.5）。"""
+"""独立进程内共享的 Tela 引擎装载与单条推理（Ideogram 4.6 + pi-H3 1.5 + Viggle Remake）。"""
 
 from __future__ import annotations
 
 import base64
 import ctypes as ct
-import hashlib
 import importlib
 import io
 import math
 import os
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -19,7 +18,6 @@ from typing import Any, Literal
 from PIL import Image, ImageChops, ImageFilter
 
 from h3_combo import tela_assets as assets
-from h3_combo.benchmark import _inspect
 from h3_combo.benchmark_recipes import ImageRecipe, TelaAttention, VideoRecipe
 from h3_combo.pipelines.media_io import (
     DecodedReferenceAudio,
@@ -27,6 +25,7 @@ from h3_combo.pipelines.media_io import (
     align_h3_num_frames,
     decode_reference_audio_for_tela,
     decode_reference_video_for_tela,
+    inspect_media,
     mux_video_and_audio_mp4,
 )
 from h3_combo.tela_native import (
@@ -64,11 +63,10 @@ class NativeCase:
     adapter: assets.Weight | None
     attention: TelaAttention = "dense"
     spectral: bool = False
-    text_encoder: assets.Weight = assets.TEXT
+    text_encoder: assets.Weight = assets.TEXT_INT4
     video_decoder: assets.Weight = assets.VIDEO
     host_refiner: bool = False
-    relay_x2: bool = False
-    image_decoder: assets.Weight = assets.OSTRIS
+    image_decoder: assets.Weight = assets.IMAGE_VAE
     large_canvas: bool = False
     clean_flat: bool = False
     duration_sec: float = 5.0
@@ -125,8 +123,6 @@ class NativeCase:
     def generation_size(self) -> tuple[int, int]:
         if self.width <= 0 or self.height <= 0:
             return 0, 0
-        if self.relay_x2:
-            return self.width // 2, self.height // 2
         if self.is_ideogram or not self.large_canvas or self.width * self.height >= 2048**2:
             return self.width, self.height
         # 先等比放大再对齐视觉 token。极宽/长图仍遵守项目的单边上限。
@@ -168,11 +164,11 @@ class NativeCase:
             checkpoint=assets.IMAGE_INT4 if recipe.model == "tela-image-w4a8" else assets.IMAGE,
             adapter=None,
             attention=recipe.attention,
-            image_decoder=assets.IMAGE_VAE if recipe.decoder == "h3-image-fp16" else assets.OSTRIS,
+            image_decoder=assets.IMAGE_VAE,
             large_canvas=recipe.canvas == "min-4mp",
             clean_flat=recipe.cleanup == "flat",
             spectral=recipe.spectral == "on",
-            text_encoder=assets.TEXT_INT4 if recipe.encoder == "text-w4a8" else assets.TEXT,
+            text_encoder=assets.TEXT_INT4,
             generate_audio=False,
             preview=preview,
         )
@@ -194,12 +190,7 @@ class NativeCase:
     ) -> NativeCase:
         if isinstance(resolution, tuple):
             width, height = resolution
-            if recipe.upscaler == "relayvsr-x2" and (
-                width % 64 != 0 or height % 64 != 0 or width < 512 or height < 512
-            ):
-                raise ValueError("RelayVSR ×2 需要宽高均为 64 的倍数且不小于 512px")
         else:
-            recipe.validate_resolution(resolution)
             width, height = {"480p": (832, 480), "720p": (1280, 768)}[resolution]
 
         checkpoint = {
@@ -217,7 +208,7 @@ class NativeCase:
         if recipe.model == "tela-w4a8" and is_piflow:
             raise ValueError(
                 "W4A8 INT4 基座不支持含 DiT 权重覆写层的 π-H3 1.5 适配器（需 INT8 :fold），"
-                "请改用 AnyFlow 2.0 / Turbo 4 步，或切换为 INT8 基座。"
+                "请改用 AnyFlow 2.0 4 步，或切换为 INT8 基座。"
             )
         if (first_frame_path or last_frame_path) and is_dwd:
             raise ValueError("首尾帧图生视频不支持 DWD 免解码，请切换为 Video VAE（高质量档）。")
@@ -243,7 +234,6 @@ class NativeCase:
             adapter = {
                 "anyflow4": assets.ANYFLOW,
                 "anyflow6": assets.ANYFLOW,
-                "turbo4": assets.TURBO,
             }[recipe.sampler]
 
         eff_steps = 6 if is_viggle else (steps if steps is not None else recipe.steps)
@@ -261,10 +251,9 @@ class NativeCase:
             adapter=adapter,
             attention=recipe.attention,
             spectral=False if is_viggle else recipe.spectral == "on",
-            text_encoder=assets.TEXT_INT4 if recipe.encoder == "text-w4a8" else assets.TEXT,
+            text_encoder=assets.TEXT_INT4,
             video_decoder=assets.VIDEO_FP16 if recipe.decoder == "vae-fp16" else assets.VIDEO,
             host_refiner=recipe.refiner == "host",
-            relay_x2=recipe.upscaler == "relayvsr-x2",
             duration_sec=duration_sec,
             generate_audio=resolved_audio != "none",
             audio_mode=resolved_audio,
@@ -295,8 +284,6 @@ class NativeCase:
             # VIDEO_FP16 仅含解码器；首尾帧图生或 Ref2VA 编码参考图/视频时必须挂载完整 Video VAE
             if self.needs_video_encoder and (self.is_dwd or self.video_decoder != assets.VIDEO):
                 files.append(("vae", assets.VIDEO))
-            if self.relay_x2:
-                files.extend([("diffusion_models", assets.RELAY_DIT), ("vae", assets.RELAY_VAE)])
         if self.preview and not self.is_ideogram:
             files.append(("vae_approx", assets.TAEH3))
         return files
@@ -327,7 +314,7 @@ class NativeCase:
         opts = [
             f"checkpoint={self.checkpoint.name}",
             "quant=dit=w4a8" if int4 else "quant=dit=int8",
-            "quant=text=w4a8" if self.text_encoder == assets.TEXT_INT4 else "quant=text=int8",
+            "quant=text=w4a8",
             f"text-encoder={self.text_encoder.name}",
             preview_opt,
             "spark=off" if self.attention == "dense" else "spark=on",
@@ -380,9 +367,6 @@ class NativeCase:
             opts.append(f"first-frame={self.first_frame_path}")
         if self.last_frame_path:
             opts.append(f"last-frame={self.last_frame_path}")
-        # RelayVSR ×2 双引擎共享 L4 22.5 GiB 显存：对 DWD 与 Video VAE 统一加 16 GiB 预算护栏
-        if self.relay_x2:
-            opts.extend(["spark-min-rows=0", "vram-budget=16gb"])
         if self.attention == "spark-full":
             opts.extend(["spark-warmup=0", "spark-topk=0.2"])
         if self.is_dwd:
@@ -399,52 +383,11 @@ class NativeCase:
         if self.host_refiner:
             opts.append("refiner-residency=host")
         assert self.adapter is not None
-        # pi-H3 1.5 含 DiT 权重覆盖层，INT8 必须 :fold；纯低秩 LoRA（AnyFlow / Pika / Turbo）
+        # pi-H3 1.5 含 DiT 权重覆盖层，INT8 必须 :fold；纯低秩 LoRA（AnyFlow / Pika）
         # 使用 :branch 跳过 20 GiB 反量化+重量化，切 LoRA 时走 WeightAction::rebranch。
         mode = "branch" if self.uses_branch_lora else "fold"
         sampler = "piflow" if self.use_piflow else "euler"
         return [*opts, f"sampler={sampler}", f"lora={self.adapter.name}:1.0:{mode}"]
-
-
-CASES = {
-    "C": NativeCase(832, 480, 4, assets.INT8, assets.TURBO),
-    "D": NativeCase(832, 480, 4, assets.INT4, assets.TURBO),
-    "E0": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW),
-    "E": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW, attention="spark"),
-    "S": NativeCase(
-        1280, 768, 4, assets.INT8, assets.ANYFLOW, attention="spark", text_encoder=assets.TEXT_INT4
-    ),
-    "F": NativeCase(1280, 768, 6, assets.INT8, assets.ANYFLOW, attention="spark", spectral=True),
-    "G": NativeCase(832, 480, 2, assets.INT8, assets.DWD[2], use_piflow=True, is_dwd=True),
-    "H": NativeCase(832, 480, 4, assets.INT8, assets.DWD[4], use_piflow=True, is_dwd=True),
-    "P4": NativeCase(
-        1280,
-        768,
-        4,
-        assets.INT8,
-        assets.PI_VAE[4],
-        text_encoder=assets.TEXT_INT4,
-        video_decoder=assets.VIDEO_FP16,
-        use_piflow=True,
-        is_dwd=False,
-    ),
-    "I": NativeCase(1024, 1024, 6, assets.IMAGE, None, generate_audio=False),
-    "ID": NativeCase.from_image(
-        ImageRecipe(
-            model="ideogram-4.6",
-            encoder="qwen3vl-8b-int8",
-            attention="dense",
-            spectral="off",
-            decoder="flux2-vae",
-            canvas="native",
-            cleanup="raw",
-            steps=12,
-            snapback="on",
-        ),
-        1024,
-        1024,
-    ),
-}
 
 
 def _metrics(out: Outputs, steps: int) -> dict[str, Any]:
@@ -677,7 +620,6 @@ class NativeEngine:
     handle: int
     case: NativeCase
     frames: int
-    relay_handle: int | None = None
     models: Path | None = None
     tokenizer: Path | None = None
     encode_cache: bool = False
@@ -709,7 +651,6 @@ class NativeEngine:
                 handle=self.handle,
                 case=next_case,
                 frames=next_frames,
-                relay_handle=self.relay_handle,
                 models=self.models,
                 tokenizer=self.tokenizer,
                 encode_cache=self.encode_cache,
@@ -752,7 +693,6 @@ class NativeEngine:
             handle=self.handle,
             case=next_case,
             frames=next_frames,
-            relay_handle=self.relay_handle,
             models=self.models,
             tokenizer=self.tokenizer,
             encode_cache=self.encode_cache,
@@ -769,10 +709,7 @@ class NativeEngine:
 
     def cancel(self) -> bool:
         """调用原生 tela_cancel 在当前去噪步边界优雅中止渲染并保留驻留显存权重。"""
-        ok = cancel_engine(self.lib, self.handle)
-        if self.relay_handle:
-            ok = cancel_engine(self.lib, self.relay_handle) or ok
-        return ok
+        return cancel_engine(self.lib, self.handle)
 
     def generate(
         self,
@@ -790,7 +727,6 @@ class NativeEngine:
         step_progress: StepProgress | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         case = self.case
-        scale = 2 if case.relay_x2 else 1
         width, height = case.generation_size()
         if case.is_ideogram and 0 < variation_strength < 100:
             raise ValueError("Ideogram 4.6 仅支持 0%（锁定种子）或 100%（独立随机）")
@@ -856,9 +792,7 @@ class NativeEngine:
             if inputs.width > 0
             else ("跟随源视频比例" if case.is_viggle_remake else "跟随参考图尺寸")
         )
-        if case.relay_x2:
-            size += f" → RelayVSR ×2 · {case.width}×{case.height}"
-        elif inputs.width > 0 and (width, height) != (case.width, case.height):
+        if inputs.width > 0 and (width, height) != (case.width, case.height):
             size += f" → 缩小至 {case.width}×{case.height}"
         if case.first_frame_path and case.last_frame_path:
             size += " · 首尾帧"
@@ -924,33 +858,6 @@ class NativeEngine:
         del ref_buffers, ref_array, vid_buffers, vid_array, aud_buffers, aud_array
         rendered = time.monotonic()
         metrics = _metrics(out, case.steps)
-        if case.relay_x2:
-            if not self.relay_handle:
-                raise RuntimeError("RelayVSR 引擎未就绪")
-            _check_rgb(out, inputs, 1)
-            progress(f"RelayVSR ×2 · 正在放大 {out.frames} 帧", None)
-            guide = Inputs(
-                guide=out.rgb,
-                guide_shape=(out.frames, out.width, out.height),
-                guide_fps=24.0,
-                seed=inputs.seed,
-            )
-            relay_start = time.monotonic()
-            scaled = render(self.lib, self.relay_handle, guide)
-            relay_end = time.monotonic()
-            relay = _metrics(scaled, 1)
-            metrics["relayvsr"] = {
-                "input": [inputs.width, inputs.height],
-                "h3_s": round(rendered - start, 4),
-                "switch_s": round(relay_start - rendered, 4),
-                "upscale_s": round(relay_end - relay_start, 4),
-                "dit_step_s": relay["step_s"][0],
-                "stage_wall_s": relay["stage_wall_s"],
-            }
-            metrics["tela_peak_gib"] = max(metrics["tela_peak_gib"], relay["tela_peak_gib"])
-            scaled.audio, scaled.rate, scaled.samples = out.audio, out.rate, out.samples
-            out = scaled
-            rendered = relay_end
         progress("正在封装成片", None)
         image_size = (case.width, case.height) if self.frames == 1 and case.width > 0 else None
         expect_audio = case.effective_audio_mode != "none"
@@ -958,7 +865,7 @@ class NativeEngine:
             out,
             inputs,
             path,
-            scale=scale,
+            scale=1,
             image_size=image_size,
             clean_flat=case.clean_flat,
             expect_audio=expect_audio,
@@ -975,7 +882,7 @@ class NativeEngine:
             )
         metrics["stage_wall_s"]["save" if image else "mux"] = round(end - rendered, 4)
         progress("正在校验成片", None)
-        media = _inspect(
+        media = inspect_media(
             path.read_bytes(),
             final_w,
             final_h,
@@ -1041,11 +948,7 @@ def native_session(
         check_idle()
     progress("正在初始化 Tela 引擎", None)
     start = time.monotonic()
-    relay_opts = ["upscaler=relayvsr-x2", "vram-budget=3gb", "one-shot=off"]
-    if case.relay_x2:
-        report["relay_options"] = relay_opts
-    relay = open_engine(lib, [f"models={models}", *relay_opts]) if case.relay_x2 else nullcontext()
-    with open_engine(lib, opts) as engine, relay as relay_handle:
+    with open_engine(lib, opts) as engine:
         report["load_s"] = round(time.monotonic() - start, 3)
         print(f"Tela 就绪 {report['load_s']} 秒", flush=True)
         yield NativeEngine(
@@ -1053,58 +956,9 @@ def native_session(
             engine,
             case,
             frames,
-            relay_handle,
             models=models,
             tokenizer=tokenizer_path,
             encode_cache=cache_test,
             preload_codecs=preload_codecs,
             active_options=tuple(options),
         )
-
-
-def run_native(
-    binary: Path,
-    models: Path,
-    report: dict[str, Any],
-    folder: Path,
-    runs: int,
-    check_idle: Callable[[], None],
-    checkpoint: Callable[[], None],
-) -> None:
-    if "recipe" in report:
-        case = NativeCase.from_recipe(
-            VideoRecipe.model_validate(report["recipe"]), report["resolution"]
-        )
-    else:
-        case = CASES[report["case"]]
-
-    def progress(message: str, fraction: float | None = None) -> None:
-        report["stage"] = message
-        report["stage_progress"] = fraction
-        checkpoint()
-
-    def stage(message: str, fraction: float | None) -> None:
-        progress(f"第 {len(report['results'])}/{runs} 轮 · {message}", fraction)
-
-    with native_session(binary, models, case, report, progress, check_idle) as engine:
-        for idx in range(runs):
-            check_idle()
-            sample = report["inputs"][idx]
-            row: dict[str, Any] = {"round": idx + 1, **sample}
-            report["results"].append(row)
-            filename = f"{idx + 1:02d}-output." + ("png" if engine.frames == 1 else "mp4")
-            temp = models.parent / filename
-            metrics, media = engine.generate(sample["prompt"], sample["seed"], temp, stage)
-            data = temp.read_bytes()
-            (folder / filename).write_bytes(data)
-            temp.unlink()
-            row.update(
-                output=filename,
-                status="completed",
-                sha256=hashlib.sha256(data).hexdigest(),
-                metrics=metrics,
-                media=media,
-            )
-            stage(f"已校验 · {metrics['elapsed_s']}s", None)
-            print(f"推理 {metrics['elapsed_s']} 秒 · 阶段 {metrics['stage_wall_s']}", flush=True)
-    report["passed"] = True

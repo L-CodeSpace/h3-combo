@@ -160,7 +160,7 @@ export function ModelResidencyBar({
             模型待机分布与内存预载
           </span>
           <span className="text-[11px] text-muted-foreground">
-            按 显存 → 内存 → 内存+硬盘 → 硬盘 排序 · 点击卡片切换使用，点「预载」可边生成边预热下一模型
+            按 显存 → 内存 → 内存+硬盘 → 硬盘 排序 · 点击卡片切换使用，GPU 空闲时点「预载」可热停泊到内存约 3.5s 秒切
           </span>
         </div>
 
@@ -484,13 +484,14 @@ export function ModelResidencyBar({
                 ) : item.can_prewarm && onPrewarmModel ? (
                   <button
                     type="button"
+                    disabled={isGpuBusy}
                     onClick={() => onPrewarmModel(item.id, item.short_label)}
                     title={
                       isGpuBusy
-                        ? `GPU 忙碌中：后台低速预载 ${item.short_label} 核心 DiT 到页缓存（不干扰当前渲染）`
-                        : `GPU 空闲：将 ${item.short_label} 热停泊入主机内存池（完成后约 6s 秒切）`
+                        ? "GPU 正在执行任务，请等待队列空闲后再预载热停泊到内存"
+                        : `GPU 空闲：将 ${item.short_label} 热停泊入主机内存池（完成后约 3.5～6s 秒切）`
                     }
-                    className="inline-flex shrink-0 items-center gap-0.5 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-[1px] font-sans text-[10px] font-medium text-sky-700 transition-colors hover:bg-sky-500/20 dark:text-sky-300"
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-[1px] font-sans text-[10px] font-medium text-sky-700 transition-colors hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-45 dark:text-sky-300"
                   >
                     <Download className="size-2.5" />
                     预载

@@ -65,8 +65,6 @@ from h3_combo.scheduler.model_residency import (
 )
 from h3_combo.scheduler.models import (
     ArtifactMeta,
-    BenchmarkResult,
-    BenchmarkRunner,
     JobProgressSnapshot,
     JobStage,
     JobStatus,
@@ -77,7 +75,7 @@ from h3_combo.scheduler.models import (
     ResidentModelInfo,
     build_resident_model_info,
 )
-from h3_combo.scheduler.prewarmer import WeightPageCachePrewarmer
+from h3_combo.scheduler.prewarmer import PageCacheHotnessProbe
 from h3_combo.scheduler.reference_archiver import archive_job_references
 from h3_combo.tela_session import TelaSessionPool, pool_slot_key
 
@@ -86,8 +84,6 @@ logger = logging.getLogger(__name__)
 _build_resident_model_info = build_resident_model_info
 __all__ = [
     "ArtifactMeta",
-    "BenchmarkResult",
-    "BenchmarkRunner",
     "JobProgressSnapshot",
     "JobStage",
     "JobStatus",
@@ -130,7 +126,6 @@ class _JobRecord:
     error: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     tela_recipe: VideoRecipe | ImageRecipe | None = None
-    benchmark: BenchmarkRunner | None = None
     stage_progress: float | None = None
     preview_data_url: str | None = None
     skipped_budget_s: float = 0.0
@@ -141,10 +136,6 @@ class _JobRecord:
     def display_name(self) -> str:
         if self.tela_recipe:
             return self.tela_recipe.label
-        if self.benchmark is not None:
-            if self.params_summary.get("benchmark_profile") == "custom":
-                return "Tela 视频组合测试"
-            return f"Tela 对比 · {self.params_summary.get('benchmark_profile', '')}"
         return FEATURES[self.feature_id].display_name
 
 
@@ -166,7 +157,6 @@ class VramPriorityJobQueue:
         jump_budget_s: float = DEFAULT_AFFINITY_JUMP_BUDGET_S,
         missing_weights_fn: Callable[[VideoRecipe | ImageRecipe, dict[str, Any]], float]
         | None = None,
-        prewarmer: WeightPageCachePrewarmer | None = None,
         page_cache_hotness_fn: Callable[[VideoRecipe | ImageRecipe], float] | None = None,
     ) -> None:
         self._hardware = hardware
@@ -202,9 +192,7 @@ class VramPriorityJobQueue:
         self._missing_weights_fn = missing_weights_fn
         ema_storage = (cache_dir / "timing_ema.json") if cache_dir is not None else None
         self._estimator = QueueTimingEstimator(storage_path=ema_storage)
-        self._prewarmer = prewarmer or WeightPageCachePrewarmer(
-            mock=hardware.effective_engine == EngineMode.MOCK
-        )
+        self._hotness_probe = PageCacheHotnessProbe()
         self._last_queue_broadcast_ts = 0.0
         self._mock_last_affinity: AffinityState | None = None
         self._backbone_last_used: dict[str, float] = {}
@@ -325,7 +313,6 @@ class VramPriorityJobQueue:
             self._worker.start()
 
     def stop(self, timeout_s: float = 5.0) -> None:
-        self._prewarmer.stop()
         with self._lock:
             self._stop_event.set()
             self._warm_park_req = None
@@ -389,18 +376,17 @@ class VramPriorityJobQueue:
             )
 
     @property
-    def benchmark_active(self) -> bool:
-        with self._lock:
-            if self._running_job_id and self._jobs[self._running_job_id].benchmark is not None:
-                return True
-            return any(self._jobs[j].benchmark is not None for j in self._pending_ids)
-
-    @property
     def tela_active(self) -> bool:
         with self._lock:
-            if self._running_job_id and self._jobs[self._running_job_id].tela_recipe is not None:
+            if (
+                self._running_job_id
+                and self._running_job_id in self._jobs
+                and self._jobs[self._running_job_id].tela_recipe is not None
+            ):
                 return True
-            return any(self._jobs[j].tela_recipe is not None for j in self._pending_ids)
+            return any(
+                j in self._jobs and self._jobs[j].tela_recipe is not None for j in self._pending_ids
+            )
 
     def release_idle_tela(
         self, *, mode: Literal["vram", "full"] = "vram"
@@ -434,22 +420,11 @@ class VramPriorityJobQueue:
         quality_preset: QualityPreset = QualityPreset.P720,
         owner_id: str | None = None,
         tela_recipe: VideoRecipe | ImageRecipe | None = None,
-        benchmark: BenchmarkRunner | None = None,
     ) -> JobProgressSnapshot:
-        """提交纯 Tela 生成任务或独占 GPU 对比测试。"""
+        """提交纯 Tela 生成任务。"""
+        if tela_recipe is None:
+            raise ValueError("必须提供 tela_recipe 配方。")
         with self._lock:
-            if tela_recipe is not None:
-                if self.benchmark_active:
-                    raise BenchmarkBusyError("正在执行对比测试，请等待结束后再生成。")
-            elif benchmark is not None:
-                if self._running_job_id or self._pending_ids:
-                    raise BenchmarkBusyError("对比测试需要空闲队列，请等待当前任务完成。")
-                # 启动独占对比测试前先释放驻留 Tela 会话，归还整卡显存
-                if self._tela.key:
-                    self._tela.close()
-            else:
-                raise ValueError("必须提供 tela_recipe 或 benchmark 执行器。")
-
             job_id = uuid.uuid4().hex
             job_dir = self._output_root / job_id
             job_dir.mkdir(parents=True, exist_ok=True)
@@ -459,18 +434,11 @@ class VramPriorityJobQueue:
                 payload,
                 quality_preset=quality_preset,
             )
-            if benchmark is not None:
-                params_summary = dict(payload)
-            if tela_recipe is not None:
-                params_summary["tela_recipe"] = tela_recipe.model_dump()
+            params_summary["tela_recipe"] = tela_recipe.model_dump()
 
-            total_steps = int(
-                payload.get("steps")
-                or (tela_recipe.steps if tela_recipe else FEATURES[feature_id].default_steps)
-            )
+            total_steps = int(payload.get("steps") or tela_recipe.steps)
             rec = _JobRecord(
                 tela_recipe=tela_recipe,
-                benchmark=benchmark,
                 job_id=job_id,
                 feature_id=feature_id,
                 payload=dict(payload),
@@ -1000,12 +968,6 @@ class VramPriorityJobQueue:
             is_mock = self._hardware.effective_engine == EngineMode.MOCK
             estimator = self._estimator
 
-        pw_status = self._prewarmer.status_snapshot()
-        eff_prewarm = (
-            warm_status
-            if (warm_status and warm_status.get("active"))
-            else (pw_status if pw_status.get("active") else (warm_status or pw_status))
-        )
         # mincore(2) 与 HF 缓存探测在锁外执行，零磁盘读取且不阻塞排队锁
         return build_model_residency_snapshot(
             resident_recipe=active_recipe,
@@ -1015,7 +977,7 @@ class VramPriorityJobQueue:
             tela_parked=parked,
             estimator=estimator,
             parked_slots=parked_slots,
-            prewarm_status=eff_prewarm,
+            prewarm_status=warm_status,
             mock=is_mock,
         )
 
@@ -1023,9 +985,10 @@ class VramPriorityJobQueue:
         self,
         model_id: str,
         *,
-        mode: Literal["auto", "page_cache", "warm_park"] = "auto",
+        mode: Literal["auto", "warm_park"] = "warm_park",
     ) -> ModelResidencyResponse:
-        """手动预载模型到内存：GPU 空闲默认热停泊入池（~6s 秒切），忙碌走 DiT 优先页缓存。"""
+        """GPU 空闲时将指定模型预载热停泊入内存池（完成后约 3.5～6s 秒切）。"""
+        del mode
         slot = resolve_model_slot(model_id)
         if slot is None:
             raise KeyError(f"未知模型槽位：{model_id}")
@@ -1042,21 +1005,12 @@ class VramPriorityJobQueue:
                     "请先在顶部「权重预下载」中拉取到本地。"
                 )
 
-        use_warm_park = False
         with self._lock:
             gpu_idle = self._running_job_id is None and not self._pending_ids
+            if not gpu_idle:
+                raise ValueError("当前 GPU 正在执行任务，无法热停泊预载，请等待队列空闲后再预载。")
             is_cuda = self._hardware.effective_engine != EngineMode.MOCK
-            if mode == "warm_park":
-                if not gpu_idle:
-                    raise ValueError(
-                        "当前 GPU 正在执行任务，无法热停泊入池，请改用页缓存预载或等待任务结束。"
-                    )
-                use_warm_park = is_cuda
-            elif mode == "auto" and gpu_idle and is_cuda:
-                use_warm_park = True
-
-            if use_warm_park:
-                self._prewarmer.cancel()
+            if is_cuda:
                 self._warm_park_cancel.clear()
                 self._warm_park_req = (
                     slot.slot_id,
@@ -1081,19 +1035,25 @@ class VramPriorityJobQueue:
                 }
                 self._cond.notify_all()
             else:
-                self._warm_park_status = None
-
-        if not use_warm_park:
-            self._prewarmer.schedule_manual(
-                slot.recipe,
-                model_id=slot.slot_id,
-                label=slot.short_label,
-            )
+                self._warm_park_status = {
+                    "active": False,
+                    "source": "manual",
+                    "model_id": slot.slot_id,
+                    "model_label": slot.short_label,
+                    "current_file": None,
+                    "files_done": 1,
+                    "files_total": 1,
+                    "bytes_done": 0,
+                    "bytes_total": 0,
+                    "progress": 1.0,
+                    "speed_mib_s": None,
+                    "message": f"{slot.short_label} 已模拟热停泊预载完成",
+                    "last_error": None,
+                }
         return self.get_model_residency()
 
     def cancel_model_prewarm(self) -> ModelResidencyResponse:
-        """立即取消正在进行的后台内存预载（页缓存预载或空闲热停泊预载）。"""
-        self._prewarmer.cancel()
+        """立即取消正在进行的空闲热停泊预载。"""
         with self._lock:
             was_wp = self._warm_park_req is not None or self._warm_park_active
             self._warm_park_req = None
@@ -1291,7 +1251,7 @@ class VramPriorityJobQueue:
         if self._custom_hotness_fn is not None:
             return max(0.0, min(1.0, float(self._custom_hotness_fn(recipe))))
         if self._hardware.effective_engine != EngineMode.MOCK:
-            sampled = self._prewarmer.get_hotness(recipe)
+            sampled = self._hotness_probe.get_hotness(recipe)
             if sampled is not None:
                 return sampled
         aff = recipe_affinity(recipe)
@@ -1541,7 +1501,7 @@ class VramPriorityJobQueue:
         with self._lock:
             rec.preview_data_url = None
             cancelled = rec.cancel_event.is_set()
-            if not cancelled or rec.benchmark is not None:
+            if not cancelled:
                 for path in output_paths:
                     self._register_artifact_locked(rec, path)
             if cancelled:
@@ -1707,7 +1667,6 @@ class VramPriorityJobQueue:
         report = self._make_progress_reporter(rec)
         denoise_start_t: float | None = None
         last_step_seen = 0
-        prewarm_triggered = False
 
         def notify(
             message: str,
@@ -1715,42 +1674,24 @@ class VramPriorityJobQueue:
             step_num: int | None = None,
             preview_data_url: str | None = None,
         ) -> None:
-            nonlocal denoise_start_t, last_step_seen, prewarm_triggered
+            nonlocal denoise_start_t, last_step_seen
             logger.info("Tela [%s] %s", rec.job_id[:8], message)
             now_t = time.monotonic()
-            next_prewarm: VideoRecipe | ImageRecipe | None = None
             with self._lock:
                 rec.stage_progress = fraction
                 if preview_data_url is not None:
                     rec.preview_data_url = preview_data_url
                 step_val = rec.step if step_num is None else max(0, min(rec.total_steps, step_num))
-                entering_denoise = False
                 if step_num is not None:
                     if step_val == 0 and "开始去噪" in message:
                         denoise_start_t = now_t
-                        entering_denoise = True
                     elif step_val > last_step_seen:
                         if denoise_start_t is None:
                             denoise_start_t = now_t
                         elif now_t > denoise_start_t:
                             rec.step_duration_s = (now_t - denoise_start_t) / step_val
                         last_step_seen = step_val
-                        entering_denoise = True
-                # 仅在视频任务已进入纯 GPU 去噪期（磁盘 I/O 完全空闲）后才异步预热下一异模型，
-                # 避免在当前任务冷读 DiT/文本编码器期间争抢同一磁盘带宽。
-                if (
-                    not prewarm_triggered
-                    and entering_denoise
-                    and isinstance(recipe, VideoRecipe)
-                    and self._pending_ids
-                ):
-                    estimates, _ = self._simulate_queue_locked()
-                    next_prewarm = self._find_next_prewarm_recipe_locked(rec, estimates)
-                    if next_prewarm is not None:
-                        prewarm_triggered = True
                 report(JobStage.TELA, step_val, rec.total_steps, message)
-            if next_prewarm is not None:
-                self._prewarmer.schedule(next_prewarm)
 
         def mock_notify(
             message: str,
@@ -1885,7 +1826,7 @@ class VramPriorityJobQueue:
         with self._lock:
             rec.metrics = metrics
             self._backbone_last_used[recipe_affinity(recipe).backbone] = time.monotonic()
-            self._prewarmer.invalidate_hotness_cache()
+            self._hotness_probe.invalidate()
             obs_load = float(metrics.get("load_s") or 0.0) + float(
                 metrics.get("reconfigure_s") or 0.0
             )
@@ -1917,48 +1858,6 @@ class VramPriorityJobQueue:
         with self._lock:
             rec.metrics = metrics
         self._finish_single_job(rec, final_outputs)
-
-    def _run_benchmark(self, rec: _JobRecord, run: BenchmarkRunner) -> None:
-        report = self._make_progress_reporter(rec)
-
-        def notify(completed: int, message: str, fraction: float | None) -> None:
-            logger.info("Tela [%s] %s", rec.job_id[:8], message)
-            with self._lock:
-                rec.stage_progress = fraction
-                report(JobStage.BENCHMARK, completed, rec.total_steps, message)
-
-        result = run(rec.output_dir, rec.cancel_event, notify)
-        with self._lock:
-            rec.metrics = result.metrics
-        self._finish_single_job(rec, result.artifacts, result.error)
-
-    def _find_next_prewarm_recipe_locked(
-        self,
-        running_rec: _JobRecord,
-        estimates: dict[str, JobEstimate],
-    ) -> VideoRecipe | ImageRecipe | None:
-        """根据模拟执行顺序定位下一条排队任务；若其主干或进程组异于当前任务，返回预热配方。"""
-        if running_rec.tela_recipe is None or not self._pending_ids:
-            return None
-        next_jid: str | None = None
-        for jid in self._pending_ids:
-            est = estimates.get(jid)
-            if est is not None and est.queue_position == 1:
-                next_jid = jid
-                break
-        if next_jid is None:
-            return None
-        next_rec = self._jobs.get(next_jid)
-        if next_rec is None or next_rec.tela_recipe is None:
-            return None
-        curr_aff = recipe_affinity(running_rec.tela_recipe)
-        next_aff = recipe_affinity(next_rec.tela_recipe)
-        if (
-            next_aff.process_group != curr_aff.process_group
-            or next_aff.backbone != curr_aff.backbone
-        ):
-            return next_rec.tela_recipe
-        return None
 
     def _run_warm_park(
         self,
@@ -2097,10 +1996,10 @@ class VramPriorityJobQueue:
             assert rec is not None
             with self._lock:
                 rec.status = JobStatus.RUNNING
-                rec.stage = JobStage.BENCHMARK if rec.benchmark else JobStage.TELA
+                rec.stage = JobStage.TELA
                 if rec.started_at is None:
                     rec.started_at = datetime.now(UTC)
-                rec.message = "正在准备对比测试..." if rec.benchmark else "准备 Tela 生成"
+                rec.message = "准备 Tela 生成"
                 estimates, _ = self._simulate_queue_locked()
                 self._publish_locked(self._build_snapshot_locked(rec, estimates=estimates))
                 self._broadcast_queued_snapshots_locked(force=True)
@@ -2114,14 +2013,9 @@ class VramPriorityJobQueue:
                         message=f"开始执行任务 {rec.job_id[:8]}（{rec.display_name}）",
                     )
 
-            # 新任务开始载入前立刻取消残留预热，彻底避免与当前任务的磁盘读取争抢 I/O。
-            self._prewarmer.cancel_auto()
-
             try:
                 if rec.tela_recipe is not None:
                     self._run_tela(rec, rec.tela_recipe)
-                elif rec.benchmark is not None:
-                    self._run_benchmark(rec, rec.benchmark)
             except Exception as exc:
                 logger.exception("任务 %s（%s）执行失败", rec.job_id[:8], rec.feature_id.value)
                 with self._lock:
@@ -2147,7 +2041,6 @@ class VramPriorityJobQueue:
                         traceback.clear_frames(exc.__traceback__)
                 gc.collect()
             finally:
-                self._prewarmer.cancel_auto()
                 with self._lock:
                     self._running_job_id = None
                     if self._activity is not None:

@@ -25,10 +25,8 @@ ContainerDep = Annotated[AppContainer, Depends(get_container)]
 
 @contextmanager
 def model_admission(container: AppContainer, *, tela: bool = False) -> Iterator[None]:
-    """串行化对比测试与 Tela 生成任务的准入检查，不在推理期间持锁。"""
+    """串行化 Tela 准入检查与空闲释放，不在推理期间持锁。"""
     with container.admission_lock:
-        if container.queue.benchmark_active:
-            raise HTTPException(status.HTTP_409_CONFLICT, "正在执行对比测试，请稍后再试。")
         if not tela:
             if container.queue.tela_active:
                 raise HTTPException(

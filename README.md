@@ -14,21 +14,22 @@
 
 ### 1. 纯 Tela 零 PyTorch 原生架构与亲和排队
 - 核心推理完全运行在原生 C++/CUDA 库 **[Tela 0.6.3](https://github.com/sfumato-ai/tela/releases/tag/v0.6.3)**（R580+ 自动启用 `cu134` `L2::cache_hint`，含切片 Pinned DMA、H3 step-cache 与实时显存 VAE 预算；SM 8.9 请求中间 SLERP 变体时按需加载 `libtela-slerp.so`）之上，Python 端零 `torch` / `diffusers` / `transformers` / `peft` 依赖。
-- **多进程显存热停泊池（3.3s–3.5s 跨模型双向秒切）与双热保活预载**：支持 1 个活跃显存进程 + 1～2 个主机内存热停泊进程（`TelaSessionPool` + `tela_free_vram`，Colab L4 实测 `H3-Image ↔ π-H3 1.5 / FL2VA` 双向热恢复 **`3.33s–3.46s`**，较冷载提速 **19～22×**、主机内存仅占 `28.4 / 53.0 GB` 零 OOM）；GPU 空闲点击「预载」自动走热停泊入池（双 20G 模型自动启用**双热保活**：原模型留 RAM 热停泊、新模型直留显存，零驱逐零 OOM），GPU 忙时走 DiT 优先 21 GiB Page Cache 预载；顶部 2×4「模型待机分布与内存预载」支持实时查看显存/内存占比、一键切模与单卡 `× 卸载`（`POST /system/models/{model_id}/evict`）。
-- **三层亲和排队、持久化 EMA 与实时队列抽屉**：单卡队列按 `Tier-1 显存同主干` → `Tier-1.5 内存热停泊池` → `Tier-2 Page Cache 热度` 120s 防饿死亲和调度，并将实测载入/推理耗时 EMA 持久化到 `timing_ema.json`；前端支持点击顶部排队/运行胶囊查看实时队列抽屉（`GET /system/queue`，隐私脱敏 + 一键取消排队），并在提交前无副作用实时预估换模与等待耗时（`POST /system/queue/estimate`）。
-- **权重预下载管理**：内置 10 组按需权重包（`pih3_vae` / `pih3_int4` / `ref2va` / `ref2va_int4` / `pih3_dwd` / `h3_image` / `ideogram_46` / `matting_ben2` / `matting_birefnet` / `rife_v425`），支持状态查看与后台预拉取。
+- **多进程显存热停泊池（3.3s–3.5s 跨模型双向秒切）与双热保活预载**：支持 1 个活跃显存进程 + 1～2 个主机内存热停泊进程（`TelaSessionPool` + `tela_free_vram`，Colab L4 实测 `H3-Image ↔ π-H3 1.5 / FL2VA` 双向热恢复 **`3.33s–3.46s`**，较冷载提速 **19～22×**、主机内存仅占 `28.4 / 53.0 GB` 零 OOM）；GPU 空闲点击「预载」走原生热停泊入池（双 20G 模型自动启用**双热保活**：原模型留 RAM 热停泊、新模型直留显存，零驱逐零 OOM）；顶部「模型待机分布与内存预载」实时展示 10 个模型槽位的显存/内存占比、一键切模与单卡 `× 卸载`（`POST /system/models/{model_id}/evict`）。
+- **三层亲和排队、持久化 EMA 与实时队列抽屉**：单卡队列按 `Tier-1 显存同主干` → `Tier-1.5 内存热停泊池` → `Tier-2 mincore(2) Page Cache 热度` 120s 防饿死亲和调度，并将实测载入/推理耗时 EMA 持久化到 `timing_ema.json`；前端支持点击顶部排队/运行胶囊查看实时队列抽屉（`GET /system/queue`，隐私脱敏 + 一键取消排队），并在提交前无副作用实时预估换模与等待耗时（`POST /system/queue/estimate`）。
+- **权重预下载管理**：内置 16 组按需权重包（`pih3_vae` / `pih3_int4` / `ref2va` / `ref2va_int4` / `ref2va_singularity_v3` / `viggle_remake_int4` / `pih3_dwd` / `h3_image` / `h3_image_int4` / `ideogram_46` / `upscaler_seedvr2_3b` / `upscaler_seedvr2_7b` / `upscaler_relayvsr_x4` / `matting_ben2` / `matting_birefnet` / `rife_v425`），支持状态查看与后台预拉取。
 
-### 2. Tela 视频创作（T2V / FL2VA / Ref2VA + 实时预览止损 + 48fps 插帧）
-- **文生视频（`t2v`）**：支持 **π-H3 1.5** 4 步（`Video VAE FP16` / `720p 提速 RelayVSR ×2` / `DWD 直出`）、2 步极速（`Spark 全程稀疏 + Spectral`）与 **AnyFlow 2.0**；自由宽高滑块（32px 对齐）、3～15 秒、24fps、同步 32kHz 立体声与 `TelaNoise` SLERP 随机度。
-- **首尾帧图生视频（`fl2va`）**：支持首帧/尾帧输入、「首尾同图（无缝循环）」与 `RelayVSR ×2` 720p 提速。
+### 2. Tela 视频创作（T2V / FL2VA / Ref2VA / Viggle Remake + 独立超分 + 48fps 插帧）
+- **文生视频（`t2v`）**：支持 **π-H3 1.5** 4 步（`Video VAE FP16` / `DWD 直出`）、2 步极速（`Spark 全程稀疏 + Spectral`）与 **AnyFlow 2.0（INT8 / 10.97 GiB W4A8 轻量）**；自由宽高滑块（32px 对齐）、3～15 秒、24fps、同步 32kHz 立体声与 `TelaNoise` SLERP 随机度。
+- **首尾帧图生视频（`fl2va`）**：支持首帧/尾帧输入与「首尾同图（无缝循环）」。
 - **多图 / 视频 / 音频参考生视频（`ref2va`）**：
   - 最高支持 **8 张参考图（`<Picture 1..8>`）+ 4 段参考视频（`<Video 1..4>`）+ 4 段参考音频（`<Audio 1..4>`）** 混传；
   - 提示词框支持 `@` 联想插入、实时标签高亮与缩略图预览条；
-  - 内置 **AnyFlow 2.0（4 步 INT8）**、**轻量极速 Singularity INT4（`tela-ref2va-w4a8`，10.96 GiB 省 44% 体积与显存）** 与 **Pika Flex（6 步）** 档位，智能音轨策略（`auto / generate / forced / none`）。
-- **实时去噪草图预览 + `tela_cancel` 热取消止损 + ONNX GPU 48fps 插帧**：创作任务每步去噪实时流式推送 `≤320px` 低清草图，发现构图崩坏可立即在步边界优雅取消并**保留驻留显存权重**；已完成视频支持通过 `POST /jobs/{job_id}/artifacts/{filename}/interpolate` 一键 **RIFE 4.25 Lite ONNX GPU 2× 插帧至 48fps**（22 MB，无损保留 32kHz 立体声音轨）。
+  - 内置 **AnyFlow 2.0（4 步 INT8）**、**Singularity V3（电影动感 INT8，19.53 GiB）**、**轻量极速 Singularity INT4（`tela-ref2va-w4a8`，10.96 GiB 省 44% 体积与显存）** 与 **Pika Flex（6 步）** 档位，智能音轨策略（`auto / generate / forced / none`）。
+- **角色换人 / 视频编辑（`remake` · Viggle Remake INT4）**：上传 1 段驱动源视频 + 1～4 张新角色/场景参考图，6 步 W4A8 原生推理精准迁移动作轨迹与运镜并无损保留源视频原声（支持 Swap / Edit 双权重与可选 `remake_pins` 锚点帧）。
+- **独立图/视频超分 + 实时去噪草图预览 + `tela_cancel` 热取消 + ONNX GPU 48fps 插帧**：任意已完成 PNG 或 MP4 支持一键原生 Tela 独立超分（`POST /jobs/{job_id}/artifacts/{filename}/upscale`：**SeedVR2 3B/7B Sharp ×2** / **RelayVSR ×2/×4**）；创作任务每步去噪实时推送 `≤320px` 低清草图，支持步边界优雅热取消并**保留驻留显存权重**；已完成视频支持 `POST /jobs/{job_id}/artifacts/{filename}/interpolate` 一键 **RIFE 4.25 Lite ONNX GPU 2× 插帧至 48fps**（22 MB，无损保留 32kHz 立体声音轨）。
 
-### 3. Tela 图像创作（H3-Image + Ideogram 4.6 dev + ONNX 透明抠图）
-- **MiniMax H3-Image**：6 步 PDD 极速生图，最高支持 **16.82 MP（4K）**，支持高质量（≥4MP 超采降噪）/ 均衡 / 极速（Spectral + 大图 Spark）三档与 `0%～100%` SLERP 随机度，单次最多 10 张连抽。
+### 3. Tela 图像创作（H3-Image INT8/INT4 + Ideogram 4.6 dev + ONNX 透明抠图）
+- **MiniMax H3-Image**：6 步 PDD 极速生图，支持 **INT8 原版**与 **10.97 GiB W4A8 轻量秒切**双主干，最高支持 **16.82 MP（4K）**，支持高质量（≥4MP 超采降噪）/ 均衡 / 极速（Spectral + 大图 Spark）三档与 `0%～100%` SLERP 随机度，单次最多 10 张连抽。
 - **Ideogram 4.6 dev**：9.3B INT8-ConvRot + FLUX.2 VAE，精准文字排版与 **1～4 张参考图** 多图融合/局部编辑（`--snapback` 背景锁定、`match_ref_size` 自动跟随主参考图尺寸、快捷编辑模板与参考图拖拽/`←`/`→` 换序）。
   - > 注意：`Ideogram/ideogram-4.6-dev` 为 HuggingFace 门控仓库，首次下载前需在页面同意许可并配置 `HF_TOKEN`。
 - **零 PyTorch 透明通道 PNG 抠图（异步重叠 + 错峰 GPU 加速）与两段式精绘**：基于 **ONNX Runtime**（Linux CUDA 自动安装 `onnxruntime-gpu` 依然零 PyTorch），支持 **BEN2**（213 MB）与 **BiRefNet**（897 MB）；批量生图开启去背景时，GPU 写完原图即释放给下一张去噪、ONNX 抠图在后台线程异步重叠完成；空闲批量抠图（`POST /jobs/batch-remove-background`）支持自动热停泊 Tela 并切至 ONNX CUDA 加速（提速 25～35×），批末立即归还显存；工作台内置 **「草图快筛 → 同 Seed 2K/4K/720p 精绘」** 两段式加速流。
@@ -62,8 +63,7 @@
 | Cell 1 | 选择本地磁盘或 Google Drive，设置模型缓存、输出目录和可选的 `HF_TOKEN`（使用 Ideogram 4.6 需配置）。 |
 | Cell 2 | 下载最新 `main.tar.gz` 到独立 `/content/h3-source-*` 目录，同步轻量 `colab` 依赖并预检 Tela 运行时配置。 |
 | Cell 3 | 启动独立监管进程与推理服务（日志位于 `/content/h3_combo_server.log`）。 |
-| Cell 4 | 按需开启 Cloudflare、Gradio、Colab 内置代理或 ngrok 公网入口。 |
-| Cell 5 | 一键运行纯 Tela 对比基准（如 `tela-pih3` / `tela-image`）并自动预览与下载 ZIP。 |
+| Cell 4 | 按需开启 Cloudflare、Gradio 或 Colab 内置代理公网入口。 |
 
 ### Colab Secret 自动读取
 
@@ -81,8 +81,10 @@
 | --- | --- |
 | `GET /llms.txt` | 面向外部 AI Agent 的 Markdown 项目速查与调用指南（含实时驻留模型与 Dynamic Prompts 语法）。 |
 | `POST /jobs/image/tela` | 提交 H3-Image / Ideogram 4.6 生图（1～10 张），支持 Dynamic Prompts、多图参考与 ONNX 透明抠图。 |
-| `POST /jobs/video/tela` | 提交 Tela 视频（1～4 条），覆盖 `t2v` / `fl2va` / `ref2va`（8图/4视频/4音频）与 Dynamic Prompts。 |
-| `POST /jobs/{job_id}/artifacts/{filename}/remove-background` | 对任意已生成图片产物执行 ONNX CPU 透明背景抠图（`ben2` / `birefnet`）。 |
+| `POST /jobs/video/tela` | 提交 Tela 视频（1～4 条），覆盖 `t2v` / `fl2va` / `ref2va`（8图/4视频/4音频）与 `remake`（Viggle 角色换人/编辑）。 |
+| `POST /jobs/{job_id}/artifacts/{filename}/upscale` | 对任意已完成图片或视频执行原生 Tela 独立超分（`seedvr2_3b` / `seedvr2_7b` / `relayvsr_x2` / `relayvsr_x4`）。 |
+| `POST /jobs/{job_id}/artifacts/{filename}/interpolate` | 对任意已完成 24fps 视频执行零 PyTorch ONNX GPU 2× 补帧至 48fps（RIFE 4.25 Lite）。 |
+| `POST /jobs/{job_id}/artifacts/{filename}/remove-background` | 对任意已生成图片产物执行 ONNX 透明背景抠图（`ben2` / `birefnet`）。 |
 | `POST /jobs/batch-fl2va` | 批量将 1～10 条已完成图片任务零上传提交为 FL2VA 图生视频（默认首尾同图无缝循环与原图比例对齐）。 |
 | `POST /jobs/batch-zip` / `POST /jobs/batch-remove-background` | 批量将 1～50 条已完成任务产物打包为 ZIP，或对 1～20 条图片任务执行批量 ONNX 抠图。 |
 | `POST /prompts/enhance` | 无硬编码 Skills 的结构化调用参数透传提示词润色（支持多模态参考图）。 |
@@ -90,10 +92,10 @@
 | `GET /jobs/{job_id}/references/{filename}` | 读取任务归档的参考图/视频/音频。 |
 | `POST /assets/upload` / `POST /assets/from-artifact` | 上传素材或零上传复用已有产物/归档参考素材。 |
 | `GET /system/status` / `GET /system/queue` / `POST /system/queue/estimate` | 查询硬件与驻留模型、查看亲和排队视图（隐私脱敏）与提交前无副作用耗时/换模预估。 |
-| `GET /system/models` / `POST /system/models/{model_id}/prewarm` / `evict` | 查看 8 模型显存/内存/硬盘待机分布、发起空闲双热保活预载或忙碌 Page Cache 预载、单卡释放热停泊内存。 |
+| `GET /system/models` / `POST /system/models/{model_id}/prewarm` / `evict` | 查看 10 模型显存/内存/硬盘待机分布、发起空闲双热保活热停泊预载、单卡释放热停泊内存。 |
 | `POST /system/tela/release` | 热停泊归还显存（`mode=vram`）或彻底释放 Tela 活跃与全部热停泊子进程（`mode=full`）。 |
-| `GET /system/weights` / `POST /system/weights/prefetch` | 查询 10 组权重缓存状态并发起后台预下载。 |
-| `GET /benchmarks/options` / `POST /jobs/benchmark` | 查询合法 Tela 配方与提交多组横向对比测试。 |
+| `GET /system/weights` / `POST /system/weights/prefetch` | 查询 16 组权重缓存状态并发起后台预下载。 |
+| `GET /benchmarks/options` | 查询合法 Tela 配方目录与预设档位。 |
 | `POST /system/update` / `restart` / `stop` / `rollback` | 需 `X-H3-Admin-Secret` 的监管进程无中断热更新与紧急重启接口。 |
 
 ## 本地快速启动（Mock 仿真模式，使用 `uv`）

@@ -94,7 +94,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             level="INFO",
             logger_name="h3_combo.server",
             message=(
-                f"H3-Combo v0.11.2 服务已启动（引擎={container.hardware.effective_engine.value}，"
+                f"H3-Combo v0.12.0 服务已启动（引擎={container.hardware.effective_engine.value}，"
                 f"设备={container.hardware.device_name}，日志={container.log_store.log_file}）"
             ),
         )
@@ -110,7 +110,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：纯 Tela 原生视频与图像创作引擎",
-        version="0.11.2",
+        version="0.12.0",
         description=(
             "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务（项目仓库："
             "https://github.com/L-CodeSpace/h3-combo/ ）。\n\n"
@@ -121,25 +121,28 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             "### 核心能力\n"
             "- **Tela 视频生成**（`POST /jobs/video/tela`，1～4 条批量；批量图生 "
             "`POST /jobs/batch-fl2va`，1～10 条）：支持文生视频 `t2v`"
-            "（π-H3 1.5 / AnyFlow 2.0，支持 4 步 VAE + RelayVSR ×2 720p 提速与 Spark-Full）、"
-            "首尾帧图生 `fl2va`（支持首尾同图循环与 RelayVSR ×2）与多模态参考"
-            " `ref2va`（最多 8 张参考图 `<Picture 1..8>` + 4 段参考视频 `<Video 1..4>` + "
-            "4 段参考音频 `<Audio 1..4>`，AnyFlow 2.0 / Pika Flex / "
-            "Singularity W4A8 INT4 轻量主干 / 立体声）；支持去噪步实时低清草图预览"
-            "（`preview_data_url`）与 `tela_cancel` 步边界热取消止损（保留驻留显存权重），"
-            "以及零 PyTorch ONNX GPU RIFE 4.25 Lite 一键 48fps 插帧"
-            "（`POST /jobs/{job_id}/artifacts/{filename}/interpolate`）。\n"
+            "（π-H3 1.5 / AnyFlow 2.0，支持 INT8 与 10.97 GiB W4A8 轻量秒切、DWD 与 Spark-Full）、"
+            "首尾帧图生 `fl2va`（支持首尾同图循环）、多模态参考 `ref2va`"
+            "（最多 8 张参考图 `<Picture 1..8>` + 4 段参考视频 `<Video 1..4>` + "
+            "4 段参考音频 `<Audio 1..4>`，支持 AnyFlow 2.0 / Singularity V3 电影动感 / "
+            "Singularity W4A8 INT4 轻量 / Pika Flex / 32kHz 立体声）与 "
+            "`remake`（Viggle Remake INT4 6 步角色换人与视频编辑，无损保留源视频原声）；"
+            "支持去噪步实时低清草图预览（`preview_data_url`）与 `tela_cancel` 步边界热取消止损"
+            "（保留驻留显存权重），以及零 PyTorch ONNX GPU RIFE 4.25 Lite 一键 48fps 插帧"
+            "（`POST /jobs/{job_id}/artifacts/{filename}/interpolate`）与独立原生超分 "
+            "SeedVR2 3B/7B ×2 / RelayVSR ×2/×4"
+            "（`POST /jobs/{job_id}/artifacts/{filename}/upscale`）。\n"
             "- **Tela 图像生成**（`POST /jobs/image/tela`，1～10 张批量）：支持 MiniMax-H3-Image"
-            "（最高 16.82 MP、6 步 PDD、SLERP 随机度）与 Ideogram 4.6 dev（精准文字排版与 "
-            "1～4 张参考图 `--snapback` 编辑）。\n"
+            "（INT8 / 10.97 GiB W4A8 轻量，最高 16.82 MP、6 步 PDD、SLERP 随机度）与 "
+            "Ideogram 4.6 dev（精准文字排版与 1～4 张参考图 `--snapback` 编辑）。\n"
             "- **Dynamic Prompts（动态提示词）**：默认开启（`dynamic_prompts=true`），支持多行"
             " `{A|B|C}`、空分支 `{|发光}`、权重 `{3::A|1::B}`、多选与范围 `{2$$A|B|C}` / "
             "`{1-3$$、$$A|B|C}`、任意嵌套与转义（`\\{` `\\}` `\\|` `\\\\`）。模板最长 `16000` "
             "字符，单条展开后校验 `1..4000` 字符；批量生成逐条独立展开（`random` 批内去重 / "
             "`combinatorial` 顺序组合），`prompt_preview` 记录实际展开文本，"
             "`params_summary.dynamic_prompt_template` 保留原模板。\n"
-            "- **零 PyTorch 透明通道 PNG 抠图与批量产物操作**：ONNX Runtime CPU 推理"
-            "（不抢占 Tela 显存），支持 `ben2`（极速 213MB）与 `birefnet`（发丝精细 897MB）；"
+            "- **零 PyTorch 透明通道 PNG 抠图与批量产物操作**：ONNX Runtime CPU/GPU 推理，"
+            "支持 `ben2`（极速 213MB）与 `birefnet`（发丝精细 897MB）；"
             "生图可设 `remove_background=true` 自动附带透明 PNG（保留原图），支持单条去背景 "
             "`POST /jobs/{job_id}/artifacts/{filename}/remove-background`、批量去背景 "
             "`POST /jobs/batch-remove-background` 与批量 ZIP 打包下载 `POST /jobs/batch-zip`。\n"
@@ -150,13 +153,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             " `job_id`、`started_after`/`started_before`（Unix 秒/毫秒或 ISO-8601）、"
             "`media_type`（`image`/`video`）与 `q` 组合检索；`POST /assets/from-artifact` 支持"
             "复用产物或归档参考素材。\n"
-            "- **显存驻留感知、120s 亲和排队、Page Cache 预热与持久化 EMA 预估**："
+            "- **多槽热停泊显存池、120s 亲和排队与持久化 EMA 预估**："
             "`GET /system/status` 返回 `queue.resident_model`（同家族直出免重载）与 "
-            "`queue.estimated_queue_remaining_seconds`；`GET /system/queue` 返回真实亲和执行顺位"
-            "并自动脱敏其他用户隐私；`POST /system/queue/estimate` 提供提交前无副作用换模与"
-            "排队预估；后台仅在视频纯 GPU 去噪期且真正未分配内存 ≥12 GiB 时对下一主干权重进行 "
-            "Linux Page Cache 预热（配合 `mincore(2)` 二阶热度调度），并将实测载入/推理耗时 EMA "
-            "持久化至 `timing_ema.json`；"
+            "`queue.estimated_queue_remaining_seconds`；`GET /system/models` 展示 10 个模型槽位"
+            "的显存/内存热停泊/页缓存分布并支持空闲时一键 `warm_park` 预载至内存（约 3.5 秒秒切）；"
+            "`GET /system/queue` 返回真实亲和执行顺位并自动脱敏其他用户隐私；"
+            "`POST /system/queue/estimate` 提供提交前无副作用换模与排队预估；"
+            "配合 `mincore(2)` 页缓存热度二阶亲和与 `timing_ema.json` 持久化耗时学习；"
             "`POST /system/tela/release` 支持热停泊归还显存（`mode=vram`）"
             "或彻底释放（`mode=full`）。\n\n"
             "### 身份隔离与请求头\n"

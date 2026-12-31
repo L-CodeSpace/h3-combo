@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
-from h3_combo.config import AppSettings, EngineMode, HardwareProfile, probe_hardware
+from h3_combo.config import AppSettings, HardwareProfile, probe_hardware
 from h3_combo.pipelines import (
     AssetStore,
     OnnxMattingService,
@@ -18,7 +18,6 @@ from h3_combo.pipelines import (
 from h3_combo.scheduler import (
     ServerActivityTracker,
     VramPriorityJobQueue,
-    WeightPageCachePrewarmer,
 )
 from h3_combo.scheduler.eta import recipe_bundle_ids
 from h3_combo.server.log_store import InMemoryFileLogStore
@@ -42,7 +41,6 @@ class AppContainer:
     upscaler: TelaUpscalerService
     queue: VramPriorityJobQueue
     prefetcher: TelaWeightPrefetcher
-    prewarmer: WeightPageCachePrewarmer
     admission_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -75,7 +73,6 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         hf_token=hf_token,
     )
     prefetcher = TelaWeightPrefetcher(hf_token=hf_token)
-    prewarmer = WeightPageCachePrewarmer(mock=hardware.effective_engine == EngineMode.MOCK)
 
     cache_lock = threading.Lock()
     bundle_missing_cache: dict[str, float] = {}
@@ -115,9 +112,7 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         output_max_gb=cfg.output_max_gb,
         activity=activity,
         missing_weights_fn=_missing_weights_gib,
-        prewarmer=prewarmer,
     )
-    prewarmer.set_gpu_busy_fn(lambda: queue.busy)
     return AppContainer(
         settings=cfg,
         hardware=hardware,
@@ -130,5 +125,4 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         upscaler=upscaler,
         queue=queue,
         prefetcher=prefetcher,
-        prewarmer=prewarmer,
     )

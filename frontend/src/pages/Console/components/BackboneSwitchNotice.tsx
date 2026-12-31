@@ -7,7 +7,6 @@ export interface BackboneSwitchTarget {
   modelId: string;
   shortLabel: string;
   isIdeogram?: boolean;
-  upscaler?: string;
   sampler?: string;
   decoder?: string;
 }
@@ -61,14 +60,9 @@ function analyzeBackboneSwitch(
   const resIsIdeogram = resident.model_id === "ideogram-4.6";
   const tgtIsIdeogram =
     Boolean(target.isIdeogram) || target.modelId === "ideogram-4.6";
-  const resUpscaler =
-    typeof resident.recipe?.upscaler === "string"
-      ? resident.recipe.upscaler
-      : "none";
-  const tgtUpscaler = target.upscaler ?? "none";
 
-  // 1) 跨家族切换（H3 家族 <-> Ideogram 4.6）或 RelayVSR x2 句柄变化
-  if (resIsIdeogram !== tgtIsIdeogram || resUpscaler !== tgtUpscaler) {
+  // 1) 跨家族切换（H3 家族 <-> Ideogram 4.6）
+  if (resIsIdeogram !== tgtIsIdeogram) {
     const eta = estimateBackboneEta(target.modelId, target.sampler);
     return {
       severity: "warning",
@@ -168,14 +162,11 @@ export function videoRecipeToSwitchTarget(
     shortLabel = "AnyFlow 4步";
   } else if (recipe.sampler === "anyflow6") {
     shortLabel = "AnyFlow 6步";
-  } else if (recipe.sampler === "turbo4") {
-    shortLabel = "Turbo 4步";
   }
   return {
     modelId: recipe.model,
     shortLabel,
     isIdeogram: false,
-    upscaler: recipe.upscaler,
     sampler: recipe.sampler,
     decoder: recipe.decoder,
   };
@@ -194,7 +185,6 @@ export function imageRecipeToSwitchTarget(
         ? "H3-Image INT4"
         : "H3-Image",
     isIdeogram,
-    upscaler: "none",
   };
 }
 

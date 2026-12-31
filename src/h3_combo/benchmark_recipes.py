@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from itertools import combinations, product
-from typing import Any, Literal
+from itertools import product
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-MAX_RECIPES = 8
 TelaAttention = Literal["dense", "spark", "spark-full"]
 
 # H3-Image 每个视觉 token 覆盖 32×32 像素，Spark 至少需要 17 个 64-token 块。
@@ -20,10 +19,10 @@ class ImageRecipe(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     model: Literal["tela-image", "tela-image-w4a8", "ideogram-4.6"] = "tela-image"
-    encoder: Literal["text-w4a8", "text-int8", "qwen3vl-8b-int8"] = "text-w4a8"
+    encoder: Literal["text-w4a8", "qwen3vl-8b-int8"] = "text-w4a8"
     attention: Literal["dense", "spark"] = "dense"
     spectral: Literal["off", "on"] = "off"
-    decoder: Literal["ostris", "h3-image-fp16", "flux2-vae"] = "ostris"
+    decoder: Literal["h3-image-fp16", "flux2-vae"] = "h3-image-fp16"
     canvas: Literal["native", "min-4mp"] = "native"
     cleanup: Literal["raw", "flat"] = "raw"
     steps: Literal[6, 12] = 6
@@ -41,10 +40,10 @@ class ImageRecipe(BaseModel):
             if self.canvas != "native" or self.cleanup != "raw":
                 raise ValueError("Ideogram 4.6 仅支持按输出尺寸原生生成且无需平坦区降噪。")
         else:
-            if self.encoder not in ("text-w4a8", "text-int8"):
-                raise ValueError("H3-Image 仅支持 32B W4A8 或 32B INT8 文本编码器。")
-            if self.decoder not in ("ostris", "h3-image-fp16"):
-                raise ValueError("H3-Image 仅支持 Ostris FP16 或 H3 原版 FP16 解码器。")
+            if self.encoder != "text-w4a8":
+                raise ValueError("H3-Image 仅支持 32B W4A8 文本编码器。")
+            if self.decoder != "h3-image-fp16":
+                raise ValueError("H3-Image 仅支持 H3 原版 FP16 解码器。")
             if self.steps != 6:
                 raise ValueError("H3-Image 固定使用 6 步 PDD 调度。")
         return self
@@ -94,17 +93,12 @@ class VideoRecipe(BaseModel):
         "tela-viggle-swap-w4a8",
         "tela-viggle-edit-w4a8",
     ]
-    encoder: Literal["text-w4a8", "text-int8"]
-    sampler: Literal["piflow2", "piflow4", "anyflow4", "anyflow6", "turbo4", "pika6", "viggle6"]
+    encoder: Literal["text-w4a8"] = "text-w4a8"
+    sampler: Literal["piflow2", "piflow4", "anyflow4", "anyflow6", "pika6", "viggle6"]
     attention: TelaAttention
     spectral: Literal["off", "on"]
     decoder: Literal["vae-fp16", "vae-int8", "dwd"]
     refiner: Literal["auto", "host"] = "auto"
-    upscaler: Literal["none", "relayvsr-x2"] = "none"
-
-    def validate_resolution(self, resolution: str) -> None:
-        if self.upscaler == "relayvsr-x2" and resolution != "720p":
-            raise ValueError("RelayVSR ×2 需要 720p 输出（640×384 → 1280×768）")
 
     @property
     def steps(self) -> int:
@@ -113,7 +107,6 @@ class VideoRecipe(BaseModel):
             "piflow4": 4,
             "anyflow4": 4,
             "anyflow6": 6,
-            "turbo4": 4,
             "pika6": 6,
             "viggle6": 6,
         }[self.sampler]
@@ -135,16 +128,13 @@ LABELS: dict[str, str] = {
     "tela-viggle-swap-w4a8": "Viggle 角色替换 INT4",
     "tela-viggle-edit-w4a8": "Viggle 视频编辑 INT4",
     "text-w4a8": "32B W4A8",
-    "text-int8": "32B INT8",
     "qwen3vl-8b-int8": "Qwen3-VL 8B INT8",
     "piflow2": "π-H3 1.5 · 2 步",
     "piflow4": "π-H3 1.5 · 4 步",
     "anyflow4": "AnyFlow 2.0 · 4 步",
     "anyflow6": "AnyFlow 2.0 · 6 步",
-    "turbo4": "Turbo 4 步",
     "pika6": "Pika Flex · 6 步",
     "viggle6": "Viggle Remake · 6 步",
-    "ostris": "Ostris FP16",
     "h3-image-fp16": "H3 原版 FP16",
     "flux2-vae": "Flux.2 32ch VAE",
     "native": "按输出尺寸生成",
@@ -159,8 +149,6 @@ LABELS: dict[str, str] = {
     "on": "Spectral",
     "off": "原分辨率",
     "dwd": "DWD 免解码",
-    "none": "不超分",
-    "relayvsr-x2": "RelayVSR ×2",
     "vae-int8": "VAE INT8",
     "vae-fp16": "VAE FP16",
 }
@@ -170,8 +158,8 @@ def _supported() -> tuple[VideoRecipe, ...]:
     variants: list[VideoRecipe] = []
     for model, encoder, sampler, attention, spectral, decoder, refiner in product(
         ("tela-int8", "tela-w4a8"),
-        ("text-w4a8", "text-int8"),
-        ("piflow2", "piflow4", "anyflow4", "anyflow6", "turbo4"),
+        ("text-w4a8",),
+        ("piflow2", "piflow4", "anyflow4", "anyflow6"),
         ("dense", "spark", "spark-full"),
         ("off", "on"),
         ("vae-fp16", "vae-int8", "dwd"),
@@ -209,7 +197,7 @@ def _supported() -> tuple[VideoRecipe, ...]:
     return tuple(variants)
 
 
-# 默认主力视频组合：pi-H3 1.5 双模式（VAE FP16 / RelayVSR ×2 / DWD）+ AnyFlow 对照
+# 默认主力视频组合：pi-H3 1.5 双模式（VAE FP16 / DWD）+ AnyFlow 对照
 QUALITY_TELA = VideoRecipe(
     model="tela-int8",
     encoder="text-w4a8",
@@ -218,8 +206,6 @@ QUALITY_TELA = VideoRecipe(
     spectral="off",
     decoder="vae-fp16",
 )
-
-QUALITY_RELAY_TELA = QUALITY_TELA.model_copy(update={"upscaler": "relayvsr-x2"})
 
 QUALITY_INT4_TELA = VideoRecipe(
     model="tela-w4a8",
@@ -262,7 +248,7 @@ def _ref2va_supported() -> tuple[VideoRecipe, ...]:
     variants: list[VideoRecipe] = []
     for model, encoder, sampler, attention, spectral, decoder, refiner in product(
         ("tela-ref2va-int8", "tela-ref2va-w4a8", "tela-ref2va-singularity-v3"),
-        ("text-w4a8", "text-int8"),
+        ("text-w4a8",),
         ("anyflow4", "pika6"),
         ("spark", "dense", "spark-full"),
         ("off", "on"),
@@ -327,7 +313,7 @@ def _viggle_supported() -> tuple[VideoRecipe, ...]:
     variants: list[VideoRecipe] = []
     for model, encoder, attention, decoder, refiner in product(
         ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8"),
-        ("text-w4a8", "text-int8"),
+        ("text-w4a8",),
         ("spark", "dense"),
         ("vae-fp16", "vae-int8"),
         ("auto", "host"),
@@ -370,16 +356,7 @@ REF2VA_SUPPORTED = _ref2va_supported()
 VIGGLE_SUPPORTED = _viggle_supported()
 
 DEFAULT_TELA = QUALITY_TELA
-SUPPORTED = (
-    *_supported(),
-    FAST_TELA.model_copy(update={"upscaler": "relayvsr-x2"}),
-    BALANCED_TELA.model_copy(update={"upscaler": "relayvsr-x2"}),
-    QUALITY_RELAY_TELA,
-    QUALITY_TELA.model_copy(update={"attention": "spark", "upscaler": "relayvsr-x2"}),
-    QUALITY_TELA.model_copy(update={"attention": "spark-full", "upscaler": "relayvsr-x2"}),
-    ANYFLOW_TELA.model_copy(update={"upscaler": "relayvsr-x2"}),
-    ANYFLOW_TELA.model_copy(update={"attention": "spark", "upscaler": "relayvsr-x2"}),
-)
+SUPPORTED = _supported()
 ALL_VIDEO_SUPPORTED = (*SUPPORTED, *REF2VA_SUPPORTED, *VIGGLE_SUPPORTED)
 
 
@@ -395,7 +372,6 @@ class RecipeCatalog(BaseModel):
     image_fast_large_pixels: int = IMAGE_FAST_LARGE_PIXELS
     default_tela: VideoRecipe = DEFAULT_TELA
     quality_tela: VideoRecipe = QUALITY_TELA
-    quality_relay_tela: VideoRecipe = QUALITY_RELAY_TELA
     quality_int4_tela: VideoRecipe = QUALITY_INT4_TELA
     balanced_tela: VideoRecipe = BALANCED_TELA
     fast_tela: VideoRecipe = FAST_TELA
@@ -410,7 +386,6 @@ class RecipeCatalog(BaseModel):
     ref2va_choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: REF2VA_SUPPORTED)
     viggle_choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: VIGGLE_SUPPORTED)
     labels: dict[str, str] = LABELS
-    max_groups: int = MAX_RECIPES
     sources: dict[str, str] = {
         "Tela 0.6.3 · 量化/采样/稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#benchmarks",
         "Ideogram 4.6 dev (9.3B INT8)": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
@@ -425,49 +400,4 @@ class RecipeCatalog(BaseModel):
         "RelayVSR ×2 / ×4": "https://huggingface.co/Comfy-Org/RelayVSR",
         "SeedVR2 3B / 7B Sharp ×2": "https://huggingface.co/Comfy-Org/SeedVR2",
         "RIFE 4.25 Lite ONNX (2× 插帧)": "https://huggingface.co/t9749/rife-4.25-lite-onnx",
-        "Turbo": "https://huggingface.co/lightx2v/Minimax-h3-Turbo",
     }
-
-
-def recipe_ids(count: int) -> tuple[str, ...]:
-    return tuple(f"V{i + 1:02}" for i in range(count))
-
-
-def stacking_results(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """首组作基线，只对两个单变量和相应的双变量组比较同轮生成时间。"""
-    if not groups or not groups[0]["passed"]:
-        return []
-    base = groups[0]["recipe"]
-    measured = {}
-    for group in groups:
-        if not group["passed"]:
-            continue
-        rows = group["results"]
-        if any(
-            r["metrics"].get("cache_hit") or r["metrics"].get("prompt_cache_hits") for r in rows
-        ):
-            continue
-        changes = frozenset((k, v) for k, v in group["recipe"].items() if v != base[k])
-        measured[changes] = (group["case"], sum(r["metrics"]["elapsed_s"] for r in rows))
-    control = measured.get(frozenset())
-    if not control or control[1] <= 0:
-        return []
-    results = []
-    for x, y in combinations((k for k in measured if len(k) == 1), 2):
-        combined = measured.get(x | y)
-        if not combined:
-            continue
-        a, b = measured[x], measured[y]
-        fastest = min(a[1], b[1])
-        if fastest <= 0:
-            continue
-        results.append(
-            dict(
-                base=control[0],
-                singles=[a[0], b[0]],
-                case=combined[0],
-                vs_base_pct=round(100 * (1 - combined[1] / control[1]), 2),
-                vs_best_single_pct=round(100 * (1 - combined[1] / fastest), 2),
-            )
-        )
-    return results
