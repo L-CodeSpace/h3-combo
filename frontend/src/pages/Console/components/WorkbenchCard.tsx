@@ -22,10 +22,12 @@ import {
   createAssetFromArtifact,
   enhancePrompt,
   estimateSubmission,
+  listBenchmarkOptions,
+  uploadReferenceAsset,
+} from "@/api/generated/operations";
+import {
   fetchAssetAsFile,
   fetchJobReferenceAsFile,
-  getRecipeCatalog,
-  uploadReferenceAsset,
 } from "../services/h3Api";
 import {
   readImageRecipe,
@@ -170,7 +172,8 @@ export function WorkbenchCard({
   useEffect(() => {
     let live = true;
     setCatalogError("");
-    getRecipeCatalog()
+    listBenchmarkOptions()
+      .json<RecipeCatalog>()
       .then((data) => {
         if (live) setCatalog(data);
       })
@@ -283,11 +286,14 @@ export function WorkbenchCard({
       try {
         let zeroUploadAssetId: string | null = null;
         try {
-          const rec = await createAssetFromArtifact(
-            jobId,
-            artifact.filename,
-            "none"
-          );
+          const rec = await createAssetFromArtifact({
+            body: {
+              job_id: jobId,
+              filename: artifact.filename,
+              source: "artifact",
+              extract_frame: "none",
+            },
+          }).json();
           zeroUploadAssetId = rec.asset_id;
         } catch {
           // 服务端已清理旧产物时回退本地缩略图上传
@@ -480,7 +486,7 @@ export function WorkbenchCard({
   const resolveAssetId = async (file: File): Promise<string> => {
     const existingId = serverAssetMapRef.current.get(file);
     if (existingId) return existingId;
-    const uploaded = await uploadReferenceAsset(file);
+    const uploaded = await uploadReferenceAsset({ body: { file } }).json();
     serverAssetMapRef.current.set(file, uploaded.asset_id);
     return uploaded.asset_id;
   };
@@ -489,12 +495,14 @@ export function WorkbenchCard({
     async (item: RecentReferenceItem, file: File): Promise<File> => {
       if (item.sourceJobId && item.sourceFilename) {
         try {
-          const rec = await createAssetFromArtifact(
-            item.sourceJobId,
-            item.sourceFilename,
-            "none",
-            item.sourceKind ?? "artifact"
-          );
+          const rec = await createAssetFromArtifact({
+            body: {
+              job_id: item.sourceJobId,
+              filename: item.sourceFilename,
+              source: item.sourceKind ?? "artifact",
+              extract_frame: "none",
+            },
+          }).json();
           serverAssetMapRef.current.set(file, rec.asset_id);
         } catch {
           // 服务端旧任务若已删除，提交时自动回退上传本地缓存的 File
@@ -611,7 +619,8 @@ export function WorkbenchCard({
               steps: tela.steps,
               count: tela.count,
             };
-      void estimateSubmission(payload)
+      void estimateSubmission({ body: payload })
+        .json<QueueEstimateResponse>()
         .then((res) => {
           if (!cancelled && seq === estimateSeqRef.current) {
             setSubmitEstimate(res);
@@ -695,32 +704,34 @@ export function WorkbenchCard({
         effectiveVideoRecipe?.model ??
         (tela.videoMode === "ref2va" ? "tela-ref2va-int8" : "tela-pih3");
       const resp = await enhancePrompt({
-        prompt: trimmed,
-        mode,
-        language: "auto",
-        feature_id: "video_tela",
-        target_model: targetModel,
-        video_mode: tela.videoMode,
-        width: tela.width,
-        height: tela.height,
-        duration_sec: tela.durationSec,
-        steps: tela.steps,
-        generate_audio: tela.generateAudio,
-        audio_mode: tela.audioMode,
-        has_first_frame:
-          tela.videoMode === "fl2va" && tela.firstFrameFiles.length > 0,
-        has_last_frame:
-          tela.videoMode === "fl2va" && tela.lastFrameFiles.length > 0,
-        ref_image_count: refImages.length,
-        ref_video_count:
-          tela.videoMode === "ref2va" || tela.videoMode === "remake"
-            ? tela.refVideoFiles.length
-            : 0,
-        ref_audio_count:
-          tela.videoMode === "ref2va" ? tela.refAudioFiles.length : 0,
-        recipe: effectiveVideoRecipe ? { ...effectiveVideoRecipe } : null,
-        visual_inputs: visualInputs,
-      });
+        body: {
+          prompt: trimmed,
+          mode,
+          language: "auto",
+          feature_id: "video_tela",
+          target_model: targetModel,
+          video_mode: tela.videoMode,
+          width: tela.width,
+          height: tela.height,
+          duration_sec: tela.durationSec,
+          steps: tela.steps,
+          generate_audio: tela.generateAudio,
+          audio_mode: tela.audioMode,
+          has_first_frame:
+            tela.videoMode === "fl2va" && tela.firstFrameFiles.length > 0,
+          has_last_frame:
+            tela.videoMode === "fl2va" && tela.lastFrameFiles.length > 0,
+          ref_image_count: refImages.length,
+          ref_video_count:
+            tela.videoMode === "ref2va" || tela.videoMode === "remake"
+              ? tela.refVideoFiles.length
+              : 0,
+          ref_audio_count:
+            tela.videoMode === "ref2va" ? tela.refAudioFiles.length : 0,
+          recipe: effectiveVideoRecipe ? { ...effectiveVideoRecipe } : null,
+          visual_inputs: visualInputs,
+        },
+      }).json();
       setTela((prev) => ({ ...prev, prompt: resp.enhanced_prompt }));
       toast.success(
         resp.used_model
@@ -763,19 +774,21 @@ export function WorkbenchCard({
         }
       }
       const resp = await enhancePrompt({
-        prompt: trimmed,
-        mode,
-        language: "auto",
-        feature_id: isIdeogram ? "image_ideogram" : "image_t2i",
-        target_model: telaImage.modelFamily,
-        width: telaImage.width,
-        height: telaImage.height,
-        steps: isIdeogram ? (telaImage.steps ?? 12) : 6,
-        ref_image_count: isIdeogram ? telaImage.refFiles.length : 0,
-        remove_background: telaImage.removeBackground,
-        recipe: effectiveImageRecipe ? { ...effectiveImageRecipe } : null,
-        visual_inputs: visualInputs,
-      });
+        body: {
+          prompt: trimmed,
+          mode,
+          language: "auto",
+          feature_id: isIdeogram ? "image_ideogram" : "image_t2i",
+          target_model: telaImage.modelFamily,
+          width: telaImage.width,
+          height: telaImage.height,
+          steps: isIdeogram ? (telaImage.steps ?? 12) : 6,
+          ref_image_count: isIdeogram ? telaImage.refFiles.length : 0,
+          remove_background: telaImage.removeBackground,
+          recipe: effectiveImageRecipe ? { ...effectiveImageRecipe } : null,
+          visual_inputs: visualInputs,
+        },
+      }).json();
       setTelaImage((prev) => ({ ...prev, prompt: resp.enhanced_prompt }));
       toast.success(
         resp.used_model
@@ -873,12 +886,14 @@ export function WorkbenchCard({
               try {
                 let zeroUploadAssetId: string | null = null;
                 try {
-                  const rec = await createAssetFromArtifact(
-                    entry.job_id,
-                    ref.filename,
-                    "none",
-                    "reference"
-                  );
+                  const rec = await createAssetFromArtifact({
+                    body: {
+                      job_id: entry.job_id,
+                      filename: ref.filename,
+                      source: "reference",
+                      extract_frame: "none",
+                    },
+                  }).json();
                   zeroUploadAssetId = rec.asset_id;
                 } catch {
                   // 服务端不可零上传时回退前端上传
@@ -1229,12 +1244,14 @@ export function WorkbenchCard({
                 try {
                   let assetId: string | null = null;
                   try {
-                    const rec = await createAssetFromArtifact(
-                      entry.job_id,
-                      ref.filename,
-                      "none",
-                      "reference"
-                    );
+                    const rec = await createAssetFromArtifact({
+                      body: {
+                        job_id: entry.job_id,
+                        filename: ref.filename,
+                        source: "reference",
+                        extract_frame: "none",
+                      },
+                    }).json();
                     assetId = rec.asset_id;
                   } catch {
                     // fallback to direct upload
@@ -1287,11 +1304,14 @@ export function WorkbenchCard({
           if (extractFrame !== "none") {
             let rec: AssetRecord;
             try {
-              rec = await createAssetFromArtifact(
-                jobId,
-                artifact.filename,
-                extractFrame
-              );
+              rec = await createAssetFromArtifact({
+                body: {
+                  job_id: jobId,
+                  filename: artifact.filename,
+                  source: "artifact",
+                  extract_frame: extractFrame,
+                },
+              }).json();
             } catch {
               toast.error("抽取视频尾帧失败，请稍后重试");
               return;
@@ -1311,11 +1331,14 @@ export function WorkbenchCard({
           } else {
             let zeroUploadAssetId: string | null = null;
             try {
-              const rec = await createAssetFromArtifact(
-                jobId,
-                artifact.filename,
-                "none"
-              );
+              const rec = await createAssetFromArtifact({
+                body: {
+                  job_id: jobId,
+                  filename: artifact.filename,
+                  source: "artifact",
+                  extract_frame: "none",
+                },
+              }).json();
               zeroUploadAssetId = rec.asset_id;
             } catch {
               // 服务端未命中时回退前端下载

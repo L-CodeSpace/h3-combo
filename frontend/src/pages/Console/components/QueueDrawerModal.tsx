@@ -21,7 +21,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
-import { cancelJob, fetchLiveQueue } from "../services/h3Api";
+import { cancelJob, getLiveQueue } from "@/api/generated/operations";
 import type { LiveQueueItem, LiveQueueResponse } from "../types";
 
 interface QueueDrawerModalProps {
@@ -60,7 +60,7 @@ export function QueueDrawerModal({
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const next = await fetchLiveQueue();
+      const next = await getLiveQueue().json<LiveQueueResponse>();
       setData(next);
       setError(null);
     } catch (err) {
@@ -86,7 +86,7 @@ export function QueueDrawerModal({
   const handleCancelQueued = async (item: LiveQueueItem) => {
     setCancellingId(item.job_id);
     try {
-      await cancelJob(item.job_id);
+      await cancelJob({ path: { job_id: item.job_id } });
       toast.success("已取消排队任务", {
         description: `${item.display_name} · #${item.job_id.slice(0, 8)}`,
       });

@@ -28,7 +28,7 @@ import { Switch } from "@/components/ui/switch";
 import {
   listPromptLlmModels,
   testPromptLlmConfig,
-} from "../services/h3Api";
+} from "@/api/generated/operations";
 import type {
   PromptLlmConfigPublic,
   PromptLlmConfigUpdatePayload,
@@ -75,9 +75,11 @@ export function PromptLlmCard({ config, onSave }: PromptLlmCardProps) {
     setIsLoadingModels(true);
     try {
       const resp = await listPromptLlmModels({
-        base_url: baseUrl.trim() || undefined,
-        api_key: apiKey.trim() || undefined,
-      });
+        body: {
+          base_url: baseUrl.trim() || null,
+          api_key: apiKey.trim() || null,
+        },
+      }).json();
       setRemoteModels(resp.models);
       if (resp.models.length === 0) {
         toast.info("未返回模型列表，可手动输入模型名称");
@@ -104,10 +106,12 @@ export function PromptLlmCard({ config, onSave }: PromptLlmCardProps) {
     setTestBadge(null);
     try {
       const resp = await testPromptLlmConfig({
-        base_url: baseUrl.trim() || undefined,
-        api_key: apiKey.trim() || undefined,
-        model: model.trim() || undefined,
-      });
+        body: {
+          base_url: baseUrl.trim() || null,
+          api_key: apiKey.trim() || null,
+          model: model.trim() || null,
+        },
+      }).json();
       setTestBadge(`${resp.model} · ${resp.latency_ms}ms`);
       if (!model.trim() && resp.model) {
         setModel(resp.model);

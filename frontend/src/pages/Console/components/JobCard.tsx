@@ -29,12 +29,13 @@ import {
   interpolateVideoArtifact,
   removeArtifactBackground,
   upscaleJobArtifact,
-} from "../services/h3Api";
+} from "@/api/generated/operations";
 import type {
   ArtifactReuseTarget,
   CachedArtifactSummary,
   HdRefineTier,
   JobCacheEntry,
+  JobProgressSnapshot,
   LightboxMediaItem,
   MattingModelId,
   StoredJobEntry,
@@ -278,12 +279,10 @@ export function JobCard({
     };
     const label = labelMap[engine];
     try {
-      const updated = await upscaleJobArtifact(
-        jobId,
-        primaryArtifact.filename,
-        engine,
-        "lab"
-      );
+      const updated = await upscaleJobArtifact({
+        path: { job_id: jobId, filename: primaryArtifact.filename },
+        body: { engine, color_fix: "lab" },
+      }).json<JobProgressSnapshot>();
       const newest = updated.artifacts[0]?.filename ?? null;
       if (newest) {
         setSelectedFilename(newest);
@@ -308,11 +307,10 @@ export function JobCard({
     if (!originalVideoArtifact || rifeBusy) return;
     setRifeBusy(true);
     try {
-      const updated = await interpolateVideoArtifact(
-        jobId,
-        originalVideoArtifact.filename,
-        2
-      );
+      const updated = await interpolateVideoArtifact({
+        path: { job_id: jobId, filename: originalVideoArtifact.filename },
+        body: { factor: 2 },
+      }).json<JobProgressSnapshot>();
       const newest = updated.artifacts[0]?.filename ?? null;
       if (newest) {
         setSelectedFilename(newest);
@@ -336,11 +334,10 @@ export function JobCard({
     setMattingBusyModel(model);
     const engineLabel = model === "birefnet" ? "BiRefNet 精细" : "BEN2 极速";
     try {
-      const updated = await removeArtifactBackground(
-        jobId,
-        originalImageArtifact.filename,
-        model
-      );
+      const updated = await removeArtifactBackground({
+        path: { job_id: jobId, filename: originalImageArtifact.filename },
+        body: { model },
+      }).json<JobProgressSnapshot>();
       const newest = updated.artifacts[0]?.filename ?? null;
       if (newest) {
         setSelectedFilename(newest);

@@ -5,7 +5,7 @@ export interface DynamicPromptInspection {
   error: string | null;
 }
 
-export interface DynamicPromptSegment {
+interface DynamicPromptSegment {
   text: string;
   picked: boolean;
 }

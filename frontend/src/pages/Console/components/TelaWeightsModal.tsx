@@ -23,7 +23,7 @@ import { cn } from "@/lib/utils";
 import {
   getTelaWeightsStatus,
   prefetchTelaWeights,
-} from "../services/h3Api";
+} from "@/api/generated/operations";
 import type {
   TelaWeightBundleId,
   TelaWeightsStatusResponse,
@@ -47,7 +47,7 @@ export function TelaWeightsModal({
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const next = await getTelaWeightsStatus();
+      const next = await getTelaWeightsStatus().json<TelaWeightsStatusResponse>();
       setStatus(next);
     } catch (err) {
       if (!silent) {
@@ -74,7 +74,9 @@ export function TelaWeightsModal({
   const handlePrefetch = async (bundleId: TelaWeightBundleId) => {
     setSubmittingId(bundleId);
     try {
-      const next = await prefetchTelaWeights(bundleId);
+      const next = await prefetchTelaWeights({
+        body: { bundle_id: bundleId },
+      }).json<TelaWeightsStatusResponse>();
       setStatus(next);
       toast.success("已开始后台预下载权重（不占用显存）");
     } catch (err) {

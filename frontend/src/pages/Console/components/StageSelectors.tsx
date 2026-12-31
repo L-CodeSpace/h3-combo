@@ -9,7 +9,7 @@ const stages: [RecipeField, string][] = [
   ["decoder", "视频解码"],
   ["refiner", "文本精炼器驻留"],
 ];
-export const selectClass =
+const selectClass =
   "h-8 w-full min-w-0 rounded-md border border-input bg-background px-1.5 text-xs text-foreground focus-visible:ring-2 focus-visible:ring-ring";
 export function matches(a: VideoRecipe, b: VideoRecipe) {
   return stages.every(([key]) => a[key] === b[key]);

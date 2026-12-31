@@ -3,13 +3,13 @@ import { toast } from "sonner";
 import {
   cancelModelPrewarm,
   evictParkedModel,
-  getModelResidency,
   getPromptLlmConfig,
   getSystemStatus,
+  listModelResidency,
   prewarmModelToRam,
-  subscribeActivityEvents,
   updatePromptLlmConfig,
-} from "../services/h3Api";
+} from "@/api/generated/operations";
+import { subscribeActivityEvents } from "../services/h3Api";
 import type {
   ModelResidencyResponse,
   PromptLlmConfigPublic,
@@ -37,9 +37,11 @@ export function useConsoleData() {
     setIsRefreshing(true);
     try {
       const [sys, llmCfg, residency] = await Promise.all([
-        getSystemStatus(),
-        getPromptLlmConfig(),
-        getModelResidency().catch(() => null),
+        getSystemStatus().json<SystemStatusResponse>(),
+        getPromptLlmConfig().json<PromptLlmConfigPublic>(),
+        listModelResidency()
+          .json<ModelResidencyResponse>()
+          .catch(() => null),
       ]);
       setSystemStatus(sys);
       setPromptLlmConfig(llmCfg);
@@ -121,7 +123,9 @@ export function useConsoleData() {
   const handlePrewarmModel = useCallback(
     async (modelId: string, shortLabel: string) => {
       try {
-        const updated = await prewarmModelToRam(modelId);
+        const updated = await prewarmModelToRam({
+          path: { model_id: modelId },
+        }).json<ModelResidencyResponse>();
         setModelResidency(updated);
         if (updated.prewarm?.active) {
           toast.info(`已开始将 ${shortLabel} 热停泊预载至主机内存池（完成后约 3.5～6s 秒切）`);
@@ -138,7 +142,7 @@ export function useConsoleData() {
 
   const handleCancelPrewarm = useCallback(async () => {
     try {
-      const updated = await cancelModelPrewarm();
+      const updated = await cancelModelPrewarm().json<ModelResidencyResponse>();
       setModelResidency(updated);
       toast.info("已取消后台内存预载");
     } catch (err) {
@@ -150,7 +154,9 @@ export function useConsoleData() {
   const handleEvictParkedModel = useCallback(
     async (modelId: string, shortLabel: string) => {
       try {
-        const updated = await evictParkedModel(modelId);
+        const updated = await evictParkedModel({
+          path: { model_id: modelId },
+        }).json<ModelResidencyResponse>();
         setModelResidency(updated);
         toast.success(`已释放 ${shortLabel} 的热停泊内存`);
         void refreshAll(true);
@@ -165,7 +171,9 @@ export function useConsoleData() {
   const handleUpdatePromptLlm = useCallback(
     async (payload: PromptLlmConfigUpdatePayload) => {
       try {
-        const updated = await updatePromptLlmConfig(payload);
+        const updated = await updatePromptLlmConfig({
+          body: payload,
+        }).json<PromptLlmConfigPublic>();
         setPromptLlmConfig(updated);
         toast.success("外接润色配置已保存（全局生效）");
         return true;

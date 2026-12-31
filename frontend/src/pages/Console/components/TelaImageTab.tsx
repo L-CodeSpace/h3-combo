@@ -35,7 +35,10 @@ import {
   inferImageQualityPreset,
   snapToStep,
 } from "../constants";
-import { releaseTela, submitTelaImages } from "../services/h3Api";
+import {
+  releaseTelaSession,
+  submitTelaImages,
+} from "@/api/generated/operations";
 import { readDynamicPrompt, readNoise } from "../services/jobStorage";
 import {
   recordRecentReferenceFiles,
@@ -45,6 +48,7 @@ import type {
   CachedArtifactSummary,
   DynamicPromptMode,
   ImageRecipe,
+  JobProgressSnapshot,
   MattingModelId,
 } from "../types";
 import {
@@ -348,20 +352,22 @@ export function TelaImageTab({
       const noise = noiseParams(draft, count);
       const useMatchRef = Boolean(isIdeogram && matchRefSize && refAssetIds.length > 0);
       const jobs = await submitTelaImages({
-        prompt,
-        ...noise,
-        count,
-        width,
-        height,
-        steps: isIdeogram ? steps : null,
-        reference_asset_ids: refAssetIds,
-        match_ref_size: useMatchRef,
-        remove_background: removeBackground,
-        matting_model: mattingModel,
-        dynamic_prompts: draft.dynamicPrompts,
-        dynamic_prompt_mode: draft.dynamicPromptMode,
-        recipe,
-      });
+        body: {
+          prompt,
+          ...noise,
+          count,
+          width,
+          height,
+          steps: isIdeogram ? steps : null,
+          reference_asset_ids: refAssetIds,
+          match_ref_size: useMatchRef,
+          remove_background: removeBackground,
+          matting_model: mattingModel,
+          dynamic_prompts: draft.dynamicPrompts,
+          dynamic_prompt_mode: draft.dynamicPromptMode,
+          recipe,
+        },
+      }).json<JobProgressSnapshot[]>();
       jobs.forEach((job) =>
         onSubmit(job, job.prompt_preview || prompt, {
           tab: "image_tela",
@@ -391,7 +397,9 @@ export function TelaImageTab({
   async function unload(mode: "vram" | "full" = "vram") {
     setBusy(true);
     try {
-      const res = await releaseTela(mode);
+      const res = await releaseTelaSession({ body: { mode } }).json<{
+        message: string;
+      }>();
       toast.success(res.message);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "释放失败");

@@ -43,10 +43,8 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import {
-  batchRemoveBackground,
-  downloadBatchZip,
-} from "../services/h3Api";
+import { batchRemoveBackground } from "@/api/generated/operations";
+import { downloadBatchZip } from "../services/h3Api";
 import { RECENT_FETCH_LIMIT } from "../services/jobStorage";
 import type {
   ArtifactReuseTarget,
@@ -542,7 +540,9 @@ export function JobsPanel({
     setBatchMattingModel(model);
     const label = model === "birefnet" ? "BiRefNet 精抠" : "BEN2 抠图";
     try {
-      const res = await batchRemoveBackground(selectedIds, model);
+      const res = await batchRemoveBackground({
+        body: { job_ids: selectedIds, matting_model: model },
+      }).json();
       if (res.processed_count > 0) {
         toast.success(`批量${label}完成`, {
           description:

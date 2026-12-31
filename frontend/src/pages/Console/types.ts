@@ -1,6 +1,6 @@
-export type EngineMode = "auto" | "cuda" | "mock";
+type EngineMode = "auto" | "cuda" | "mock";
 
-export type HardwareTier =
+type HardwareTier =
   | "L4_24G"
   | "A100_40G"
   | "A100_80G"
@@ -8,7 +8,7 @@ export type HardwareTier =
   | "CUSTOM_CUDA"
   | "MOCK_DEV";
 
-export type FeatureId = "video_tela" | "image_t2i" | "image_ideogram";
+type FeatureId = "video_tela" | "image_t2i" | "image_ideogram";
 
 export type QualityPreset = "480p" | "720p" | "1080p" | "1k" | "2k" | "4k";
 
@@ -21,7 +21,7 @@ export type ActivityPhase =
 
 export type ActivityEventLevel = "info" | "success" | "warning" | "error";
 
-export interface InferenceActivity {
+interface InferenceActivity {
   job_id: string;
   feature_id: FeatureId;
   feature_name: string;
@@ -37,7 +37,7 @@ export interface InferenceActivity {
   updated_at: string;
 }
 
-export interface ActivityEvent {
+interface ActivityEvent {
   event_id: string;
   timestamp: string;
   level: ActivityEventLevel;
@@ -114,7 +114,7 @@ export type ResidencyTier =
   | "disk"
   | "not_downloaded";
 
-export interface ModelWeightComponent {
+interface ModelWeightComponent {
   name: string;
   role: string;
   size_gib: number;
@@ -151,7 +151,7 @@ export interface ModelResidencyItem {
   components: ModelWeightComponent[];
 }
 
-export interface ModelPrewarmStatus {
+interface ModelPrewarmStatus {
   active: boolean;
   source: "auto" | "manual" | null;
   model_id: string | null;
@@ -176,7 +176,7 @@ export interface ModelResidencyResponse {
   models: ModelResidencyItem[];
 }
 
-export interface QueueSummary {
+interface QueueSummary {
   tela_resident: boolean;
   tela_parked?: boolean;
   tela_idle_s: number;
@@ -211,7 +211,7 @@ export interface ArtifactMeta {
   generated_at?: number | null;
 }
 
-export type ReferenceRole =
+type ReferenceRole =
   | "first_frame"
   | "last_frame"
   | "image"
@@ -271,8 +271,6 @@ export type UpscaleEngineId =
   | "seedvr2_7b"
   | "relayvsr_x2"
   | "relayvsr_x4";
-
-export type UpscaleColorFix = "lab" | "wavelet" | "adain" | "off";
 
 export interface RecipeCatalog {
   image_fast: ImageRecipe;
@@ -423,29 +421,6 @@ export interface ServerJobFilterParams {
   started_before?: number | null;
 }
 
-export interface ArtifactSearchItem {
-  job_id: string;
-  owner_id: string | null;
-  feature_id: FeatureId;
-  media_type: "image" | "video";
-  prompt_preview: string;
-  generated_at: number;
-  finished_at: number | null;
-  filename: string;
-  content_type: string;
-  size_bytes: number;
-  sha256: string;
-  download_url: string;
-  thumbnail_url: string | null;
-}
-
-export interface ArtifactSearchResponse {
-  viewer_role: "user" | "admin";
-  viewer_user_id: string | null;
-  total: number;
-  items: ArtifactSearchItem[];
-}
-
 export interface JobOwnerSummary {
   owner_id: string;
   label: string;
@@ -506,55 +481,9 @@ export interface PromptLlmConfigUpdatePayload {
   timeout_s?: number;
 }
 
-export interface PromptLlmModelsResponse {
-  models: string[];
-}
-
-export interface PromptLlmTestResponse {
-  ok: boolean;
-  model: string;
-  latency_ms: number;
-  message: string;
-}
-
 export interface PromptEnhanceVisualItem {
   label: string;
   data_url: string;
-}
-
-export interface PromptEnhancePayload {
-  prompt: string;
-  mode: PromptEnhanceMode;
-  language?: "auto" | "zh" | "en";
-  feature_id?: FeatureId | null;
-  target_model?: string | null;
-  video_mode?: VideoCreationMode | null;
-  width?: number | null;
-  height?: number | null;
-  duration_sec?: number | null;
-  steps?: number | null;
-  generate_audio?: boolean | null;
-  audio_mode?: VideoAudioMode | null;
-  has_first_frame?: boolean | null;
-  has_last_frame?: boolean | null;
-  ref_image_count?: number;
-  ref_video_count?: number;
-  ref_audio_count?: number;
-  remove_background?: boolean;
-  recipe?: Record<string, unknown> | null;
-  existing_negative_prompt?: string;
-  visual_inputs?: PromptEnhanceVisualItem[];
-}
-
-export interface PromptEnhanceResponse {
-  original_prompt: string;
-  enhanced_prompt: string;
-  negative_prompt: string;
-  used_model: boolean;
-  model_name: string | null;
-  scene_id: string;
-  scene_label: string;
-  note: string;
 }
 
 export interface LogEntry {
@@ -564,16 +493,6 @@ export interface LogEntry {
   logger_name: string;
   message: string;
   raw: string;
-}
-
-export interface LogQueryResponse {
-  log_file: string;
-  total_lines: number;
-  start_line: number;
-  end_line: number;
-  has_more_before: boolean;
-  has_more_after: boolean;
-  entries: LogEntry[];
 }
 
 export type TelaWeightBundleId =
@@ -594,7 +513,7 @@ export type TelaWeightBundleId =
   | "matting_birefnet"
   | "rife_v425";
 
-export interface TelaWeightBundleStatus {
+interface TelaWeightBundleStatus {
   bundle_id: TelaWeightBundleId;
   name: string;
   description: string;
@@ -616,14 +535,6 @@ export interface TelaWeightsStatusResponse {
   progress: number | null;
   last_error: string | null;
   bundles: TelaWeightBundleStatus[];
-}
-
-export interface BatchDeleteJobsResponse {
-  deleted_ids: string[];
-  skipped_running_ids: string[];
-  denied_or_missing_ids: string[];
-  deleted_count: number;
-  message: string;
 }
 
 export interface LiveQueueItem {
@@ -648,19 +559,6 @@ export interface LiveQueueResponse {
   queued: LiveQueueItem[];
 }
 
-export interface QueueEstimateRequest {
-  tab: WorkbenchTab;
-  recipe?: Record<string, unknown> | null;
-  video_mode?: VideoCreationMode | null;
-  width: number;
-  height: number;
-  duration_sec?: number;
-  steps?: number | null;
-  count?: number;
-  remove_background?: boolean;
-  matting_model?: MattingModelId;
-}
-
 export interface QueueEstimateResponse {
   will_switch_model: boolean;
   transition: string;
@@ -673,42 +571,9 @@ export interface QueueEstimateResponse {
   summary: string;
 }
 
-export interface BatchMattingProcessedItem {
-  job_id: string;
-  source_filename: string;
-  transparent_filename: string;
-  download_url: string;
-  elapsed_s: number;
-}
-
-export interface BatchMattingSkippedItem {
+interface BatchMattingSkippedItem {
   job_id: string;
   reason: string;
-}
-
-export interface BatchMattingResponse {
-  processed: BatchMattingProcessedItem[];
-  skipped: BatchMattingSkippedItem[];
-  processed_count: number;
-  message: string;
-}
-
-export interface BatchFl2vaRequest {
-  job_ids: string[];
-  prompt: string;
-  dynamic_prompts?: boolean;
-  dynamic_prompt_mode?: DynamicPromptMode;
-  loop_same_frame?: boolean;
-  resolution?: "480p" | "720p";
-  match_image_aspect?: boolean;
-  width?: number | null;
-  height?: number | null;
-  duration_sec?: number;
-  generate_audio?: boolean;
-  audio_mode?: VideoAudioMode;
-  seed?: number;
-  recipe?: VideoRecipe | null;
-  use_original_when_transparent?: boolean;
 }
 
 export interface BatchFl2vaResponse {

@@ -17,12 +17,33 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
-import { querySystemLogs } from "../services/h3Api";
+import {
+  querySystemLogs,
+  type QuerySystemLogsArgs,
+} from "@/api/generated/operations";
 import type { LogEntry } from "../types";
 
 const PAGE_SIZE = 200;
 const LEVEL_OPTIONS = ["ALL", "ERROR", "WARNING", "INFO", "DEBUG"] as const;
 type LevelFilter = (typeof LEVEL_OPTIONS)[number];
+
+function buildLogQuery(params: {
+  start_line?: number;
+  end_line?: number;
+  after_line?: number;
+  tail?: number;
+  level: LevelFilter;
+  search: string;
+}): NonNullable<QuerySystemLogsArgs["query"]> {
+  const query: NonNullable<QuerySystemLogsArgs["query"]> = {};
+  if (params.start_line !== undefined) query.start_line = params.start_line;
+  if (params.end_line !== undefined) query.end_line = params.end_line;
+  if (params.after_line !== undefined) query.after_line = params.after_line;
+  if (params.tail !== undefined) query.tail = params.tail;
+  if (params.level !== "ALL") query.level = params.level;
+  if (params.search.trim()) query.search = params.search.trim();
+  return query;
+}
 
 function levelBadgeStyle(level: string): string {
   switch (level.toUpperCase()) {
@@ -104,10 +125,12 @@ export function LogsPage({ active }: { active: boolean }) {
       if (!silent) setIsLoading(true);
       try {
         const resp = await querySystemLogs({
-          tail: PAGE_SIZE,
-          level: levelFilter,
-          search: searchText,
-        });
+          query: buildLogQuery({
+            tail: PAGE_SIZE,
+            level: levelFilter,
+            search: searchText,
+          }),
+        }).json();
         setEntries(resp.entries);
         setTotalLines(resp.total_lines);
         setLoadedStart(resp.start_line);
@@ -138,11 +161,13 @@ export function LogsPage({ active }: { active: boolean }) {
       setIsLoading(true);
       try {
         const resp = await querySystemLogs({
-          start_line: s,
-          end_line: e,
-          level: levelFilter,
-          search: searchText,
-        });
+          query: buildLogQuery({
+            start_line: s,
+            end_line: e,
+            level: levelFilter,
+            search: searchText,
+          }),
+        }).json();
         setEntries(resp.entries);
         setTotalLines(resp.total_lines);
         setLoadedStart(resp.start_line);
@@ -183,10 +208,13 @@ export function LogsPage({ active }: { active: boolean }) {
     const timer = window.setInterval(() => {
       const cursor = loadedEndRef.current;
       void querySystemLogs({
-        after_line: cursor,
-        level: levelFilter,
-        search: searchText,
+        query: buildLogQuery({
+          after_line: cursor,
+          level: levelFilter,
+          search: searchText,
+        }),
       })
+        .json()
         .then((resp) => {
           setTotalLines(resp.total_lines);
           if (resp.log_file) setLogFilePath(resp.log_file);
@@ -237,11 +265,13 @@ export function LogsPage({ active }: { active: boolean }) {
       const nextEnd = loadedStart - 1;
       const nextStart = Math.max(1, nextEnd - PAGE_SIZE + 1);
       const resp = await querySystemLogs({
-        start_line: nextStart,
-        end_line: nextEnd,
-        level: levelFilter,
-        search: searchText,
-      });
+        query: buildLogQuery({
+          start_line: nextStart,
+          end_line: nextEnd,
+          level: levelFilter,
+          search: searchText,
+        }),
+      }).json();
       setTotalLines(resp.total_lines);
       setLoadedStart(resp.start_line > 0 ? resp.start_line : nextStart);
       setHasMoreBefore(resp.has_more_before);

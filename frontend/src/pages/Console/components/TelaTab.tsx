@@ -15,7 +15,11 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { TabsContent } from "@/components/ui/tabs";
 import { inferVideoQualityPreset } from "../constants";
-import { releaseTela, submitTelaVideo } from "../services/h3Api";
+import {
+  releaseTelaSession,
+  submitTelaVideo,
+} from "@/api/generated/operations";
+import type { VideoRecipe as SdkVideoRecipe } from "@/api/generated/schemas";
 import { readDynamicPrompt, readNoise } from "../services/jobStorage";
 import {
   recordRecentReferenceFiles,
@@ -537,29 +541,31 @@ export function TelaTab({
       for (const text of prompts) {
         const noise = noiseParams(draft, count);
         const jobs = await submitTelaVideo({
-          prompt: text,
-          mode: videoMode,
-          recipe,
-          width,
-          height,
-          duration_sec: durationSec,
-          generate_audio: effectiveAudioMode !== "none",
-          audio_mode: effectiveAudioMode,
-          first_frame_asset_id: firstFrameAssetId,
-          last_frame_asset_id: lastFrameAssetId,
-          reference_image_asset_ids: refImageAssetIds,
-          reference_video_asset_ids: refVideoAssetIds,
-          reference_audio_asset_ids: refAudioAssetIds,
-          remake_pins:
-            isRemake && draft.remakePins.trim()
-              ? draft.remakePins.trim()
-              : null,
-          steps,
-          count,
-          dynamic_prompts: draft.dynamicPrompts,
-          dynamic_prompt_mode: draft.dynamicPromptMode,
-          ...noise,
-        });
+          body: {
+            prompt: text,
+            mode: videoMode,
+            recipe: recipe as SdkVideoRecipe,
+            width,
+            height,
+            duration_sec: durationSec,
+            generate_audio: effectiveAudioMode !== "none",
+            audio_mode: effectiveAudioMode,
+            first_frame_asset_id: firstFrameAssetId,
+            last_frame_asset_id: lastFrameAssetId,
+            reference_image_asset_ids: refImageAssetIds,
+            reference_video_asset_ids: refVideoAssetIds,
+            reference_audio_asset_ids: refAudioAssetIds,
+            remake_pins:
+              isRemake && draft.remakePins.trim()
+                ? draft.remakePins.trim()
+                : null,
+            steps,
+            count,
+            dynamic_prompts: draft.dynamicPrompts,
+            dynamic_prompt_mode: draft.dynamicPromptMode,
+            ...noise,
+          },
+        }).json<JobProgressSnapshot[]>();
         for (const job of jobs) {
           submitted++;
           onSubmit(job, job.prompt_preview || text, {
@@ -609,7 +615,9 @@ export function TelaTab({
   async function unload(mode: "vram" | "full" = "vram") {
     setBusy(true);
     try {
-      const result = await releaseTela(mode);
+      const result = await releaseTelaSession({ body: { mode } }).json<{
+        message: string;
+      }>();
       toast.success(result.message);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "释放失败");

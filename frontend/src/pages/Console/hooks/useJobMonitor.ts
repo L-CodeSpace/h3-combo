@@ -1,5 +1,14 @@
+import { HTTPError } from "ky";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import {
+  batchDeleteJobs as batchDeleteJobsApi,
+  cancelJob,
+  deleteJob,
+  getJobProgress,
+  listJobs,
+  type ListJobsArgs,
+} from "@/api/generated/operations";
 import {
   ADMIN_SECRET_STORAGE_KEY,
   USER_ID_OVERRIDE_STORAGE_KEY,
@@ -10,15 +19,7 @@ import {
   resetToBrowserFingerprint,
   setCustomUserId,
 } from "../services/clientIdentity";
-import {
-  ApiError,
-  batchDeleteServerJobs,
-  cancelJob,
-  deleteServerJob,
-  getJobProgress,
-  listServerJobs,
-  subscribeJobEvents,
-} from "../services/h3Api";
+import { subscribeJobEvents } from "../services/h3Api";
 import {
   RECENT_FETCH_LIMIT,
   mergeStoredJobArtifacts,
@@ -35,6 +36,7 @@ import { generateImageThumbnail } from "../services/thumbnailCache";
 import type {
   CachedArtifactSummary,
   JobCacheEntry,
+  JobListResponse,
   JobOwnerSummary,
   JobProgressSnapshot,
   QualityPreset,
@@ -42,6 +44,38 @@ import type {
   StoredJobEntry,
   StoredJobParams,
 } from "../types";
+
+function buildListJobsQuery(
+  offset: number,
+  activeFilter: string,
+  activeQuery: ServerJobFilterParams
+): NonNullable<ListJobsArgs["query"]> {
+  const query: NonNullable<ListJobsArgs["query"]> = {
+    limit: SERVER_PAGE_SIZE,
+    offset,
+  };
+  if (activeFilter !== "__all__" && activeFilter.trim()) {
+    query.owner_id = activeFilter.trim();
+  }
+  if (activeQuery.job_id?.trim()) query.job_id = activeQuery.job_id.trim();
+  if (activeQuery.modality && activeQuery.modality !== "all") {
+    query.modality = activeQuery.modality;
+  }
+  if (
+    typeof activeQuery.started_after === "number" &&
+    Number.isFinite(activeQuery.started_after)
+  ) {
+    query.started_after = String(activeQuery.started_after);
+  }
+  if (
+    typeof activeQuery.started_before === "number" &&
+    Number.isFinite(activeQuery.started_before)
+  ) {
+    query.started_before = String(activeQuery.started_before);
+  }
+  if (activeQuery.q?.trim()) query.q = activeQuery.q.trim();
+  return query;
+}
 
 const VALID_QUALITY_PRESETS = new Set<QualityPreset>([
   "480p",
@@ -294,7 +328,9 @@ export function useJobMonitor(onJobTerminal: () => void) {
 
   const fetchJobSnapshot = useCallback(
     async (jobId: string): Promise<JobProgressSnapshot> => {
-      const snap = await getJobProgress(jobId);
+      const snap = await getJobProgress({
+        path: { job_id: jobId },
+      }).json<JobProgressSnapshot>();
       setJobCache((prev) => ({
         ...prev,
         [jobId]: { kind: "snapshot", snapshot: snap },
@@ -325,16 +361,9 @@ export function useJobMonitor(onJobTerminal: () => void) {
         setBrowserFingerprint(nativeFp);
         setViewerUserId(uid);
         setIsCustomUserId(isUsingCustomUserId());
-        const resp = await listServerJobs({
-          limit: SERVER_PAGE_SIZE,
-          offset: 0,
-          owner_id: activeFilter !== "__all__" ? activeFilter : null,
-          job_id: activeQuery.job_id ?? null,
-          modality: activeQuery.modality ?? "all",
-          started_after: activeQuery.started_after ?? null,
-          started_before: activeQuery.started_before ?? null,
-          q: activeQuery.q ?? null,
-        });
+        const resp = await listJobs({
+          query: buildListJobsQuery(0, activeFilter, activeQuery),
+        }).json<JobListResponse>();
         setViewerRole(resp.viewer_role);
         setViewerUserId(resp.viewer_user_id ?? uid);
         setServerTotal(resp.total);
@@ -619,7 +648,9 @@ export function useJobMonitor(onJobTerminal: () => void) {
 
   const cancelOneJob = useCallback(async (jobId: string) => {
     try {
-      const snap = await cancelJob(jobId);
+      const snap = await cancelJob({
+        path: { job_id: jobId },
+      }).json<JobProgressSnapshot>();
       setJobCache((prev) => ({
         ...prev,
         [jobId]: { kind: "snapshot", snapshot: snap },
@@ -660,9 +691,9 @@ export function useJobMonitor(onJobTerminal: () => void) {
   const removeJob = useCallback(
     async (jobId: string) => {
       try {
-        await deleteServerJob(jobId);
+        await deleteJob({ path: { job_id: jobId } });
       } catch (err) {
-        if (!(err instanceof ApiError && err.status === 404)) {
+        if (!(err instanceof HTTPError && err.response.status === 404)) {
           const msg = err instanceof Error ? err.message : "删除任务产物失败";
           toast.error("删除任务失败", { description: msg });
           return;
@@ -680,7 +711,9 @@ export function useJobMonitor(onJobTerminal: () => void) {
     async (jobIds: string[]) => {
       if (jobIds.length === 0) return;
       try {
-        const res = await batchDeleteServerJobs({ job_ids: jobIds });
+        const res = await batchDeleteJobsApi({
+          body: { job_ids: jobIds },
+        }).json();
         const missingButLocal = res.denied_or_missing_ids.filter(
           (id) => !serverJobs.some((item) => item.job_id === id)
         );
@@ -750,16 +783,13 @@ export function useJobMonitor(onJobTerminal: () => void) {
       try {
         const activeFilter = adminOwnerFilterRef.current;
         const activeQuery = serverFilterRef.current;
-        const resp = await listServerJobs({
-          limit: SERVER_PAGE_SIZE,
-          offset: serverJobs.length,
-          owner_id: activeFilter !== "__all__" ? activeFilter : null,
-          job_id: activeQuery.job_id ?? null,
-          modality: activeQuery.modality ?? "all",
-          started_after: activeQuery.started_after ?? null,
-          started_before: activeQuery.started_before ?? null,
-          q: activeQuery.q ?? null,
-        });
+        const resp = await listJobs({
+          query: buildListJobsQuery(
+            serverJobs.length,
+            activeFilter,
+            activeQuery
+          ),
+        }).json<JobListResponse>();
         setServerTotal(resp.total);
         const mapped = resp.jobs.map(snapshotToStoredEntry);
         setServerJobs((prev) => {
@@ -803,10 +833,12 @@ export function useJobMonitor(onJobTerminal: () => void) {
         viewerRole === "admin" && adminOwnerFilterRef.current !== "__all__"
           ? adminOwnerFilterRef.current
           : null;
-      const res = await batchDeleteServerJobs({
-        job_ids: null,
-        owner_id: targetOwner,
-      });
+      const res = await batchDeleteJobsApi({
+        body: {
+          job_ids: null,
+          owner_id: targetOwner,
+        },
+      }).json();
       const keepRunning = new Set(res.skipped_running_ids);
       const localOnlyIds = storedJobs
         .map((item) => item.job_id)

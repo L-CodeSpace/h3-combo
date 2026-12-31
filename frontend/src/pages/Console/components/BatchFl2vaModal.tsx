@@ -21,8 +21,12 @@ import {
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { submitBatchFl2va } from "../services/h3Api";
-import type { DynamicPromptMode, JobProgressSnapshot } from "../types";
+import { batchSubmitFl2va } from "@/api/generated/operations";
+import type {
+  BatchFl2vaResponse,
+  DynamicPromptMode,
+  JobProgressSnapshot,
+} from "../types";
 import { DynamicPromptBar } from "./DynamicPromptBar";
 
 export interface BatchFl2vaCandidate {
@@ -101,20 +105,22 @@ export function BatchFl2vaModal({
 
     setSubmitting(true);
     try {
-      const res = await submitBatchFl2va({
-        job_ids: effectiveCandidates.map((item) => item.jobId),
-        prompt: trimmed,
-        dynamic_prompts: dynamicPrompts,
-        dynamic_prompt_mode: dynamicPromptMode,
-        loop_same_frame: loopSameFrame,
-        resolution,
-        match_image_aspect: matchImageAspect,
-        duration_sec: durationSec,
-        generate_audio: generateAudio,
-        audio_mode: generateAudio ? "generate" : "none",
-        seed: Math.max(0, Math.floor(seed)),
-        use_original_when_transparent: true,
-      });
+      const res = await batchSubmitFl2va({
+        body: {
+          job_ids: effectiveCandidates.map((item) => item.jobId),
+          prompt: trimmed,
+          dynamic_prompts: dynamicPrompts,
+          dynamic_prompt_mode: dynamicPromptMode,
+          loop_same_frame: loopSameFrame,
+          resolution,
+          match_image_aspect: matchImageAspect,
+          duration_sec: durationSec,
+          generate_audio: generateAudio,
+          audio_mode: generateAudio ? "generate" : "none",
+          seed: Math.max(0, Math.floor(seed)),
+          use_original_when_transparent: true,
+        },
+      }).json<BatchFl2vaResponse>();
 
       if (res.submitted.length > 0) {
         onSubmitted(res.submitted, trimmed);
