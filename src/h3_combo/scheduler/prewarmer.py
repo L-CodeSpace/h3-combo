@@ -453,7 +453,7 @@ class WeightPageCachePrewarmer:
         return self.status_snapshot()
 
     def cancel(self) -> None:
-        """立即取消当前及待执行的预热任务（保持线程可继续接收后续任务）。"""
+        """立即取消当前及待执行的预热任务（含手动与自动，保持线程可继续接收后续任务）。"""
         with self._lock:
             was_active = self._warming or self._pending_target is not None
             self._generation += 1
@@ -462,6 +462,27 @@ class WeightPageCachePrewarmer:
             self._pending_label = None
             if was_active:
                 self._message = "已取消后台内存预载。"
+                self._speed_mib_s = None
+                self._current_file = None
+            self._cond.notify_all()
+
+    def cancel_auto(self) -> None:
+        """仅取消队列自动预热；若当前为用户手动发起的预载则不受干扰继续运行。"""
+        with self._lock:
+            pending_is_auto = self._pending_target is not None and self._pending_source == "auto"
+            active_is_auto = (
+                self._warming
+                and self._active_gen == self._generation
+                and self._active_source == "auto"
+            )
+            if not pending_is_auto and not active_is_auto:
+                return
+            if pending_is_auto:
+                self._pending_target = None
+                self._pending_model_id = None
+                self._pending_label = None
+            if active_is_auto:
+                self._generation += 1
                 self._speed_mib_s = None
                 self._current_file = None
             self._cond.notify_all()
@@ -607,16 +628,28 @@ class WeightPageCachePrewarmer:
             logger.debug("解析预热权重路径失败：%s", exc)
             return
 
-        valid_entries: list[tuple[Path, int]] = []
+        # 将 HF blobs/ 下的 SHA256 文件名映射回可读的原始权重文件名
+        friendly_names: dict[Path, str] = {}
+        try:
+            hub_mod: Any = importlib.import_module("huggingface_hub")
+            for w in resolve_recipe_weights(recipe):
+                cached = hub_mod.try_to_load_from_cache(w.repo, w.path, revision=w.revision)
+                if isinstance(cached, str):
+                    friendly_names[Path(cached).resolve()] = Path(w.path).name
+        except Exception:
+            pass
+
+        valid_entries: list[tuple[Path, int, str]] = []
         for raw_path in paths:
             try:
                 resolved = raw_path.resolve()
                 if resolved.is_file():
-                    valid_entries.append((resolved, resolved.stat().st_size))
+                    display_name = friendly_names.get(resolved, raw_path.name)
+                    valid_entries.append((resolved, resolved.stat().st_size, display_name))
             except OSError:
                 continue
 
-        total_bytes = sum(sz for _, sz in valid_entries)
+        total_bytes = sum(sz for _, sz, _ in valid_entries)
         with self._lock:
             if self._is_superseded_or_stopped_locked(gen):
                 if not self._stopped:
@@ -638,13 +671,13 @@ class WeightPageCachePrewarmer:
         ) / 2**30
         guard_name = "可用内存" if source == "manual" else "纯空闲内存"
 
-        for resolved, fsize in valid_entries:
+        for resolved, fsize, display_name in valid_entries:
             with self._lock:
                 if self._is_superseded_or_stopped_locked(gen):
                     if not self._stopped:
                         self._aborted_superseded += 1
                     return
-                self._current_file = resolved.name
+                self._current_file = display_name
 
             # 手动预载时跳过已在 Page Cache >= 90% 的热文件（如共享 32B 文本编码器），避免无谓读盘
             if source == "manual":

@@ -2228,7 +2228,7 @@ class VramPriorityJobQueue:
                     )
 
             # 新任务开始载入前立刻取消残留预热，彻底避免与当前任务的磁盘读取争抢 I/O。
-            self._prewarmer.cancel()
+            self._prewarmer.cancel_auto()
 
             try:
                 if rec.tela_recipe is not None:
@@ -2260,7 +2260,7 @@ class VramPriorityJobQueue:
                         traceback.clear_frames(exc.__traceback__)
                 gc.collect()
             finally:
-                self._prewarmer.cancel()
+                self._prewarmer.cancel_auto()
                 with self._lock:
                     self._running_job_id = None
                     if self._activity is not None:
