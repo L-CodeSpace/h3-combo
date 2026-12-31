@@ -91,8 +91,16 @@ function snapshotToStoredParams(
   if (typeof raw.generate_audio === "boolean") {
     params.generate_audio = raw.generate_audio;
   }
-  if (raw.mode === "t2v" || raw.mode === "fl2va" || raw.mode === "ref2va") {
+  if (
+    raw.mode === "t2v" ||
+    raw.mode === "fl2va" ||
+    raw.mode === "ref2va" ||
+    raw.mode === "remake"
+  ) {
     params.video_mode = raw.mode;
+  }
+  if (typeof raw.remake_pins === "string" && raw.remake_pins.trim()) {
+    params.remake_pins = raw.remake_pins.trim();
   }
   if (
     raw.audio_mode === "auto" ||
