@@ -320,6 +320,7 @@ def _worker(
 
                 first_prepared = None
                 warm_park_case: Any = None
+                warm_park_after_load = True
                 while first_prepared is None and warm_park_case is None:
                     first_req = channel.recv()
                     if first_req is None:
@@ -335,6 +336,7 @@ def _worker(
                         and first_req[0] == "warm_park"
                     ):
                         warm_recipe = first_req[1]
+                        warm_park_after_load = bool(first_req[2]) if len(first_req) >= 3 else True
                         warm_w = 1024 if isinstance(warm_recipe, ImageRecipe) else 832
                         warm_h = 1024 if isinstance(warm_recipe, ImageRecipe) else 480
                         warm_park_case = _build_case(
@@ -364,16 +366,24 @@ def _worker(
                     pending: Any = first_prepared
                     first_prepared = None
                     if warm_park_case is not None:
-                        ok, unload_s = current.park_vram()
-                        parked = ok
-                        if ok:
-                            _release_gpu_lock()
+                        if warm_park_after_load:
+                            ok, unload_s = current.park_vram()
+                            parked = ok
+                            if ok:
+                                _release_gpu_lock()
+                            kept_in_vram = False
+                        else:
+                            ok = False
+                            unload_s = 0.0
+                            parked = False
+                            kept_in_vram = True
                         count = 1
                         channel.send(
                             (
                                 "warm_parked",
                                 {
                                     "parked": ok,
+                                    "kept_in_vram": kept_in_vram,
                                     "load_s": round(float(report.get("load_s") or 0.0), 3),
                                     "unload_s": unload_s,
                                     "fetch_s": round(float(report.get("fetch_s") or 0.0), 3),
@@ -710,6 +720,8 @@ class TelaSession:
         cancel: threading.Event,
         start: float,
         notify: SessionNotify,
+        *,
+        expect_parked: bool = True,
     ) -> dict[str, Any]:
         while True:
             if cancel.is_set():
@@ -726,8 +738,10 @@ class TelaSession:
             if kind == "error":
                 raise RuntimeError(str(result))
             if kind == "warm_parked" and isinstance(result, dict):
-                if not result.get("parked"):
+                if expect_parked and not result.get("parked"):
                     raise RuntimeError("tela_free_vram 热停泊未成功")
+                if not expect_parked and not result.get("kept_in_vram"):
+                    raise RuntimeError("双热保活预载未成功驻留显存")
                 return result
             raise RuntimeError("Tela 热停泊预载返回无效响应")
 
@@ -738,8 +752,9 @@ class TelaSession:
         notify: SessionNotify,
         *,
         video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None,
+        park_after_load: bool = True,
     ) -> dict[str, Any]:
-        """在 GPU 空闲时拉起目标模型并立即调用 tela_free_vram 热停泊入 RAM（不生成产物）。"""
+        """在 GPU 空闲时预热载入目标模型：默认热停泊入 RAM，双热保活模式可直留显存。"""
         start = time.monotonic()
         image = isinstance(recipe, ImageRecipe)
         is_ideogram = isinstance(recipe, ImageRecipe) and recipe.model == "ideogram-4.6"
@@ -753,12 +768,23 @@ class TelaSession:
         }
         try:
             self.close()
-            notify(f"正在预热载入 {recipe.label} 并热停泊到内存…", 0.05, None, None)
+            if park_after_load:
+                notify(f"正在预热载入 {recipe.label} 并热停泊到内存…", 0.05, None, None)
+            else:
+                notify(
+                    f"正在双热预载 {recipe.label} 至显存（原模型保留内存热停泊）…", 0.05, None, None
+                )
             self._start(recipe, init_params)
             channel = self._channel
             assert channel and self._scratch
-            channel.send(("warm_park", recipe))
-            result = self._receive_warm_park(channel, cancel, start, notify)
+            channel.send(("warm_park", recipe, park_after_load))
+            result = self._receive_warm_park(
+                channel,
+                cancel,
+                start,
+                notify,
+                expect_parked=park_after_load,
+            )
         except Exception:
             self.close(abort=True)
             raise
@@ -768,10 +794,11 @@ class TelaSession:
         self.key = key
         self.active_recipe = recipe
         self.active_video_mode = None if image else video_mode
-        self._parked = True
-        self._parked_at = time.monotonic()
-        self.last_used = self._parked_at
-        result["total_s"] = round(self._parked_at - start, 3)
+        now = time.monotonic()
+        self._parked = bool(result.get("parked", False))
+        self._parked_at = now if self._parked else 0.0
+        self.last_used = now
+        result["total_s"] = round(now - start, 3)
         return result
 
     def generate(
@@ -1265,7 +1292,9 @@ class TelaSessionPool:
         *,
         video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None,
     ) -> dict[str, Any]:
-        """GPU 空闲时专用：将目标模型载入后立即 tela_free_vram 热停泊入池，后续 6s 秒切。"""
+        """GPU 空闲预载：预算充裕时热停泊入 RAM 池；若双模型同入 RAM 超预算，
+        则原模型留内存热停泊、目标模型直留显存（双热保活，零驱逐零 OOM）。
+        """
         self._prune_dead_parked()
         target_key = pool_slot_key(recipe)
         if (
@@ -1276,24 +1305,79 @@ class TelaSessionPool:
             return {
                 "already_vram": not self._active.parked,
                 "already_parked": self._active.parked,
+                "kept_in_vram": not self._active.parked,
                 "load_s": 0.0,
                 "unload_s": 0.0,
             }
         if target_key in self._parked_sessions and self._parked_sessions[target_key].ready:
-            return {"already_vram": False, "already_parked": True, "load_s": 0.0, "unload_s": 0.0}
+            return {
+                "already_vram": False,
+                "already_parked": True,
+                "kept_in_vram": False,
+                "load_s": 0.0,
+                "unload_s": 0.0,
+            }
 
-        # 先把当前活跃模型热停泊入池（不丢弃当前显存模型！），腾空显存给目标模型装载
-        if self._active.ready and not self._active.parked:
-            self._stash_active_into_pool()
-            self._active = self._session_factory()
+        # 先把当前活跃模型（无论仍在显存还是已自动热停泊）稳妥归入热停泊池，不丢弃既有热权重
+        prev_key: PoolSlotKey | None = None
+        if self._active.ready and self._active.active_recipe is not None:
+            prev_key = pool_slot_key(self._active.active_recipe)
+            if self._active.parked:
+                old_dup = self._parked_sessions.pop(prev_key, None)
+                if old_dup is not None and old_dup is not self._active:
+                    old_dup.close()
+                self._parked_sessions[prev_key] = self._active
+                self._shared_runtime_cache.update(self._active._runtime_cache)
+                self._active = self._session_factory()
+            else:
+                self._stash_active_into_pool()
+                self._active = self._session_factory()
 
         est_gib = estimate_slot_parked_ram_gib(recipe)
+        parked_ram_now = sum(
+            estimate_slot_parked_ram_gib(sess.active_recipe)
+            for sess in self._parked_sessions.values()
+            if sess.active_recipe is not None
+        )
+        avail_ram = self._available_ram_gib_fn()
+        can_park_without_evict = (
+            len(self._parked_sessions) < self.max_parked
+            and (parked_ram_now + est_gib) <= self.ram_budget_gib
+            and (avail_ram - est_gib) >= self.min_available_ram_gib
+        )
+        # 当池中已有热停泊模型（如刚用过的 H3-Image 20G），若再把目标模型（如 π-H3 1.5 20G）
+        # 也停泊进 RAM 会触发预算驱逐或逼近 53GB 峰值；此时改为「目标直留显存 + 原模型留内存」，
+        # 主机 RAM 峰值仅 ~28 GB 且双模型同时保活（双向 ~3.5s 秒切）！
+        keep_in_vram = bool(self._parked_sessions) and not can_park_without_evict
+
+        if keep_in_vram:
+            self._enforce_budgets(
+                target_recipe=recipe,
+                keep_key=prev_key,
+                extra_ram_gib=0.0,
+            )
+            sess = self._session_factory()
+            sess._runtime_cache.update(self._shared_runtime_cache)
+            result = sess.warm_park(
+                recipe,
+                cancel,
+                notify,
+                video_mode=video_mode,
+                park_after_load=False,
+            )
+            self._shared_runtime_cache.update(sess._runtime_cache)
+            self._active = sess
+            result["kept_in_vram"] = True
+            result["preserved_parked_count"] = len(self._parked_sessions)
+            return result
+
         # 留出 1 个停泊槽位给新模型
         saved_max = self.max_parked
         try:
             self.max_parked = max(0, saved_max - 1)
             self._enforce_budgets(
                 target_recipe=recipe,
+                keep_key=prev_key,
                 extra_ram_gib=est_gib,
             )
         finally:
@@ -1301,9 +1385,17 @@ class TelaSessionPool:
 
         sess = self._session_factory()
         sess._runtime_cache.update(self._shared_runtime_cache)
-        result = sess.warm_park(recipe, cancel, notify, video_mode=video_mode)
+        result = sess.warm_park(
+            recipe,
+            cancel,
+            notify,
+            video_mode=video_mode,
+            park_after_load=True,
+        )
         self._shared_runtime_cache.update(sess._runtime_cache)
         self._parked_sessions[target_key] = sess
+        result["kept_in_vram"] = False
+        result["preserved_parked_count"] = len(self._parked_sessions)
         return result
 
     def generate(

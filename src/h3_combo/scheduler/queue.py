@@ -1985,6 +1985,12 @@ class VramPriorityJobQueue:
                 video_mode=video_mode,
             )
             with self._lock:
+                done_msg = (
+                    f"{label} 已双热预载入显存（原模型保留在内存热停泊，耗时 "
+                    f"{res.get('total_s', 0.0)}s，双向 3～6s 秒切）"
+                    if res.get("kept_in_vram")
+                    else f"{label} 已热停泊入内存池（耗时 {res.get('total_s', 0.0)}s，切换约 6s）"
+                )
                 self._warm_park_status = {
                     "active": False,
                     "source": "manual",
@@ -1997,9 +2003,7 @@ class VramPriorityJobQueue:
                     "bytes_total": 0,
                     "progress": 1.0,
                     "speed_mib_s": None,
-                    "message": (
-                        f"{label} 已热停泊入内存池（耗时 {res.get('total_s', 0.0)}s，切换约 6s）"
-                    ),
+                    "message": done_msg,
                     "last_error": None,
                 }
             logger.info("空闲热停泊预载完成：%s（%s）", label, res)

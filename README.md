@@ -12,9 +12,9 @@
 
 ### 1. 纯 Tela 零 PyTorch 原生架构与亲和排队
 - 核心推理完全运行在原生 C++/CUDA 库 **[Tela 0.6.3](https://github.com/sfumato-ai/tela/releases/tag/v0.6.3)**（R580+ 自动启用 `cu134` `L2::cache_hint`，含切片 Pinned DMA、H3 step-cache 与实时显存 VAE 预算；SM 8.9 请求中间 SLERP 变体时按需加载 `libtela-slerp.so`）之上，Python 端零 `torch` / `diffusers` / `transformers` / `peft` 依赖。
-- **驻留子进程、显存热停泊与 Page Cache 后台预热**：单卡工作台支持空闲自动热停泊（`tela_free_vram` 将显存归还至 ~0.2 GB、权重保留主机内存，下次秒级恢复），并仅在**视频纯 GPU 去噪期且真正未分配内存（`free`）≥ 12 GiB** 时低干扰预热下一主干权重到 Linux Page Cache（避免与载入抢盘或挤出活跃编码器）；支持 `POST /system/tela/release` 手动热停泊或彻底释放；顶部状态栏直接展示**当前显存驻留/热停泊模型**并支持一键切换复用。
-- **120s 亲和排队、持久化 EMA 与实时队列抽屉**：单卡队列按同主干亲和防饿死调度，并将实测载入/推理耗时 EMA 持久化到 `timing_ema.json`；前端支持点击顶部排队/运行胶囊查看实时队列抽屉（`GET /system/queue`，隐私脱敏 + 一键取消排队），并在提交前无副作用实时预估换模与等待耗时（`POST /system/queue/estimate`）。
-- **权重预下载管理**：内置 9 组按需权重包（`pih3_vae` / `ref2va` / `ref2va_int4` / `pih3_dwd` / `h3_image` / `ideogram_46` / `matting_ben2` / `matting_birefnet` / `rife_v425`），支持状态查看与后台预拉取。
+- **多进程显存热停泊池（3.3s–3.5s 跨模型双向秒切）与双热保活预载**：支持 1 个活跃显存进程 + 1～2 个主机内存热停泊进程（`TelaSessionPool` + `tela_free_vram`，Colab L4 实测 `H3-Image ↔ π-H3 1.5 / FL2VA` 双向热恢复 **`3.33s–3.46s`**，较冷载提速 **19～22×**、主机内存仅占 `28.4 / 53.0 GB` 零 OOM）；GPU 空闲点击「预载」自动走热停泊入池（双 20G 模型自动启用**双热保活**：原模型留 RAM 热停泊、新模型直留显存，零驱逐零 OOM），GPU 忙时走 DiT 优先 21 GiB Page Cache 预载；顶部 2×4「模型待机分布与内存预载」支持实时查看显存/内存占比、一键切模与单卡 `× 卸载`（`POST /system/models/{model_id}/evict`）。
+- **三层亲和排队、持久化 EMA 与实时队列抽屉**：单卡队列按 `Tier-1 显存同主干` → `Tier-1.5 内存热停泊池` → `Tier-2 Page Cache 热度` 120s 防饿死亲和调度，并将实测载入/推理耗时 EMA 持久化到 `timing_ema.json`；前端支持点击顶部排队/运行胶囊查看实时队列抽屉（`GET /system/queue`，隐私脱敏 + 一键取消排队），并在提交前无副作用实时预估换模与等待耗时（`POST /system/queue/estimate`）。
+- **权重预下载管理**：内置 10 组按需权重包（`pih3_vae` / `pih3_int4` / `ref2va` / `ref2va_int4` / `pih3_dwd` / `h3_image` / `ideogram_46` / `matting_ben2` / `matting_birefnet` / `rife_v425`），支持状态查看与后台预拉取。
 
 ### 2. Tela 视频创作（T2V / FL2VA / Ref2VA + 实时预览止损 + 48fps 插帧）
 - **文生视频（`t2v`）**：支持 **π-H3 1.5** 4 步（`Video VAE FP16` / `720p 提速 RelayVSR ×2` / `DWD 直出`）、2 步极速（`Spark 全程稀疏 + Spectral`）与 **AnyFlow 2.0**；自由宽高滑块（32px 对齐）、3～15 秒、24fps、同步 32kHz 立体声与 `TelaNoise` SLERP 随机度。
@@ -86,8 +86,9 @@
 | `GET /jobs/{job_id}/references/{filename}` | 读取任务归档的参考图/视频/音频。 |
 | `POST /assets/upload` / `POST /assets/from-artifact` | 上传素材或零上传复用已有产物/归档参考素材。 |
 | `GET /system/status` / `GET /system/queue` / `POST /system/queue/estimate` | 查询硬件与驻留模型、查看亲和排队视图（隐私脱敏）与提交前无副作用耗时/换模预估。 |
-| `POST /system/tela/release` | 热停泊归还显存（`mode=vram`）或彻底释放 Tela 驻留子进程（`mode=full`）。 |
-| `GET /system/weights` / `POST /system/weights/prefetch` | 查询 7 组权重缓存状态并发起后台预下载。 |
+| `GET /system/models` / `POST /system/models/{model_id}/prewarm` / `evict` | 查看 8 模型显存/内存/硬盘待机分布、发起空闲双热保活预载或忙碌 Page Cache 预载、单卡释放热停泊内存。 |
+| `POST /system/tela/release` | 热停泊归还显存（`mode=vram`）或彻底释放 Tela 活跃与全部热停泊子进程（`mode=full`）。 |
+| `GET /system/weights` / `POST /system/weights/prefetch` | 查询 10 组权重缓存状态并发起后台预下载。 |
 | `GET /benchmarks/options` / `POST /jobs/benchmark` | 查询合法 Tela 配方与提交多组横向对比测试。 |
 | `POST /system/update` / `restart` / `stop` / `rollback` | 需 `X-H3-Admin-Secret` 的监管进程无中断热更新与紧急重启接口。 |
 
