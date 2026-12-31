@@ -191,7 +191,22 @@ def _worker(
             root.mkdir(parents=True, exist_ok=True)
             lock = importlib.import_module("fcntl")
             with (root / "benchmark.lock").open("a") as handle:
-                lock.flock(handle, lock.LOCK_EX | lock.LOCK_NB)
+                lock_held = False
+
+                def _acquire_gpu_lock() -> None:
+                    nonlocal lock_held
+                    if not lock_held:
+                        lock.flock(handle, lock.LOCK_EX | lock.LOCK_NB)
+                        lock_held = True
+
+                def _release_gpu_lock() -> None:
+                    nonlocal lock_held
+                    if lock_held:
+                        with suppress(OSError):
+                            lock.flock(handle, lock.LOCK_UN)
+                        lock_held = False
+
+                _acquire_gpu_lock()
                 progress("准备 Tela 运行环境")
                 report: dict[str, Any] = {
                     # 持久化按 owner_id 隔离的编码缓存，卸载/切家族后同提示词依然秒命中。
@@ -351,6 +366,8 @@ def _worker(
                     if warm_park_case is not None:
                         ok, unload_s = current.park_vram()
                         parked = ok
+                        if ok:
+                            _release_gpu_lock()
                         count = 1
                         channel.send(
                             (
@@ -376,6 +393,8 @@ def _worker(
                             if isinstance(request, tuple) and request and request[0] == "park":
                                 ok, unload_s = current.park_vram()
                                 parked = ok
+                                if ok:
+                                    _release_gpu_lock()
                                 channel.send(
                                     (
                                         "parked",
@@ -386,6 +405,7 @@ def _worker(
                                     )
                                 )
                                 continue
+                            _acquire_gpu_lock()
                             pending = _prepare_request(request)
                             del request
 
