@@ -373,6 +373,14 @@ IDEOGRAM_VAE = Weight(
     gated=True,
 )
 
+# H3 实时去噪草图预览专用轻量 TAEH3 解码器（9.44 MiB，TELA_OFFLINE=1 时挂载至 vae_approx/）
+TAEH3 = Weight(
+    "sfumato-ai/TAEH3",
+    "1325c1f372f703224086073c3b1596985d0d172b",
+    "taeh3_decoder_int8.safetensors",
+    9902232,
+)
+
 # 零 PyTorch ONNX Runtime 透明通道抠图权重（MIT 开源非门控，CPU 独立推理零显存占抢）
 BEN2_ONNX = Weight(
     "PramaLLC/BEN2",
@@ -488,6 +496,7 @@ def prepare_weights(
             "text_encoders": "文本编码器",
             "loras": "适配器",
             "vae": "解码器",
+            "vae_approx": "预览解码器",
         }.get(dest.parts[len(models.parts)], "权重")
         label = f"权重 {idx}/{len(pending)} · {role}"
         progress(

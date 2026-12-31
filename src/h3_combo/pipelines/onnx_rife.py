@@ -106,11 +106,11 @@ def _extract_audio_pcm_stereo(
 def _write_audio_track(
     av_mod: Any,
     out_container: Any,
+    a_out: Any,
     pcm_fltp: Any,
     rate: int,
 ) -> None:
-    """将立体声 planar float32 PCM 写入输出容器的 AAC 音轨。"""
-    a_out = out_container.add_stream("aac", rate=rate, layout="stereo")
+    """将立体声 planar float32 PCM 写入已预先注册的输出容器 AAC 音轨。"""
     frame_size = 1024
     total_samples = int(pcm_fltp.shape[1])
     for pos in range(0, total_samples, frame_size):
@@ -418,6 +418,13 @@ class OnnxRifeService:
                         v_out.codec_context.height = height
                         v_out.codec_context.pix_fmt = "yuv420p"
                         v_out.codec_context.options = {"crf": "18", "preset": "veryfast"}
+                        # 所有流必须在首次 mux() 之前注册，
+                        # 否则 FFmpeg MP4 封装器会报 Cannot rebase to zero time
+                        a_out = (
+                            out_container.add_stream("aac", rate=audio_rate, layout="stereo")
+                            if (pcm_fltp is not None and audio_rate > 0)
+                            else None
+                        )
 
                         def _emit_rgb(rgb_arr: Any, pts_idx: int) -> None:
                             vf = av_mod.VideoFrame.from_ndarray(rgb_arr, format="rgb24")
@@ -487,8 +494,8 @@ class OnnxRifeService:
                         for pkt in v_out.encode():
                             out_container.mux(pkt)
 
-                        if pcm_fltp is not None and audio_rate > 0:
-                            _write_audio_track(av_mod, out_container, pcm_fltp, audio_rate)
+                        if a_out is not None and pcm_fltp is not None and audio_rate > 0:
+                            _write_audio_track(av_mod, out_container, a_out, pcm_fltp, audio_rate)
 
             if src_frames < 2:
                 raise ValueError("源视频有效帧数少于 2 帧，无法执行 2× 插帧。")

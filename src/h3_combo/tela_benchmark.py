@@ -267,6 +267,8 @@ class NativeCase:
                 files.append(("vae", assets.VIDEO))
             if self.relay_x2:
                 files.extend([("diffusion_models", assets.RELAY_DIT), ("vae", assets.RELAY_VAE)])
+        if self.preview and not self.is_ideogram:
+            files.append(("vae_approx", assets.TAEH3))
         return files
 
     def options(self) -> list[str]:
