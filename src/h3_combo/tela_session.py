@@ -29,6 +29,7 @@ from h3_combo.pipelines.media_io import (
 from h3_combo.tela_native import TelaCancelledError
 
 Recipe = ImageRecipe | VideoRecipe
+VideoMode = Literal["t2v", "fl2va", "ref2va", "remake"]
 RequestedAudioMode = Literal["auto", "generate", "forced", "none"]
 ResolvedAudioMode = Literal["generate", "forced", "none"]
 SessionNotify = Callable[[str, float | None, int | None, str | None], None]
@@ -124,6 +125,7 @@ def _build_case(
     audio_mode: ResolvedAudioMode | None = None,
     first_frame_path: str | None = None,
     last_frame_path: str | None = None,
+    remake_pins: str | None = None,
 ) -> Any:
     from h3_combo.tela_benchmark import NativeCase
 
@@ -138,6 +140,7 @@ def _build_case(
         audio_mode=audio_mode,
         first_frame_path=first_frame_path,
         last_frame_path=last_frame_path,
+        remake_pins=remake_pins,
         steps=steps,
         preview=True,
     )
@@ -274,7 +277,9 @@ def _worker(
                         first_frame_raw,
                         last_frame_raw,
                         req_audio_mode,
+                        *rest_req,
                     ) = req
+                    req_remake_pins: str | None = rest_req[0] if rest_req else None
                     req_w, req_h = size
                     ref_video_paths = tuple(Path(p) for p in ref_video_paths_raw)
                     ref_audio_paths = tuple(Path(p) for p in ref_audio_paths_raw)
@@ -306,6 +311,7 @@ def _worker(
                         audio_mode=resolved_audio,
                         first_frame_path=first_frame_raw,
                         last_frame_path=last_frame_raw,
+                        remake_pins=req_remake_pins,
                     )
                     return (
                         case,
@@ -598,7 +604,7 @@ class TelaSession:
         self.last_used = 0.0
         self.key: tuple[Any, ...] | None = None
         self.active_recipe: Recipe | None = None
-        self.active_video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None
+        self.active_video_mode: VideoMode | None = None
         self._parked = False
         self._parked_at = 0.0
         self._runtime_cache: dict[bool, dict[str, Any]] = {}
@@ -751,7 +757,7 @@ class TelaSession:
         cancel: threading.Event,
         notify: SessionNotify,
         *,
-        video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None,
+        video_mode: VideoMode | None = None,
         park_after_load: bool = True,
     ) -> dict[str, Any]:
         """在 GPU 空闲时预热载入目标模型：默认热停泊入 RAM，双热保活模式可直留显存。"""
@@ -823,7 +829,8 @@ class TelaSession:
         first_frame_path: Path | None = None,
         last_frame_path: Path | None = None,
         audio_mode: RequestedAudioMode = "auto",
-        video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None,
+        video_mode: VideoMode | None = None,
+        remake_pins: str | None = None,
     ) -> dict[str, Any]:
         start = time.monotonic()
         image = isinstance(recipe, ImageRecipe)
@@ -889,6 +896,7 @@ class TelaSession:
                     str(first_frame_path) if first_frame_path else None,
                     str(last_frame_path) if last_frame_path else None,
                     audio_mode,
+                    remake_pins,
                 )
             )
             result = _receive(
@@ -948,7 +956,7 @@ def pool_slot_key(recipe: Recipe) -> PoolSlotKey:
     if isinstance(recipe, ImageRecipe):
         if recipe.model == "ideogram-4.6":
             return ("ideogram", "ideogram-4.6", "vae")
-        return ("h3", "tela-image", "vae")
+        return ("h3", recipe.model, "vae")
     proc_group = "h3_relay" if recipe.upscaler == "relayvsr-x2" else "h3"
     dec_kind = "dwd" if recipe.decoder == "dwd" else "vae"
     return (proc_group, recipe.model, dec_kind)
@@ -957,12 +965,21 @@ def pool_slot_key(recipe: Recipe) -> PoolSlotKey:
 def estimate_slot_parked_ram_gib(recipe: Recipe) -> float:
     """估算单个模型经 tela_free_vram 热停泊至主机内存后占用的进程 RAM（GiB）。"""
     if isinstance(recipe, ImageRecipe):
-        return 10.0 if recipe.model == "ideogram-4.6" else 20.0
+        if recipe.model == "ideogram-4.6":
+            return 10.0
+        if recipe.model == "tela-image-w4a8":
+            return 11.5
+        return 20.0
     if recipe.upscaler == "relayvsr-x2":
         return 25.0
-    if recipe.model in ("tela-w4a8", "tela-ref2va-w4a8"):
+    if recipe.model in (
+        "tela-w4a8",
+        "tela-ref2va-w4a8",
+        "tela-viggle-swap-w4a8",
+        "tela-viggle-edit-w4a8",
+    ):
         return 11.5
-    if recipe.model == "tela-ref2va-int8":
+    if recipe.model in ("tela-ref2va-int8", "tela-ref2va-singularity-v3"):
         return 21.0
     return 20.0
 
@@ -970,10 +987,10 @@ def estimate_slot_parked_ram_gib(recipe: Recipe) -> float:
 def _is_tight_vram_job(recipe: Recipe, size: tuple[int, int]) -> bool:
     """高显存峰值任务（22.5 GiB L4 下需收缩多余停泊进程的 0.21 GiB CUDA 上下文）。"""
     if isinstance(recipe, ImageRecipe):
-        return recipe.model != "ideogram-4.6" and (size[0] * size[1] > 4_200_000)
+        return recipe.model == "tela-image" and (size[0] * size[1] > 4_200_000)
     if recipe.upscaler == "relayvsr-x2":
         return True
-    return recipe.model == "tela-ref2va-int8"
+    return recipe.model in ("tela-ref2va-int8", "tela-ref2va-singularity-v3")
 
 
 def _is_cuda_oom_error(exc: BaseException) -> bool:
@@ -1003,7 +1020,7 @@ class ParkedSlotInfo:
 
     slot_key: PoolSlotKey
     recipe: Recipe
-    video_mode: Literal["t2v", "fl2va", "ref2va"] | None
+    video_mode: VideoMode | None
     est_ram_gib: float
     parked_at: float
     idle_remaining_s: float
@@ -1085,11 +1102,11 @@ class TelaSessionPool:
         self._active.active_recipe = value
 
     @property
-    def active_video_mode(self) -> Literal["t2v", "fl2va", "ref2va"] | None:
+    def active_video_mode(self) -> VideoMode | None:
         return self._active.active_video_mode
 
     @active_video_mode.setter
-    def active_video_mode(self, value: Literal["t2v", "fl2va", "ref2va"] | None) -> None:
+    def active_video_mode(self, value: VideoMode | None) -> None:
         self._active.active_video_mode = value
 
     @property
@@ -1290,7 +1307,7 @@ class TelaSessionPool:
         cancel: threading.Event,
         notify: SessionNotify,
         *,
-        video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None,
+        video_mode: VideoMode | None = None,
     ) -> dict[str, Any]:
         """GPU 空闲预载：预算充裕时热停泊入 RAM 池；若双模型同入 RAM 超预算，
         则原模型留内存热停泊、目标模型直留显存（双热保活，零驱逐零 OOM）。
@@ -1420,7 +1437,8 @@ class TelaSessionPool:
         first_frame_path: Path | None = None,
         last_frame_path: Path | None = None,
         audio_mode: RequestedAudioMode = "auto",
-        video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None,
+        video_mode: VideoMode | None = None,
+        remake_pins: str | None = None,
     ) -> dict[str, Any]:
         self._prune_dead_parked()
         target_key = pool_slot_key(recipe)
@@ -1465,6 +1483,7 @@ class TelaSessionPool:
                 last_frame_path=last_frame_path,
                 audio_mode=audio_mode,
                 video_mode=video_mode,
+                remake_pins=remake_pins,
             )
 
         try:

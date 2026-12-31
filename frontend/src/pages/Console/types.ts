@@ -253,7 +253,7 @@ export type RecipeField =
 export type VideoRecipe = Record<RecipeField, string>;
 
 export interface ImageRecipe {
-  model: "tela-image" | "ideogram-4.6";
+  model: "tela-image" | "tela-image-w4a8" | "ideogram-4.6";
   encoder: "text-w4a8" | "text-int8" | "qwen3vl-8b-int8";
   attention: "dense" | "spark";
   spectral: "off" | "on";
@@ -264,15 +264,25 @@ export interface ImageRecipe {
   snapback: "on" | "off";
 }
 
-export type VideoCreationMode = "t2v" | "fl2va" | "ref2va";
+export type VideoCreationMode = "t2v" | "fl2va" | "ref2va" | "remake";
 
 export type VideoAudioMode = "auto" | "generate" | "forced" | "none";
+
+export type UpscaleEngineId =
+  | "seedvr2_3b"
+  | "seedvr2_7b"
+  | "relayvsr_x2"
+  | "relayvsr_x4";
+
+export type UpscaleColorFix = "lab" | "wavelet" | "adain" | "off";
 
 export interface RecipeCatalog {
   image_fast: ImageRecipe;
   image_fast_large: ImageRecipe;
   image_quality: ImageRecipe;
   image_balanced: ImageRecipe;
+  image_int4_quality?: ImageRecipe;
+  image_int4_balanced?: ImageRecipe;
   image_ideogram: ImageRecipe;
   image_spark_min_pixels: number;
   image_fast_large_pixels: number;
@@ -285,9 +295,13 @@ export interface RecipeCatalog {
   anyflow_tela: VideoRecipe;
   ref2va_default: VideoRecipe;
   ref2va_fast?: VideoRecipe;
+  ref2va_singularity_v3?: VideoRecipe;
   ref2va_pika: VideoRecipe;
+  viggle_swap_default?: VideoRecipe;
+  viggle_edit_default?: VideoRecipe;
   choices: VideoRecipe[];
   ref2va_choices: VideoRecipe[];
+  viggle_choices?: VideoRecipe[];
   labels: Record<string, string>;
   max_groups: number;
   sources: Record<string, string>;
@@ -321,6 +335,11 @@ export interface InferenceMetrics {
   rife_provider?: string;
   rife_fps?: number;
   rife_frames?: number;
+  upscale_engine?: UpscaleEngineId;
+  upscale_scale?: number;
+  upscale_s?: number;
+  upscale_size?: number[];
+  upscale_provider?: string;
   diagnostics?: string[];
   stage_wall_s?: Record<string, number>;
   summary?: {
@@ -412,6 +431,7 @@ export interface StoredJobParams {
   ref_audio_count?: number;
   has_first_frame?: boolean;
   has_last_frame?: boolean;
+  remake_pins?: string | null;
   seed?: number;
   variation_strength?: number;
   variation_seed?: number;
@@ -596,9 +616,15 @@ export type TelaWeightBundleId =
   | "pih3_int4"
   | "ref2va"
   | "ref2va_int4"
+  | "ref2va_singularity_v3"
+  | "viggle_remake_int4"
   | "pih3_dwd"
   | "h3_image"
+  | "h3_image_int4"
   | "ideogram_46"
+  | "upscaler_seedvr2_3b"
+  | "upscaler_seedvr2_7b"
+  | "upscaler_relayvsr_x4"
   | "matting_ben2"
   | "matting_birefnet"
   | "rife_v425";

@@ -50,6 +50,8 @@ from h3_combo.tela_native import (
 )
 
 PIKA_FLEX_KNOTS = "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0"
+VIGGLE_SWAP_KNOTS = "1.0,0.990476,0.965243,0.923077,0.8,0.631579,0.0"
+VIGGLE_EDIT_KNOTS = "1.0,0.983607,0.96,0.923077,0.857143,0.705882,0.0"
 AudioModeOption = Literal["generate", "forced", "none"]
 
 
@@ -77,6 +79,8 @@ class NativeCase:
     use_piflow: bool = False
     use_pika_knots: bool = False
     is_dwd: bool = False
+    is_viggle_remake: bool = False
+    remake_pins: str | None = None
     snapback: bool = True
     preview: bool = False
 
@@ -86,15 +90,21 @@ class NativeCase:
 
     @property
     def is_image(self) -> bool:
-        return self.checkpoint in (assets.IMAGE, assets.IDEOGRAM_DIT)
+        return self.checkpoint in (assets.IMAGE, assets.IMAGE_INT4, assets.IDEOGRAM_DIT)
 
     @property
     def is_ref2va(self) -> bool:
-        return self.checkpoint in (assets.REF2VA_INT8, assets.REF2VA_INT4)
+        return self.checkpoint in (
+            assets.REF2VA_INT8,
+            assets.REF2VA_INT4,
+            assets.REF2VA_SINGULARITY_V3,
+            assets.VIGGLE_SWAP_INT4,
+            assets.VIGGLE_EDIT_INT4,
+        )
 
     @property
     def uses_branch_lora(self) -> bool:
-        if self.is_image or self.is_dwd or self.adapter is None:
+        if self.is_image or self.is_dwd or self.is_viggle_remake or self.adapter is None:
             return False
         int4 = self.checkpoint in (assets.INT4, assets.REF2VA_INT4)
         return not (self.use_piflow and not int4)
@@ -156,7 +166,7 @@ class NativeCase:
             width=width,
             height=height,
             steps=6,
-            checkpoint=assets.IMAGE,
+            checkpoint=assets.IMAGE_INT4 if recipe.model == "tela-image-w4a8" else assets.IMAGE,
             adapter=None,
             attention=recipe.attention,
             image_decoder=assets.IMAGE_VAE if recipe.decoder == "h3-image-fp16" else assets.OSTRIS,
@@ -179,6 +189,7 @@ class NativeCase:
         audio_mode: AudioModeOption | None = None,
         first_frame_path: str | None = None,
         last_frame_path: str | None = None,
+        remake_pins: str | None = None,
         steps: int | None = None,
         preview: bool = False,
     ) -> NativeCase:
@@ -197,13 +208,24 @@ class NativeCase:
             "tela-w4a8": assets.INT4,
             "tela-ref2va-int8": assets.REF2VA_INT8,
             "tela-ref2va-w4a8": assets.REF2VA_INT4,
+            "tela-ref2va-singularity-v3": assets.REF2VA_SINGULARITY_V3,
+            "tela-viggle-swap-w4a8": assets.VIGGLE_SWAP_INT4,
+            "tela-viggle-edit-w4a8": assets.VIGGLE_EDIT_INT4,
         }[recipe.model]
         is_piflow = recipe.sampler in ("piflow2", "piflow4")
         is_dwd = recipe.decoder == "dwd"
+        is_viggle = recipe.model in ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8")
         if (first_frame_path or last_frame_path) and is_dwd:
             raise ValueError("首尾帧图生视频不支持 DWD 免解码，请切换为 Video VAE（高质量档）。")
 
-        if recipe.model in ("tela-ref2va-int8", "tela-ref2va-w4a8"):
+        adapter: assets.Weight | None
+        if is_viggle:
+            adapter = None
+        elif recipe.model in (
+            "tela-ref2va-int8",
+            "tela-ref2va-w4a8",
+            "tela-ref2va-singularity-v3",
+        ):
             adapter = {
                 "anyflow4": assets.ANYFLOW_REF2VA,
                 "pika6": assets.PIKA_FLEX,
@@ -220,10 +242,12 @@ class NativeCase:
                 "turbo4": assets.TURBO,
             }[recipe.sampler]
 
-        eff_steps = steps if steps is not None else recipe.steps
+        eff_steps = 6 if is_viggle else (steps if steps is not None else recipe.steps)
         use_pika_knots = recipe.sampler == "pika6" and eff_steps == 6
         resolved_audio: AudioModeOption = (
-            audio_mode if audio_mode is not None else ("generate" if generate_audio else "none")
+            audio_mode
+            if audio_mode is not None
+            else ("forced" if is_viggle else ("generate" if generate_audio else "none"))
         )
         return cls(
             width=width,
@@ -232,7 +256,7 @@ class NativeCase:
             checkpoint=checkpoint,
             adapter=adapter,
             attention=recipe.attention,
-            spectral=recipe.spectral == "on",
+            spectral=False if is_viggle else recipe.spectral == "on",
             text_encoder=assets.TEXT_INT4 if recipe.encoder == "text-w4a8" else assets.TEXT,
             video_decoder=assets.VIDEO_FP16 if recipe.decoder == "vae-fp16" else assets.VIDEO,
             host_refiner=recipe.refiner == "host",
@@ -245,6 +269,8 @@ class NativeCase:
             use_piflow=is_piflow,
             use_pika_knots=use_pika_knots,
             is_dwd=is_dwd,
+            is_viggle_remake=is_viggle,
+            remake_pins=(remake_pins.strip() or None) if remake_pins else None,
             preview=preview,
         )
 
@@ -287,7 +313,13 @@ class NativeCase:
                 f"snapback={'on' if self.snapback else 'off'}",
             ]
 
-        int4 = self.checkpoint in (assets.INT4, assets.REF2VA_INT4)
+        int4 = self.checkpoint in (
+            assets.INT4,
+            assets.REF2VA_INT4,
+            assets.IMAGE_INT4,
+            assets.VIGGLE_SWAP_INT4,
+            assets.VIGGLE_EDIT_INT4,
+        )
         opts = [
             f"checkpoint={self.checkpoint.name}",
             "quant=dit=w4a8" if int4 else "quant=dit=int8",
@@ -298,7 +330,7 @@ class NativeCase:
             "spectral=on" if self.spectral else "spectral=off",
             "one-shot=off",
         ]
-        if self.checkpoint == assets.IMAGE:
+        if self.checkpoint in (assets.IMAGE, assets.IMAGE_INT4):
             # Tela 仅在未指定 steps/knots 时采用权重内的六步 PDD 时间表。
             if self.attention == "spark":
                 opts.append("spark-min-rows=0")
@@ -309,6 +341,31 @@ class NativeCase:
                 "sampler=euler",
                 f"image-vae={self.image_decoder.name}",
             ]
+
+        if self.is_viggle_remake:
+            knots = (
+                VIGGLE_EDIT_KNOTS
+                if self.checkpoint == assets.VIGGLE_EDIT_INT4
+                else VIGGLE_SWAP_KNOTS
+            )
+            remake_opts = [
+                *opts,
+                "remake=on",
+                "lora=none",
+                "sampler=euler",
+                "cfg=1.0",
+                f"knots={knots}",
+                f"audio={self.effective_audio_mode}",
+                "megapixels=0.38",
+                "keyframe-until=0.9",
+            ]
+            if self.remake_pins:
+                remake_opts.append(f"pins={self.remake_pins}")
+            if self.video_decoder == assets.VIDEO_FP16:
+                remake_opts.append("quant=vae-video-dec=fp16")
+            if self.host_refiner:
+                remake_opts.append("refiner-residency=host")
+            return remake_opts
 
         audio_opt = f"audio={self.effective_audio_mode}"
         if self.use_pika_knots:
@@ -413,7 +470,9 @@ def _metrics(out: Outputs, steps: int) -> dict[str, Any]:
 
 
 def _check_rgb(out: Outputs, inputs: Inputs, scale: int) -> None:
-    if not out.rgb or out.width <= 0 or out.height <= 0 or out.frames != inputs.frames:
+    if not out.rgb or out.width <= 0 or out.height <= 0 or out.frames <= 0:
+        raise ValueError("Tela RGB 输出为空或帧数与请求不符")
+    if inputs.frames > 0 and out.frames != inputs.frames:
         raise ValueError("Tela RGB 输出为空或帧数与请求不符")
     if (
         inputs.width > 0
@@ -771,11 +830,14 @@ class NativeEngine:
             audio_refs_ptr = ct.cast(aud_array, ct.c_void_p)
             audio_ref_count = len(eff_decoded_audios)
 
+        eff_width = 0 if (case.is_viggle_remake and guide_count > 0) else width
+        eff_height = 0 if (case.is_viggle_remake and guide_count > 0) else height
+        eff_frames = 0 if (case.is_viggle_remake and guide_count > 0) else self.frames
         inputs = Inputs(
             prompt=prompt.encode("utf-8"),
-            width=width,
-            height=height,
-            frames=self.frames,
+            width=eff_width,
+            height=eff_height,
+            frames=eff_frames,
             cfg=1.0,
             seed=variation_seed if variation_strength == 100 else seed,
             sheets=sheets_ptr,
@@ -785,7 +847,11 @@ class NativeEngine:
             audio_refs=audio_refs_ptr,
             audio_ref_count=audio_ref_count,
         )
-        size = f"{inputs.width}×{inputs.height}" if inputs.width > 0 else "跟随参考图尺寸"
+        size = (
+            f"{inputs.width}×{inputs.height}"
+            if inputs.width > 0
+            else ("跟随源视频比例" if case.is_viggle_remake else "跟随参考图尺寸")
+        )
         if case.relay_x2:
             size += f" → RelayVSR ×2 · {case.width}×{case.height}"
         elif inputs.width > 0 and (width, height) != (case.width, case.height):
@@ -910,7 +976,7 @@ class NativeEngine:
             final_w,
             final_h,
             0 if image else 24,
-            expected_frames=None if image else self.frames,
+            expected_frames=None if (image or case.is_viggle_remake) else self.frames,
             expect_audio=expect_audio,
         )
         return metrics, media

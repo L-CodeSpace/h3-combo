@@ -71,6 +71,8 @@ def _derive_target_model(ctx: PromptCallContext) -> str:
         return "Ideogram 4.6 dev"
     if ctx.feature_id == FeatureId.IMAGE_T2I or ctx.mode == "image_t2i":
         return "MiniMax-H3-Image"
+    if ctx.video_mode == "remake":
+        return "Viggle-Remake-INT4 (MiniMax-H3)"
     if (
         ctx.video_mode == "ref2va"
         or ctx.ref_video_count > 0
@@ -108,6 +110,9 @@ def _derive_scene_meta(ctx: PromptCallContext) -> tuple[str, str]:
             else ""
         )
         return ("image_t2i", f"H3-Image 文生图{suffix}")
+
+    if ctx.video_mode == "remake":
+        return ("video_remake", f"Viggle 角色换人/编辑 · {dur_short} · 保留原声")
 
     if ctx.video_mode == "fl2va" or ctx.has_first_frame:
         return ("video_fl2va", f"Tela FL2VA 首尾帧 · {dur_short} · {audio_tag}")

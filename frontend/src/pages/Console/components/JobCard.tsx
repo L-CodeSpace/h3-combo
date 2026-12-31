@@ -28,6 +28,7 @@ import {
 import {
   interpolateVideoArtifact,
   removeArtifactBackground,
+  upscaleJobArtifact,
 } from "../services/h3Api";
 import type {
   ArtifactReuseTarget,
@@ -37,6 +38,7 @@ import type {
   LightboxMediaItem,
   MattingModelId,
   StoredJobEntry,
+  UpscaleEngineId,
 } from "../types";
 import { ErrorJobCard, UnfetchedJobCard } from "./JobCardFallbackViews";
 import {
@@ -103,6 +105,8 @@ export function JobCard({
   const [mattingBusyModel, setMattingBusyModel] =
     useState<MattingModelId | null>(null);
   const [rifeBusy, setRifeBusy] = useState(false);
+  const [upscaleBusyEngine, setUpscaleBusyEngine] =
+    useState<UpscaleEngineId | null>(null);
   const [playingVideos, setPlayingVideos] = useState<Record<string, boolean>>(
     {}
   );
@@ -240,9 +244,19 @@ export function JobCard({
       : null);
 
   const canInterpolateVideo = Boolean(!isActive && originalVideoArtifact);
+  const canUpscaleArtifact = Boolean(
+    !isActive &&
+      primaryArtifact &&
+      (primaryArtifact.content_type.startsWith("image/") ||
+        primaryArtifact.content_type.startsWith("video/"))
+  );
 
   const artifactShortLabel = (filename: string): string => {
     const lower = filename.toLowerCase();
+    if (lower.includes("_seedvr2_7b_2x")) return "SeedVR2 7B 2×";
+    if (lower.includes("_seedvr2_2x")) return "SeedVR2 2×";
+    if (lower.includes("_relayvsr_4x")) return "RelayVSR 4×";
+    if (lower.includes("_relayvsr_2x")) return "RelayVSR 2×";
     if (lower.includes("_transparent_birefnet")) return "透明 (BiRefNet)";
     if (lower.includes("_transparent_ben2")) return "透明 (BEN2)";
     if (lower.includes("_transparent")) return "透明 PNG";
@@ -251,6 +265,43 @@ export function JobCard({
       return "原片 24fps";
     if (lower.startsWith("output.")) return "原图";
     return filename;
+  };
+
+  const handleUpscaleArtifact = async (engine: UpscaleEngineId) => {
+    if (!primaryArtifact || upscaleBusyEngine !== null) return;
+    setUpscaleBusyEngine(engine);
+    const labelMap: Record<UpscaleEngineId, string> = {
+      seedvr2_3b: "SeedVR2 3B 2×",
+      seedvr2_7b: "SeedVR2 7B 2×",
+      relayvsr_x2: "RelayVSR 2×",
+      relayvsr_x4: "RelayVSR 4×",
+    };
+    const label = labelMap[engine];
+    try {
+      const updated = await upscaleJobArtifact(
+        jobId,
+        primaryArtifact.filename,
+        engine,
+        "lab"
+      );
+      const newest = updated.artifacts[0]?.filename ?? null;
+      if (newest) {
+        setSelectedFilename(newest);
+      }
+      await onRefresh(jobId);
+      const rawSec = updated.metrics?.upscale_s;
+      const sz = updated.metrics?.upscale_size;
+      const dimSuffix =
+        Array.isArray(sz) && sz.length === 2 ? ` · ${sz[0]}×${sz[1]}` : "";
+      const secSuffix =
+        typeof rawSec === "number" ? `（耗时 ${rawSec.toFixed(1)}s）` : "";
+      toast.success(`已完成 ${label} 超分${dimSuffix}${secSuffix}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "超分失败";
+      toast.error(`${label} 超分失败：${message}`);
+    } finally {
+      setUpscaleBusyEngine(null);
+    }
   };
 
   const handleInterpolateVideo = async () => {
@@ -490,6 +541,10 @@ export function JobCard({
                 canInterpolateVideo ? handleInterpolateVideo : undefined
               }
               rifeBusy={rifeBusy}
+              onUpscaleArtifact={
+                canUpscaleArtifact ? handleUpscaleArtifact : undefined
+              }
+              upscaleBusyEngine={upscaleBusyEngine}
             />
           )}
 
@@ -980,6 +1035,10 @@ export function JobCard({
                 canInterpolateVideo ? handleInterpolateVideo : undefined
               }
               rifeBusy={rifeBusy}
+              onUpscaleArtifact={
+                canUpscaleArtifact ? handleUpscaleArtifact : undefined
+              }
+              upscaleBusyEngine={upscaleBusyEngine}
             />
             <a
               href={buildArtifactDownloadUrl(primaryArtifact.download_url)}

@@ -256,6 +256,34 @@ RELAY_DIT = Weight(
 RELAY_VAE = Weight(
     "Comfy-Org/RelayVSR", RELAY_REV, "vae/relayvsr_flash_vae_x2_fp32.safetensors", 127759464
 )
+RELAY_X4_DIT = Weight(
+    "Comfy-Org/RelayVSR",
+    RELAY_REV,
+    "diffusion_models/relayvsr_x4_int8_convrot.safetensors",
+    5164179952,
+)
+RELAY_X4_VAE = Weight(
+    "Comfy-Org/RelayVSR", RELAY_REV, "vae/relayvsr_flash_vae_x4_fp32.safetensors", 127759784
+)
+SEEDVR2_REV = "a31b4bb015e3c4c5e0f518cfbe071c808e3929ce"
+SEEDVR2_3B = Weight(
+    "Comfy-Org/SeedVR2",
+    SEEDVR2_REV,
+    "diffusion_models/seedvr2_3b_int8_convrot.safetensors",
+    3458259704,
+)
+SEEDVR2_7B = Weight(
+    "Comfy-Org/SeedVR2",
+    SEEDVR2_REV,
+    "diffusion_models/seedvr2_7b_sharp_int8_convrot.safetensors",
+    8334897976,
+)
+SEEDVR2_VAE = Weight(
+    "Comfy-Org/SeedVR2",
+    SEEDVR2_REV,
+    "vae/seedvr2_ema_vae_fp16.safetensors",
+    501324814,
+)
 REV = "7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e"
 TEXT = Weight(H3, REV, "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", 27141342152)
 VIDEO = Weight(H3, REV, "vae/minimax_h3_video_vae_int8_convrot.safetensors", 2811065184)
@@ -274,11 +302,39 @@ REF2VA_INT4 = Weight(
     11773627872,
     local_rel="minimax-h3-singularity-v1.3-ref2va-int4.safetensors",
 )
+REF2VA_SINGULARITY_V3 = Weight(
+    "DataifyResearch/Minimax-h3_Singularity_V3",
+    "6a071b1cab44c5ace5b611644673683005d42653",
+    "Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors",
+    20967647456,
+)
+VIGGLE_REV = "f243076c4718e2727f52c31f5774845d789235ea"
+VIGGLE_SWAP_INT4 = Weight(
+    "sfumato-ai/Viggle-Remake-INT4",
+    VIGGLE_REV,
+    "dit/viggle-remake-swap-int4.safetensors",
+    11773627872,
+    local_rel="viggle-remake-swap-int4.safetensors",
+)
+VIGGLE_EDIT_INT4 = Weight(
+    "sfumato-ai/Viggle-Remake-INT4",
+    VIGGLE_REV,
+    "dit/viggle-remake-edit-int4.safetensors",
+    11773627872,
+    local_rel="viggle-remake-edit-int4.safetensors",
+)
 INT4 = Weight(
     "sfumato-ai/MiniMax-H3-INT4",
     "8d84e5ea06fcb341efb78478c2f5a947452f34d9",
     "dit/minimax-h3-fl2va-int4.safetensors",
     11773627872,
+)
+IMAGE_INT4 = Weight(
+    INT4.repo,
+    INT4.revision,
+    "dit/minimax-h3-image-int4.safetensors",
+    11778080728,
+    local_rel="minimax-h3-image-int4.safetensors",
 )
 TEXT_INT4 = Weight(
     INT4.repo, INT4.revision, "text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors", 14725124160
@@ -639,6 +695,41 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
         ),
     ),
     WeightBundle(
+        bundle_id="ref2va_singularity_v3",
+        name="MiniMax-H3 Singularity V3（电影动感 Ref2VA INT8）",
+        description=(
+            "Singularity V3 Ref2VA+FL2VA 分层融合 INT8 主干（19.53 GiB），重点强化高动态打斗、"
+            "电影感 HDR 光影与音频参考协同（共享 AnyFlow / Pika / 32B 编码器与 VAE）"
+        ),
+        category="video",
+        weights=(
+            ("diffusion_models", REF2VA_SINGULARITY_V3),
+            ("text_encoders", TEXT_INT4),
+            ("loras", ANYFLOW_REF2VA),
+            ("loras", PIKA_FLEX),
+            ("vae", AUDIO),
+            ("vae", VIDEO),
+            ("vae", VIDEO_FP16),
+        ),
+    ),
+    WeightBundle(
+        bundle_id="viggle_remake_int4",
+        name="Viggle Remake INT4（角色换人 + 视频编辑 · 6 步）",
+        description=(
+            "Sfumato 全 Hessian 校准 Swap + Edit 双 10.96 GiB W4A8 主干，"
+            "1 段源动作视频 + 角色参考图 6 步完成换人重拍或视频编辑并无损保留原声"
+        ),
+        category="video",
+        weights=(
+            ("diffusion_models", VIGGLE_SWAP_INT4),
+            ("diffusion_models", VIGGLE_EDIT_INT4),
+            ("text_encoders", TEXT_INT4),
+            ("vae", AUDIO),
+            ("vae", VIDEO),
+            ("vae", VIDEO_FP16),
+        ),
+    ),
+    WeightBundle(
         bundle_id="pih3_dwd",
         name="π-H3 1.5 极速/均衡视频（DWD 免解码）",
         description=(
@@ -663,6 +754,20 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
         category="image",
         weights=(
             ("diffusion_models", IMAGE),
+            ("text_encoders", TEXT_INT4),
+            ("vae", IMAGE_VAE),
+        ),
+    ),
+    WeightBundle(
+        bundle_id="h3_image_int4",
+        name="MiniMax H3-Image INT4 轻量秒切（10.97 GiB）",
+        description=(
+            "Sfumato 全 Hessian 校准 W4A8 生图主干（10.97 GiB，峰值显存 13.1 GiB），"
+            "支持在 53 GB 内存下与 π-H3 INT4 / Viggle INT4 三模型同驻热停泊 3 秒秒切"
+        ),
+        category="image",
+        weights=(
+            ("diffusion_models", IMAGE_INT4),
             ("text_encoders", TEXT_INT4),
             ("vae", IMAGE_VAE),
         ),
@@ -708,6 +813,42 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
         ),
         category="video",
         weights=(("onnx", RIFE_V425_ONNX),),
+    ),
+    WeightBundle(
+        bundle_id="upscaler_seedvr2_3b",
+        name="SeedVR2 3B INT8 ×2 图/视频超分（3.69 GiB）",
+        description=(
+            "Tela 原生 1 步 3D NaDiT + EMA VAE 独立超分，支持 PNG 与 MP4 2× 细节重建（默认轻快档）"
+        ),
+        category="video",
+        weights=(
+            ("diffusion_models", SEEDVR2_3B),
+            ("vae", SEEDVR2_VAE),
+        ),
+    ),
+    WeightBundle(
+        bundle_id="upscaler_seedvr2_7b",
+        name="SeedVR2 7B Sharp INT8 ×2 旗舰超分（8.23 GiB）",
+        description=(
+            "Tela 原生 SeedVR2 7B Sharp INT8 旗舰细节重建超分，共享 EMA VAE，极强锐度与纹理恢复"
+        ),
+        category="video",
+        weights=(
+            ("diffusion_models", SEEDVR2_7B),
+            ("vae", SEEDVR2_VAE),
+        ),
+    ),
+    WeightBundle(
+        bundle_id="upscaler_relayvsr_x4",
+        name="RelayVSR ×4 极速 4 倍图/视频超分（4.93 GiB）",
+        description=(
+            "Tela 原生 1 步 RelayVSR ×4 INT8 DiT + Flash VAE，数秒完成图片或视频 4× 高清放大"
+        ),
+        category="video",
+        weights=(
+            ("diffusion_models", RELAY_X4_DIT),
+            ("vae", RELAY_X4_VAE),
+        ),
     ),
 )
 

@@ -19,7 +19,7 @@ IMAGE_FAST_LARGE_PIXELS = 12_288 * 32 * 32
 class ImageRecipe(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    model: Literal["tela-image", "ideogram-4.6"] = "tela-image"
+    model: Literal["tela-image", "tela-image-w4a8", "ideogram-4.6"] = "tela-image"
     encoder: Literal["text-w4a8", "text-int8", "qwen3vl-8b-int8"] = "text-w4a8"
     attention: Literal["dense", "spark"] = "dense"
     spectral: Literal["off", "on"] = "off"
@@ -65,6 +65,10 @@ IMAGE_QUALITY = ImageRecipe(decoder="h3-image-fp16", canvas="min-4mp", cleanup="
 IMAGE_BALANCED = ImageRecipe(decoder="h3-image-fp16")
 IMAGE_FAST = ImageRecipe(decoder="h3-image-fp16", spectral="on")
 IMAGE_FAST_LARGE = ImageRecipe(decoder="h3-image-fp16", attention="spark", spectral="on")
+IMAGE_INT4_QUALITY = ImageRecipe(
+    model="tela-image-w4a8", decoder="h3-image-fp16", canvas="min-4mp", cleanup="flat"
+)
+IMAGE_INT4_BALANCED = ImageRecipe(model="tela-image-w4a8", decoder="h3-image-fp16")
 IDEOGRAM_DEFAULT = ImageRecipe(
     model="ideogram-4.6",
     encoder="qwen3vl-8b-int8",
@@ -81,9 +85,17 @@ IDEOGRAM_DEFAULT = ImageRecipe(
 class VideoRecipe(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    model: Literal["tela-int8", "tela-w4a8", "tela-ref2va-int8", "tela-ref2va-w4a8"]
+    model: Literal[
+        "tela-int8",
+        "tela-w4a8",
+        "tela-ref2va-int8",
+        "tela-ref2va-w4a8",
+        "tela-ref2va-singularity-v3",
+        "tela-viggle-swap-w4a8",
+        "tela-viggle-edit-w4a8",
+    ]
     encoder: Literal["text-w4a8", "text-int8"]
-    sampler: Literal["piflow2", "piflow4", "anyflow4", "anyflow6", "turbo4", "pika6"]
+    sampler: Literal["piflow2", "piflow4", "anyflow4", "anyflow6", "turbo4", "pika6", "viggle6"]
     attention: TelaAttention
     spectral: Literal["off", "on"]
     decoder: Literal["vae-fp16", "vae-int8", "dwd"]
@@ -103,6 +115,7 @@ class VideoRecipe(BaseModel):
             "anyflow6": 6,
             "turbo4": 4,
             "pika6": 6,
+            "viggle6": 6,
         }[self.sampler]
 
     @property
@@ -112,11 +125,15 @@ class VideoRecipe(BaseModel):
 
 LABELS: dict[str, str] = {
     "tela-image": "Tela H3-Image INT8",
+    "tela-image-w4a8": "Tela H3-Image W4A8 (轻量)",
     "ideogram-4.6": "Ideogram 4.6 INT8",
     "tela-int8": "Tela INT8",
     "tela-w4a8": "Tela W4A8",
     "tela-ref2va-int8": "Ref2VA INT8",
     "tela-ref2va-w4a8": "Ref2VA W4A8 (轻量)",
+    "tela-ref2va-singularity-v3": "Singularity V3 (电影动感)",
+    "tela-viggle-swap-w4a8": "Viggle 角色替换 INT4",
+    "tela-viggle-edit-w4a8": "Viggle 视频编辑 INT4",
     "text-w4a8": "32B W4A8",
     "text-int8": "32B INT8",
     "qwen3vl-8b-int8": "Qwen3-VL 8B INT8",
@@ -126,6 +143,7 @@ LABELS: dict[str, str] = {
     "anyflow6": "AnyFlow 2.0 · 6 步",
     "turbo4": "Turbo 4 步",
     "pika6": "Pika Flex · 6 步",
+    "viggle6": "Viggle Remake · 6 步",
     "ostris": "Ostris FP16",
     "h3-image-fp16": "H3 原版 FP16",
     "flux2-vae": "Flux.2 32ch VAE",
@@ -240,7 +258,7 @@ ANYFLOW_TELA = VideoRecipe(
 def _ref2va_supported() -> tuple[VideoRecipe, ...]:
     variants: list[VideoRecipe] = []
     for model, encoder, sampler, attention, spectral, decoder, refiner in product(
-        ("tela-ref2va-int8", "tela-ref2va-w4a8"),
+        ("tela-ref2va-int8", "tela-ref2va-w4a8", "tela-ref2va-singularity-v3"),
         ("text-w4a8", "text-int8"),
         ("anyflow4", "pika6"),
         ("spark", "dense", "spark-full"),
@@ -292,7 +310,61 @@ REF2VA_PIKA = VideoRecipe(
     decoder="vae-fp16",
 )
 
+REF2VA_SINGULARITY_V3 = VideoRecipe(
+    model="tela-ref2va-singularity-v3",
+    encoder="text-w4a8",
+    sampler="anyflow4",
+    attention="spark",
+    spectral="off",
+    decoder="vae-fp16",
+)
+
+
+def _viggle_supported() -> tuple[VideoRecipe, ...]:
+    variants: list[VideoRecipe] = []
+    for model, encoder, attention, decoder, refiner in product(
+        ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8"),
+        ("text-w4a8", "text-int8"),
+        ("spark", "dense"),
+        ("vae-fp16", "vae-int8"),
+        ("auto", "host"),
+    ):
+        variants.append(
+            VideoRecipe.model_validate(
+                dict(
+                    model=model,
+                    encoder=encoder,
+                    sampler="viggle6",
+                    attention=attention,
+                    spectral="off",
+                    decoder=decoder,
+                    refiner=refiner,
+                )
+            )
+        )
+    return tuple(variants)
+
+
+VIGGLE_SWAP_DEFAULT = VideoRecipe(
+    model="tela-viggle-swap-w4a8",
+    encoder="text-w4a8",
+    sampler="viggle6",
+    attention="spark",
+    spectral="off",
+    decoder="vae-fp16",
+)
+
+VIGGLE_EDIT_DEFAULT = VideoRecipe(
+    model="tela-viggle-edit-w4a8",
+    encoder="text-w4a8",
+    sampler="viggle6",
+    attention="spark",
+    spectral="off",
+    decoder="vae-fp16",
+)
+
 REF2VA_SUPPORTED = _ref2va_supported()
+VIGGLE_SUPPORTED = _viggle_supported()
 
 DEFAULT_TELA = QUALITY_TELA
 SUPPORTED = (
@@ -305,7 +377,7 @@ SUPPORTED = (
     ANYFLOW_TELA.model_copy(update={"upscaler": "relayvsr-x2"}),
     ANYFLOW_TELA.model_copy(update={"attention": "spark", "upscaler": "relayvsr-x2"}),
 )
-ALL_VIDEO_SUPPORTED = (*SUPPORTED, *REF2VA_SUPPORTED)
+ALL_VIDEO_SUPPORTED = (*SUPPORTED, *REF2VA_SUPPORTED, *VIGGLE_SUPPORTED)
 
 
 class RecipeCatalog(BaseModel):
@@ -313,6 +385,8 @@ class RecipeCatalog(BaseModel):
     image_fast_large: ImageRecipe = IMAGE_FAST_LARGE
     image_quality: ImageRecipe = IMAGE_QUALITY
     image_balanced: ImageRecipe = IMAGE_BALANCED
+    image_int4_quality: ImageRecipe = IMAGE_INT4_QUALITY
+    image_int4_balanced: ImageRecipe = IMAGE_INT4_BALANCED
     image_ideogram: ImageRecipe = IDEOGRAM_DEFAULT
     image_spark_min_pixels: int = IMAGE_SPARK_MIN_PIXELS
     image_fast_large_pixels: int = IMAGE_FAST_LARGE_PIXELS
@@ -326,19 +400,27 @@ class RecipeCatalog(BaseModel):
     ref2va_default: VideoRecipe = REF2VA_DEFAULT
     ref2va_fast: VideoRecipe = REF2VA_FAST
     ref2va_pika: VideoRecipe = REF2VA_PIKA
+    ref2va_singularity_v3: VideoRecipe = REF2VA_SINGULARITY_V3
+    viggle_swap_default: VideoRecipe = VIGGLE_SWAP_DEFAULT
+    viggle_edit_default: VideoRecipe = VIGGLE_EDIT_DEFAULT
     choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: SUPPORTED)
     ref2va_choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: REF2VA_SUPPORTED)
+    viggle_choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: VIGGLE_SUPPORTED)
     labels: dict[str, str] = LABELS
     max_groups: int = MAX_RECIPES
     sources: dict[str, str] = {
         "Tela 0.6.3 · 量化/采样/稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#benchmarks",
         "Ideogram 4.6 dev (9.3B INT8)": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
+        "MiniMax-H3 INT4 (W4A8 全家桶)": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",
         "π-H3 1.5 (DWD & Video VAE)": "https://huggingface.co/Lakonik/pi-H3",
         "AnyFlow 2.0 (T2VA / Ref2VA)": "https://huggingface.co/sfumato-ai/AnyFlow2-H3-safetensors",
-        "Singularity Ref2VA W4A8 (INT4)": "https://huggingface.co/sfumato-ai/MiniMax-H3-Singularity",
+        "Singularity Ref2VA W4A8 (v1.3 INT4)": "https://huggingface.co/sfumato-ai/MiniMax-H3-Singularity",
+        "Singularity V3 (电影动感 Ref2VA)": "https://huggingface.co/DataifyResearch/Minimax-h3_Singularity_V3",
+        "Viggle Remake INT4 (角色换人/编辑)": "https://huggingface.co/sfumato-ai/Viggle-Remake-INT4",
         "Pika Flex Ref2VA (6 步)": "https://huggingface.co/Comfy-Org/MiniMax-H3",
         "Spectral 叠加 Spark": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#spectral-tracing---spectral",
-        "RelayVSR ×2": "https://huggingface.co/Comfy-Org/RelayVSR",
+        "RelayVSR ×2 / ×4": "https://huggingface.co/Comfy-Org/RelayVSR",
+        "SeedVR2 3B / 7B Sharp ×2": "https://huggingface.co/Comfy-Org/SeedVR2",
         "RIFE 4.25 Lite ONNX (2× 插帧)": "https://huggingface.co/t9749/rife-4.25-lite-onnx",
         "Turbo": "https://huggingface.co/lightx2v/Minimax-h3-Turbo",
     }

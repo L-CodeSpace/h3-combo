@@ -78,6 +78,7 @@ export type ImageModelFamily = "tela-image" | "ideogram-4.6";
 
 export interface TelaImageDraft extends NoiseDraft {
   modelFamily: ImageModelFamily;
+  imageQuant: "int8" | "int4";
   prompt: string;
   dynamicPrompts: boolean;
   dynamicPromptMode: DynamicPromptMode;
@@ -146,6 +147,7 @@ export function TelaImageTab({
   const ideogramInputId = useId();
   const {
     modelFamily,
+    imageQuant,
     width,
     height,
     count,
@@ -192,10 +194,24 @@ export function TelaImageTab({
         }
       : undefined;
   } else {
-    recipe = fast;
-    if (mode === "quality") recipe = catalog?.image_quality;
-    if (mode === "balanced") recipe = catalog?.image_balanced;
-    if (mode === "custom") recipe = draft.custom ?? fast;
+    const baseFast = fast;
+    const targetModel = imageQuant === "int4" ? "tela-image-w4a8" : "tela-image";
+    if (mode === "quality") {
+      recipe =
+        imageQuant === "int4" && catalog?.image_int4_quality
+          ? catalog.image_int4_quality
+          : catalog?.image_quality;
+    } else if (mode === "balanced") {
+      recipe =
+        imageQuant === "int4" && catalog?.image_int4_balanced
+          ? catalog.image_int4_balanced
+          : catalog?.image_balanced;
+    } else if (mode === "custom") {
+      const baseCustom = draft.custom ?? baseFast;
+      recipe = baseCustom ? { ...baseCustom, model: targetModel } : undefined;
+    } else {
+      recipe = baseFast ? { ...baseFast, model: targetModel } : undefined;
+    }
   }
 
   const prompt = draft.prompt.trim();
@@ -418,7 +434,7 @@ export function TelaImageTab({
   function h3OptionRow<
     K extends "encoder" | "attention" | "spectral" | "decoder" | "canvas" | "cleanup",
   >(key: K, title: string, values: ReadonlyArray<ImageRecipe[K]>) {
-    if (!recipe || !catalog || recipe.model !== "tela-image") return null;
+    if (!recipe || !catalog || recipe.model === "ideogram-4.6") return null;
     const currentRecipe = recipe;
     return (
       <div className="flex items-start gap-2">
@@ -506,6 +522,53 @@ export function TelaImageTab({
           {!isIdeogram ? (
             <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
               <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className="inline-flex items-center rounded-lg border border-border/80 bg-background p-0.5"
+                  role="group"
+                  aria-label="H3-Image 主干精度"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={imageQuant === "int8"}
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        imageQuant: "int8",
+                        custom: draft.custom
+                          ? { ...draft.custom, model: "tela-image" }
+                          : draft.custom,
+                      })
+                    }
+                    className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                      imageQuant === "int8"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    INT8 原版 (19.5G)
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={imageQuant === "int4"}
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        imageQuant: "int4",
+                        custom: draft.custom
+                          ? { ...draft.custom, model: "tela-image-w4a8" }
+                          : draft.custom,
+                      })
+                    }
+                    title="10.97 GiB W4A8 轻量主干：53 GB 内存可同时热停泊 3 套 INT4 模型秒切"
+                    className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                      imageQuant === "int4"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    INT4 轻量秒切 (11G)
+                  </button>
+                </div>
                 {H3_MODES.map(([id, label]) => (
                   <Button
                     key={id}

@@ -27,6 +27,8 @@ import type {
   SystemStatusResponse,
   TelaWeightBundleId,
   TelaWeightsStatusResponse,
+  UpscaleColorFix,
+  UpscaleEngineId,
   VideoAudioMode,
   VideoCreationMode,
   VideoRecipe,
@@ -172,6 +174,7 @@ export async function submitTelaVideo(payload: {
   reference_image_asset_ids?: string[];
   reference_video_asset_ids?: string[];
   reference_audio_asset_ids?: string[];
+  remake_pins?: string | null;
   steps?: number | null;
   count: number;
   seed: number;
@@ -601,6 +604,23 @@ export async function interpolateVideoArtifact(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ factor }),
+    }
+  );
+  return data;
+}
+
+export async function upscaleJobArtifact(
+  jobId: string,
+  filename: string,
+  engine: UpscaleEngineId = "seedvr2_3b",
+  colorFix: UpscaleColorFix = "lab"
+): Promise<JobProgressSnapshot> {
+  const { data } = await apiRequest<JobProgressSnapshot>(
+    `/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(filename)}/upscale`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ engine, color_fix: colorFix }),
     }
   );
   return data;

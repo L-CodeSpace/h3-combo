@@ -13,6 +13,7 @@ import {
   Loader2,
   Maximize2,
   Play,
+  Sparkles,
   User,
   Wand2,
 } from "lucide-react";
@@ -38,6 +39,7 @@ import type {
   MattingModelId,
   ReferenceInputMeta,
   StoredJobParams,
+  UpscaleEngineId,
 } from "../types";
 
 export function JobBackendDetails({ metrics }: { metrics?: InferenceMetrics }) {
@@ -66,6 +68,8 @@ export function JobBackendDetails({ metrics }: { metrics?: InferenceMetrics }) {
             ` · 抠图 ${time(metrics.matting_s)}${metrics.matting_model ? ` (${metrics.matting_model.toUpperCase()})` : ""}`}
           {metrics.rife_s != null &&
             ` · 插帧 ${time(metrics.rife_s)}${metrics.rife_fps ? ` (${metrics.rife_fps}fps)` : ""}`}
+          {metrics.upscale_s != null &&
+            ` · 超分 ${time(metrics.upscale_s)}${metrics.upscale_scale ? ` (${metrics.upscale_scale}×${metrics.upscale_size?.length === 2 ? ` ${metrics.upscale_size[0]}×${metrics.upscale_size[1]}` : ""})` : ""}`}
           {metrics.tela_peak_gib != null &&
             ` · 引擎峰值 ${metrics.tela_peak_gib.toFixed(2)} GiB`}
           {metrics.diagnostics &&
@@ -128,6 +132,11 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
     chips.push(params.has_last_frame ? "首尾帧图生" : "首帧图生");
   } else if (params.video_mode === "ref2va") {
     chips.push("Ref2VA 参考");
+  } else if (params.video_mode === "remake") {
+    chips.push("Viggle 换人/编辑");
+  }
+  if (params.remake_pins) {
+    chips.push(`Pins ${params.remake_pins}`);
   }
   if (params.match_ref_size) {
     chips.push("跟随首图尺寸");
@@ -630,6 +639,8 @@ export function JobReuseActions({
   mattingBusyModel,
   onInterpolateVideo,
   rifeBusy,
+  onUpscaleArtifact,
+  upscaleBusyEngine,
 }: {
   jobId: string;
   artifact: ArtifactMeta;
@@ -644,11 +655,16 @@ export function JobReuseActions({
   mattingBusyModel?: MattingModelId | null;
   onInterpolateVideo?: () => Promise<void>;
   rifeBusy?: boolean;
+  onUpscaleArtifact?: (engine: UpscaleEngineId) => Promise<void>;
+  upscaleBusyEngine?: UpscaleEngineId | null;
 }) {
   const isImage = artifact.content_type.startsWith("image/");
   const isVideo = artifact.content_type.startsWith("video/");
   if (
-    (!onAddArtifactRef && !onRemoveBackground && !onInterpolateVideo) ||
+    (!onAddArtifactRef &&
+      !onRemoveBackground &&
+      !onInterpolateVideo &&
+      !onUpscaleArtifact) ||
     (!isImage && !isVideo)
   ) {
     return null;
@@ -689,6 +705,58 @@ export function JobReuseActions({
               <Eraser className="size-3 text-sky-500" />
             )}
             {compact ? "发丝精抠" : "发丝精抠 (BiRefNet)"}
+          </Button>
+        </>
+      )}
+      {onUpscaleArtifact && (
+        <>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={upscaleBusyEngine != null}
+            onClick={() => void onUpscaleArtifact("seedvr2_3b")}
+            title="原生 Tela SeedVR2 3B INT8 2× 细节重绘超分（Lab 色彩锁定，支持图片与视频）"
+            className="h-6 gap-1 border-violet-500/35 bg-violet-500/8 px-1.5 text-[11px] text-violet-700 hover:bg-violet-500/15 dark:text-violet-300"
+          >
+            {upscaleBusyEngine === "seedvr2_3b" ? (
+              <Loader2 className="size-3 animate-spin" />
+            ) : (
+              <Sparkles className="size-3" />
+            )}
+            {compact ? "SeedVR2 2×" : "超分 SeedVR2 2×"}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={upscaleBusyEngine != null}
+            onClick={() => void onUpscaleArtifact("seedvr2_7b")}
+            title="原生 Tela SeedVR2 7B Sharp INT8 2× 极致锐利超分"
+            className="h-6 gap-1 border-violet-500/30 bg-violet-500/6 px-1.5 text-[11px] text-violet-700 hover:bg-violet-500/15 dark:text-violet-300"
+          >
+            {upscaleBusyEngine === "seedvr2_7b" ? (
+              <Loader2 className="size-3 animate-spin" />
+            ) : (
+              <Sparkles className="size-3" />
+            )}
+            {compact ? "7B 2×" : "SeedVR2 7B 2×"}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={upscaleBusyEngine != null}
+            onClick={() => void onUpscaleArtifact("relayvsr_x4")}
+            title="原生 Tela RelayVSR ×4 极致四倍超分（一步直出 4× 放大）"
+            className="h-6 gap-1 border-emerald-500/35 bg-emerald-500/8 px-1.5 text-[11px] text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+          >
+            {upscaleBusyEngine === "relayvsr_x4" ? (
+              <Loader2 className="size-3 animate-spin" />
+            ) : (
+              <Sparkles className="size-3" />
+            )}
+            {compact ? "Relay 4×" : "RelayVSR 4×"}
           </Button>
         </>
       )}

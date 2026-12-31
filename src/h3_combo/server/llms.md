@@ -12,13 +12,15 @@
 
 ## Capabilities
 1. **Image Generation (`POST /jobs/image/tela`, batch `count: 1..10`)**
-   - `tela-image` (MiniMax H3-Image, default): up to 16.82 MP (width/height multiples of 32), fixed 6 steps, `variation_strength: 0..100` (default `100`: fresh random `variation_seed` per request; set `0` for strict `seed` reproducibility; `1..99` SLERP on L4 SM89).
+   - `tela-image` (MiniMax H3-Image INT8, default) & `tela-image-w4a8` (MiniMax H3-Image INT4, 10.97 GiB — enables 3-model concurrent hot-park in 53 GB RAM): up to 16.82 MP (width/height multiples of 32), fixed 6 steps, `variation_strength: 0..100` (default `100`: fresh random `variation_seed` per request; set `0` for strict `seed` reproducibility; `1..99` SLERP on L4 SM89).
    - `ideogram-4.6` (Ideogram 4.6 dev): typography & 1..4 reference image editing (`reference_asset_ids`, `match_ref_size`, `steps: 4..24`, width/height multiples of 16).
    - Optional transparent PNG cutout (zero-PyTorch ONNX Runtime, async GPU/CPU pipeline overlap during batch generation + auto-park CUDA acceleration for idle batch matting): set `remove_background: true` and `matting_model: "ben2" | "birefnet"` (keeps original PNG + outputs `output_transparent.png`).
 2. **Video Generation (`POST /jobs/video/tela`, batch `count: 1..4`; `POST /jobs/batch-fl2va`, batch 1..10 images)**
    - `mode: "t2v"`: Text-to-Video (`π-H3 1.5` 4-step/2-step, lightweight **`quality_int4_tela` (`tela-w4a8`, 10.97 GiB)**, or `AnyFlow 2.0`, 3..15s, 24fps, optional 32kHz stereo audio, **RelayVSR ×2** on 4-step Video VAE / AnyFlow / DWD for fast 720p `640×384 → 1280×768`, and **Spark-Full** on 2/4-step samplers).
    - `mode: "fl2va"`: First/Last-Frame Image-to-Video (`first_frame_asset_id`, optional `last_frame_asset_id`; pass identical ID for seamless loop; shares the exact same `π-H3 1.5` DiT hot-park slot so switching from `H3-Image` to FL2VA takes only **`~3.5s`** once both are warm; supports `quality_relay_tela` RelayVSR ×2). Use `POST /jobs/batch-fl2va` to queue 1..10 completed image jobs directly from disk (zero-upload, defaults to `loop_same_frame: true`, `match_image_aspect: true`, `audio_mode: "none"`, auto-fallback to original PNG when transparent).
-   - `mode: "ref2va"`: Multi-reference Video (`reference_image_asset_ids` up to 8 `<Picture 1..8>`, `reference_video_asset_ids` up to 4 `<Video 1..4>`, `reference_audio_asset_ids` up to 4 `<Audio 1..4>`, `audio_mode: "auto" | "generate" | "forced" | "none"`). Supports standard `tela-ref2va-int8` and lightweight **Singularity `tela-ref2va-w4a8` (INT4, 10.96 GiB, -44% disk/VRAM)** (`ref2va_fast`).
+   - `mode: "ref2va"`: Multi-reference Video (`reference_image_asset_ids` up to 8 `<Picture 1..8>`, `reference_video_asset_ids` up to 4 `<Video 1..4>`, `reference_audio_asset_ids` up to 4 `<Audio 1..4>`, `audio_mode: "auto" | "generate" | "forced" | "none"`). Supports standard `tela-ref2va-int8`, cinematic **`tela-ref2va-singularity-v3` (Singularity V3 pruned INT8, 19.53 GiB)** (`ref2va_singularity_v3`), and lightweight **Singularity `tela-ref2va-w4a8` (INT4, 10.96 GiB, -44% disk/VRAM)** (`ref2va_fast`).
+   - `mode: "remake"`: **Viggle-Remake-INT4 Character Swap / Scene Edit** (`tela-viggle-swap-w4a8` / `tela-viggle-edit-w4a8`, 6-step W4A8 10.96 GiB, exact 1 guide video `reference_video_asset_ids` + 1..4 ref images `reference_image_asset_ids`, optional `remake_pins` anchor frame numbers or `"none"`, preserves original guide video aspect/frames/audio).
+   - **Standalone 2D/3D Upscaling (`POST /jobs/{job_id}/artifacts/{filename}/upscale`)**: Zero-PyTorch native `tela render --upscaler` on any completed PNG or MP4 (`engine: "seedvr2_3b" | "seedvr2_7b" | "relayvsr_x2" | "relayvsr_x4"`, `color_fix: "lab" | "wavelet" | "adain" | "off"`), auto-parks idle Tela VRAM when needed and prevents double-upscaling.
    - **Live Denoising Preview & Hot-Cancel**: Creation jobs stream lightweight `≤ 320px` WebP step previews in `JobProgressSnapshot.preview_data_url` (cleared on finish, never persisted to disk). Cancelling a running job via `POST /jobs/{job_id}/cancel` invokes native `tela_cancel` at the step boundary **without killing the worker or evicting the resident DiT from VRAM**.
    - **Zero-PyTorch ONNX GPU 48fps Interpolation (`POST /jobs/{job_id}/artifacts/{filename}/interpolate`)**: Upscale any 24fps video artifact to smooth 48fps (`output_48fps.mp4`, lossless original audio preserved) using MIT-licensed RIFE 4.25 Lite ONNX (`22 MB`) with automatic Tela hot-park + CUDA burst when idle.
 3. **Dynamic Prompts (Enabled by Default on Both Image & Video)**
@@ -54,6 +56,7 @@
    - Archived inputs: `GET /jobs/{job_id}/references/{filename}`
    - Post-hoc transparent PNG cutout on any generated image: `POST /jobs/{job_id}/artifacts/{filename}/remove-background` (`{"model": "ben2" | "birefnet"}`)
    - Post-hoc 48fps video interpolation on any generated video: `POST /jobs/{job_id}/artifacts/{filename}/interpolate` (`{"factor": 2}`)
+   - Post-hoc standalone image/video upscaling: `POST /jobs/{job_id}/artifacts/{filename}/upscale` (`{"engine": "seedvr2_3b" | "seedvr2_7b" | "relayvsr_x2" | "relayvsr_x4", "color_fix": "lab" | "wavelet" | "adain" | "off"}`)
    - Batch cutout (1..20 jobs): `POST /jobs/batch-remove-background` (`{"job_ids": [...], "matting_model": "ben2" | "birefnet"}`)
    - Batch ZIP download (1..50 jobs): `POST /jobs/batch-zip` (`{"job_ids": [...], "include_transparent_only": false}`)
 6. **Search historical jobs & artifacts**:
@@ -91,12 +94,12 @@ POST /jobs/image/tela
 
 ## Operational Endpoints
 - `GET /tips.md` — full Markdown usage tips, L4 benchmarks, and underlying engineering rationale.
-- `GET /system/models` — list all 8 switchable models sorted by VRAM → RAM (hot-parked pool & Page Cache) → Hybrid → Disk → Not Downloaded, with `parked_pool_count`, `parked_pool_ram_gib`, `can_evict`, switch ETA, and live `prewarm` status.
+- `GET /system/models` — list all 11 switchable models sorted by VRAM → RAM (hot-parked pool & Page Cache) → Hybrid → Disk → Not Downloaded, with `parked_pool_count`, `parked_pool_ram_gib`, `can_evict`, switch ETA, and live `prewarm` status.
 - `POST /system/models/{model_id}/prewarm?mode=auto|page_cache|warm_park` & `POST /system/models/prewarm/cancel` — manually preload a cached model: GPU idle defaults to `warm_park` (with dual-hot preservation so an existing 20G model isn't evicted); GPU busy uses DiT-priority 21 GiB Page Cache warming with stale-model `POSIX_FADV_DONTNEED` eviction.
 - `POST /system/models/{model_id}/evict` — release a single hot-parked model's host RAM & CUDA context from the standby pool.
 - `GET /system/queue` — inspect live affinity-ordered running & queued tasks (with privacy redaction and `can_cancel`).
 - `POST /system/queue/estimate` — side-effect-free pre-submit model switch, wait, and ETA estimate.
 - `GET /benchmarks/options` — list all supported video/image presets (including `quality_int4_tela`) and valid `recipe` combinations.
-- `GET /system/weights` & `POST /system/weights/prefetch` — inspect or pre-download 10 weight bundles (`pih3_vae`, `pih3_int4`, `ref2va`, `ref2va_int4`, `pih3_dwd`, `h3_image`, `ideogram_46`, `matting_ben2`, `matting_birefnet`, `rife_v425`).
+- `GET /system/weights` & `POST /system/weights/prefetch` — inspect or pre-download 16 weight bundles (`pih3_vae`, `pih3_int4`, `ref2va`, `ref2va_int4`, `ref2va_singularity_v3`, `viggle_remake_int4`, `pih3_dwd`, `h3_image`, `h3_image_int4`, `ideogram_46`, `upscaler_seedvr2_3b`, `upscaler_seedvr2_7b`, `upscaler_relayvsr_x4`, `matting_ben2`, `matting_birefnet`, `rife_v425`).
 - `POST /system/tela/release` — free VRAM (`{"mode": "vram"}` hot-parks in RAM for fast resume; `{"mode": "full"}` exits worker).
 - `GET /system/logs` — query runtime logs.

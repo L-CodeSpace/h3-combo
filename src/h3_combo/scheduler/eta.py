@@ -81,7 +81,7 @@ def recipe_affinity(recipe: Recipe, *, parked: bool = False) -> AffinityState:
             )
         return AffinityState(
             process_group="h3",
-            backbone="tela-image",
+            backbone=recipe.model,
             lora="",
             parked=parked,
         )
@@ -137,12 +137,21 @@ def recipe_bundle_ids(recipe: Recipe, payload: dict[str, Any]) -> tuple[str, ...
     """返回该配方运行时依赖的本地权重包 ID（用于标注缺失权重体积）。"""
     bundles: list[str] = []
     if isinstance(recipe, ImageRecipe):
-        bundles.append("ideogram_46" if recipe.model == "ideogram-4.6" else "h3_image")
+        if recipe.model == "ideogram-4.6":
+            bundles.append("ideogram_46")
+        elif recipe.model == "tela-image-w4a8":
+            bundles.append("h3_image_int4")
+        else:
+            bundles.append("h3_image")
         if payload.get("remove_background"):
             m = str(payload.get("matting_model") or "ben2")
             bundles.append("matting_birefnet" if m == "birefnet" else "matting_ben2")
     else:
-        if recipe.model == "tela-ref2va-w4a8":
+        if recipe.model in ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8"):
+            bundles.append("viggle_remake_int4")
+        elif recipe.model == "tela-ref2va-singularity-v3":
+            bundles.append("ref2va_singularity_v3")
+        elif recipe.model == "tela-ref2va-w4a8":
             bundles.append("ref2va_int4")
         elif recipe.model == "tela-ref2va-int8":
             bundles.append("ref2va")
@@ -270,7 +279,13 @@ class QueueTimingEstimator:
             if recipe.model == "ideogram-4.6":
                 return "ideogram_1mp_12"
             return "h3_image_4mp" if recipe.canvas == "min-4mp" else "h3_image_1mp"
-        if recipe.model in ("tela-ref2va-int8", "tela-ref2va-w4a8"):
+        if recipe.model in (
+            "tela-ref2va-int8",
+            "tela-ref2va-w4a8",
+            "tela-ref2va-singularity-v3",
+            "tela-viggle-swap-w4a8",
+            "tela-viggle-edit-w4a8",
+        ):
             return "video_ref2va_480_3s"
         if recipe.decoder == "dwd":
             return "video_dwd_480_3s"

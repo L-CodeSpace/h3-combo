@@ -30,6 +30,13 @@ from h3_combo.pipelines.prompt_llm import (
     PromptLlmError,
     PromptLlmService,
 )
+from h3_combo.pipelines.tela_upscaler import (
+    TelaUpscalerService,
+    UpscaleColorFix,
+    UpscaleEngineId,
+    UpscaleResult,
+    resolve_upscale_paths,
+)
 
 __all__ = [
     "AssetRecord",
@@ -44,6 +51,10 @@ __all__ = [
     "PromptLlmConfigPublic",
     "PromptLlmError",
     "PromptLlmService",
+    "TelaUpscalerService",
+    "UpscaleColorFix",
+    "UpscaleEngineId",
+    "UpscaleResult",
     "align_dimension",
     "align_h3_num_frames",
     "build_artifact_metadata",
@@ -53,6 +64,7 @@ __all__ = [
     "inspect_dynamic_prompt",
     "load_rgb_image",
     "mux_video_and_audio_mp4",
+    "resolve_upscale_paths",
     "save_png_with_metadata",
     "save_thumbnail_webp",
 ]

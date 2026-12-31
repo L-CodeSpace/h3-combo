@@ -13,12 +13,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from h3_combo.benchmark_recipes import (
     FAST_TELA,
     IDEOGRAM_DEFAULT,
+    IMAGE_INT4_QUALITY,
     IMAGE_QUALITY,
     QUALITY_INT4_TELA,
     QUALITY_RELAY_TELA,
     QUALITY_TELA,
     REF2VA_DEFAULT,
     REF2VA_FAST,
+    REF2VA_SINGULARITY_V3,
+    VIGGLE_SWAP_DEFAULT,
     ImageRecipe,
     VideoRecipe,
 )
@@ -71,7 +74,7 @@ class ModelResidencyItem(BaseModel):
     detail_label: str
     category: Literal["image", "video"]
     tab: Literal["image_tela", "tela"]
-    video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None
+    video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = None
     model_id: str
     tier: ResidencyTier = Field(
         description=(
@@ -156,7 +159,7 @@ class _ModelSlotSpec:
     short_label: str
     category: Literal["image", "video"]
     tab: Literal["image_tela", "tela"]
-    video_mode: Literal["t2v", "fl2va", "ref2va"] | None
+    video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None
     recipe: Recipe
 
 
@@ -169,6 +172,15 @@ _DEFAULT_MODEL_SLOTS: tuple[_ModelSlotSpec, ...] = (
         tab="image_tela",
         video_mode=None,
         recipe=IMAGE_QUALITY,
+    ),
+    _ModelSlotSpec(
+        slot_id="h3_image_int4",
+        name="MiniMax H3-Image · INT4 轻量",
+        short_label="H3-Image INT4",
+        category="image",
+        tab="image_tela",
+        video_mode=None,
+        recipe=IMAGE_INT4_QUALITY,
     ),
     _ModelSlotSpec(
         slot_id="ideogram_46",
@@ -225,6 +237,15 @@ _DEFAULT_MODEL_SLOTS: tuple[_ModelSlotSpec, ...] = (
         recipe=REF2VA_DEFAULT,
     ),
     _ModelSlotSpec(
+        slot_id="ref2va_singularity_v3",
+        name="Ref2VA · Singularity V3 动感",
+        short_label="Singularity V3",
+        category="video",
+        tab="tela",
+        video_mode="ref2va",
+        recipe=REF2VA_SINGULARITY_V3,
+    ),
+    _ModelSlotSpec(
         slot_id="ref2va_w4a8",
         name="Ref2VA · INT4 轻量极速",
         short_label="Ref2VA INT4",
@@ -232,6 +253,15 @@ _DEFAULT_MODEL_SLOTS: tuple[_ModelSlotSpec, ...] = (
         tab="tela",
         video_mode="ref2va",
         recipe=REF2VA_FAST,
+    ),
+    _ModelSlotSpec(
+        slot_id="viggle_swap_int4",
+        name="Viggle Remake · 角色换人 INT4",
+        short_label="Viggle 换人",
+        category="video",
+        tab="tela",
+        video_mode="remake",
+        recipe=VIGGLE_SWAP_DEFAULT,
     ),
 )
 
@@ -246,7 +276,15 @@ def resolve_model_slot(slot_id: str) -> _ModelSlotSpec | None:
 
 def _match_resident_slot(recipe: Recipe) -> str:
     if isinstance(recipe, ImageRecipe):
-        return "ideogram_46" if recipe.model == "ideogram-4.6" else "h3_image"
+        if recipe.model == "ideogram-4.6":
+            return "ideogram_46"
+        if recipe.model == "tela-image-w4a8":
+            return "h3_image_int4"
+        return "h3_image"
+    if recipe.model in ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8"):
+        return "viggle_swap_int4"
+    if recipe.model == "tela-ref2va-singularity-v3":
+        return "ref2va_singularity_v3"
     if recipe.model == "tela-ref2va-w4a8":
         return "ref2va_w4a8"
     if recipe.model == "tela-ref2va-int8":
@@ -311,7 +349,7 @@ def _default_lookup_cached(weight: Weight) -> Path | None:
 def build_model_residency_snapshot(
     *,
     resident_recipe: Recipe | None,
-    resident_video_mode: Literal["t2v", "fl2va", "ref2va"] | None,
+    resident_video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None,
     resident_short_label: str | None,
     tela_resident: bool,
     tela_parked: bool,
@@ -478,9 +516,12 @@ def build_model_residency_snapshot(
             base_s = estimator.estimate_load_s(transition)
             if transition == "backbone_switch":
                 base_s = min(base_s, estimator.estimate_load_s("cold_h3"))
-            if isinstance(eff_recipe, VideoRecipe) and eff_recipe.model in (
+            if eff_recipe.model in (
+                "tela-image-w4a8",
                 "tela-ref2va-w4a8",
                 "tela-w4a8",
+                "tela-viggle-swap-w4a8",
+                "tela-viggle-edit-w4a8",
             ):
                 base_s = min(base_s, 36.0)
             est_switch_s = round(max(8.0, base_s * (1.0 - 0.70 * (ram_pct / 100.0))), 1)
@@ -507,9 +548,12 @@ def build_model_residency_snapshot(
                 base_s = estimator.estimate_load_s(transition)
                 if transition == "backbone_switch":
                     base_s = min(base_s, estimator.estimate_load_s("cold_h3"))
-                if isinstance(eff_recipe, VideoRecipe) and eff_recipe.model in (
+                if eff_recipe.model in (
+                    "tela-image-w4a8",
                     "tela-ref2va-w4a8",
                     "tela-w4a8",
+                    "tela-viggle-swap-w4a8",
+                    "tela-viggle-edit-w4a8",
                 ):
                     base_s = min(base_s, 36.0)
                 min_floor = 5.0 if transition == "cold_ideogram" else 8.0

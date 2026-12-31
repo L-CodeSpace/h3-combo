@@ -16,6 +16,8 @@ from h3_combo.benchmark_recipes import (
     REF2VA_DEFAULT,
     REF2VA_SUPPORTED,
     SUPPORTED,
+    VIGGLE_SUPPORTED,
+    VIGGLE_SWAP_DEFAULT,
     ImageRecipe,
     VideoRecipe,
 )
@@ -111,9 +113,15 @@ class TelaWeightPrefetchRequest(BaseModel):
         "pih3_int4",
         "ref2va",
         "ref2va_int4",
+        "ref2va_singularity_v3",
+        "viggle_remake_int4",
         "pih3_dwd",
         "h3_image",
+        "h3_image_int4",
         "ideogram_46",
+        "upscaler_seedvr2_3b",
+        "upscaler_seedvr2_7b",
+        "upscaler_relayvsr_x4",
         "matting_ben2",
         "matting_birefnet",
         "rife_v425",
@@ -277,7 +285,7 @@ class TelaImageRequest(TelaNoise):
 
 
 class TelaVideoRequest(TelaNoise):
-    """Tela 视频生成（t2v / fl2va / ref2va 多图视频音频参考 + Dynamic Prompts）。"""
+    """Tela 视频生成（t2v / fl2va / ref2va / remake Viggle 角色换人与编辑 + Dynamic Prompts）。"""
 
     prompt: Annotated[
         str,
@@ -301,15 +309,26 @@ class TelaVideoRequest(TelaNoise):
         default="random",
         description=_DYNAMIC_PROMPT_MODE_DOC,
     )
-    mode: Literal["t2v", "fl2va", "ref2va"] = Field(
+    mode: Literal["t2v", "fl2va", "ref2va", "remake"] = Field(
         default="t2v",
-        description="视频创作模式：t2v（文生视频）、fl2va（首尾帧图生）、ref2va（多图与视频参考）。",
+        description=(
+            "视频创作模式：t2v（文生视频）、fl2va（首尾帧图生）、"
+            "ref2va（多图与视频参考）、remake（Viggle 角色换人/编辑）。"
+        ),
     )
     recipe: VideoRecipe | None = Field(
         default=None,
         description=(
             "可选 Tela 配方；省略时按 mode 自动选择默认配方"
-            "（t2v/fl2va=π-H3 1.5，ref2va=AnyFlow 2.0 Ref2VA）。"
+            "（t2v/fl2va=π-H3 1.5，ref2va=AnyFlow 2.0 Ref2VA，remake=Viggle Swap INT4）。"
+        ),
+    )
+    remake_pins: str | None = Field(
+        default=None,
+        max_length=200,
+        description=(
+            "仅 remake 模式可选：锚点帧列表（逗号分隔的非负整数帧号如 '0' 或 '12,190'，"
+            "或 'none' 禁用自动锚点；省略时由引擎自动选择首尾锚点）。"
         ),
     )
     width: int | None = Field(default=None, ge=256, le=1920, multiple_of=32, strict=True)
@@ -359,6 +378,8 @@ class TelaVideoRequest(TelaNoise):
     def resolved_recipe(self) -> VideoRecipe:
         if self.recipe is not None:
             return self.recipe
+        if self.mode == "remake":
+            return VIGGLE_SWAP_DEFAULT
         return REF2VA_DEFAULT if self.mode == "ref2va" else DEFAULT_TELA
 
     @property
@@ -381,7 +402,31 @@ class TelaVideoRequest(TelaNoise):
         if recipe not in ALL_VIDEO_SUPPORTED:
             raise ValueError("仅支持兼容的 Tela 组合")
 
-        if self.mode == "t2v":
+        if self.mode == "remake":
+            if recipe not in VIGGLE_SUPPORTED:
+                raise ValueError(
+                    "Viggle 角色换人/编辑模式必须使用 Viggle Remake 配方（Swap 或 Edit）"
+                )
+            if self.first_frame_asset_id or self.last_frame_asset_id:
+                raise ValueError("Viggle 角色换人/编辑模式不支持首尾帧槽位")
+            if self.reference_audio_asset_ids:
+                raise ValueError("Viggle 角色换人/编辑模式默认保留源视频音轨，不支持独立音频槽位")
+            if len(self.reference_video_asset_ids) != 1:
+                raise ValueError("Viggle 角色换人/编辑模式必须且仅能上传 1 段驱动源视频")
+            if not (1 <= len(self.reference_image_asset_ids) <= 4):
+                raise ValueError("Viggle 角色换人/编辑模式需要上传 1～4 张新角色/场景参考图")
+            if self.remake_pins is not None and self.remake_pins.strip():
+                tokens = [t.strip().lower() for t in self.remake_pins.split(",") if t.strip()]
+                if not tokens:
+                    raise ValueError("remake_pins 格式无效")
+                for tok in tokens:
+                    if tok in ("none", "off", "-", "x"):
+                        continue
+                    if not tok.isdigit():
+                        raise ValueError(
+                            f"remake_pins 包含无效帧号 '{tok}'（请填写逗号分隔的非负整数或 'none'）"
+                        )
+        elif self.mode == "t2v":
             if recipe not in SUPPORTED:
                 raise ValueError("文生视频模式请使用标准 H3 视频配方（非 Ref2VA）")
             if (
@@ -592,9 +637,9 @@ class PromptEnhanceRequest(BaseModel):
         max_length=120,
         description="目标生成模型名称（省略时按功能与创作模式自动推导）。",
     )
-    video_mode: Literal["t2v", "fl2va", "ref2va"] | None = Field(
+    video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = Field(
         default=None,
-        description="视频创作子模式（t2v / fl2va / ref2va）。",
+        description="视频创作子模式（t2v / fl2va / ref2va / remake）。",
     )
     width: int | None = Field(default=None, ge=64, le=8192, description="目标画幅宽度（像素）。")
     height: int | None = Field(default=None, ge=64, le=8192, description="目标画幅高度（像素）。")
@@ -710,6 +755,26 @@ class InterpolateVideoRequest(BaseModel):
     )
 
 
+class UpscaleArtifactRequest(BaseModel):
+    """对历史图片或视频产物执行原生 Tela 独立超分（SeedVR2 3B/7B INT8 ×2 / RelayVSR ×2/×4）。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    engine: Literal["seedvr2_3b", "seedvr2_7b", "relayvsr_x2", "relayvsr_x4"] = Field(
+        default="seedvr2_3b",
+        description=(
+            "超分引擎：seedvr2_3b（默认 2× 细节重绘 3.2G）、seedvr2_7b（2× 锐利细节 7.8G）、"
+            "relayvsr_x2（2× 极速视频超分）、relayvsr_x4（4× 极致放大 4.8G）。"
+        ),
+    )
+    color_fix: Literal["lab", "wavelet", "adain", "off"] = Field(
+        default="lab",
+        description=(
+            "SeedVR2 色彩一致性校正模式（lab / wavelet / adain / off，RelayVSR 自动忽略）。"
+        ),
+    )
+
+
 class BatchDeleteJobsRequest(BaseModel):
     """批量真删除历史任务及其磁盘产物。job_ids 省略时清空当前权限范围内所有已结束任务。"""
 
@@ -767,4 +832,5 @@ __all__ = [
     "TelaReleaseRequest",
     "TelaReleaseResponse",
     "TelaVideoRequest",
+    "UpscaleArtifactRequest",
 ]

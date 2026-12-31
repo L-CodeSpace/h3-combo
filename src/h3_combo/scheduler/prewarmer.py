@@ -784,14 +784,19 @@ class WeightPageCachePrewarmer:
     @staticmethod
     def _is_dit_weight_name(name: str) -> bool:
         low = name.lower()
+        if "qwen3vl" in low or "text_encoder" in low or "vae" in low:
+            return False
         return any(
             token in low
             for token in (
                 "fl2va",
                 "ref2va",
                 "image_pruned",
+                "h3_image",
+                "h3-image",
                 "ideogram",
                 "singularity",
+                "viggle",
                 "relayvsr_x2",
                 "dit",
             )
@@ -833,23 +838,31 @@ class WeightPageCachePrewarmer:
             from h3_combo.benchmark_recipes import (
                 FAST_TELA,
                 IDEOGRAM_DEFAULT,
+                IMAGE_INT4_QUALITY,
                 IMAGE_QUALITY,
                 QUALITY_INT4_TELA,
                 QUALITY_RELAY_TELA,
                 QUALITY_TELA,
                 REF2VA_DEFAULT,
                 REF2VA_FAST,
+                REF2VA_SINGULARITY_V3,
+                VIGGLE_EDIT_DEFAULT,
+                VIGGLE_SWAP_DEFAULT,
             )
 
             all_recipes: tuple[Recipe, ...] = (
                 IMAGE_QUALITY,
+                IMAGE_INT4_QUALITY,
                 IDEOGRAM_DEFAULT,
                 QUALITY_TELA,
                 QUALITY_INT4_TELA,
                 QUALITY_RELAY_TELA,
                 FAST_TELA,
                 REF2VA_DEFAULT,
+                REF2VA_SINGULARITY_V3,
                 REF2VA_FAST,
+                VIGGLE_SWAP_DEFAULT,
+                VIGGLE_EDIT_DEFAULT,
             )
         except Exception:
             return 0

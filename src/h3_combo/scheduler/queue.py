@@ -180,7 +180,12 @@ class VramPriorityJobQueue:
             ram_budget_gib=pool_ram_budget,
         )
         self._warm_park_req: (
-            tuple[str, str, VideoRecipe | ImageRecipe, Literal["t2v", "fl2va", "ref2va"] | None]
+            tuple[
+                str,
+                str,
+                VideoRecipe | ImageRecipe,
+                Literal["t2v", "fl2va", "ref2va", "remake"] | None,
+            ]
             | None
         ) = None
         self._warm_park_active = False
@@ -363,6 +368,7 @@ class VramPriorityJobQueue:
             "has_last_frame",
             "remove_background",
             "matting_model",
+            "remake_pins",
             "dynamic_prompt_mode",
         ):
             val = payload.get(key)
@@ -976,12 +982,14 @@ class VramPriorityJobQueue:
             )
             parked = (not tela_active) and (not running_tela) and self._tela.parked
             active_recipe: VideoRecipe | ImageRecipe | None = None
-            active_vmode: Literal["t2v", "fl2va", "ref2va"] | None = None
+            active_vmode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = None
             short_label: str | None = None
             if running_tela and running_rec is not None and running_rec.tela_recipe is not None:
                 active_recipe = running_rec.tela_recipe
                 raw_mode = running_rec.payload.get("mode")
-                active_vmode = raw_mode if raw_mode in ("t2v", "fl2va", "ref2va") else None
+                active_vmode = (
+                    raw_mode if raw_mode in ("t2v", "fl2va", "ref2va", "remake") else None
+                )
                 short_label = _build_resident_model_info(active_recipe, active_vmode).short_label
             elif resident and self._tela.active_recipe is not None:
                 active_recipe = self._tela.active_recipe
@@ -1828,9 +1836,10 @@ class VramPriorityJobQueue:
         last_frame_raw = rec.payload.get("last_frame_path")
         audio_mode_raw = rec.payload.get("audio_mode", "auto")
         raw_vmode = rec.payload.get("mode")
-        eff_vmode: Literal["t2v", "fl2va", "ref2va"] | None = (
-            raw_vmode if raw_vmode in ("t2v", "fl2va", "ref2va") else None
+        eff_vmode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = (
+            raw_vmode if raw_vmode in ("t2v", "fl2va", "ref2va", "remake") else None
         )
+        remake_pins_raw = rec.payload.get("remake_pins")
         try:
             metrics = self._tela.generate(
                 recipe,
@@ -1853,6 +1862,7 @@ class VramPriorityJobQueue:
                 last_frame_path=Path(last_frame_raw) if last_frame_raw else None,
                 audio_mode=audio_mode_raw,
                 video_mode=eff_vmode,
+                remake_pins=str(remake_pins_raw) if remake_pins_raw else None,
             )
         except InterruptedError:
             if not rec.cancel_event.is_set():
@@ -1955,7 +1965,7 @@ class VramPriorityJobQueue:
         slot_id: str,
         label: str,
         recipe: VideoRecipe | ImageRecipe,
-        video_mode: Literal["t2v", "fl2va", "ref2va"] | None,
+        video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None,
     ) -> None:
         def _notify(
             msg: str,
@@ -2046,7 +2056,12 @@ class VramPriorityJobQueue:
     def _worker_loop(self) -> None:
         while True:
             warm_req: (
-                tuple[str, str, VideoRecipe | ImageRecipe, Literal["t2v", "fl2va", "ref2va"] | None]
+                tuple[
+                    str,
+                    str,
+                    VideoRecipe | ImageRecipe,
+                    Literal["t2v", "fl2va", "ref2va", "remake"] | None,
+                ]
                 | None
             ) = None
             with self._lock:

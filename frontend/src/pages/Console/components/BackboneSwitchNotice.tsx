@@ -21,9 +21,21 @@ interface SwitchAnalysis {
 
 function estimateBackboneEta(modelId: string, sampler?: string): string {
   if (modelId === "ideogram-4.6") return "30–35 秒";
+  if (modelId === "tela-image-w4a8") return "20–35 秒";
   if (modelId === "tela-image") return "22–55 秒";
-  if (modelId === "tela-ref2va-w4a8") return "25–40 秒";
-  if (modelId === "tela-ref2va-int8") return "50–65 秒";
+  if (
+    modelId === "tela-ref2va-w4a8" ||
+    modelId === "tela-viggle-swap-w4a8" ||
+    modelId === "tela-viggle-edit-w4a8"
+  ) {
+    return "25–40 秒";
+  }
+  if (
+    modelId === "tela-ref2va-int8" ||
+    modelId === "tela-ref2va-singularity-v3"
+  ) {
+    return "50–65 秒";
+  }
   if (modelId === "tela-w4a8") return "20–35 秒";
   if (sampler === "piflow2" || sampler === "piflow4") return "60–75 秒";
   return "40–65 秒";
@@ -130,7 +142,13 @@ export function videoRecipeToSwitchTarget(
 ): BackboneSwitchTarget | null {
   if (!recipe) return null;
   let shortLabel = "π-H3 1.5";
-  if (
+  if (recipe.model === "tela-viggle-swap-w4a8") {
+    shortLabel = "Viggle 换人";
+  } else if (recipe.model === "tela-viggle-edit-w4a8") {
+    shortLabel = "Viggle 编辑";
+  } else if (recipe.model === "tela-ref2va-singularity-v3") {
+    shortLabel = "Singularity V3";
+  } else if (
     recipe.model === "tela-ref2va-int8" ||
     recipe.model === "tela-ref2va-w4a8"
   ) {
@@ -170,7 +188,11 @@ export function imageRecipeToSwitchTarget(
   const isIdeogram = recipe.model === "ideogram-4.6";
   return {
     modelId: recipe.model,
-    shortLabel: isIdeogram ? "Ideogram 4.6" : "H3-Image",
+    shortLabel: isIdeogram
+      ? "Ideogram 4.6"
+      : recipe.model === "tela-image-w4a8"
+        ? "H3-Image INT4"
+        : "H3-Image",
     isIdeogram,
     upscaler: "none",
   };

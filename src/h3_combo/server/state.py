@@ -8,7 +8,13 @@ from typing import Any
 
 from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
 from h3_combo.config import AppSettings, EngineMode, HardwareProfile, probe_hardware
-from h3_combo.pipelines import AssetStore, OnnxMattingService, OnnxRifeService, PromptLlmService
+from h3_combo.pipelines import (
+    AssetStore,
+    OnnxMattingService,
+    OnnxRifeService,
+    PromptLlmService,
+    TelaUpscalerService,
+)
 from h3_combo.scheduler import (
     ServerActivityTracker,
     VramPriorityJobQueue,
@@ -33,6 +39,7 @@ class AppContainer:
     prompt_llm: PromptLlmService
     matting: OnnxMattingService
     rife: OnnxRifeService
+    upscaler: TelaUpscalerService
     queue: VramPriorityJobQueue
     prefetcher: TelaWeightPrefetcher
     prewarmer: WeightPageCachePrewarmer
@@ -60,6 +67,10 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         hf_token=hf_token,
     )
     rife = OnnxRifeService(
+        mock=hardware.effective_engine.value == "mock",
+        hf_token=hf_token,
+    )
+    upscaler = TelaUpscalerService(
         mock=hardware.effective_engine.value == "mock",
         hf_token=hf_token,
     )
@@ -116,6 +127,7 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         prompt_llm=prompt_llm,
         matting=matting,
         rife=rife,
+        upscaler=upscaler,
         queue=queue,
         prefetcher=prefetcher,
         prewarmer=prewarmer,

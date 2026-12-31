@@ -17,6 +17,7 @@ from h3_combo.catalog import FeatureId, QualityPreset
 from h3_combo.config import EngineMode
 from h3_combo.pipelines.dynamic_prompts import expand_dynamic_prompts, has_dynamic_syntax
 from h3_combo.pipelines.onnx_matting import probe_free_vram_gb
+from h3_combo.pipelines.tela_upscaler import resolve_upscale_paths
 from h3_combo.scheduler import (
     ArtifactNotFoundError,
     BenchmarkBusyError,
@@ -43,6 +44,7 @@ from h3_combo.server.schemas import (
     RemoveBackgroundRequest,
     TelaImageRequest,
     TelaVideoRequest,
+    UpscaleArtifactRequest,
 )
 
 router = APIRouter()
@@ -323,6 +325,9 @@ def submit_tela_video(
                         "ref_count": len(ref_image_paths),
                         "ref_video_count": len(ref_video_paths),
                         "ref_audio_count": len(ref_audio_paths),
+                        "remake_pins": body.remake_pins.strip()
+                        if body.remake_pins and body.remake_pins.strip()
+                        else None,
                     },
                 )
                 for idx, noise in enumerate(noise_list)
@@ -856,5 +861,79 @@ async def interpolate_video_artifact(
             "rife_provider": result.provider,
             "rife_fps": result.output_fps,
             "rife_frames": result.output_frames,
+        },
+    )
+
+
+@router.post(
+    "/jobs/{job_id}/artifacts/{filename}/upscale",
+    response_model=JobProgressSnapshot,
+    operation_id="upscaleJobArtifact",
+    summary="对已有图片或视频产物执行零 PyTorch 原生 Tela 独立超分（SeedVR2 ×2 / RelayVSR ×2/×4）",
+    tags=["产物获取"],
+)
+async def upscale_job_artifact(
+    job_id: str,
+    filename: str,
+    container: ContainerDep,
+    identity: ClientIdentityDep,
+    body: UpscaleArtifactRequest | None = None,
+) -> JobProgressSnapshot:
+    req = body or UpscaleArtifactRequest()
+    try:
+        container.queue.assert_job_access(
+            job_id,
+            owner_id=identity.user_id,
+            is_admin=identity.is_admin,
+        )
+        src_path, content_type = container.queue.resolve_artifact_path(job_id, filename)
+    except (JobNotFoundError, ArtifactNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+    if not (content_type.startswith("image/") or content_type.startswith("video/")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="独立超分仅支持图片（PNG / JPG / WebP）或视频（MP4）产物。",
+        )
+
+    if container.queue.busy:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="当前 GPU 正在执行生成任务，请等待队列空闲后再执行独立超分。",
+        )
+
+    input_path, out_path = resolve_upscale_paths(src_path, req.engine)
+    need_vram = container.upscaler.min_free_vram_gb(req.engine)
+    if container.hardware.effective_engine != EngineMode.MOCK:
+        free_gb = await asyncio.to_thread(probe_free_vram_gb)
+        if free_gb is not None and free_gb < need_vram:
+            await asyncio.to_thread(container.queue.release_idle_tela, mode="vram")
+
+    try:
+        result = await asyncio.to_thread(
+            container.upscaler.upscale_artifact,
+            input_path,
+            out_path,
+            engine=req.engine,
+            color_fix=req.color_fix,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Tela 独立超分失败：{exc}",
+        ) from exc
+
+    return container.queue.register_derived_artifact(
+        job_id,
+        result.output_path,
+        prepend=True,
+        matting_meta={
+            "upscale_engine": result.engine,
+            "upscale_scale": result.scale,
+            "upscale_s": result.elapsed_s,
+            "upscale_size": [result.width, result.height],
+            "upscale_provider": result.provider,
         },
     )

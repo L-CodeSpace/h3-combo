@@ -19,7 +19,11 @@ export function readTelaRecipe(value: unknown): VideoRecipe | undefined {
   if (
     (model === "tela-int8" ||
       model === "tela-w4a8" ||
-      model === "tela-ref2va-int8") &&
+      model === "tela-ref2va-int8" ||
+      model === "tela-ref2va-w4a8" ||
+      model === "tela-ref2va-singularity-v3" ||
+      model === "tela-viggle-swap-w4a8" ||
+      model === "tela-viggle-edit-w4a8") &&
     typeof encoder === "string" &&
     typeof sampler === "string" &&
     typeof attention === "string" &&
@@ -68,7 +72,7 @@ export function readImageRecipe(value: unknown): ImageRecipe | undefined {
     cleanup = "raw",
   } = raw;
   if (
-    model === "tela-image" &&
+    (model === "tela-image" || model === "tela-image-w4a8") &&
     (encoder === "text-w4a8" || encoder === "text-int8") &&
     (attention === "spark" || attention === "dense") &&
     (spectral === "on" || spectral === "off")
@@ -180,9 +184,13 @@ function parseParams(value: unknown): StoredJobParams | undefined {
   if (
     r.video_mode === "t2v" ||
     r.video_mode === "fl2va" ||
-    r.video_mode === "ref2va"
+    r.video_mode === "ref2va" ||
+    r.video_mode === "remake"
   ) {
     params.video_mode = r.video_mode;
+  }
+  if (typeof r.remake_pins === "string" && r.remake_pins.trim()) {
+    params.remake_pins = r.remake_pins.trim();
   }
   if (
     r.audio_mode === "auto" ||

@@ -146,7 +146,7 @@ class ResidentModelInfo(BaseModel):
     model_id: str = Field(description="底层模型标识（如 ideogram-4.6 / tela-image / tela-int8）。")
     short_label: str = Field(description="顶部状态栏展示的精简模型名。")
     detail_label: str = Field(description="完整配方说明（用于悬停提示）。")
-    video_mode: Literal["t2v", "fl2va", "ref2va"] | None = Field(
+    video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = Field(
         default=None, description="视频模型对应的创作模式。"
     )
     recipe: dict[str, Any] = Field(
@@ -160,7 +160,12 @@ def build_resident_model_info(
 ) -> ResidentModelInfo:
     """将当前驻留配方归一化为顶部状态栏展示与一键回填所需的模型元信息。"""
     if isinstance(recipe, ImageRecipe):
-        short = "Ideogram 4.6" if recipe.model == "ideogram-4.6" else "H3-Image"
+        if recipe.model == "ideogram-4.6":
+            short = "Ideogram 4.6"
+        elif recipe.model == "tela-image-w4a8":
+            short = "H3-Image INT4"
+        else:
+            short = "H3-Image"
         return ResidentModelInfo(
             tab="image_tela",
             model_id=recipe.model,
@@ -170,11 +175,21 @@ def build_resident_model_info(
             recipe=recipe.model_dump(),
         )
 
-    eff_mode: Literal["t2v", "fl2va", "ref2va"]
-    if recipe.model in ("tela-ref2va-int8", "tela-ref2va-w4a8"):
+    eff_mode: Literal["t2v", "fl2va", "ref2va", "remake"]
+    if recipe.model in ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8"):
+        eff_mode = "remake"
+        short = "Viggle 换人" if recipe.model == "tela-viggle-swap-w4a8" else "Viggle 编辑"
+    elif recipe.model in (
+        "tela-ref2va-int8",
+        "tela-ref2va-w4a8",
+        "tela-ref2va-singularity-v3",
+    ):
         eff_mode = "ref2va"
-        prefix = "Ref2VA INT4" if recipe.model == "tela-ref2va-w4a8" else "Ref2VA"
-        short = f"{prefix} · Pika Flex" if recipe.sampler == "pika6" else f"{prefix} · AnyFlow"
+        if recipe.model == "tela-ref2va-singularity-v3":
+            short = "Singularity V3"
+        else:
+            prefix = "Ref2VA INT4" if recipe.model == "tela-ref2va-w4a8" else "Ref2VA"
+            short = f"{prefix} · Pika Flex" if recipe.sampler == "pika6" else f"{prefix} · AnyFlow"
     else:
         eff_mode = "fl2va" if video_mode == "fl2va" else "t2v"
         if recipe.model == "tela-w4a8":

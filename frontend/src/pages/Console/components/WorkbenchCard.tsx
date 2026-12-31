@@ -128,11 +128,13 @@ export function WorkbenchCard({
     refImageFiles: [],
     refVideoFiles: [],
     refAudioFiles: [],
+    remakePins: "",
     batch: false,
   });
 
   const [telaImage, setTelaImage] = useState<TelaImageDraft>({
     modelFamily: "tela-image",
+    imageQuant: "int8",
     prompt: "",
     dynamicPrompts: true,
     dynamicPromptMode: "random",
@@ -509,16 +511,19 @@ export function WorkbenchCard({
   );
 
   const effectiveVideoRecipe = useMemo(() => {
+    const isRemake = tela.videoMode === "remake";
     const isRef2va = tela.videoMode === "ref2va";
     const isFl2va = tela.videoMode === "fl2va";
-    const raw = isRef2va
-      ? (tela.ref2vaRecipe ?? catalog?.ref2va_default)
-      : (tela.recipe ?? catalog?.default_tela);
+    const raw = isRemake
+      ? (tela.remakeRecipe ?? catalog?.viggle_swap_default)
+      : isRef2va
+        ? (tela.ref2vaRecipe ?? catalog?.ref2va_default)
+        : (tela.recipe ?? catalog?.default_tela);
     if (raw && isFl2va && raw.decoder === "dwd") {
       return catalog?.quality_tela ?? raw;
     }
     return raw;
-  }, [tela.videoMode, tela.ref2vaRecipe, tela.recipe, catalog]);
+  }, [tela.videoMode, tela.remakeRecipe, tela.ref2vaRecipe, tela.recipe, catalog]);
 
   const effectiveImageRecipe = useMemo(() => {
     const isIdeogram = telaImage.modelFamily === "ideogram-4.6";
@@ -530,17 +535,35 @@ export function WorkbenchCard({
           }
         : undefined;
     }
+    const targetModel: "tela-image" | "tela-image-w4a8" =
+      telaImage.imageQuant === "int4" ? "tela-image-w4a8" : "tela-image";
     const pixels = telaImage.width * telaImage.height;
     const fast =
       catalog && pixels >= catalog.image_fast_large_pixels
         ? catalog.image_fast_large
         : catalog?.image_fast;
-    if (telaImage.mode === "quality") return catalog?.image_quality ?? fast;
-    if (telaImage.mode === "balanced") return catalog?.image_balanced ?? fast;
-    if (telaImage.mode === "custom") return telaImage.custom ?? fast;
-    return fast;
+    if (telaImage.mode === "quality") {
+      const base =
+        telaImage.imageQuant === "int4" && catalog?.image_int4_quality
+          ? catalog.image_int4_quality
+          : (catalog?.image_quality ?? fast);
+      return base ? { ...base, model: targetModel } : undefined;
+    }
+    if (telaImage.mode === "balanced") {
+      const base =
+        telaImage.imageQuant === "int4" && catalog?.image_int4_balanced
+          ? catalog.image_int4_balanced
+          : (catalog?.image_balanced ?? fast);
+      return base ? { ...base, model: targetModel } : undefined;
+    }
+    if (telaImage.mode === "custom") {
+      const base = telaImage.custom ?? fast;
+      return base ? { ...base, model: targetModel } : undefined;
+    }
+    return fast ? { ...fast, model: targetModel } : undefined;
   }, [
     telaImage.modelFamily,
+    telaImage.imageQuant,
     telaImage.snapback,
     telaImage.width,
     telaImage.height,
@@ -649,7 +672,7 @@ export function WorkbenchCard({
       const refImages =
         tela.videoMode === "fl2va"
           ? [...tela.firstFrameFiles, ...tela.lastFrameFiles]
-          : tela.videoMode === "ref2va"
+          : tela.videoMode === "ref2va" || tela.videoMode === "remake"
             ? tela.refImageFiles
             : [];
       if (isExternalLlmReady && refImages.length > 0) {
@@ -690,7 +713,9 @@ export function WorkbenchCard({
           tela.videoMode === "fl2va" && tela.lastFrameFiles.length > 0,
         ref_image_count: refImages.length,
         ref_video_count:
-          tela.videoMode === "ref2va" ? tela.refVideoFiles.length : 0,
+          tela.videoMode === "ref2va" || tela.videoMode === "remake"
+            ? tela.refVideoFiles.length
+            : 0,
         ref_audio_count:
           tela.videoMode === "ref2va" ? tela.refAudioFiles.length : 0,
         recipe: effectiveVideoRecipe ? { ...effectiveVideoRecipe } : null,
@@ -771,11 +796,13 @@ export function WorkbenchCard({
     (model: ResidentModelInfo, parked = false, customToast?: string) => {
       if (model.tab === "image_tela") {
         const isIdeogram = model.model_id === "ideogram-4.6";
+        const isImgInt4 = model.model_id === "tela-image-w4a8";
         const parsedImg = readImageRecipe(model.recipe);
         setActiveTab("image_tela");
         setTelaImage((prev) => ({
           ...prev,
           modelFamily: isIdeogram ? "ideogram-4.6" : "tela-image",
+          imageQuant: isIdeogram ? prev.imageQuant : isImgInt4 ? "int4" : "int8",
           steps: isIdeogram ? (parsedImg?.steps ?? prev.steps) : null,
           snapback: isIdeogram
             ? parsedImg?.snapback !== "off"
@@ -785,15 +812,23 @@ export function WorkbenchCard({
         }));
       } else {
         const parsedVid = readTelaRecipe(model.recipe);
+        const isRemake =
+          model.model_id === "tela-viggle-swap-w4a8" ||
+          model.model_id === "tela-viggle-edit-w4a8" ||
+          model.video_mode === "remake";
         const isRef2va =
-          model.model_id === "tela-ref2va-int8" ||
-          model.model_id === "tela-ref2va-w4a8" ||
-          model.video_mode === "ref2va";
-        const nextMode = isRef2va
-          ? "ref2va"
-          : model.video_mode === "fl2va"
-            ? "fl2va"
-            : "t2v";
+          !isRemake &&
+          (model.model_id === "tela-ref2va-int8" ||
+            model.model_id === "tela-ref2va-w4a8" ||
+            model.model_id === "tela-ref2va-singularity-v3" ||
+            model.video_mode === "ref2va");
+        const nextMode = isRemake
+          ? "remake"
+          : isRef2va
+            ? "ref2va"
+            : model.video_mode === "fl2va"
+              ? "fl2va"
+              : "t2v";
         setActiveTab("tela");
         setTela((prev) => {
           let nextW = prev.width;
@@ -813,8 +848,9 @@ export function WorkbenchCard({
             width: nextW,
             height: nextH,
             steps: null,
-            recipe: !isRef2va && parsedVid ? parsedVid : prev.recipe,
+            recipe: !isRef2va && !isRemake && parsedVid ? parsedVid : prev.recipe,
             ref2vaRecipe: isRef2va && parsedVid ? parsedVid : prev.ref2vaRecipe,
+            remakeRecipe: isRemake && parsedVid ? parsedVid : prev.remakeRecipe,
             batch: false,
           };
         });
@@ -897,6 +933,8 @@ export function WorkbenchCard({
           setTelaImage((prev) => ({
             ...prev,
             modelFamily: isIdeogram ? "ideogram-4.6" : "tela-image",
+            imageQuant:
+              p?.image_recipe?.model === "tela-image-w4a8" ? "int4" : "int8",
             prompt: nextPrompt || prev.prompt,
             dynamicPrompts: reuseDynamicTemplate ? true : prev.dynamicPrompts,
             dynamicPromptMode: reuseDynamicTemplate
@@ -952,7 +990,13 @@ export function WorkbenchCard({
         }
 
         setActiveTab("tela");
-        const isRef2vaRecipe = p?.tela_recipe?.model === "tela-ref2va-int8";
+        const isRemakeRecipe =
+          p?.tela_recipe?.model === "tela-viggle-swap-w4a8" ||
+          p?.tela_recipe?.model === "tela-viggle-edit-w4a8";
+        const isRef2vaRecipe =
+          p?.tela_recipe?.model === "tela-ref2va-int8" ||
+          p?.tela_recipe?.model === "tela-ref2va-w4a8" ||
+          p?.tela_recipe?.model === "tela-ref2va-singularity-v3";
         const hasFl2vaRefs = refs.some(
           (r) => r.role === "first_frame" || r.role === "last_frame"
         );
@@ -961,14 +1005,17 @@ export function WorkbenchCard({
         );
         const nextVideoMode =
           p?.video_mode ??
-          (isRef2vaRecipe || hasRef2vaRefs
-            ? "ref2va"
-            : hasFl2vaRefs
-              ? "fl2va"
-              : "t2v");
+          (isRemakeRecipe
+            ? "remake"
+            : isRef2vaRecipe || hasRef2vaRefs
+              ? "ref2va"
+              : hasFl2vaRefs
+                ? "fl2va"
+                : "t2v");
         setTela((prev) => ({
           ...prev,
           videoMode: nextVideoMode,
+          remakePins: p?.remake_pins ?? "",
           prompt: nextPrompt || prev.prompt,
           dynamicPrompts: reuseDynamicTemplate ? true : prev.dynamicPrompts,
           dynamicPromptMode: reuseDynamicTemplate
@@ -989,15 +1036,28 @@ export function WorkbenchCard({
               : prev.generateAudio,
           audioMode: p?.audio_mode ?? prev.audioMode,
           steps: typeof p?.steps === "number" ? p.steps : null,
-          recipe: !isRef2vaRecipe && p?.tela_recipe ? p.tela_recipe : prev.recipe,
+          recipe:
+            !isRef2vaRecipe && !isRemakeRecipe && p?.tela_recipe
+              ? p.tela_recipe
+              : prev.recipe,
           ref2vaRecipe:
             isRef2vaRecipe && p?.tela_recipe
               ? p.tela_recipe
               : prev.ref2vaRecipe,
+          remakeRecipe:
+            isRemakeRecipe && p?.tela_recipe
+              ? p.tela_recipe
+              : prev.remakeRecipe,
           firstFrameFiles: nextVideoMode === "fl2va" ? [] : prev.firstFrameFiles,
           lastFrameFiles: nextVideoMode === "fl2va" ? [] : prev.lastFrameFiles,
-          refImageFiles: nextVideoMode === "ref2va" ? [] : prev.refImageFiles,
-          refVideoFiles: nextVideoMode === "ref2va" ? [] : prev.refVideoFiles,
+          refImageFiles:
+            nextVideoMode === "ref2va" || nextVideoMode === "remake"
+              ? []
+              : prev.refImageFiles,
+          refVideoFiles:
+            nextVideoMode === "ref2va" || nextVideoMode === "remake"
+              ? []
+              : prev.refVideoFiles,
           refAudioFiles: nextVideoMode === "ref2va" ? [] : prev.refAudioFiles,
           batch: false,
         }));

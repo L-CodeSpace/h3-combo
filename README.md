@@ -6,6 +6,8 @@
 
 - **在线 AI Agent 接入指南**：服务启动后可直接访问 `GET /llms.txt`（精简 Markdown 接入说明）、`GET /tips.md`（使用技巧与底层原理指南）、`GET /openapi.json`（完整 Schema），或运行零额外依赖标准 MCP 服务 `h3-combo-mcp`（stdio JSON-RPC 2.0）。
 - **实战使用技巧与底层原因**：参见 [tips.md](src/h3_combo/server/tips.md)（与在线 `GET /tips.md` 同源，并被 `/llms.txt` 直接引用）。
+- **无浏览器终端部署指南（`google-colab-cli`）**：参见 [docs/google-colab-cli.md](docs/google-colab-cli.md)（按需开卡、查看计算单元余额、类 SSH 远程命令、保活与闲置自动停机）。
+- **全量启动配置参数手册**：参见 [docs/startup-config-reference.md](docs/startup-config-reference.md)（环境变量、两阶段权重预下载、Cloudflare/Gradio 隧道、FRP 302 与 `.env.colab.local` 一键启动）。
 - **仓库 Coding Agent 指南**：参见 [AGENTS.md](AGENTS.md)。
 
 ## 核心特性
@@ -50,6 +52,8 @@
 - **公开与多用户隔离**：不传 `X-H3-User-Id` 的任务直接公开（所有访客可见/可删）；传入后按用户隔离；配置 `ADMIN_SECRET` 可开启管理员全员视角与真删除。
 
 ## Google Colab CUDA 一键部署
+
+> **无浏览器终端部署**：如需通过命令行按需开卡、查看计算单元余额、自动保活与闲置释放停机，请直接查看 [`google-colab-cli` 运维部署指南](docs/google-colab-cli.md)。
 
 打开 [Colab Notebook](colab/H3_Combo_Colab.ipynb)，连接 GPU 运行时（推荐 L4 / A100 / H100）。Notebook 通过 HTTPS 下载 [GitHub main 源码压缩包](https://codeload.github.com/L-CodeSpace/h3-combo/tar.gz/refs/heads/main)，校验 PAX 提交号后按 `uv.lock` 同步依赖。
 

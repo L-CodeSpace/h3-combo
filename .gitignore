@@ -22,6 +22,9 @@ uploads/
 colab/cache/
 colab/outputs/
 colab/uploads/
+.env
+.env.*
+!.env.colab.example
 
 # Frontend dependencies (compiled single-file HTML in src/h3_combo/web/index.html is tracked)
 frontend/node_modules/

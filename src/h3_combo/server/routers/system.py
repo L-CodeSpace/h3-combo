@@ -17,6 +17,7 @@ from h3_combo.benchmark_recipes import (
     DEFAULT_TELA,
     IMAGE_QUALITY,
     REF2VA_DEFAULT,
+    VIGGLE_SWAP_DEFAULT,
     ImageRecipe,
     VideoRecipe,
 )
@@ -101,7 +102,7 @@ class QueueEstimateRequest(BaseModel):
 
     tab: Literal["image_tela", "tela"]
     recipe: dict[str, Any] | None = None
-    video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None
+    video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = None
     width: int = Field(default=1024, ge=0, le=8192)
     height: int = Field(default=1024, ge=0, le=8192)
     duration_sec: float = Field(default=5.0, ge=0.5, le=60.0)
@@ -206,6 +207,8 @@ def estimate_submission(
         else:
             if body.recipe is not None:
                 recipe = VideoRecipe.model_validate(body.recipe)
+            elif body.video_mode == "remake":
+                recipe = VIGGLE_SWAP_DEFAULT
             else:
                 recipe = REF2VA_DEFAULT if body.video_mode == "ref2va" else DEFAULT_TELA
     except ValidationError as exc:

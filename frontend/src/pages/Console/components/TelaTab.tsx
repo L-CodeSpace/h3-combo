@@ -5,6 +5,7 @@ import {
   Image as ImageIcon,
   Repeat2,
   Sparkles,
+  UserRoundCheck,
   Volume2,
   Zap,
 } from "lucide-react";
@@ -76,6 +77,8 @@ export interface TelaDraft extends NoiseDraft {
   customRecipe?: VideoRecipe;
   ref2vaRecipe?: VideoRecipe;
   ref2vaCustomRecipe?: VideoRecipe;
+  remakeRecipe?: VideoRecipe;
+  remakePins: string;
   firstFrameFiles: File[];
   lastFrameFiles: File[];
   refImageFiles: File[];
@@ -147,6 +150,13 @@ const VIDEO_MODES: ReadonlyArray<{
     desc: "1–8 图 · 1–4 视频 · 1–4 音频参考编辑",
     icon: Clapperboard,
   },
+  {
+    id: "remake",
+    label: "角色换人 / 编辑",
+    badge: "Viggle INT4",
+    desc: "1 段源视频 + 1–4 角色图，动作与原声直迁",
+    icon: UserRoundCheck,
+  },
 ];
 
 const AUDIO_MODE_OPTIONS: ReadonlyArray<{
@@ -204,6 +214,7 @@ export function TelaTab({
 
   const isRef2va = videoMode === "ref2va";
   const isFl2va = videoMode === "fl2va";
+  const isRemake = videoMode === "remake";
   const isSingleRefVideo =
     isRef2va && refVideoFiles.length === 1 && refAudioFiles.length === 0;
   const isSingleStandaloneAudio =
@@ -213,17 +224,22 @@ export function TelaTab({
   const fl2vaChoices = catalog
     ? catalog.choices.filter((r) => r.decoder !== "dwd")
     : [];
+  const viggleChoices = catalog?.viggle_choices ?? [];
   const activeChoices = !catalog
     ? []
-    : isRef2va
-      ? catalog.ref2va_choices
-      : isFl2va
-        ? fl2vaChoices
-        : catalog.choices;
+    : isRemake
+      ? viggleChoices
+      : isRef2va
+        ? catalog.ref2va_choices
+        : isFl2va
+          ? fl2vaChoices
+          : catalog.choices;
 
-  const rawRecipe = isRef2va
-    ? (draft.ref2vaRecipe ?? catalog?.ref2va_default)
-    : (draft.recipe ?? catalog?.default_tela);
+  const rawRecipe = isRemake
+    ? (draft.remakeRecipe ?? catalog?.viggle_swap_default)
+    : isRef2va
+      ? (draft.ref2vaRecipe ?? catalog?.ref2va_default)
+      : (draft.recipe ?? catalog?.default_tela);
   const recipe =
     rawRecipe && isFl2va && rawRecipe.decoder === "dwd"
       ? (catalog?.quality_tela ?? rawRecipe)
@@ -231,28 +247,58 @@ export function TelaTab({
 
   const presets = !catalog
     ? []
-    : isRef2va
+    : isRemake
       ? [
-          {
-            name: "AnyFlow 2.0",
-            sub: "4 步 · INT8 推荐",
-            value: catalog.ref2va_default,
-          },
-          ...(catalog.ref2va_fast
+          ...(catalog.viggle_swap_default
             ? [
                 {
-                  name: "轻量极速",
-                  sub: "Singularity INT4 · 省44%",
-                  value: catalog.ref2va_fast,
+                  name: "角色换人 (Swap)",
+                  sub: "6 步 INT4 · 替换视频主角",
+                  value: catalog.viggle_swap_default,
                 },
               ]
             : []),
-          {
-            name: "Pika Flex",
-            sub: "6 步 · 强参考",
-            value: catalog.ref2va_pika,
-          },
+          ...(catalog.viggle_edit_default
+            ? [
+                {
+                  name: "局部编辑 (Edit)",
+                  sub: "6 步 INT4 · 换装/改景",
+                  value: catalog.viggle_edit_default,
+                },
+              ]
+            : []),
         ]
+      : isRef2va
+        ? [
+            {
+              name: "AnyFlow 2.0",
+              sub: "4 步 · INT8 推荐",
+              value: catalog.ref2va_default,
+            },
+            ...(catalog.ref2va_singularity_v3
+              ? [
+                  {
+                    name: "Singularity V3",
+                    sub: "4 步 · 电影动感 INT8",
+                    value: catalog.ref2va_singularity_v3,
+                  },
+                ]
+              : []),
+            ...(catalog.ref2va_fast
+              ? [
+                  {
+                    name: "轻量极速",
+                    sub: "Singularity INT4 · 省44%",
+                    value: catalog.ref2va_fast,
+                  },
+                ]
+              : []),
+            {
+              name: "Pika Flex",
+              sub: "6 步 · 强参考",
+              value: catalog.ref2va_pika,
+            },
+          ]
       : isFl2va
         ? [
             {
@@ -333,13 +379,17 @@ export function TelaTab({
               : []),
           ];
 
-  const savedCustom = isRef2va ? draft.ref2vaCustomRecipe : draft.customRecipe;
+  const savedCustom = isRemake
+    ? undefined
+    : isRef2va
+      ? draft.ref2vaCustomRecipe
+      : draft.customRecipe;
   const custom =
-    recipe && !presets.some(({ value }) => matches(value, recipe))
+    !isRemake && recipe && !presets.some(({ value }) => matches(value, recipe))
       ? recipe
       : savedCustom;
 
-  const effectiveBatch = !isRef2va && !isFl2va && batch;
+  const effectiveBatch = !isRef2va && !isFl2va && !isRemake && batch;
   const prompts = (effectiveBatch ? prompt.split("\n") : [prompt])
     .map((s) => s.trim())
     .filter(Boolean);
@@ -347,22 +397,33 @@ export function TelaTab({
   const defaultSteps =
     recipe?.sampler === "piflow2"
       ? 2
-      : recipe?.sampler === "anyflow6" || recipe?.sampler === "pika6"
+      : recipe?.sampler === "anyflow6" ||
+          recipe?.sampler === "pika6" ||
+          recipe?.sampler === "viggle6"
         ? 6
         : 4;
   const totalJobs = effectiveBatch ? prompts.length * count : count;
 
-  const effectiveAudioMode: VideoAudioMode = showAudioStrategy
-    ? audioMode
-    : generateAudio
-      ? "generate"
-      : "none";
+  const effectiveAudioMode: VideoAudioMode = isRemake
+    ? "auto"
+    : showAudioStrategy
+      ? audioMode
+      : generateAudio
+        ? "generate"
+        : "none";
 
   let problem = "";
   if (!catalog || !recipe) {
     problem = error || "正在获取 Tela 配方目录…";
   } else if (!activeChoices.some((r) => matches(r, recipe))) {
     problem = "当前技术组合不可用，请恢复默认组合";
+  } else if (isRemake && refVideoFiles.length !== 1) {
+    problem = "Viggle 角色换人/编辑模式请上传且仅上传 1 段驱动源视频";
+  } else if (
+    isRemake &&
+    (refImageFiles.length < 1 || refImageFiles.length > 4)
+  ) {
+    problem = "Viggle 角色换人/编辑模式请上传 1～4 张新角色/场景参考图";
   } else if (isFl2va && firstFrameFiles.length === 0) {
     problem = "首尾帧图生模式请先上传首帧图片";
   } else if (
@@ -399,7 +460,13 @@ export function TelaTab({
         nextHeight = Math.max(512, Math.round(nextHeight / 64) * 64);
       }
     }
-    if (isRef2va) {
+    if (isRemake) {
+      onChange({
+        ...draft,
+        remakeRecipe: nextRecipe,
+        steps: null,
+      });
+    } else if (isRef2va) {
       onChange({
         ...draft,
         width: nextWidth,
@@ -485,6 +552,14 @@ export function TelaTab({
               ? firstFrameAssetId
               : await resolveAssetId(last);
         }
+      } else if (isRemake) {
+        for (const f of refImageFiles.slice(0, 4)) {
+          refImageAssetIds.push(await resolveAssetId(f));
+        }
+        const guideVid = refVideoFiles[0];
+        if (guideVid) {
+          refVideoAssetIds.push(await resolveAssetId(guideVid));
+        }
       } else if (isRef2va) {
         for (const f of refImageFiles.slice(0, 8)) {
           refImageAssetIds.push(await resolveAssetId(f));
@@ -513,6 +588,10 @@ export function TelaTab({
           reference_image_asset_ids: refImageAssetIds,
           reference_video_asset_ids: refVideoAssetIds,
           reference_audio_asset_ids: refAudioAssetIds,
+          remake_pins:
+            isRemake && draft.remakePins.trim()
+              ? draft.remakePins.trim()
+              : null,
           steps,
           count,
           dynamic_prompts: draft.dynamicPrompts,
@@ -536,6 +615,10 @@ export function TelaTab({
             ref_audio_count: refAudioAssetIds.length,
             has_first_frame: firstFrameAssetId !== null,
             has_last_frame: lastFrameAssetId !== null,
+            remake_pins:
+              isRemake && draft.remakePins.trim()
+                ? draft.remakePins.trim()
+                : undefined,
             ...readNoise(job.params_summary),
             ...readDynamicPrompt(job.params_summary),
             quality_preset: inferVideoQualityPreset(width, height),
@@ -582,9 +665,9 @@ export function TelaTab({
       >
         {/* 左侧：三模式切换、参考素材、配方档位与提示词 */}
         <div className="min-w-0 space-y-4">
-          {/* 3-way 视频创作模式切换 */}
+          {/* 4-way 视频创作模式切换 */}
           <div
-            className="grid gap-2 sm:grid-cols-3"
+            className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4"
             role="radiogroup"
             aria-label="视频创作模式"
           >
@@ -725,6 +808,83 @@ export function TelaTab({
                   </Button>
                 )}
               </div>
+            </div>
+          )}
+
+          {/* Viggle Remake 驱动视频 + 角色参考图上传区 */}
+          {isRemake && (
+            <div className="space-y-2.5 rounded-xl border bg-muted/20 p-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <FileDropZone
+                  label="驱动源视频（必填 · 1 段）"
+                  hint="保留动作轨迹、镜头与原声"
+                  accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm"
+                  required
+                  files={refVideoFiles.slice(0, 1)}
+                  onChange={(files) =>
+                    onChange({ ...draft, refVideoFiles: files.slice(0, 1) })
+                  }
+                />
+                <FileDropZone
+                  label="新角色 / 场景参考图（1～4 张）"
+                  hint="支持 <Picture 1..4>"
+                  accept="image/*"
+                  multiple
+                  maxFiles={4}
+                  tagPrefix="Picture"
+                  onInsertTag={insertPromptTag}
+                  files={refImageFiles.slice(0, 4)}
+                  onChange={(files) => {
+                    const sliced = files.slice(0, 4);
+                    if (sliced.length > refImageFiles.length) {
+                      void recordRecentReferenceFiles(
+                        sliced.slice(refImageFiles.length)
+                      );
+                    }
+                    onChange({ ...draft, refImageFiles: sliced });
+                  }}
+                />
+              </div>
+              <RecentReferencesBar
+                hint="点击追加为新角色参考图 <Picture N>"
+                onPick={async (item, rawFile) => {
+                  if (refImageFiles.length >= 4) {
+                    toast.warning("Viggle Remake 最多支持 4 张参考图");
+                    return;
+                  }
+                  const file = onPrepareRecentRef
+                    ? await onPrepareRecentRef(item, rawFile)
+                    : rawFile;
+                  onChange({
+                    ...draft,
+                    refImageFiles: [...refImageFiles, file].slice(0, 4),
+                  });
+                  toast.success(
+                    `已填入最近参考图作为 <Picture ${refImageFiles.length + 1}>`
+                  );
+                }}
+              />
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <label
+                  htmlFor="viggle-remake-pins"
+                  className="shrink-0 text-[11px] font-medium text-muted-foreground"
+                >
+                  锚点帧 (pins，可选)：
+                </label>
+                <input
+                  id="viggle-remake-pins"
+                  type="text"
+                  value={draft.remakePins}
+                  onChange={(e) =>
+                    onChange({ ...draft, remakePins: e.target.value })
+                  }
+                  placeholder="留空自动锚点，或填 0 / 12,190 / none"
+                  className="h-7 min-w-[200px] flex-1 rounded-md border border-input bg-background px-2 font-mono text-[11px] focus:ring-1 focus:ring-primary focus:outline-none"
+                />
+              </div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                原生 Viggle-Remake-INT4（10.96 GiB · 6 步 W4A8）：自动跟随源视频比例与时长（0.38 MP 去噪），自动保留源视频原声；完成后可对成片点「SeedVR2 2×」一键超分提清。
+              </p>
             </div>
           )}
 
@@ -881,22 +1041,32 @@ export function TelaTab({
                 )}
               </div>
               <p className="text-[11px] text-muted-foreground">
-                {isRef2va
-                  ? "Ref2VA 与文生视频共享 32B W4A8 编码器与 VAE；在顶部「权重预下载」弹窗中可提前拉取 Ref2VA 权重包。"
-                  : recipe.decoder === "dwd"
-                    ? "DWD 免视频 VAE 直出速度极快，偶尔可能出现额外人声或背景配乐；追求最佳音画质量推荐「高质量 · VAE FP16」。"
-                    : "同配方变更分辨率或时长无需重新装载权重，直接热复用驻留引擎。"}
+                {isRemake
+                  ? "Swap 用于整体替换视频中的人物/角色；Edit 用于保留人物动作仅修改服饰、道具或环境。可在顶部「权重预下载」提前拉取 Viggle Remake INT4。"
+                  : isRef2va
+                    ? "Ref2VA 与文生视频共享 32B W4A8 编码器与 VAE；在顶部「权重预下载」弹窗中可提前拉取 Ref2VA / Singularity V3 权重包。"
+                    : recipe.decoder === "dwd"
+                      ? "DWD 免视频 VAE 直出速度极快，偶尔可能出现额外人声或背景配乐；追求最佳音画质量推荐「高质量 · VAE FP16」。"
+                      : "同配方变更分辨率或时长无需重新装载权重，直接热复用驻留引擎。"}
               </p>
             </div>
           )}
 
-          {isRef2va ? (
+          {isRef2va || isRemake ? (
             <PromptMentionTextarea
               id="tela-video-prompt-ref2va"
-              label="参考编排提示词（输入 @ 引用素材或历史作品，支持 <Picture 1..8>、<Video 1..4>、<Audio 1..4>）"
+              label={
+                isRemake
+                  ? "换人 / 场景编辑描述（可引用 <Picture 1..4> 描述替换后的角色服饰与氛围）"
+                  : "参考编排提示词（输入 @ 引用素材或历史作品，支持 <Picture 1..8>、<Video 1..4>、<Audio 1..4>）"
+              }
               value={prompt}
               onChange={(next) => onChange({ ...draft, prompt: next })}
-              placeholder="例如：将 <Video 1> 中的主角替换为 <Picture 1> 的人物，保持原本的运镜轨迹、光影与现场声…（输入 @ 可快速引用历史作品）"
+              placeholder={
+                isRemake
+                  ? "例如：将源视频中的主角替换为 <Picture 1> 的黄金迦楼罗战士，自然融入原场景光影与镜头运动…"
+                  : "例如：将 <Video 1> 中的主角替换为 <Picture 1> 的人物，保持原本的运镜轨迹、光影与现场声…（输入 @ 可快速引用历史作品）"
+              }
               rows={6}
               headerAction={enhanceAction}
               textareaRef={promptRef}
@@ -1130,11 +1300,13 @@ export function TelaTab({
             <span>
               {totalJobs > 1
                 ? `开始生成 ${totalJobs} 条视频`
-                : isRef2va
-                  ? "开始生成参考视频"
-                  : isFl2va
-                    ? "开始图生视频"
-                    : "开始生成视频"}
+                : isRemake
+                  ? "开始 Viggle 角色换人/编辑"
+                  : isRef2va
+                    ? "开始生成参考视频"
+                    : isFl2va
+                      ? "开始图生视频"
+                      : "开始生成视频"}
             </span>
           </Button>
 
