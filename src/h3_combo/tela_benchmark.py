@@ -980,7 +980,9 @@ class NativeEngine:
             final_w,
             final_h,
             0 if image else 24,
-            expected_frames=None if (image or case.is_viggle_remake) else self.frames,
+            expected_frames=(
+                None if image else (out.frames if case.is_viggle_remake else self.frames)
+            ),
             expect_audio=expect_audio,
         )
         return metrics, media
