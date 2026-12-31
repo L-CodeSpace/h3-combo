@@ -6,14 +6,18 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import re
 import sys
 import tarfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 MARKER = ".h3-source.json"
+WEB_BUNDLE_RELPATH = "src/h3_combo/web/index.html"
+WEB_BUNDLE_TAG = "web-bundle"
 REQUIRED = {
     "pyproject.toml",
     "uv.lock",
@@ -22,10 +26,10 @@ REQUIRED = {
     "src/h3_combo/source_archive.py",
     "src/h3_combo/colab_gateway.py",
     "src/h3_combo/server/routers/system.py",
-    "src/h3_combo/web/index.html",
 }
 MAX_ARCHIVE = 32 * 1024 * 1024
 MAX_UNPACKED = 128 * 1024 * 1024
+MAX_WEB_BUNDLE = 16 * 1024 * 1024
 
 
 def repository(value: str) -> str:
@@ -94,6 +98,50 @@ def validate(root: Path, repo: str, commit: str) -> None:
         raise RuntimeError("源码目录存在本地改动或版本不符")
 
 
+def ensure_web_bundle(dest: Path, repo: str) -> Path:
+    """确保解压目录内存在单文件前端产物；源码包不含构建产物时从 GitHub Release 自动拉取。"""
+    target = dest / WEB_BUNDLE_RELPATH
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+
+    repo = repository(repo)
+    override = os.environ.get("H3_WEB_BUNDLE_URL", "").strip()
+    if override:
+        candidates = [override]
+    else:
+        stamp = time.time_ns()
+        candidates = [
+            f"https://github.com/{repo}/releases/download/{WEB_BUNDLE_TAG}/index.html?t={stamp}",
+            f"https://github.com/{repo}/releases/latest/download/index.html?t={stamp}",
+        ]
+
+    last_error: Exception | None = None
+    for url in candidates:
+        req = urllib.request.Request(url, headers={"User-Agent": "H3-Combo-Deploy"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as response:
+                data = response.read(MAX_WEB_BUNDLE + 1)
+        except (urllib.error.URLError, OSError) as exc:
+            last_error = exc
+            continue
+        if len(data) > MAX_WEB_BUNDLE:
+            raise ValueError("前端单文件产物超过大小限制")
+        head = data[:512].lstrip().lower()
+        if len(data) < 64 or (b"<!doctype html" not in head and b"<html" not in head):
+            last_error = ValueError(f"前端产物内容无效: {url}")
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".html.tmp")
+        tmp.write_bytes(data)
+        tmp.replace(target)
+        return target
+
+    raise RuntimeError(
+        f"无法获取前端单文件产物 {WEB_BUNDLE_RELPATH}"
+        f"（请确认 GitHub Release `{WEB_BUNDLE_TAG}` 已发布）"
+    ) from last_error
+
+
 def unpack(archive: tarfile.TarFile, dest: Path, repo: str, expected: str | None = None) -> str:
     """仅写入本次创建的空版本目录，不采纳压缩包提供的链接、权限或元数据。"""
     repo = repository(repo)
@@ -135,6 +183,7 @@ def unpack(archive: tarfile.TarFile, dest: Path, repo: str, expected: str | None
             files.add(relative)
     if missing := REQUIRED - files:
         raise ValueError(f"源码包缺少必要文件 {sorted(missing)}")
+    ensure_web_bundle(dest, repo)
     info = {"repo": repo, "commit": commit, "fingerprint": _fingerprint(dest)}
     (dest / MARKER).write_text(json.dumps(info), encoding="utf-8")
     return commit

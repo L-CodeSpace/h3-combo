@@ -1,0 +1,79 @@
+name: Build Web Console Bundle
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "frontend/**"
+      - ".github/workflows/web-bundle.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: web-bundle-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install
+
+      - name: Typecheck and build single-file web console
+        run: pnpm --dir frontend run build
+
+      - name: Package bundle metadata
+        run: |
+          mkdir -p dist-web
+          cp src/h3_combo/web/index.html dist-web/index.html
+          (cd dist-web && sha256sum index.html > SHA256SUMS.txt)
+          cat > dist-web/web-bundle.json <<EOF
+          {
+            "commit": "${GITHUB_SHA}",
+            "ref": "${GITHUB_REF_NAME}",
+            "sha256": "$(awk '{print $1}' dist-web/SHA256SUMS.txt)"
+          }
+          EOF
+
+      - name: Publish rolling web-bundle release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOTES="Automated single-file web console bundle built from commit \`${GITHUB_SHA}\`. Used by Colab zero-Node deployment and hot-update."
+          if gh release view web-bundle >/dev/null 2>&1; then
+            gh release edit web-bundle \
+              --target "${GITHUB_SHA}" \
+              --notes "${NOTES}" \
+              --latest=false
+            gh release upload web-bundle \
+              dist-web/index.html \
+              dist-web/SHA256SUMS.txt \
+              dist-web/web-bundle.json \
+              --clobber
+          else
+            gh release create web-bundle \
+              dist-web/index.html \
+              dist-web/SHA256SUMS.txt \
+              dist-web/web-bundle.json \
+              --target "${GITHUB_SHA}" \
+              --title "Web Console Bundle (Auto-built)" \
+              --notes "${NOTES}" \
+              --latest=false
+          fi

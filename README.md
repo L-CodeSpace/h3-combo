@@ -113,7 +113,7 @@ H3_ENGINE_MODE=mock uv run --locked --extra dev h3-combo
 
 ## 前端开发与单文件构建（使用 `pnpm`）
 
-前端源码位于 `frontend/`，打包后自动输出单个自包含文件 `src/h3_combo/web/index.html`（Colab 与后端运行无需 Node.js）：
+前端源码位于 `frontend/`，打包后自动输出单个自包含文件 `src/h3_combo/web/index.html`（该构建产物已加入 `.gitignore`、不提交至源码仓库；推送 `main` 时由 GitHub Actions `.github/workflows/web-bundle.yml` 自动编译并发布至 `web-bundle` Release，Colab 启动与热更新会自动下载，依然无需 Node.js）：
 
 ```bash
 cd frontend

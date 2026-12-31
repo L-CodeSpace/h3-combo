@@ -20,7 +20,7 @@ Supported models & capabilities:
    - Python: **always use `uv` / `uvx`** (never `pip` or `python -m pip`).
    - Frontend: **always use `pnpm` / `pnx`** (never `npm` or `npx`).
 3. **Strict API Schemas**: Request/response DTOs use Pydantic v2 with `ConfigDict(extra="forbid")` where applicable and strict mypy typing (`uv run mypy src tests`).
-4. **Single-File Frontend Bundle**: `pnpm --dir frontend run build` compiles the entire React app into `src/h3_combo/web/index.html` (`vite-plugin-singlefile`). Always rebuild it after frontend changes so Colab/Python serves the updated UI without Node.js.
+4. **Single-File Frontend Bundle**: `pnpm --dir frontend run build` compiles the entire React app into `src/h3_combo/web/index.html` (`vite-plugin-singlefile`). This build artifact is **gitignored** (never committed to Git); `.github/workflows/web-bundle.yml` builds and publishes it to the rolling `web-bundle` GitHub Release asset on `main` pushes, and `src/h3_combo/source_archive.py` automatically downloads it during Colab startup and hot-update (still zero Node.js on Colab). Always rebuild it locally after frontend changes before local testing or building wheels.
 5. **Version Bump Checklist**: When bumping `X.Y.Z`, update all 4 files together:
    - `pyproject.toml` (`version`)
    - `src/h3_combo/server/app.py` (`FastAPI(version=...)` & startup log message)
@@ -61,7 +61,7 @@ src/h3_combo/
 │       ├── batch.py           # /jobs/batch-zip, /jobs/batch-remove-background, /jobs/batch-fl2va
 │       ├── assets_prompts.py  # /assets/upload, /assets/from-artifact, prompt LLM refine
 │       └── deployment.py      # /system/update, /restart, /stop, /rollback (admin)
-└── web/index.html             # Built single-file React console (do not hand-edit)
+└── web/index.html             # Gitignored single-file React bundle (built locally or fetched from web-bundle Release)
 
 frontend/src/pages/Console/
 ├── services/                  # h3Api.ts, dynamicPrompts.ts, recentReferences.ts, mediaCache.ts, jobStorage.ts

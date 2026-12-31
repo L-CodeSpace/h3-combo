@@ -39,7 +39,10 @@ def check_runtime() -> None:
     if version("h3-combo") != expected:
         raise RuntimeError(f"项目安装信息与源码版本 {expected} 不一致，请重新同步 uv 环境。")
     if not (root / "src/h3_combo/web/index.html").is_file():
-        raise RuntimeError("项目缺少已构建的前端，请检查 main 分支。")
+        raise RuntimeError(
+            "项目缺少已构建的前端 src/h3_combo/web/index.html，"
+            "请运行 pnpm --dir frontend run build 或检查 web-bundle Release 产物。"
+        )
     _check_dependencies()
     for package in ("h3-combo", "huggingface-hub", "av", "numpy", "pillow"):
         print(f"{package} {version(package)}", flush=True)
