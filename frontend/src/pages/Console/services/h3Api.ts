@@ -1,3 +1,7 @@
+import { HTTPError, type ResponsePromise } from "ky";
+import { apiClient } from "@/api/client";
+import * as sdk from "@/api/generated/operations";
+import type * as sdkSchemas from "@/api/generated/schemas";
 import type {
   AssetRecord,
   BatchDeleteJobsResponse,
@@ -32,7 +36,11 @@ import type {
   VideoCreationMode,
   VideoRecipe,
 } from "../types";
-import { getAdminSecret, getOrInitUserId } from "./clientIdentity";
+
+export {
+  streamJobProgressEvents,
+  streamServerActivityEvents,
+} from "@/api/generated/operations";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -87,50 +95,89 @@ function extractDetail(detail: unknown, status: number): string {
   return `请求失败（HTTP ${status}）`;
 }
 
-async function apiRequest<T>(
-  url: string,
-  init?: RequestInit
-): Promise<{ status: number; data: T }> {
-  const headers = new Headers(init?.headers);
-  const userId = await getOrInitUserId();
-  if (userId && !headers.has("X-H3-User-Id")) {
-    headers.set("X-H3-User-Id", userId);
+async function toApiError(err: unknown): Promise<ApiError> {
+  if (err instanceof ApiError) {
+    return err;
   }
-  const adminSecret = getAdminSecret();
-  if (adminSecret && !headers.has("X-H3-Admin-Secret")) {
-    headers.set("X-H3-Admin-Secret", adminSecret);
-  }
-
-  const resp = await fetch(url, { ...init, headers });
-  const text = await resp.text();
-  let parsed: unknown = null;
-  let parseFailed = false;
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parseFailed = true;
-      parsed = { detail: text };
+  if (err instanceof HTTPError) {
+    const status = err.response.status;
+    let parsed: unknown = err.data;
+    if (typeof parsed === "string") {
+      try {
+        parsed = JSON.parse(parsed);
+      } catch {
+        parsed = { detail: parsed };
+      }
+    } else if (parsed === undefined && !err.response.bodyUsed) {
+      let raw = "";
+      try {
+        raw = await err.response.text();
+      } catch {
+        raw = "";
+      }
+      if (raw) {
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          parsed = { detail: raw };
+        }
+      }
     }
-  }
-
-  if (!resp.ok) {
     const detail = isRecord(parsed) ? parsed.detail : undefined;
-    throw new ApiError(extractDetail(detail, resp.status), resp.status);
+    return new ApiError(extractDetail(detail, status), status);
   }
+  if (err instanceof Error) {
+    return new ApiError(err.message, 0);
+  }
+  return new ApiError("网络请求失败", 0);
+}
 
-  if (parseFailed) {
+async function unwrapResponse(
+  promise: ResponsePromise<unknown>
+): Promise<Response> {
+  try {
+    return await promise;
+  } catch (err) {
+    throw await toApiError(err);
+  }
+}
+
+async function unwrapJson<T>(
+  promise: ResponsePromise<unknown>,
+  endpointLabel: string
+): Promise<T> {
+  const resp = await unwrapResponse(promise);
+  const text = await resp.text();
+  if (!text) {
+    return null as T;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
     throw new ApiError(
-      `接口 ${url} 返回非 JSON 响应（请检查开发代理或后端路由）`,
+      `接口 ${endpointLabel} 返回非 JSON 响应（请检查开发代理或后端路由）`,
       resp.status
     );
   }
+}
 
-  return { status: resp.status, data: parsed as T };
+function toSdkVideoRecipe(recipe: VideoRecipe): sdkSchemas.VideoRecipe {
+  return {
+    model: recipe.model as sdkSchemas.VideoRecipe["model"],
+    encoder: recipe.encoder as sdkSchemas.VideoRecipe["encoder"],
+    sampler: recipe.sampler as sdkSchemas.VideoRecipe["sampler"],
+    attention: recipe.attention as sdkSchemas.VideoRecipe["attention"],
+    spectral: recipe.spectral as sdkSchemas.VideoRecipe["spectral"],
+    decoder: recipe.decoder as sdkSchemas.VideoRecipe["decoder"],
+    refiner: recipe.refiner as sdkSchemas.VideoRecipe["refiner"],
+  };
 }
 
 export async function getRecipeCatalog(): Promise<RecipeCatalog> {
-  return (await apiRequest<RecipeCatalog>("/benchmarks/options")).data;
+  return unwrapJson<RecipeCatalog>(
+    sdk.listBenchmarkOptions(),
+    "/benchmarks/options"
+  );
 }
 
 export async function submitTelaImages(payload: {
@@ -150,13 +197,10 @@ export async function submitTelaImages(payload: {
   dynamic_prompt_mode?: DynamicPromptMode;
   recipe: ImageRecipe;
 }): Promise<JobProgressSnapshot[]> {
-  return (
-    await apiRequest<JobProgressSnapshot[]>("/jobs/image/tela", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    })
-  ).data;
+  return unwrapJson<JobProgressSnapshot[]>(
+    sdk.submitTelaImages({ body: payload }),
+    "/jobs/image/tela"
+  );
 }
 
 export async function submitTelaVideo(payload: {
@@ -182,13 +226,15 @@ export async function submitTelaVideo(payload: {
   dynamic_prompts?: boolean;
   dynamic_prompt_mode?: DynamicPromptMode;
 }): Promise<JobProgressSnapshot[]> {
-  return (
-    await apiRequest<JobProgressSnapshot[]>("/jobs/video/tela", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    })
-  ).data;
+  return unwrapJson<JobProgressSnapshot[]>(
+    sdk.submitTelaVideo({
+      body: {
+        ...payload,
+        recipe: toSdkVideoRecipe(payload.recipe),
+      },
+    }),
+    "/jobs/video/tela"
+  );
 }
 
 export async function releaseTela(
@@ -200,95 +246,78 @@ export async function releaseTela(
   unload_s: number;
   message: string;
 }> {
-  return (
-    await apiRequest<{
-      released: boolean;
-      parked: boolean;
-      mode: "vram" | "full";
-      unload_s: number;
-      message: string;
-    }>("/system/tela/release", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode }),
-    })
-  ).data;
+  return unwrapJson(
+    sdk.releaseTelaSession({ body: { mode } }),
+    "/system/tela/release"
+  );
 }
 
 export async function getSystemStatus(): Promise<SystemStatusResponse> {
-  const { data } = await apiRequest<SystemStatusResponse>("/system/status");
-  return data;
+  return unwrapJson<SystemStatusResponse>(
+    sdk.getSystemStatus(),
+    "/system/status"
+  );
 }
 
 export async function getModelResidency(): Promise<ModelResidencyResponse> {
-  const { data } = await apiRequest<ModelResidencyResponse>("/system/models");
-  return data;
+  return unwrapJson<ModelResidencyResponse>(
+    sdk.listModelResidency(),
+    "/system/models"
+  );
 }
 
 export async function prewarmModelToRam(
   modelId: string
 ): Promise<ModelResidencyResponse> {
-  const { data } = await apiRequest<ModelResidencyResponse>(
-    `/system/models/${encodeURIComponent(modelId)}/prewarm`,
-    { method: "POST" }
+  return unwrapJson<ModelResidencyResponse>(
+    sdk.prewarmModelToRam({ path: { model_id: modelId } }),
+    `/system/models/${modelId}/prewarm`
   );
-  return data;
 }
 
 export async function evictParkedModel(
   modelId: string
 ): Promise<ModelResidencyResponse> {
-  const { data } = await apiRequest<ModelResidencyResponse>(
-    `/system/models/${encodeURIComponent(modelId)}/evict`,
-    { method: "POST" }
+  return unwrapJson<ModelResidencyResponse>(
+    sdk.evictParkedModel({ path: { model_id: modelId } }),
+    `/system/models/${modelId}/evict`
   );
-  return data;
 }
 
 export async function cancelModelPrewarm(): Promise<ModelResidencyResponse> {
-  const { data } = await apiRequest<ModelResidencyResponse>(
-    "/system/models/prewarm/cancel",
-    { method: "POST" }
+  return unwrapJson<ModelResidencyResponse>(
+    sdk.cancelModelPrewarm(),
+    "/system/models/prewarm/cancel"
   );
-  return data;
 }
 
 export async function fetchLiveQueue(): Promise<LiveQueueResponse> {
-  const { data } = await apiRequest<LiveQueueResponse>("/system/queue");
-  return data;
+  return unwrapJson<LiveQueueResponse>(sdk.getLiveQueue(), "/system/queue");
 }
 
 export async function estimateSubmission(
   payload: QueueEstimateRequest
 ): Promise<QueueEstimateResponse> {
-  const { data } = await apiRequest<QueueEstimateResponse>(
-    "/system/queue/estimate",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }
+  return unwrapJson<QueueEstimateResponse>(
+    sdk.estimateSubmission({ body: payload }),
+    "/system/queue/estimate"
   );
-  return data;
 }
 
 export async function getTelaWeightsStatus(): Promise<TelaWeightsStatusResponse> {
-  const { data } = await apiRequest<TelaWeightsStatusResponse>("/system/weights");
-  return data;
+  return unwrapJson<TelaWeightsStatusResponse>(
+    sdk.getTelaWeightsStatus(),
+    "/system/weights"
+  );
 }
 
 export async function prefetchTelaWeights(
   bundleId: TelaWeightBundleId
 ): Promise<TelaWeightsStatusResponse> {
-  const { data } = await apiRequest<TelaWeightsStatusResponse>(
-    "/system/weights/prefetch",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ bundle_id: bundleId }),
-    }
+  return unwrapJson<TelaWeightsStatusResponse>(
+    sdk.prefetchTelaWeights({ body: { bundle_id: bundleId } }),
+    "/system/weights/prefetch"
   );
-  return data;
 }
 
 export async function querySystemLogs(params?: {
@@ -299,38 +328,24 @@ export async function querySystemLogs(params?: {
   level?: string;
   search?: string;
 }): Promise<LogQueryResponse> {
-  const qs = new URLSearchParams();
-  if (params?.start_line !== undefined) {
-    qs.set("start_line", String(params.start_line));
-  }
-  if (params?.end_line !== undefined) {
-    qs.set("end_line", String(params.end_line));
-  }
-  if (params?.after_line !== undefined) {
-    qs.set("after_line", String(params.after_line));
-  }
-  if (params?.tail !== undefined) {
-    qs.set("tail", String(params.tail));
-  }
-  if (params?.level && params.level !== "ALL") {
-    qs.set("level", params.level);
-  }
-  if (params?.search?.trim()) {
-    qs.set("search", params.search.trim());
-  }
-  const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  const { data } = await apiRequest<LogQueryResponse>(`/system/logs${suffix}`);
-  return data;
+  const query: NonNullable<sdk.QuerySystemLogsArgs["query"]> = {};
+  if (params?.start_line !== undefined) query.start_line = params.start_line;
+  if (params?.end_line !== undefined) query.end_line = params.end_line;
+  if (params?.after_line !== undefined) query.after_line = params.after_line;
+  if (params?.tail !== undefined) query.tail = params.tail;
+  if (params?.level && params.level !== "ALL") query.level = params.level;
+  if (params?.search?.trim()) query.search = params.search.trim();
+  return unwrapJson<LogQueryResponse>(
+    sdk.querySystemLogs({ query }),
+    "/system/logs"
+  );
 }
 
 export async function uploadReferenceAsset(file: File): Promise<AssetRecord> {
-  const fd = new FormData();
-  fd.append("file", file);
-  const { data } = await apiRequest<AssetRecord>("/assets/upload", {
-    method: "POST",
-    body: fd,
-  });
-  return data;
+  return unwrapJson<AssetRecord>(
+    sdk.uploadReferenceAsset({ body: { file } }),
+    "/assets/upload"
+  );
 }
 
 export async function createAssetFromArtifact(
@@ -339,35 +354,35 @@ export async function createAssetFromArtifact(
   extractFrame: "none" | "first" | "last" = "none",
   source: "artifact" | "reference" = "artifact"
 ): Promise<AssetRecord> {
-  const { data } = await apiRequest<AssetRecord>("/assets/from-artifact", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      job_id: jobId,
-      filename,
-      source,
-      extract_frame: extractFrame,
+  return unwrapJson<AssetRecord>(
+    sdk.createAssetFromArtifact({
+      body: {
+        job_id: jobId,
+        filename,
+        source,
+        extract_frame: extractFrame,
+      },
     }),
-  });
-  return data;
+    "/assets/from-artifact"
+  );
 }
+
+const JOB_REF_URL_RE = /^\/jobs\/([^/]+)\/references\/([^/?#]+)$/;
 
 export async function fetchJobReferenceAsFile(
   ref: ReferenceInputMeta
 ): Promise<File> {
-  const headers = new Headers();
-  const userId = await getOrInitUserId();
-  if (userId) {
-    headers.set("X-H3-User-Id", userId);
-  }
-  const adminSecret = getAdminSecret();
-  if (adminSecret) {
-    headers.set("X-H3-Admin-Secret", adminSecret);
-  }
-  const resp = await fetch(ref.download_url, { headers });
-  if (!resp.ok) {
-    throw new Error(`获取参考素材失败 (${resp.status})`);
-  }
+  const matched = JOB_REF_URL_RE.exec(ref.download_url);
+  const resp = await unwrapResponse(
+    matched?.[1] && matched[2]
+      ? sdk.downloadJobReference({
+          path: {
+            job_id: decodeURIComponent(matched[1]),
+            filename: decodeURIComponent(matched[2]),
+          },
+        })
+      : apiClient.get(ref.download_url)
+  );
   const blob = await resp.blob();
   const displayName = ref.original_filename?.trim() || ref.filename;
   const mime =
@@ -383,22 +398,9 @@ export async function fetchAssetAsFile(
   filename: string,
   contentType?: string
 ): Promise<File> {
-  const headers = new Headers();
-  const userId = await getOrInitUserId();
-  if (userId) {
-    headers.set("X-H3-User-Id", userId);
-  }
-  const adminSecret = getAdminSecret();
-  if (adminSecret) {
-    headers.set("X-H3-Admin-Secret", adminSecret);
-  }
-  const resp = await fetch(`/assets/${encodeURIComponent(assetId)}`, {
-    headers,
-  });
-  if (!resp.ok) {
-    const raw = await resp.text();
-    throw new ApiError(sanitizeErrorText(resp.status, raw), resp.status);
-  }
+  const resp = await unwrapResponse(
+    sdk.getReferenceAsset({ path: { asset_id: assetId } })
+  );
   const blob = await resp.blob();
   const resolvedType =
     contentType?.trim() ||
@@ -410,42 +412,34 @@ export async function fetchAssetAsFile(
 }
 
 export async function getPromptLlmConfig(): Promise<PromptLlmConfigPublic> {
-  const { data } = await apiRequest<PromptLlmConfigPublic>(
+  return unwrapJson<PromptLlmConfigPublic>(
+    sdk.getPromptLlmConfig(),
     "/prompts/llm-config"
   );
-  return data;
 }
 
 export async function updatePromptLlmConfig(
   payload: PromptLlmConfigUpdatePayload
 ): Promise<PromptLlmConfigPublic> {
-  const { data } = await apiRequest<PromptLlmConfigPublic>(
-    "/prompts/llm-config",
-    {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }
+  return unwrapJson<PromptLlmConfigPublic>(
+    sdk.updatePromptLlmConfig({ body: payload }),
+    "/prompts/llm-config"
   );
-  return data;
 }
 
 export async function listPromptLlmModels(params?: {
   base_url?: string;
   api_key?: string;
 }): Promise<PromptLlmModelsResponse> {
-  const { data } = await apiRequest<PromptLlmModelsResponse>(
-    "/prompts/llm-config/models",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+  return unwrapJson<PromptLlmModelsResponse>(
+    sdk.listPromptLlmModels({
+      body: {
         base_url: params?.base_url?.trim() || null,
         api_key: params?.api_key?.trim() || null,
-      }),
-    }
+      },
+    }),
+    "/prompts/llm-config/models"
   );
-  return data;
 }
 
 export async function testPromptLlmConfig(params?: {
@@ -453,30 +447,32 @@ export async function testPromptLlmConfig(params?: {
   api_key?: string;
   model?: string;
 }): Promise<PromptLlmTestResponse> {
-  const { data } = await apiRequest<PromptLlmTestResponse>(
-    "/prompts/llm-config/test",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+  return unwrapJson<PromptLlmTestResponse>(
+    sdk.testPromptLlmConfig({
+      body: {
         base_url: params?.base_url?.trim() || null,
         api_key: params?.api_key?.trim() || null,
         model: params?.model?.trim() || null,
-      }),
-    }
+      },
+    }),
+    "/prompts/llm-config/test"
   );
-  return data;
 }
 
 export async function enhancePrompt(
   payload: PromptEnhancePayload
 ): Promise<PromptEnhanceResponse> {
-  const { data } = await apiRequest<PromptEnhanceResponse>("/prompts/enhance", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return data;
+  const { target_model, has_first_frame, has_last_frame, ...rest } = payload;
+  const body: sdkSchemas.PromptEnhanceRequest = {
+    ...rest,
+    ...(typeof target_model === "string" ? { target_model } : {}),
+    ...(typeof has_first_frame === "boolean" ? { has_first_frame } : {}),
+    ...(typeof has_last_frame === "boolean" ? { has_last_frame } : {}),
+  };
+  return unwrapJson<PromptEnhanceResponse>(
+    sdk.enhancePrompt({ body }),
+    "/prompts/enhance"
+  );
 }
 
 export async function listServerJobs(params?: {
@@ -489,78 +485,58 @@ export async function listServerJobs(params?: {
   started_before?: number | null;
   q?: string | null;
 }): Promise<JobListResponse> {
-  const qs = new URLSearchParams();
-  if (params?.limit !== undefined) {
-    qs.set("limit", String(params.limit));
-  }
-  if (params?.offset !== undefined) {
-    qs.set("offset", String(params.offset));
-  }
-  if (params?.owner_id && params.owner_id.trim()) {
-    qs.set("owner_id", params.owner_id.trim());
-  }
-  if (params?.job_id && params.job_id.trim()) {
-    qs.set("job_id", params.job_id.trim());
-  }
+  const query: NonNullable<sdk.ListJobsArgs["query"]> = {};
+  if (params?.limit !== undefined) query.limit = params.limit;
+  if (params?.offset !== undefined) query.offset = params.offset;
+  if (params?.owner_id?.trim()) query.owner_id = params.owner_id.trim();
+  if (params?.job_id?.trim()) query.job_id = params.job_id.trim();
   if (params?.modality && params.modality !== "all") {
-    qs.set("modality", params.modality);
+    query.modality = params.modality;
   }
   if (
     typeof params?.started_after === "number" &&
     Number.isFinite(params.started_after)
   ) {
-    qs.set("started_after", String(params.started_after));
+    query.started_after = String(params.started_after);
   }
   if (
     typeof params?.started_before === "number" &&
     Number.isFinite(params.started_before)
   ) {
-    qs.set("started_before", String(params.started_before));
+    query.started_before = String(params.started_before);
   }
-  if (params?.q && params.q.trim()) {
-    qs.set("q", params.q.trim());
-  }
-  const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  const { data } = await apiRequest<JobListResponse>(`/jobs${suffix}`);
-  return data;
+  if (params?.q?.trim()) query.q = params.q.trim();
+  return unwrapJson<JobListResponse>(sdk.listJobs({ query }), "/jobs");
 }
 
 export async function getJobProgress(
   jobId: string
 ): Promise<JobProgressSnapshot> {
-  const { data } = await apiRequest<JobProgressSnapshot>(
-    `/jobs/${encodeURIComponent(jobId)}`
+  return unwrapJson<JobProgressSnapshot>(
+    sdk.getJobProgress({ path: { job_id: jobId } }),
+    `/jobs/${jobId}`
   );
-  return data;
 }
 
 export async function cancelJob(jobId: string): Promise<JobProgressSnapshot> {
-  const { data } = await apiRequest<JobProgressSnapshot>(
-    `/jobs/${encodeURIComponent(jobId)}/cancel`,
-    { method: "POST" }
+  return unwrapJson<JobProgressSnapshot>(
+    sdk.cancelJob({ path: { job_id: jobId } }),
+    `/jobs/${jobId}/cancel`
   );
-  return data;
 }
 
 export async function deleteServerJob(jobId: string): Promise<void> {
-  await apiRequest<null>(`/jobs/${encodeURIComponent(jobId)}`, {
-    method: "DELETE",
-  });
+  await unwrapResponse(sdk.deleteJob({ path: { job_id: jobId } }));
 }
 
 export async function batchDeleteServerJobs(payload: {
   job_ids?: string[] | null;
   owner_id?: string | null;
 }): Promise<BatchDeleteJobsResponse> {
-  const { data } = await apiRequest<BatchDeleteJobsResponse>(
-    "/jobs/batch-delete",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }
+  return unwrapJson<BatchDeleteJobsResponse>(
+    sdk.batchDeleteJobs({ body: payload }),
+    "/jobs/batch-delete"
   );
-  return data;
 }
 
 export async function removeArtifactBackground(
@@ -568,15 +544,13 @@ export async function removeArtifactBackground(
   filename: string,
   model: MattingModelId = "ben2"
 ): Promise<JobProgressSnapshot> {
-  const { data } = await apiRequest<JobProgressSnapshot>(
-    `/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(filename)}/remove-background`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model }),
-    }
+  return unwrapJson<JobProgressSnapshot>(
+    sdk.removeArtifactBackground({
+      path: { job_id: jobId, filename },
+      body: { model },
+    }),
+    `/jobs/${jobId}/artifacts/${filename}/remove-background`
   );
-  return data;
 }
 
 export async function interpolateVideoArtifact(
@@ -584,15 +558,13 @@ export async function interpolateVideoArtifact(
   filename: string,
   factor: 2 = 2
 ): Promise<JobProgressSnapshot> {
-  const { data } = await apiRequest<JobProgressSnapshot>(
-    `/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(filename)}/interpolate`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ factor }),
-    }
+  return unwrapJson<JobProgressSnapshot>(
+    sdk.interpolateVideoArtifact({
+      path: { job_id: jobId, filename },
+      body: { factor },
+    }),
+    `/jobs/${jobId}/artifacts/${filename}/interpolate`
   );
-  return data;
 }
 
 export async function upscaleJobArtifact(
@@ -601,15 +573,13 @@ export async function upscaleJobArtifact(
   engine: UpscaleEngineId = "seedvr2_3b",
   colorFix: UpscaleColorFix = "lab"
 ): Promise<JobProgressSnapshot> {
-  const { data } = await apiRequest<JobProgressSnapshot>(
-    `/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(filename)}/upscale`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ engine, color_fix: colorFix }),
-    }
+  return unwrapJson<JobProgressSnapshot>(
+    sdk.upscaleJobArtifact({
+      path: { job_id: jobId, filename },
+      body: { engine, color_fix: colorFix },
+    }),
+    `/jobs/${jobId}/artifacts/${filename}/upscale`
   );
-  return data;
 }
 
 function parseContentDispositionFilename(
@@ -632,36 +602,14 @@ export async function downloadBatchZip(
   jobIds: string[],
   includeTransparentOnly = false
 ): Promise<{ filename: string; sizeBytes: number }> {
-  const headers = new Headers({ "Content-Type": "application/json" });
-  const userId = await getOrInitUserId();
-  if (userId) {
-    headers.set("X-H3-User-Id", userId);
-  }
-  const adminSecret = getAdminSecret();
-  if (adminSecret) {
-    headers.set("X-H3-Admin-Secret", adminSecret);
-  }
-
-  const resp = await fetch("/jobs/batch-zip", {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      job_ids: jobIds,
-      include_transparent_only: includeTransparentOnly,
-    }),
-  });
-
-  if (!resp.ok) {
-    const raw = await resp.text();
-    let parsed: unknown = null;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      parsed = { detail: raw };
-    }
-    const detail = isRecord(parsed) ? parsed.detail : undefined;
-    throw new ApiError(extractDetail(detail, resp.status), resp.status);
-  }
+  const resp = await unwrapResponse(
+    sdk.batchDownloadJobsZip({
+      body: {
+        job_ids: jobIds,
+        include_transparent_only: includeTransparentOnly,
+      },
+    })
+  );
 
   const blob = await resp.blob();
   const fallbackName = `h3-batch-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.zip`;
@@ -689,29 +637,29 @@ export async function batchRemoveBackground(
   jobIds: string[],
   mattingModel: MattingModelId = "ben2"
 ): Promise<BatchMattingResponse> {
-  const { data } = await apiRequest<BatchMattingResponse>(
-    "/jobs/batch-remove-background",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+  return unwrapJson<BatchMattingResponse>(
+    sdk.batchRemoveBackground({
+      body: {
         job_ids: jobIds,
         matting_model: mattingModel,
-      }),
-    }
+      },
+    }),
+    "/jobs/batch-remove-background"
   );
-  return data;
 }
 
 export async function submitBatchFl2va(
   payload: BatchFl2vaRequest
 ): Promise<BatchFl2vaResponse> {
-  const { data } = await apiRequest<BatchFl2vaResponse>("/jobs/batch-fl2va", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return data;
+  return unwrapJson<BatchFl2vaResponse>(
+    sdk.batchSubmitFl2va({
+      body: {
+        ...payload,
+        recipe: payload.recipe ? toSdkVideoRecipe(payload.recipe) : null,
+      },
+    }),
+    "/jobs/batch-fl2va"
+  );
 }
 
 function isJobProgressSnapshot(value: unknown): value is JobProgressSnapshot {
@@ -732,30 +680,158 @@ function isActivitySnapshot(value: unknown): value is ServerActivitySnapshot {
   );
 }
 
+/**
+ * 消费普通 Ky 请求函数返回的原始 ResponsePromise，按标准 SSE (text/event-stream) 帧格式逐事件回调。
+ * 自动享受项目级 Ky beforeRequest 中间件（注入 X-H3-User-Id / X-H3-Admin-Secret）。
+ */
+async function consumeSseResponse(
+  responsePromise: ResponsePromise<unknown>,
+  onEvent: (eventName: string, data: string) => void,
+  signal: AbortSignal
+): Promise<void> {
+  const response = await responsePromise;
+  if (!response.body) {
+    return;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let eventName = "message";
+  let dataLines: string[] = [];
+
+  const dispatch = () => {
+    if (dataLines.length === 0) {
+      eventName = "message";
+      return;
+    }
+    const payload = dataLines.join("\n");
+    const name = eventName || "message";
+    eventName = "message";
+    dataLines = [];
+    onEvent(name, payload);
+  };
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line === "") {
+      dispatch();
+      return;
+    }
+    if (line.startsWith(":")) {
+      return;
+    }
+    const colonIdx = line.indexOf(":");
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+    let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
+    if (value.startsWith(" ")) {
+      value = value.slice(1);
+    }
+    if (field === "event") {
+      eventName = value;
+    } else if (field === "data") {
+      dataLines.push(value);
+    }
+  };
+
+  try {
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (signal.aborted) break;
+        processLine(line);
+      }
+    }
+    if (!signal.aborted) {
+      buffer += decoder.decode();
+      if (buffer.length > 0) {
+        for (const line of buffer.split("\n")) {
+          processLine(line);
+        }
+      }
+      dispatch();
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore cancel errors on aborted streams
+    }
+    reader.releaseLock();
+  }
+}
+
 export function subscribeActivityEvents(
   onUpdate: (snapshot: ServerActivitySnapshot) => void
 ): () => void {
-  const es = new EventSource("/system/activity/events");
   let closed = false;
+  let controller: AbortController | null = null;
+  let reconnectTimer: number | null = null;
+  let backoffMs = 1500;
 
   const close = () => {
     if (closed) return;
     closed = true;
-    es.close();
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    controller?.abort();
+    controller = null;
   };
 
-  es.addEventListener("activity", (evt) => {
-    if (!(evt instanceof MessageEvent) || typeof evt.data !== "string") return;
-    try {
-      const parsed: unknown = JSON.parse(evt.data);
-      if (isActivitySnapshot(parsed)) {
-        onUpdate(parsed);
-      }
-    } catch {
-      // 忽略异常 SSE 帧
-    }
-  });
+  const connect = () => {
+    if (closed) return;
+    const ac = new AbortController();
+    controller = ac;
 
+    const responsePromise = sdk.streamServerActivityEvents({
+      signal: ac.signal,
+      timeout: false,
+      retry: 0,
+      headers: { Accept: "text/event-stream" },
+    });
+
+    void consumeSseResponse(
+      responsePromise,
+      (eventName, data) => {
+        if (closed) return;
+        backoffMs = 1500;
+        if (eventName !== "activity" && eventName !== "message") return;
+        try {
+          const parsed: unknown = JSON.parse(data);
+          if (isActivitySnapshot(parsed)) {
+            onUpdate(parsed);
+          }
+        } catch {
+          // 忽略异常 SSE 帧
+        }
+      },
+      ac.signal
+    )
+      .catch(() => {
+        // 连接断开后按退避间隔自动重连
+      })
+      .finally(() => {
+        if (controller === ac) {
+          controller = null;
+        }
+        if (!closed) {
+          const delay = backoffMs;
+          backoffMs = Math.min(backoffMs * 2, 10_000);
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null;
+            connect();
+          }, delay);
+        }
+      });
+  };
+
+  connect();
   return close;
 }
 
@@ -764,37 +840,50 @@ export function subscribeJobEvents(
   onProgress: (snapshot: JobProgressSnapshot) => void,
   onDone: () => void
 ): () => void {
-  const es = new EventSource(`/jobs/${encodeURIComponent(jobId)}/events`);
   let closed = false;
+  const controller = new AbortController();
 
   const close = () => {
     if (closed) return;
     closed = true;
-    es.close();
+    controller.abort();
   };
 
-  es.addEventListener("progress", (evt) => {
-    if (!(evt instanceof MessageEvent) || typeof evt.data !== "string") return;
-    try {
-      const parsed: unknown = JSON.parse(evt.data);
-      if (!isJobProgressSnapshot(parsed)) return;
-      onProgress(parsed);
-      if (
-        parsed.status === "completed" ||
-        parsed.status === "failed" ||
-        parsed.status === "cancelled"
-      ) {
-        close();
-        onDone();
-      }
-    } catch {
-      // 忽略异常 SSE 帧
+  const responsePromise = sdk.streamJobProgressEvents(
+    { path: { job_id: jobId } },
+    {
+      signal: controller.signal,
+      timeout: false,
+      retry: 0,
+      headers: { Accept: "text/event-stream" },
     }
-  });
+  );
 
-  es.onerror = () => {
+  void consumeSseResponse(
+    responsePromise,
+    (eventName, data) => {
+      if (closed) return;
+      if (eventName !== "progress" && eventName !== "message") return;
+      try {
+        const parsed: unknown = JSON.parse(data);
+        if (!isJobProgressSnapshot(parsed)) return;
+        onProgress(parsed);
+        if (
+          parsed.status === "completed" ||
+          parsed.status === "failed" ||
+          parsed.status === "cancelled"
+        ) {
+          close();
+          onDone();
+        }
+      } catch {
+        // 忽略异常 SSE 帧
+      }
+    },
+    controller.signal
+  ).catch(() => {
     close();
-  };
+  });
 
   return close;
 }

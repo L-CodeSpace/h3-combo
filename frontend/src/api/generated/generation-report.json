@@ -1,0 +1,30 @@
+{
+  "generator": "api-contract",
+  "version": "3.0.0",
+  "openapi": "3.1.0",
+  "title": "H3-Combo：纯 Tela 原生视频与图像创作引擎",
+  "apiVersion": "0.12.0",
+  "operations": 51,
+  "schemas": 74,
+  "componentResponses": 0,
+  "componentMediaTypes": 0,
+  "webhookOperations": 0,
+  "callbackOperations": 0,
+  "requestMedia": {
+    "application/json": 18,
+    "multipart/form-data": 1
+  },
+  "methods": {
+    "DELETE": 1,
+    "GET": 24,
+    "POST": 25,
+    "PUT": 1
+  },
+  "diagnostics": [
+    {
+      "code": "SCHEMA_VALIDATION_ONLY",
+      "pointer": "#/components/schemas/QueueSummary/properties/queued_by_feature/propertyNames",
+      "message": "propertyNames is retained in the source contract, not enforced by TypeScript"
+    }
+  ]
+}
