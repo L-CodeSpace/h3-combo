@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
+from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe, is_diffusers_image_model
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +25,7 @@ TransitionKind = Literal[
     "backbone_switch",
     "cold_ideogram",
     "cold_h3",
+    "cold_diffusers",
 ]
 
 # 默认防饿死时间预算（秒）：队首异模型任务最多允许被同主干或热缓存任务累计插队 120 秒。
@@ -41,6 +42,7 @@ _DEFAULT_LOAD_S: dict[TransitionKind, float] = {
     "cold_ideogram": 34.0,
     "cold_h3": 68.0,
     "backbone_switch": 70.0,
+    "cold_diffusers": 18.0,
 }
 
 # 初始推理耗时基线（秒，不含权重载入）
@@ -48,6 +50,8 @@ _DEFAULT_INFER_S: dict[str, float] = {
     "h3_image_1mp": 4.8,
     "h3_image_4mp": 18.0,
     "ideogram_1mp_12": 10.5,
+    "diffusers_z_image_1mp": 6.5,
+    "diffusers_krea2_1mp": 12.0,
     "video_dwd_480_3s": 25.0,
     "video_vae_480_5s": 58.0,
     "video_ref2va_480_3s": 68.0,
@@ -61,9 +65,9 @@ _MATTING_S: dict[str, float] = {
 
 @dataclass(frozen=True)
 class AffinityState:
-    """Tela 驻留会话的模型亲和指纹，用于判断切换代价与同模型优先调度。"""
+    """驻留会话的模型亲和指纹，用于判断切换代价与同模型优先调度。"""
 
-    process_group: Literal["ideogram", "h3"]
+    process_group: Literal["ideogram", "h3", "diffusers"]
     backbone: str
     lora: str
     parked: bool = False
@@ -78,6 +82,13 @@ def recipe_affinity(recipe: Recipe, *, parked: bool = False) -> AffinityState:
                 backbone="ideogram-4.6",
                 lora="",
                 parked=parked,
+            )
+        if is_diffusers_image_model(recipe.model):
+            return AffinityState(
+                process_group="diffusers",
+                backbone=recipe.model,
+                lora="",
+                parked=False,
             )
         return AffinityState(
             process_group="h3",
@@ -127,6 +138,8 @@ def classify_transition(
         return "reuse"
     if any(_affinity_matches_parked(nxt, p) for p in parked_affinities):
         return "park_resume"
+    if nxt.process_group == "diffusers":
+        return "cold_diffusers"
     if prev is None or prev.process_group != nxt.process_group:
         return "cold_ideogram" if nxt.backbone == "ideogram-4.6" else "cold_h3"
     return "backbone_switch"
@@ -136,7 +149,9 @@ def recipe_bundle_ids(recipe: Recipe, payload: dict[str, Any]) -> tuple[str, ...
     """返回该配方运行时依赖的本地权重包 ID（用于标注缺失权重体积）。"""
     bundles: list[str] = []
     if isinstance(recipe, ImageRecipe):
-        if recipe.model == "ideogram-4.6":
+        if is_diffusers_image_model(recipe.model):
+            pass
+        elif recipe.model == "ideogram-4.6":
             bundles.append("ideogram_46")
         elif recipe.model == "tela-image-w4a8":
             bundles.append("h3_image_int4")
@@ -277,6 +292,10 @@ class QueueTimingEstimator:
         if isinstance(recipe, ImageRecipe):
             if recipe.model == "ideogram-4.6":
                 return "ideogram_1mp_12"
+            if recipe.model == "z-image-turbo":
+                return "diffusers_z_image_1mp"
+            if recipe.model == "krea-2-turbo":
+                return "diffusers_krea2_1mp"
             return "h3_image_4mp" if recipe.canvas == "min-4mp" else "h3_image_1mp"
         if recipe.model in (
             "tela-ref2va-int8",
@@ -316,6 +335,11 @@ class QueueTimingEstimator:
                 est = max(4.0, base * max(0.45, scale))
                 if cold_encoder:
                     est += 18.0
+            elif is_diffusers_image_model(recipe.model):
+                steps = int(payload.get("steps") or recipe.steps)
+                ref_steps = 9.0 if recipe.model == "z-image-turbo" else 8.0
+                scale = (pixels / (1024 * 1024)) ** 0.75 * (steps / ref_steps)
+                est = max(3.0, base * max(0.45, scale))
             else:
                 if recipe.canvas == "min-4mp":
                     eff_pixels = max(pixels, 4_000_000)

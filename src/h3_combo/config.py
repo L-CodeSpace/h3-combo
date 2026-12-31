@@ -94,6 +94,35 @@ class AppSettings(BaseSettings):
         ge=0,
         description="空闲多久后释放驻留 Tela 引擎，0 表示任务结束立即释放。",
     )
+    diffusers_python: str = Field(
+        default="",
+        description=(
+            "可选：指定已安装 CUDA PyTorch 的外部 Python 解释器路径"
+            "（留空默认自动探测 Colab /usr/bin/python3，不污染主 .venv）。"
+        ),
+    )
+    diffusers_idle_s: int = Field(
+        default=180,
+        ge=0,
+        description="Diffusers 独立子进程空闲多久后自动退出并 100% 归还显存（秒）。",
+    )
+    diffusers_auto_install: bool = Field(
+        default=True,
+        description="首次使用 Diffusers 模型时自动向独立 cache_dir/diffusers_site 引导轻量依赖。",
+    )
+    z_image_repo: str = Field(
+        default="",
+        description=(
+            "可选覆盖 Z-Image Turbo 的 HuggingFace 仓库 ID（默认 Tongyi-MAI/Z-Image-Turbo）。"
+        ),
+    )
+    krea2_repo: str = Field(
+        default="",
+        description=(
+            "可选覆盖 Krea-2 Turbo 的 HuggingFace 仓库 ID"
+            "（默认 kavi-labs/Krea-2-Turbo-Diffusers-FP8，免 HF_TOKEN）。"
+        ),
+    )
     output_ttl_hours: float = Field(
         default=0.0,
         ge=0.0,

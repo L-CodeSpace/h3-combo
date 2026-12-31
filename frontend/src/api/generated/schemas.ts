@@ -360,7 +360,7 @@ export type EngineMode = (("auto" | "cuda" | "mock") & string);
 /**
  * 纯 Tela 引擎支持的生成功能标识。
  */
-export type FeatureId = (("video_tela" | "image_t2i" | "image_ideogram") & string);
+export type FeatureId = (("video_tela" | "image_t2i" | "image_ideogram" | "image_diffusers") & string);
 
 export type HTTPValidationError = {
   "detail"?: Array<ValidationError>;
@@ -437,12 +437,16 @@ export type ImageRecipe = {
   "attention"?: (("dense" | "spark") & string);
   "canvas"?: (("native" | "min-4mp") & string);
   "cleanup"?: (("raw" | "flat") & string);
-  "decoder"?: (("h3-image-fp16" | "flux2-vae") & string);
-  "encoder"?: (("text-w4a8" | "qwen3vl-8b-int8") & string);
-  "model"?: (("tela-image" | "tela-image-w4a8" | "ideogram-4.6") & string);
+  "decoder"?: (("h3-image-fp16" | "flux2-vae" | "z-image-vae" | "krea2-vae") & string);
+  "encoder"?: (("text-w4a8" | "qwen3vl-8b-int8" | "qwen3-4b" | "qwen3vl-4b-fp8") & string);
+  "model"?: (("tela-image" | "tela-image-w4a8" | "ideogram-4.6" | "z-image-turbo" | "krea-2-turbo") & string);
   "snapback"?: (("on" | "off") & string);
   "spectral"?: (("off" | "on") & string);
-  "steps"?: ((6 | 12) & number);
+  /**
+   * @minimum 4.0
+   * @maximum 24.0
+   */
+  "steps"?: number;
 };
 
 /**
@@ -870,7 +874,7 @@ export type ModelResidencyItem = {
    * @minimum 0.0
    */
   "total_gib": number;
-  "transition": (("reuse" | "park_resume" | "lora_switch" | "backbone_switch" | "cold_ideogram" | "cold_h3") & string);
+  "transition": (("reuse" | "park_resume" | "lora_switch" | "backbone_switch" | "cold_ideogram" | "cold_h3" | "cold_diffusers") & string);
   "video_mode"?: ((("t2v" | "fl2va" | "ref2va" | "remake") & string) | null);
 };
 
@@ -1198,7 +1202,7 @@ export type QueueEstimateResponse = {
   "queue_position": number;
   "queue_wait_seconds": number;
   "summary": string;
-  "transition": (("reuse" | "park_resume" | "lora_switch" | "backbone_switch" | "cold_ideogram" | "cold_h3") & string);
+  "transition": (("reuse" | "park_resume" | "lora_switch" | "backbone_switch" | "cold_ideogram" | "cold_h3" | "cold_diffusers") & string);
   "will_switch_model": boolean;
 };
 
@@ -1263,8 +1267,10 @@ export type RecipeCatalog = {
   "image_ideogram"?: ImageRecipe;
   "image_int4_balanced"?: ImageRecipe;
   "image_int4_quality"?: ImageRecipe;
+  "image_krea2_turbo"?: ImageRecipe;
   "image_quality"?: ImageRecipe;
   "image_spark_min_pixels"?: number;
+  "image_z_image_turbo"?: ImageRecipe;
   "labels"?: {
   [key: string]: string;
 };

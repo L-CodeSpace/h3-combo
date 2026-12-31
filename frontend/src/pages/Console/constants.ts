@@ -80,6 +80,7 @@ export const FEATURE_CREATOR_LABELS: Record<string, string> = {
   video_tela: "Tela 视频 · π-H3 1.5",
   image_t2i: "Tela H3-Image",
   image_ideogram: "Ideogram 4.6 dev",
+  image_diffusers: "Diffusers 扩展生图",
 };
 
 export const ACTIVITY_PHASE_LABELS: Record<ActivityPhase, string> = {

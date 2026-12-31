@@ -534,14 +534,19 @@ export function WorkbenchCard({
   }, [tela.videoMode, tela.remakeRecipe, tela.ref2vaRecipe, tela.recipe, catalog]);
 
   const effectiveImageRecipe = useMemo(() => {
-    const isIdeogram = telaImage.modelFamily === "ideogram-4.6";
-    if (isIdeogram) {
+    if (telaImage.modelFamily === "ideogram-4.6") {
       return catalog?.image_ideogram
         ? {
             ...catalog.image_ideogram,
             snapback: (telaImage.snapback ? "on" : "off") as "on" | "off",
           }
         : undefined;
+    }
+    if (telaImage.modelFamily === "z-image-turbo") {
+      return catalog?.image_z_image_turbo;
+    }
+    if (telaImage.modelFamily === "krea-2-turbo") {
+      return catalog?.image_krea2_turbo;
     }
     const targetModel: "tela-image" | "tela-image-w4a8" =
       telaImage.imageQuant === "int4" ? "tela-image-w4a8" : "tela-image";
@@ -604,7 +609,11 @@ export function WorkbenchCard({
               steps:
                 telaImage.modelFamily === "ideogram-4.6"
                   ? (telaImage.steps ?? 12)
-                  : 6,
+                  : telaImage.modelFamily === "z-image-turbo"
+                    ? (telaImage.steps ?? 9)
+                    : telaImage.modelFamily === "krea-2-turbo"
+                      ? (telaImage.steps ?? 8)
+                      : 6,
               count: telaImage.count,
               remove_background: telaImage.removeBackground,
               matting_model: telaImage.mattingModel,
@@ -778,11 +787,22 @@ export function WorkbenchCard({
           prompt: trimmed,
           mode,
           language: "auto",
-          feature_id: isIdeogram ? "image_ideogram" : "image_t2i",
+          feature_id: isIdeogram
+            ? "image_ideogram"
+            : telaImage.modelFamily === "z-image-turbo" ||
+                telaImage.modelFamily === "krea-2-turbo"
+              ? "image_diffusers"
+              : "image_t2i",
           target_model: telaImage.modelFamily,
           width: telaImage.width,
           height: telaImage.height,
-          steps: isIdeogram ? (telaImage.steps ?? 12) : 6,
+          steps: isIdeogram
+            ? (telaImage.steps ?? 12)
+            : telaImage.modelFamily === "z-image-turbo"
+              ? (telaImage.steps ?? 9)
+              : telaImage.modelFamily === "krea-2-turbo"
+                ? (telaImage.steps ?? 8)
+                : 6,
           ref_image_count: isIdeogram ? telaImage.refFiles.length : 0,
           remove_background: telaImage.removeBackground,
           recipe: effectiveImageRecipe ? { ...effectiveImageRecipe } : null,
@@ -809,19 +829,36 @@ export function WorkbenchCard({
     (model: ResidentModelInfo, parked = false, customToast?: string) => {
       if (model.tab === "image_tela") {
         const isIdeogram = model.model_id === "ideogram-4.6";
+        const isZImage = model.model_id === "z-image-turbo";
+        const isKrea2 = model.model_id === "krea-2-turbo";
+        const isDiffusers = isZImage || isKrea2;
         const isImgInt4 = model.model_id === "tela-image-w4a8";
         const parsedImg = readImageRecipe(model.recipe);
         setActiveTab("image_tela");
         setTelaImage((prev) => ({
           ...prev,
-          modelFamily: isIdeogram ? "ideogram-4.6" : "tela-image",
-          imageQuant: isIdeogram ? prev.imageQuant : isImgInt4 ? "int4" : "int8",
-          steps: isIdeogram ? (parsedImg?.steps ?? prev.steps) : null,
+          modelFamily: isIdeogram
+            ? "ideogram-4.6"
+            : isZImage
+              ? "z-image-turbo"
+              : isKrea2
+                ? "krea-2-turbo"
+                : "tela-image",
+          imageQuant:
+            isIdeogram || isDiffusers
+              ? prev.imageQuant
+              : isImgInt4
+                ? "int4"
+                : "int8",
+          steps:
+            isIdeogram || isDiffusers ? (parsedImg?.steps ?? prev.steps) : null,
           snapback: isIdeogram
             ? parsedImg?.snapback !== "off"
             : prev.snapback,
-          mode: !isIdeogram && parsedImg ? "custom" : prev.mode,
-          custom: !isIdeogram && parsedImg ? parsedImg : prev.custom,
+          mode:
+            !isIdeogram && !isDiffusers && parsedImg ? "custom" : prev.mode,
+          custom:
+            !isIdeogram && !isDiffusers && parsedImg ? parsedImg : prev.custom,
         }));
       } else {
         const parsedVid = readTelaRecipe(model.recipe);
@@ -929,10 +966,18 @@ export function WorkbenchCard({
           const isIdeogram =
             entry.feature_id === "image_ideogram" ||
             p?.image_recipe?.model === "ideogram-4.6";
+          const isZImage = p?.image_recipe?.model === "z-image-turbo";
+          const isKrea2 = p?.image_recipe?.model === "krea-2-turbo";
           setActiveTab("image_tela");
           setTelaImage((prev) => ({
             ...prev,
-            modelFamily: isIdeogram ? "ideogram-4.6" : "tela-image",
+            modelFamily: isIdeogram
+              ? "ideogram-4.6"
+              : isZImage
+                ? "z-image-turbo"
+                : isKrea2
+                  ? "krea-2-turbo"
+                  : "tela-image",
             imageQuant:
               p?.image_recipe?.model === "tela-image-w4a8" ? "int4" : "int8",
             prompt: nextPrompt || prev.prompt,

@@ -152,6 +152,8 @@ def _build_estimate_summary(
         prefix = f"热恢复 (+约 {max(1, round(load_s))}s)"
     elif transition == "lora_switch":
         prefix = f"切适配器 (+约 {max(1, round(load_s))}s)"
+    elif transition == "cold_diffusers":
+        prefix = f"隔离 Diffusers 载入 (+约 {max(1, round(load_s))}s)"
     else:
         prefix = f"需切模 (+约 {max(1, round(load_s))}s)"
 

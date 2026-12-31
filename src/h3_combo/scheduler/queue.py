@@ -18,11 +18,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+import psutil
 from PIL import Image
 
-from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
+from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe, is_diffusers_image_model
 from h3_combo.catalog import FEATURES, FeatureId, QualityPreset
 from h3_combo.config import EngineMode, HardwareProfile
+from h3_combo.pipelines.diffusers_bridge import (
+    DIFFUSERS_MODEL_SPECS,
+    DiffusersSubprocessSession,
+)
 from h3_combo.pipelines.media_io import (
     extract_video_frame,
     save_thumbnail_webp,
@@ -151,6 +156,7 @@ class VramPriorityJobQueue:
         hf_token: str | None = None,
         cache_dir: Path | None = None,
         matting: OnnxMattingService | None = None,
+        diffusers_session: DiffusersSubprocessSession | None = None,
         output_ttl_hours: float = 0.0,
         output_max_gb: float = 0.0,
         activity: ServerActivityTracker | None = None,
@@ -183,6 +189,10 @@ class VramPriorityJobQueue:
         self._warm_park_status: dict[str, Any] | None = None
         self._matting = matting or OnnxMattingService(
             mock=hardware.effective_engine == EngineMode.MOCK,
+            hf_token=hf_token,
+        )
+        self._diffusers = diffusers_session or DiffusersSubprocessSession(
+            cache_dir=cache_dir or (output_root.parent / "cache"),
             hf_token=hf_token,
         )
         self._output_ttl_hours = output_ttl_hours
@@ -391,26 +401,31 @@ class VramPriorityJobQueue:
     def release_idle_tela(
         self, *, mode: Literal["vram", "full"] = "vram"
     ) -> tuple[bool, bool, float]:
-        """释放空闲 Tela 引擎：vram 模式热停泊当前显存；full 模式彻底关闭活跃进程与全部热停泊池。"""
+        """释放空闲显存引擎：优先终止隔离 Diffusers 子进程，再热停泊或关闭 Tela 会话池。"""
         with self._lock:
             if self.tela_active or self._warm_park_active:
                 return False, False, 0.0
+            diffusers_s = 0.0
+            diffusers_released = False
+            if self._diffusers.ready:
+                diffusers_s = self._diffusers.close()
+                diffusers_released = True
             has_any = bool(self._tela.key) or bool(self._tela.list_parked_slots())
             if not has_any:
-                return False, False, 0.0
+                return diffusers_released, False, diffusers_s
             if mode == "vram":
                 if not self._tela.key:
-                    return False, False, 0.0
+                    return diffusers_released, False, diffusers_s
                 parked, unload_s = self._tela.park()
                 if parked:
-                    return True, True, unload_s
+                    return True, True, round(unload_s + diffusers_s, 3)
                 # 若底层库不支持 tela_free_vram，则回退彻底释放
                 if not self._tela.ready:
-                    return True, False, unload_s
+                    return True, False, round(unload_s + diffusers_s, 3)
                 full_s = self._tela.close()
-                return True, False, round(unload_s + full_s, 3)
+                return True, False, round(unload_s + full_s + diffusers_s, 3)
             unload_s = self._tela.close()
-            return True, False, unload_s
+            return True, False, round(unload_s + diffusers_s, 3)
 
     def submit_job(
         self,
@@ -899,13 +914,22 @@ class VramPriorityJobQueue:
             running_feature = running_rec.feature_id if running_rec is not None else None
             tela_active = self.tela_active
             running_tela = running_rec is not None and running_rec.tela_recipe is not None
+            diffusers_ready = self._diffusers.ready
             resident = (
                 True
-                if running_tela
+                if (running_tela or diffusers_ready)
                 else (bool(self._tela.key) if tela_active else self._tela.ready)
             )
-            parked = (not tela_active) and (not running_tela) and self._tela.parked
-            remaining = self._tela.idle_remaining_s if (resident and not tela_active) else None
+            parked = (
+                (not tela_active)
+                and (not running_tela)
+                and (not diffusers_ready)
+                and self._tela.parked
+            )
+            if diffusers_ready and not tela_active:
+                remaining = self._diffusers.idle_remaining_s
+            else:
+                remaining = self._tela.idle_remaining_s if (resident and not tela_active) else None
             resident_model: ResidentModelInfo | None = None
             if running_tela and running_rec is not None and running_rec.tela_recipe is not None:
                 raw_mode = running_rec.payload.get("mode")
@@ -913,6 +937,8 @@ class VramPriorityJobQueue:
                     running_rec.tela_recipe,
                     raw_mode if isinstance(raw_mode, str) else None,
                 )
+            elif diffusers_ready and self._diffusers.active_recipe is not None:
+                resident_model = _build_resident_model_info(self._diffusers.active_recipe, None)
             elif resident and self._tela.active_recipe is not None:
                 resident_model = _build_resident_model_info(
                     self._tela.active_recipe,
@@ -959,6 +985,9 @@ class VramPriorityJobQueue:
                     raw_mode if raw_mode in ("t2v", "fl2va", "ref2va", "remake") else None
                 )
                 short_label = _build_resident_model_info(active_recipe, active_vmode).short_label
+            elif self._diffusers.ready and self._diffusers.active_recipe is not None:
+                active_recipe = self._diffusers.active_recipe
+                short_label = _build_resident_model_info(active_recipe, None).short_label
             elif resident and self._tela.active_recipe is not None:
                 active_recipe = self._tela.active_recipe
                 active_vmode = self._tela.active_video_mode
@@ -1235,6 +1264,8 @@ class VramPriorityJobQueue:
                         del self._subscribers[job_id]
 
     def _current_resident_affinity_locked(self) -> AffinityState | None:
+        if self._diffusers.ready and self._diffusers.active_recipe is not None:
+            return recipe_affinity(self._diffusers.active_recipe, parked=False)
         if self._tela.ready and self._tela.active_recipe is not None:
             return recipe_affinity(self._tela.active_recipe, parked=self._tela.parked)
         if self._hardware.effective_engine == EngineMode.MOCK:
@@ -1766,6 +1797,7 @@ class VramPriorityJobQueue:
             self._finish_single_job(rec, outputs)
             return
 
+        is_diffusers = isinstance(recipe, ImageRecipe) and is_diffusers_image_model(recipe.model)
         size = (int(rec.payload.get("width", 1280)), int(rec.payload.get("height", 768)))
         duration_sec = float(rec.payload.get("duration_sec", 5.0))
         generate_audio = bool(rec.payload.get("generate_audio", not image))
@@ -1782,29 +1814,66 @@ class VramPriorityJobQueue:
         )
         remake_pins_raw = rec.payload.get("remake_pins")
         try:
-            metrics = self._tela.generate(
-                recipe,
-                size,
-                str(rec.payload["prompt"]),
-                int(rec.payload["seed"]),
-                output,
-                rec.cancel_event,
-                notify,
-                owner_id=rec.owner_id,
-                duration_sec=duration_sec,
-                generate_audio=generate_audio,
-                steps=int(steps_override) if steps_override is not None else None,
-                variation_seed=rec.payload.get("variation_seed"),
-                variation_strength=int(rec.payload.get("variation_strength", 0)),
-                reference_paths=ref_paths,
-                reference_video_paths=ref_video_paths,
-                reference_audio_paths=ref_audio_paths,
-                first_frame_path=Path(first_frame_raw) if first_frame_raw else None,
-                last_frame_path=Path(last_frame_raw) if last_frame_raw else None,
-                audio_mode=audio_mode_raw,
-                video_mode=eff_vmode,
-                remake_pins=str(remake_pins_raw) if remake_pins_raw else None,
-            )
+            if is_diffusers:
+                assert isinstance(recipe, ImageRecipe)
+                # 1. 启动 Diffusers 前先热停泊 Tela 释放显存；主机内存不足时清停泊池防 OOM
+                if self._tela.key:
+                    notify("正在热停泊 Tela 显存以让位给 Diffusers 隔离进程…", 0.02, 0)
+                    parked_ok, _ = self._tela.park()
+                    if not parked_ok and self._tela.ready:
+                        self._tela.close()
+                spec = DIFFUSERS_MODEL_SPECS.get(recipe.model)
+                need_ram_gib = spec.estimated_ram_gib if spec is not None else 20.0
+                avail_ram_gib = psutil.virtual_memory().available / (1024**3)
+                if avail_ram_gib < need_ram_gib and (
+                    self._tela.ready or self._tela.list_parked_slots()
+                ):
+                    notify(
+                        f"主机可用内存 {avail_ram_gib:.1f} GiB 偏紧，先释放 Tela 停泊池以防 OOM…",
+                        0.03,
+                        0,
+                    )
+                    self._tela.close()
+                metrics = self._diffusers.generate(
+                    recipe,
+                    size,
+                    str(rec.payload["prompt"]),
+                    int(rec.payload["seed"]),
+                    output,
+                    rec.cancel_event,
+                    lambda msg, frac, step_n: notify(msg, frac, step_n, None),
+                    steps=int(steps_override) if steps_override is not None else None,
+                    variation_seed=rec.payload.get("variation_seed"),
+                    variation_strength=int(rec.payload.get("variation_strength", 0)),
+                )
+            else:
+                # 切回纯 Tela 前彻底关闭 Diffusers 子进程，由 OS 100% 归还 CUDA Context 与显存
+                if self._diffusers.ready:
+                    notify("正在关闭 Diffusers 隔离进程以 100% 归还显存给 Tela…", 0.02, 0)
+                    self._diffusers.close()
+                metrics = self._tela.generate(
+                    recipe,
+                    size,
+                    str(rec.payload["prompt"]),
+                    int(rec.payload["seed"]),
+                    output,
+                    rec.cancel_event,
+                    notify,
+                    owner_id=rec.owner_id,
+                    duration_sec=duration_sec,
+                    generate_audio=generate_audio,
+                    steps=int(steps_override) if steps_override is not None else None,
+                    variation_seed=rec.payload.get("variation_seed"),
+                    variation_strength=int(rec.payload.get("variation_strength", 0)),
+                    reference_paths=ref_paths,
+                    reference_video_paths=ref_video_paths,
+                    reference_audio_paths=ref_audio_paths,
+                    first_frame_path=Path(first_frame_raw) if first_frame_raw else None,
+                    last_frame_path=Path(last_frame_raw) if last_frame_raw else None,
+                    audio_mode=audio_mode_raw,
+                    video_mode=eff_vmode,
+                    remake_pins=str(remake_pins_raw) if remake_pins_raw else None,
+                )
         except InterruptedError:
             if not rec.cancel_event.is_set():
                 raise
@@ -1970,8 +2039,10 @@ class VramPriorityJobQueue:
                     and not self._stop_event.is_set()
                 ):
                     self._tela.expire()
+                    self._diffusers.expire()
                     self._cond.wait(timeout=0.2)
                 if self._stop_event.is_set():
+                    self._diffusers.close()
                     self._tela.close()
                     return
                 if not self._pending_ids and self._warm_park_req is not None:

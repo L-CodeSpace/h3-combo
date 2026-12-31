@@ -27,6 +27,7 @@ _DISTILLED_NO_NEGATIVE_FEATURES: frozenset[FeatureId] = frozenset(
         FeatureId.VIDEO_TELA,
         FeatureId.IMAGE_T2I,
         FeatureId.IMAGE_IDEOGRAM,
+        FeatureId.IMAGE_DIFFUSERS,
     }
 )
 

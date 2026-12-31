@@ -266,6 +266,22 @@ class TelaImageRequest(TelaNoise):
                     raise ValueError("Ideogram 4.6 长宽比不能超过 6:1")
             return self
 
+        if recipe.model in ("z-image-turbo", "krea-2-turbo"):
+            label = "Z-Image Turbo" if recipe.model == "z-image-turbo" else "Krea-2 Turbo"
+            if 0 < self.variation_strength < 100:
+                raise ValueError(f"{label} 暂不支持中间 SLERP 随机度，请选择 0% 或 100%")
+            if self.reference_asset_ids:
+                raise ValueError(f"{label} 为纯文生图模型，不支持参考图输入")
+            if self.match_ref_size:
+                raise ValueError("跟随首图尺寸仅适用于 Ideogram 4.6")
+            if self.steps is not None and not (4 <= self.steps <= 16):
+                raise ValueError(f"{label} 步数范围 4～16")
+            if not (512 <= self.width <= 2048 and 512 <= self.height <= 2048):
+                raise ValueError(f"{label} 单边尺寸范围 512～2048 px")
+            if self.width % 16 != 0 or self.height % 16 != 0:
+                raise ValueError(f"{label} 宽高必须为 16 的倍数")
+            return self
+
         if self.reference_asset_ids:
             raise ValueError("多图参考编辑仅适用于 Ideogram 4.6，请切换图像模型")
         if self.match_ref_size:

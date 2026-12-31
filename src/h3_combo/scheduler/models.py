@@ -160,6 +160,10 @@ def build_resident_model_info(
             short = "Ideogram 4.6"
         elif recipe.model == "tela-image-w4a8":
             short = "H3-Image INT4"
+        elif recipe.model == "z-image-turbo":
+            short = "Z-Image Turbo"
+        elif recipe.model == "krea-2-turbo":
+            short = "Krea-2 Turbo FP8"
         else:
             short = "H3-Image"
         return ResidentModelInfo(

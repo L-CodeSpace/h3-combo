@@ -23,6 +23,7 @@ from h3_combo.benchmark_recipes import (
     VIGGLE_SWAP_DEFAULT,
     ImageRecipe,
     VideoRecipe,
+    is_diffusers_image_model,
 )
 from h3_combo.scheduler.eta import (
     AffinityState,
@@ -266,6 +267,8 @@ def resolve_model_slot(slot_id: str) -> _ModelSlotSpec | None:
 
 def _match_resident_slot(recipe: Recipe) -> str:
     if isinstance(recipe, ImageRecipe):
+        if is_diffusers_image_model(recipe.model):
+            return recipe.model
         if recipe.model == "ideogram-4.6":
             return "ideogram_46"
         if recipe.model == "tela-image-w4a8":

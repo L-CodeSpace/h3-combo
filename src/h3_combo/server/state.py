@@ -10,6 +10,7 @@ from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
 from h3_combo.config import AppSettings, HardwareProfile, probe_hardware
 from h3_combo.pipelines import (
     AssetStore,
+    DiffusersSubprocessSession,
     OnnxMattingService,
     OnnxRifeService,
     PromptLlmService,
@@ -101,6 +102,15 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
                 total += bundle_missing_cache.get(bid, 0.0)
             return round(total, 2)
 
+    diffusers_session = DiffusersSubprocessSession(
+        cache_dir=cfg.cache_dir,
+        hf_token=hf_token,
+        python_executable=cfg.diffusers_python,
+        idle_s=cfg.diffusers_idle_s,
+        auto_install=cfg.diffusers_auto_install,
+        z_image_repo=cfg.z_image_repo,
+        krea2_repo=cfg.krea2_repo,
+    )
     queue = VramPriorityJobQueue(
         hardware=hardware,
         output_root=cfg.output_dir,
@@ -108,6 +118,7 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         hf_token=hf_token,
         cache_dir=cfg.cache_dir,
         matting=matting,
+        diffusers_session=diffusers_session,
         output_ttl_hours=cfg.output_ttl_hours,
         output_max_gb=cfg.output_max_gb,
         activity=activity,

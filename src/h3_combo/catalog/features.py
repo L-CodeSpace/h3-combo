@@ -10,6 +10,7 @@ class FeatureId(StrEnum):
     VIDEO_TELA = "video_tela"
     IMAGE_T2I = "image_t2i"
     IMAGE_IDEOGRAM = "image_ideogram"
+    IMAGE_DIFFUSERS = "image_diffusers"
 
 
 class FeatureModality(StrEnum):
@@ -62,6 +63,12 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         display_name="Ideogram 4.6 dev (Tela · 排版与多图参考编辑)",
         modality=FeatureModality.IMAGE,
         default_steps=12,
+    ),
+    FeatureId.IMAGE_DIFFUSERS: FeatureSpec(
+        id=FeatureId.IMAGE_DIFFUSERS,
+        display_name="Diffusers 扩展生图 (Z-Image Turbo / Krea-2 Turbo FP8)",
+        modality=FeatureModality.IMAGE,
+        default_steps=9,
     ),
 }
 

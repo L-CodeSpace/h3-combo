@@ -56,8 +56,34 @@ export function readImageRecipe(value: unknown): ImageRecipe | undefined {
       decoder: "flux2-vae",
       canvas: "native",
       cleanup: "raw",
-      steps: raw.steps === 6 ? 6 : 12,
+      steps: typeof raw.steps === "number" ? raw.steps : 12,
       snapback: raw.snapback === "off" ? "off" : "on",
+    };
+  }
+  if (model === "z-image-turbo") {
+    return {
+      model: "z-image-turbo",
+      encoder: "qwen3-4b",
+      attention: "dense",
+      spectral: "off",
+      decoder: "z-image-vae",
+      canvas: "native",
+      cleanup: "raw",
+      steps: typeof raw.steps === "number" ? raw.steps : 9,
+      snapback: "off",
+    };
+  }
+  if (model === "krea-2-turbo") {
+    return {
+      model: "krea-2-turbo",
+      encoder: "qwen3vl-4b-fp8",
+      attention: "dense",
+      spectral: "off",
+      decoder: "krea2-vae",
+      canvas: "native",
+      cleanup: "raw",
+      steps: typeof raw.steps === "number" ? raw.steps : 8,
+      snapback: "off",
     };
   }
   const {

@@ -18,7 +18,12 @@ interface SwitchAnalysis {
   showQuickUseResident: boolean;
 }
 
+function isDiffusersModelId(modelId: string): boolean {
+  return modelId === "z-image-turbo" || modelId === "krea-2-turbo";
+}
+
 function estimateBackboneEta(modelId: string, sampler?: string): string {
+  if (isDiffusersModelId(modelId)) return "15–25 秒";
   if (modelId === "ideogram-4.6") return "30–35 秒";
   if (modelId === "tela-image-w4a8") return "20–35 秒";
   if (modelId === "tela-image") return "22–55 秒";
@@ -56,6 +61,21 @@ function analyzeBackboneSwitch(
   parked: boolean
 ): SwitchAnalysis | null {
   if (!resident || !target) return null;
+
+  const resIsDiffusers = isDiffusersModelId(resident.model_id);
+  const tgtIsDiffusers = isDiffusersModelId(target.modelId);
+  if (resIsDiffusers || tgtIsDiffusers) {
+    if (resident.model_id === target.modelId) return null;
+    const eta = estimateBackboneEta(target.modelId, target.sampler);
+    return {
+      severity: "warning",
+      title: `将跨引擎切换：${resident.short_label} → ${target.shortLabel}`,
+      detail: tgtIsDiffusers
+        ? `自动热停泊 Tela 显存并拉起隔离 PyTorch/Diffusers 子进程，预计约 ${eta}`
+        : `将先关闭 Diffusers 子进程以 100% 归还显存，再恢复/载入 Tela（约 ${eta}）`,
+      showQuickUseResident: true,
+    };
+  }
 
   const resIsIdeogram = resident.model_id === "ideogram-4.6";
   const tgtIsIdeogram =
@@ -177,13 +197,19 @@ export function imageRecipeToSwitchTarget(
 ): BackboneSwitchTarget | null {
   if (!recipe) return null;
   const isIdeogram = recipe.model === "ideogram-4.6";
+  let shortLabel = "H3-Image";
+  if (isIdeogram) {
+    shortLabel = "Ideogram 4.6";
+  } else if (recipe.model === "tela-image-w4a8") {
+    shortLabel = "H3-Image INT4";
+  } else if (recipe.model === "z-image-turbo") {
+    shortLabel = "Z-Image Turbo";
+  } else if (recipe.model === "krea-2-turbo") {
+    shortLabel = "Krea-2 Turbo FP8";
+  }
   return {
     modelId: recipe.model,
-    shortLabel: isIdeogram
-      ? "Ideogram 4.6"
-      : recipe.model === "tela-image-w4a8"
-        ? "H3-Image INT4"
-        : "H3-Image",
+    shortLabel,
     isIdeogram,
   };
 }

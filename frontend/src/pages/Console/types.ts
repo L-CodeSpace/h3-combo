@@ -8,7 +8,7 @@ type HardwareTier =
   | "CUSTOM_CUDA"
   | "MOCK_DEV";
 
-type FeatureId = "video_tela" | "image_t2i" | "image_ideogram";
+type FeatureId = "video_tela" | "image_t2i" | "image_ideogram" | "image_diffusers";
 
 export type QualityPreset = "480p" | "720p" | "1080p" | "1k" | "2k" | "4k";
 
@@ -251,14 +251,23 @@ export type RecipeField =
 export type VideoRecipe = Record<RecipeField, string>;
 
 export interface ImageRecipe {
-  model: "tela-image" | "tela-image-w4a8" | "ideogram-4.6";
-  encoder: "text-w4a8" | "qwen3vl-8b-int8";
+  model:
+    | "tela-image"
+    | "tela-image-w4a8"
+    | "ideogram-4.6"
+    | "z-image-turbo"
+    | "krea-2-turbo";
+  encoder:
+    | "text-w4a8"
+    | "qwen3vl-8b-int8"
+    | "qwen3-4b"
+    | "qwen3vl-4b-fp8";
   attention: "dense" | "spark";
   spectral: "off" | "on";
-  decoder: "h3-image-fp16" | "flux2-vae";
+  decoder: "h3-image-fp16" | "flux2-vae" | "z-image-vae" | "krea2-vae";
   canvas: "native" | "min-4mp";
   cleanup: "raw" | "flat";
-  steps: 6 | 12;
+  steps: number;
   snapback: "on" | "off";
 }
 
@@ -280,6 +289,8 @@ export interface RecipeCatalog {
   image_int4_quality?: ImageRecipe;
   image_int4_balanced?: ImageRecipe;
   image_ideogram: ImageRecipe;
+  image_z_image_turbo?: ImageRecipe;
+  image_krea2_turbo?: ImageRecipe;
   image_spark_min_pixels: number;
   image_fast_large_pixels: number;
   default_tela: VideoRecipe;

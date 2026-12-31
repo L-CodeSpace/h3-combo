@@ -78,7 +78,11 @@ import {
   BatchCountPicker,
 } from "./WorkbenchPrimitives";
 
-export type ImageModelFamily = "tela-image" | "ideogram-4.6";
+export type ImageModelFamily =
+  | "tela-image"
+  | "ideogram-4.6"
+  | "z-image-turbo"
+  | "krea-2-turbo";
 
 export interface TelaImageDraft extends NoiseDraft {
   modelFamily: ImageModelFamily;
@@ -181,6 +185,9 @@ export function TelaImageTab({
     };
   }, [refPreviews]);
   const isIdeogram = modelFamily === "ideogram-4.6";
+  const isZImage = modelFamily === "z-image-turbo";
+  const isKrea2 = modelFamily === "krea-2-turbo";
+  const isDiffusers = isZImage || isKrea2;
   const queue = system?.queue;
   const pixels = width * height;
   const canSpark = Boolean(catalog && pixels >= catalog.image_spark_min_pixels);
@@ -197,6 +204,10 @@ export function TelaImageTab({
           snapback: snapback ? "on" : "off",
         }
       : undefined;
+  } else if (isZImage) {
+    recipe = catalog?.image_z_image_turbo;
+  } else if (isKrea2) {
+    recipe = catalog?.image_krea2_turbo;
   } else {
     const baseFast = fast;
     const targetModel = imageQuant === "int4" ? "tela-image-w4a8" : "tela-image";
@@ -220,7 +231,12 @@ export function TelaImageTab({
 
   const prompt = draft.prompt.trim();
   const hasRefs = isIdeogram && refFiles.length > 0;
-  const effectiveSteps = isIdeogram ? (steps ?? 12) : 6;
+  const defaultDiffusersSteps = isZImage ? 9 : 8;
+  const effectiveSteps = isIdeogram
+    ? (steps ?? 12)
+    : isDiffusers
+      ? (steps ?? defaultDiffusersSteps)
+      : 6;
 
   let problem = "";
   if (!recipe || !catalog) {
@@ -240,6 +256,15 @@ export function TelaImageTab({
     if (!problem) {
       problem = noiseProblem(draft, system?.hardware, count, false);
     }
+  } else if (isDiffusers) {
+    const label = isZImage ? "Z-Image Turbo" : "Krea-2 Turbo";
+    if (width < 512 || height < 512 || width > 2048 || height > 2048) {
+      problem = `${label} 单边尺寸范围 512～2048 px`;
+    } else if (width % 16 !== 0 || height % 16 !== 0) {
+      problem = `${label} 宽高必须为 16 的倍数`;
+    } else {
+      problem = noiseProblem(draft, system?.hardware, count, false);
+    }
   } else {
     if (pixels > 3552 * 4736) {
       problem = "MiniMax H3-Image 最大支持 16.82 MP，请缩小尺寸";
@@ -254,14 +279,23 @@ export function TelaImageTab({
 
   function switchFamily(nextFamily: ImageModelFamily) {
     if (nextFamily === modelFamily) return;
+    const nextIsDiffusers =
+      nextFamily === "z-image-turbo" || nextFamily === "krea-2-turbo";
     const nextStep =
-      nextFamily === "ideogram-4.6" ? IDEOGRAM_DIMENSION_STEP : DIMENSION_STEP;
+      nextFamily === "ideogram-4.6" || nextIsDiffusers
+        ? IDEOGRAM_DIMENSION_STEP
+        : DIMENSION_STEP;
+    const nextMin = nextIsDiffusers ? 512 : 256;
     const nextMax =
-      nextFamily === "ideogram-4.6" ? IDEOGRAM_DIM_MAX : IMAGE_DIM_MAX;
-    const nextW = snapToStep(width, nextStep, 256, nextMax);
-    const nextH = snapToStep(height, nextStep, 256, nextMax);
+      nextFamily === "ideogram-4.6"
+        ? IDEOGRAM_DIM_MAX
+        : nextIsDiffusers
+          ? 2048
+          : IMAGE_DIM_MAX;
+    const nextW = snapToStep(width, nextStep, nextMin, nextMax);
+    const nextH = snapToStep(height, nextStep, nextMin, nextMax);
     const nextStrength =
-      nextFamily === "ideogram-4.6" && draft.strength > 0 && draft.strength < 100
+      nextFamily !== "tela-image" && draft.strength > 0 && draft.strength < 100
         ? 0
         : draft.strength;
     onChange({
@@ -358,7 +392,7 @@ export function TelaImageTab({
           count,
           width,
           height,
-          steps: isIdeogram ? steps : null,
+          steps: isIdeogram || isDiffusers ? steps : null,
           reference_asset_ids: refAssetIds,
           match_ref_size: useMatchRef,
           remove_background: removeBackground,
@@ -442,7 +476,14 @@ export function TelaImageTab({
   function h3OptionRow<
     K extends "attention" | "spectral" | "canvas" | "cleanup",
   >(key: K, title: string, values: ReadonlyArray<ImageRecipe[K]>) {
-    if (!recipe || !catalog || recipe.model === "ideogram-4.6") return null;
+    if (
+      !recipe ||
+      !catalog ||
+      recipe.model === "ideogram-4.6" ||
+      recipe.model === "z-image-turbo" ||
+      recipe.model === "krea-2-turbo"
+    )
+      return null;
     const currentRecipe = recipe;
     return (
       <div className="flex items-start gap-2">
@@ -485,10 +526,10 @@ export function TelaImageTab({
             <button
               type="button"
               role="radio"
-              aria-checked={!isIdeogram}
+              aria-checked={modelFamily === "tela-image"}
               onClick={() => switchFamily("tela-image")}
               className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
-                !isIdeogram
+                modelFamily === "tela-image"
                   ? "border-primary bg-primary/8 ring-1 ring-primary/30"
                   : "border-border bg-muted/20 hover:bg-muted/40"
               }`}
@@ -500,7 +541,7 @@ export function TelaImageTab({
                 </span>
               </div>
               <span className="text-[11px] text-muted-foreground">
-                PDD 6 步极速文生图 · 原生最高 16.82 MP · 支持 SLERP 变体
+                Tela PDD 6 步极速 · 最高 16.82 MP · 支持 SLERP 变体
               </span>
             </button>
 
@@ -522,12 +563,70 @@ export function TelaImageTab({
                 </span>
               </div>
               <span className="text-[11px] text-muted-foreground">
-                9.3B INT8 · 精准海报文字 + 1–4 张参考图 --snapback 锁背景编辑
+                Tela 9.3B INT8 · 精准海报文字 + 1–4 张参考图 --snapback 编辑
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={isZImage}
+              onClick={() => switchFamily("z-image-turbo")}
+              className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
+                isZImage
+                  ? "border-primary bg-primary/8 ring-1 ring-primary/30"
+                  : "border-border bg-muted/20 hover:bg-muted/40"
+              }`}
+            >
+              <div className="flex w-full items-center justify-between gap-2">
+                <span className="text-sm font-semibold">Z-Image Turbo</span>
+                <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                  6B · 免 Token
+                </span>
+              </div>
+              <span className="text-[11px] text-muted-foreground">
+                通义 S3-DiT + Qwen3-4B · 9 步极速 + 强中英文排版 · Apache 2.0
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={isKrea2}
+              onClick={() => switchFamily("krea-2-turbo")}
+              className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
+                isKrea2
+                  ? "border-primary bg-primary/8 ring-1 ring-primary/30"
+                  : "border-border bg-muted/20 hover:bg-muted/40"
+              }`}
+            >
+              <div className="flex w-full items-center justify-between gap-2">
+                <span className="text-sm font-semibold">Krea-2 Turbo FP8</span>
+                <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
+                  12B FP8 · 免 Token
+                </span>
+              </div>
+              <span className="text-[11px] text-muted-foreground">
+                TorchAO FP8 W8A8 · 8 步高商业设计审美 · L4 原生 FP8 加速
               </span>
             </button>
           </div>
 
-          {!isIdeogram ? (
+          {isDiffusers ? (
+            <div className="flex items-start gap-2 rounded-xl border border-sky-500/30 bg-sky-500/[0.06] px-3 py-2.5 text-[11px] leading-relaxed text-sky-900 dark:text-sky-200">
+              <Info className="mt-0.5 size-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+              <div className="space-y-0.5">
+                <p className="font-medium">
+                  隔离 PyTorch/Diffusers 子进程运行（主服务保持零 PyTorch）
+                </p>
+                <p className="text-[10px] opacity-85">
+                  {isZImage
+                    ? "默认拉取 Tongyi-MAI/Z-Image-Turbo（免 HF_TOKEN，~16 GB BF16）；运行前自动热停泊 Tela 显存，切回 Tela 或空闲 180s 后自动结束子进程 100% 归还显存。"
+                    : "默认拉取 kavi-labs/Krea-2-Turbo-Diffusers-FP8（免 HF_TOKEN，~16.7 GiB TorchAO FP8 W8A8）；首次自动在隔离目录引导 diffusers/torchao，退出即 100% 归还显存。"}
+                </p>
+              </div>
+            </div>
+          ) : !isIdeogram ? (
             <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
               <div className="flex flex-wrap items-center gap-2">
                 <div
@@ -979,10 +1078,22 @@ export function TelaImageTab({
             mode="image"
             width={width}
             height={height}
-            step={isIdeogram ? IDEOGRAM_DIMENSION_STEP : DIMENSION_STEP}
-            maxDimOverride={isIdeogram ? IDEOGRAM_DIM_MAX : IMAGE_DIM_MAX}
+            step={
+              isIdeogram || isDiffusers
+                ? IDEOGRAM_DIMENSION_STEP
+                : DIMENSION_STEP
+            }
+            maxDimOverride={
+              isIdeogram
+                ? IDEOGRAM_DIM_MAX
+                : isDiffusers
+                  ? 2048
+                  : IMAGE_DIM_MAX
+            }
             presetsOverride={
-              isIdeogram ? IDEOGRAM_RESOLUTION_OPTIONS : undefined
+              isIdeogram || isDiffusers
+                ? IDEOGRAM_RESOLUTION_OPTIONS
+                : undefined
             }
             disabled={isIdeogram && matchRefSize && hasRefs}
             disabledHint="已开启「跟随首图尺寸」，将自动匹配第 1 张参考图的分辨率输出。"
@@ -1050,14 +1161,14 @@ export function TelaImageTab({
             open={advancedOpen}
             onOpenChange={setAdvancedOpen}
           >
-            {isIdeogram && (
+            {(isIdeogram || isDiffusers) && (
               <ParameterSlider
                 label="画面精细度（步数）"
                 value={steps}
-                autoValue={12}
-                autoLabel="自动 (12)"
+                autoValue={isIdeogram ? 12 : defaultDiffusersSteps}
+                autoLabel={`自动 (${isIdeogram ? 12 : defaultDiffusersSteps})`}
                 min={4}
-                max={24}
+                max={isIdeogram ? 24 : 16}
                 step={1}
                 snapStep
                 onChange={(nextSteps) =>
@@ -1070,7 +1181,7 @@ export function TelaImageTab({
             <TelaNoise
               value={draft}
               count={count}
-              slerpSupported={!isIdeogram}
+              slerpSupported={!isIdeogram && !isDiffusers}
               onChange={(patch) => onChange({ ...draft, ...patch })}
             />
           </AdvancedParamsCollapsible>

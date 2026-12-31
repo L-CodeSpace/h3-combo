@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from fastapi.responses import FileResponse
 from sse_starlette.sse import EventSourceResponse
 
-from h3_combo.benchmark_recipes import RecipeCatalog
+from h3_combo.benchmark_recipes import RecipeCatalog, is_diffusers_image_model
 from h3_combo.catalog import FeatureId, QualityPreset
 from h3_combo.config import EngineMode
 from h3_combo.pipelines.dynamic_prompts import expand_dynamic_prompts, has_dynamic_syntax
@@ -137,7 +137,10 @@ def submit_tela_images(
     """
     recipe = body.resolved_recipe
     is_ideogram = recipe.model == "ideogram-4.6"
-    _check_tela_variation(container, body.variation_strength, is_ideogram=is_ideogram)
+    is_diffusers = is_diffusers_image_model(recipe.model)
+    _check_tela_variation(
+        container, body.variation_strength, is_ideogram=is_ideogram or is_diffusers
+    )
 
     ref_paths = (
         resolve_assets_or_404(container, body.reference_asset_ids)
@@ -157,7 +160,12 @@ def submit_tela_images(
     noise_list = body.noise_batch(body.count)
     expanded_prompts, dynamic_meta = _resolve_batch_prompts(body, noise_list)
 
-    feature_id = FeatureId.IMAGE_IDEOGRAM if is_ideogram else FeatureId.IMAGE_T2I
+    if is_diffusers:
+        feature_id = FeatureId.IMAGE_DIFFUSERS
+    elif is_ideogram:
+        feature_id = FeatureId.IMAGE_IDEOGRAM
+    else:
+        feature_id = FeatureId.IMAGE_T2I
     with model_admission(container, tela=True):
         try:
             return [
