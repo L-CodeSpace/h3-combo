@@ -1,6 +1,6 @@
 [project]
 name = "h3-combo"
-version = "0.8.2"
+version = "0.8.3"
 description = "基于 Tela 原生 C++/CUDA 引擎的 MiniMax-H3 (pi-H3 1.5 / H3-Image) 与 Ideogram 4.6 零 PyTorch 生成套件"
 readme = "README.md"
 authors = [

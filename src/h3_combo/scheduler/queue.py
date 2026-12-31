@@ -1236,11 +1236,16 @@ class VramPriorityJobQueue:
             )
             running_feature = running_rec.feature_id if running_rec is not None else None
             tela_active = self.tela_active
-            resident = bool(self._tela.key) if tela_active else self._tela.ready
-            parked = (not tela_active) and self._tela.parked
+            running_tela = running_rec is not None and running_rec.tela_recipe is not None
+            resident = (
+                True
+                if running_tela
+                else (bool(self._tela.key) if tela_active else self._tela.ready)
+            )
+            parked = (not tela_active) and (not running_tela) and self._tela.parked
             remaining = self._tela.idle_remaining_s if (resident and not tela_active) else None
             resident_model: ResidentModelInfo | None = None
-            if tela_active and running_rec is not None and running_rec.tela_recipe is not None:
+            if running_tela and running_rec is not None and running_rec.tela_recipe is not None:
                 raw_mode = running_rec.payload.get("mode")
                 resident_model = _build_resident_model_info(
                     running_rec.tela_recipe,
@@ -1275,12 +1280,17 @@ class VramPriorityJobQueue:
                 else None
             )
             tela_active = self.tela_active
-            resident = bool(self._tela.key) if tela_active else self._tela.ready
-            parked = (not tela_active) and self._tela.parked
+            running_tela = running_rec is not None and running_rec.tela_recipe is not None
+            resident = (
+                True
+                if running_tela
+                else (bool(self._tela.key) if tela_active else self._tela.ready)
+            )
+            parked = (not tela_active) and (not running_tela) and self._tela.parked
             active_recipe: VideoRecipe | ImageRecipe | None = None
             active_vmode: Literal["t2v", "fl2va", "ref2va"] | None = None
             short_label: str | None = None
-            if tela_active and running_rec is not None and running_rec.tela_recipe is not None:
+            if running_tela and running_rec is not None and running_rec.tela_recipe is not None:
                 active_recipe = running_rec.tela_recipe
                 raw_mode = running_rec.payload.get("mode")
                 active_vmode = raw_mode if raw_mode in ("t2v", "fl2va", "ref2va") else None

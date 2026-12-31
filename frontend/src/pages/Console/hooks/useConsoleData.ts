@@ -73,22 +73,27 @@ export function useConsoleData() {
     return () => window.clearTimeout(timer);
   }, [systemStatus, refreshAll]);
 
-  // 订阅服务器全局活动流，任务回到空闲时刷新硬件与队列状态
+  // 订阅服务器全局活动流：阶段切换（如空闲→推理、推理→空闲）立即刷新显存与模型分布
   useEffect(() => {
     const unsubscribe = subscribeActivityEvents((snap) => {
       setActivity(snap);
       const prevPhase = prevPhaseRef.current;
       prevPhaseRef.current = snap.overall_phase;
-      if (
-        prevPhase !== null &&
-        prevPhase !== snap.overall_phase &&
-        snap.overall_phase === "idle"
-      ) {
+      if (prevPhase !== null && prevPhase !== snap.overall_phase) {
         void refreshAll(true);
       }
     });
     return unsubscribe;
   }, [refreshAll]);
+
+  // 任务执行期间每 5 秒刷新一次实时显存与模型分布（无需手动点刷新）
+  useEffect(() => {
+    if (!activity || activity.overall_phase === "idle") return;
+    const interval = window.setInterval(() => {
+      void refreshAll(true);
+    }, 5000);
+    return () => window.clearInterval(interval);
+  }, [activity?.overall_phase, refreshAll]);
 
   const handleUpdatePromptLlm = useCallback(
     async (payload: PromptLlmConfigUpdatePayload) => {
