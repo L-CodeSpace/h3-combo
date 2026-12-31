@@ -26,6 +26,7 @@ PrewarmSource = Literal["auto", "manual"]
 
 DEFAULT_MIN_FREE_RAM_BYTES: int = 12 * 2**30
 DEFAULT_MANUAL_MIN_AVAILABLE_RAM_BYTES: int = 8 * 2**30
+DEFAULT_MANUAL_CACHE_BUDGET_BYTES: int = 21 * 2**30
 DEFAULT_MANUAL_SKIP_HOT_RATIO: float = 0.90
 DEFAULT_CHUNK_BYTES: int = 8 * 1024 * 1024
 DEFAULT_BUSY_CHUNK_BYTES: int = 4 * 1024 * 1024
@@ -239,6 +240,7 @@ class WeightPageCachePrewarmer:
         enabled: bool | None = None,
         min_free_ram_bytes: int = DEFAULT_MIN_FREE_RAM_BYTES,
         manual_min_available_ram_bytes: int = DEFAULT_MANUAL_MIN_AVAILABLE_RAM_BYTES,
+        manual_cache_budget_bytes: int = DEFAULT_MANUAL_CACHE_BUDGET_BYTES,
         chunk_bytes: int = DEFAULT_CHUNK_BYTES,
         chunk_sleep_s: float = DEFAULT_CHUNK_SLEEP_S,
         dedup_ttl_s: float = DEFAULT_DEDUP_TTL_S,
@@ -253,6 +255,7 @@ class WeightPageCachePrewarmer:
         self._enabled = (os.name == "posix" and not mock) if enabled is None else bool(enabled)
         self._min_free_ram_bytes = max(0, int(min_free_ram_bytes))
         self._manual_min_available_ram_bytes = max(0, int(manual_min_available_ram_bytes))
+        self._manual_cache_budget_bytes = max(0, int(manual_cache_budget_bytes))
         self._chunk_bytes = max(4096, int(chunk_bytes))
         self._chunk_sleep_s = max(0.0, float(chunk_sleep_s))
         self._dedup_ttl_s = max(0.0, float(dedup_ttl_s))
@@ -649,6 +652,12 @@ class WeightPageCachePrewarmer:
             except OSError:
                 continue
 
+        # 手动页缓存预载采用 DiT 优先窗口预算（默认 21 GiB 贴合 Colab L4 有效页缓存窗口）：
+        # 先读轻量适配器/小文件，最后读 19.5 GiB 核心 DiT，防止后续大文件将 DiT 顶出 LRU。
+        dit_focused = False
+        if source == "manual" and valid_entries:
+            valid_entries, dit_focused = self._prioritize_manual_entries(valid_entries)
+
         total_bytes = sum(sz for _, sz, _ in valid_entries)
         with self._lock:
             if self._is_superseded_or_stopped_locked(gen):
@@ -660,7 +669,8 @@ class WeightPageCachePrewarmer:
             self._bytes_total = total_bytes
             self._bytes_done = 0
             if source == "manual":
-                self._message = f"正在后台预载 {label} 到内存…"
+                scope_hint = "核心 DiT 主干" if dit_focused else "全部权重"
+                self._message = f"正在后台预载 {label}（{scope_hint}）到内存…"
 
         # 手动预载前先用 POSIX_FADV_DONTNEED 腾出其他非共享旧模型的过期页缓存，
         # 避免 Linux 2-list LRU 在低 free RAM 下优先淘汰刚单次顺序读入的新模型页（自驱逐）。
@@ -751,13 +761,14 @@ class WeightPageCachePrewarmer:
         elapsed = max(0.001, self._clock() - t0)
         with self._lock:
             if not self._is_superseded_or_stopped_locked(gen) and source == "manual":
+                scope_hint = "核心 DiT" if dit_focused else "权重"
                 if warmed_bytes > 0:
                     self._message = (
-                        f"{label} 已载入内存（补读 {warmed_bytes / 2**30:.2f} GiB，"
+                        f"{label} {scope_hint}已载入内存（补读 {warmed_bytes / 2**30:.2f} GiB，"
                         f"耗时 {elapsed:.1f}s）"
                     )
                 elif skipped_hot > 0:
-                    self._message = f"{label} 权重已全部在内存中，无需重复读盘"
+                    self._message = f"{label} {scope_hint}已全部在内存中，无需重复读盘"
                 else:
                     self._message = f"{label} 内存预载已完成"
         if warmed_bytes > 0:
@@ -770,6 +781,48 @@ class WeightPageCachePrewarmer:
                 elapsed,
             )
 
+    @staticmethod
+    def _is_dit_weight_name(name: str) -> bool:
+        low = name.lower()
+        return any(
+            token in low
+            for token in (
+                "fl2va",
+                "ref2va",
+                "image_pruned",
+                "ideogram",
+                "singularity",
+                "relayvsr_x2",
+                "dit",
+            )
+        )
+
+    def _prioritize_manual_entries(
+        self,
+        entries: list[tuple[Path, int, str]],
+    ) -> tuple[list[tuple[Path, int, str]], bool]:
+        """按 Colab ~21 GiB 有效页缓存窗口裁剪并排序：小文件先读、核心 DiT 最后读。"""
+        dit_items = [item for item in entries if self._is_dit_weight_name(item[2])]
+        other_items = [item for item in entries if not self._is_dit_weight_name(item[2])]
+        budget = self._manual_cache_budget_bytes
+        total = sum(sz for _, sz, _ in entries)
+        if budget <= 0 or total <= budget or not dit_items:
+            # 整包在窗口内：非 DiT 先读、DiT 放最后（保住最慢主干在 LRU 头部）
+            ordered = sorted(other_items, key=lambda x: x[1]) + sorted(
+                dit_items, key=lambda x: x[1]
+            )
+            return ordered, False
+
+        # 整包超过窗口（如 39 GiB π-H3）：优先保住全部核心 DiT，余量塞入轻量适配器/小 VAE
+        selected_dit = sorted(dit_items, key=lambda x: x[1])
+        used = sum(sz for _, sz, _ in selected_dit)
+        selected_other: list[tuple[Path, int, str]] = []
+        for item in sorted(other_items, key=lambda x: x[1]):
+            if used + item[1] <= budget:
+                selected_other.append(item)
+                used += item[1]
+        return selected_other + selected_dit, True
+
     def _evict_other_models_page_cache(self, keep_paths: set[Path]) -> int:
         """在 Linux 上用 POSIX_FADV_DONTNEED 释放非目标模型的旧页缓存，防止手动预载自驱逐。"""
         fadvise = getattr(os, "posix_fadvise", None)
@@ -781,6 +834,7 @@ class WeightPageCachePrewarmer:
                 FAST_TELA,
                 IDEOGRAM_DEFAULT,
                 IMAGE_QUALITY,
+                QUALITY_INT4_TELA,
                 QUALITY_RELAY_TELA,
                 QUALITY_TELA,
                 REF2VA_DEFAULT,
@@ -791,6 +845,7 @@ class WeightPageCachePrewarmer:
                 IMAGE_QUALITY,
                 IDEOGRAM_DEFAULT,
                 QUALITY_TELA,
+                QUALITY_INT4_TELA,
                 QUALITY_RELAY_TELA,
                 FAST_TELA,
                 REF2VA_DEFAULT,

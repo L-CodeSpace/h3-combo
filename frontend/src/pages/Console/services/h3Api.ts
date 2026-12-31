@@ -1,5 +1,4 @@
 import type {
-  ArtifactSearchResponse,
   AssetRecord,
   BatchDeleteJobsResponse,
   BatchFl2vaRequest,
@@ -236,10 +235,22 @@ export async function getModelResidency(): Promise<ModelResidencyResponse> {
 }
 
 export async function prewarmModelToRam(
+  modelId: string,
+  mode: "auto" | "page_cache" | "warm_park" = "auto"
+): Promise<ModelResidencyResponse> {
+  const qs = mode !== "auto" ? `?mode=${encodeURIComponent(mode)}` : "";
+  const { data } = await apiRequest<ModelResidencyResponse>(
+    `/system/models/${encodeURIComponent(modelId)}/prewarm${qs}`,
+    { method: "POST" }
+  );
+  return data;
+}
+
+export async function evictParkedModel(
   modelId: string
 ): Promise<ModelResidencyResponse> {
   const { data } = await apiRequest<ModelResidencyResponse>(
-    `/system/models/${encodeURIComponent(modelId)}/prewarm`,
+    `/system/models/${encodeURIComponent(modelId)}/evict`,
     { method: "POST" }
   );
   return data;
@@ -522,50 +533,6 @@ export async function listServerJobs(params?: {
   }
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   const { data } = await apiRequest<JobListResponse>(`/jobs${suffix}`);
-  return data;
-}
-
-export async function searchServerArtifacts(params?: {
-  limit?: number;
-  offset?: number;
-  job_id?: string | null;
-  media_type?: "all" | "image" | "video";
-  started_after?: number | null;
-  started_before?: number | null;
-  owner_id?: string | null;
-  q?: string | null;
-}): Promise<ArtifactSearchResponse> {
-  const qs = new URLSearchParams();
-  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
-  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
-  if (params?.job_id && params.job_id.trim()) {
-    qs.set("job_id", params.job_id.trim());
-  }
-  if (params?.media_type && params.media_type !== "all") {
-    qs.set("media_type", params.media_type);
-  }
-  if (
-    typeof params?.started_after === "number" &&
-    Number.isFinite(params.started_after)
-  ) {
-    qs.set("started_after", String(params.started_after));
-  }
-  if (
-    typeof params?.started_before === "number" &&
-    Number.isFinite(params.started_before)
-  ) {
-    qs.set("started_before", String(params.started_before));
-  }
-  if (params?.owner_id && params.owner_id.trim()) {
-    qs.set("owner_id", params.owner_id.trim());
-  }
-  if (params?.q && params.q.trim()) {
-    qs.set("q", params.q.trim());
-  }
-  const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  const { data } = await apiRequest<ArtifactSearchResponse>(
-    `/artifacts${suffix}`
-  );
   return data;
 }
 

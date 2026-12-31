@@ -16,6 +16,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  type AlphaBackdropMode,
+  BACKDROP_OPTIONS,
+  CHECKERBOARD_STAGE_STYLE,
+} from "../services/backdropPresets";
 import { buildVersionedMediaUrl } from "../services/mediaCache";
 
 export interface CompareImageArtifact {
@@ -40,48 +45,7 @@ interface ImageCompareModalProps {
   right: CompareSideData | null;
 }
 
-type CompareBackdropMode = "checkerboard" | "black" | "white" | "chroma";
-
-const BACKDROP_OPTIONS: ReadonlyArray<{
-  id: CompareBackdropMode;
-  label: string;
-  swatchClass: string;
-  swatchStyle?: CSSProperties;
-}> = [
-  {
-    id: "checkerboard",
-    label: "棋盘格",
-    swatchClass: "border border-border/80",
-    swatchStyle: {
-      backgroundColor: "#e2e8f0",
-      backgroundImage:
-        "conic-gradient(#94a3b8 90deg, transparent 90deg 180deg, #94a3b8 180deg 270deg, transparent 270deg)",
-      backgroundSize: "6px 6px",
-    },
-  },
-  {
-    id: "black",
-    label: "纯黑",
-    swatchClass: "bg-black border border-white/30",
-  },
-  {
-    id: "white",
-    label: "纯白",
-    swatchClass: "bg-white border border-border",
-  },
-  {
-    id: "chroma",
-    label: "绿幕",
-    swatchClass: "bg-[#00b140] border border-emerald-900/30",
-  },
-];
-
-const CHECKERBOARD_STAGE_STYLE: CSSProperties = {
-  backgroundColor: "var(--muted)",
-  backgroundImage:
-    "conic-gradient(rgba(148,163,184,0.34) 90deg, transparent 90deg 180deg, rgba(148,163,184,0.34) 180deg 270deg, transparent 270deg)",
-  backgroundSize: "18px 18px",
-};
+type CompareBackdropMode = AlphaBackdropMode;
 
 function clampPct(val: number): number {
   return Math.max(0, Math.min(100, val));

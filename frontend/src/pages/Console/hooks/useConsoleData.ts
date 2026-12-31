@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   cancelModelPrewarm,
+  evictParkedModel,
   getModelResidency,
   getPromptLlmConfig,
   getSystemStatus,
@@ -146,6 +147,21 @@ export function useConsoleData() {
     }
   }, []);
 
+  const handleEvictParkedModel = useCallback(
+    async (modelId: string, shortLabel: string) => {
+      try {
+        const updated = await evictParkedModel(modelId);
+        setModelResidency(updated);
+        toast.success(`已释放 ${shortLabel} 的热停泊内存`);
+        void refreshAll(true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "释放热停泊模型失败";
+        toast.error(`释放 ${shortLabel} 失败`, { description: msg });
+      }
+    },
+    [refreshAll]
+  );
+
   const handleUpdatePromptLlm = useCallback(
     async (payload: PromptLlmConfigUpdatePayload) => {
       try {
@@ -174,5 +190,6 @@ export function useConsoleData() {
     handleUpdatePromptLlm,
     handlePrewarmModel,
     handleCancelPrewarm,
+    handleEvictParkedModel,
   };
 }

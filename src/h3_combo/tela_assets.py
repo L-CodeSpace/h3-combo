@@ -586,6 +586,23 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
         ),
     ),
     WeightBundle(
+        bundle_id="pih3_int4",
+        name="π-H3 1.5 INT4 轻量极速切换（10.97 GiB）",
+        description=(
+            "10.97 GiB INT4 视频主干（冷载快约 2 倍、热停泊仅占约 11.5 GiB 内存，"
+            "支持与生图模型同时热停泊 6 秒秒切，按需下载）"
+        ),
+        category="video",
+        weights=(
+            ("diffusion_models", INT4),
+            ("text_encoders", TEXT_INT4),
+            ("loras", PI_VAE[4]),
+            ("vae", AUDIO),
+            ("vae", VIDEO),
+            ("vae", VIDEO_FP16),
+        ),
+    ),
+    WeightBundle(
         bundle_id="ref2va",
         name="MiniMax-H3 Ref2VA 多图与视频参考生视频",
         description=(

@@ -13,8 +13,11 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+
+import psutil
 
 from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
 from h3_combo.pipelines.media_io import (
@@ -301,7 +304,8 @@ def _worker(
                     )
 
                 first_prepared = None
-                while first_prepared is None:
+                warm_park_case: Any = None
+                while first_prepared is None and warm_park_case is None:
                     first_req = channel.recv()
                     if first_req is None:
                         return
@@ -310,9 +314,31 @@ def _worker(
                             ("parked", {"parked": False, "unload_s": 0.0}, None, None, None)
                         )
                         continue
+                    if (
+                        isinstance(first_req, tuple)
+                        and len(first_req) >= 2
+                        and first_req[0] == "warm_park"
+                    ):
+                        warm_recipe = first_req[1]
+                        warm_w = 1024 if isinstance(warm_recipe, ImageRecipe) else 832
+                        warm_h = 1024 if isinstance(warm_recipe, ImageRecipe) else 480
+                        warm_park_case = _build_case(
+                            warm_recipe,
+                            warm_w,
+                            warm_h,
+                            3.0,
+                            True,
+                            warm_recipe.steps,
+                            audio_mode="generate",
+                        )
+                        break
                     first_prepared = _prepare_request(first_req)
 
-                first_case = first_prepared[0]
+                if warm_park_case is not None:
+                    first_case = warm_park_case
+                else:
+                    assert first_prepared is not None
+                    first_case = first_prepared[0]
                 with native_session(
                     binary, folder / "models", first_case, report, progress, hf_token=hf_token
                 ) as engine:
@@ -322,6 +348,26 @@ def _worker(
                     last_checkpoint = first_case.checkpoint
                     pending: Any = first_prepared
                     first_prepared = None
+                    if warm_park_case is not None:
+                        ok, unload_s = current.park_vram()
+                        parked = ok
+                        count = 1
+                        channel.send(
+                            (
+                                "warm_parked",
+                                {
+                                    "parked": ok,
+                                    "load_s": round(float(report.get("load_s") or 0.0), 3),
+                                    "unload_s": unload_s,
+                                    "fetch_s": round(float(report.get("fetch_s") or 0.0), 3),
+                                    "runtime_prep_s": runtime_prep_s,
+                                    "_runtime_cache": runtime_cache_payload,
+                                },
+                                None,
+                                None,
+                                None,
+                            )
+                        )
                     while True:
                         if pending is None:
                             request = channel.recv()
@@ -638,6 +684,76 @@ class TelaSession:
             process.start()
             self._process = process
 
+    @staticmethod
+    def _receive_warm_park(
+        channel: Connection,
+        cancel: threading.Event,
+        start: float,
+        notify: SessionNotify,
+    ) -> dict[str, Any]:
+        while True:
+            if cancel.is_set():
+                raise InterruptedError("热停泊预载已取消")
+            if time.monotonic() - start > 1800:
+                raise TimeoutError("热停泊预载超时")
+            if not channel.poll(0.15):
+                continue
+            packet = channel.recv()
+            kind, result, fraction = packet[0], packet[1], packet[2]
+            if kind == "progress":
+                notify(str(result), fraction, None, None)
+                continue
+            if kind == "error":
+                raise RuntimeError(str(result))
+            if kind == "warm_parked" and isinstance(result, dict):
+                if not result.get("parked"):
+                    raise RuntimeError("tela_free_vram 热停泊未成功")
+                return result
+            raise RuntimeError("Tela 热停泊预载返回无效响应")
+
+    def warm_park(
+        self,
+        recipe: Recipe,
+        cancel: threading.Event,
+        notify: SessionNotify,
+        *,
+        video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None,
+    ) -> dict[str, Any]:
+        """在 GPU 空闲时拉起目标模型并立即调用 tela_free_vram 热停泊入 RAM（不生成产物）。"""
+        start = time.monotonic()
+        image = isinstance(recipe, ImageRecipe)
+        is_ideogram = isinstance(recipe, ImageRecipe) and recipe.model == "ideogram-4.6"
+        relay_x2 = isinstance(recipe, VideoRecipe) and recipe.upscaler == "relayvsr-x2"
+        key: tuple[Any, ...] = (is_ideogram, relay_x2, False)
+        init_params: dict[str, Any] = {
+            "hf_token": self.hf_token,
+            "tela_cache_dir": _owner_cache_dir(self.cache_dir, None),
+            "need_slerp": False,
+            "cached_runtime": self._runtime_cache.get(False),
+        }
+        try:
+            self.close()
+            notify(f"正在预热载入 {recipe.label} 并热停泊到内存…", 0.05, None, None)
+            self._start(recipe, init_params)
+            channel = self._channel
+            assert channel and self._scratch
+            channel.send(("warm_park", recipe))
+            result = self._receive_warm_park(channel, cancel, start, notify)
+        except Exception:
+            self.close(abort=True)
+            raise
+        rt_cache = result.pop("_runtime_cache", None)
+        if isinstance(rt_cache, dict) and rt_cache.get("binary"):
+            self._runtime_cache[False] = rt_cache
+        self.key = key
+        self.active_recipe = recipe
+        self.active_video_mode = None if image else video_mode
+        self._parked = True
+        self._parked_at = time.monotonic()
+        self.last_used = self._parked_at
+        result["total_s"] = round(self._parked_at - start, 3)
+        return result
+
     def generate(
         self,
         recipe: Recipe,
@@ -770,3 +886,489 @@ class TelaSession:
                 result["prev_unload_s"] = prev_unload_s
             result["total_s"] = round(self.last_used - start, 4)
             return result
+
+
+PoolSlotKey = tuple[str, str, str]
+
+DEFAULT_POOL_RAM_BUDGET_GIB: float = 34.0
+DEFAULT_POOL_MIN_AVAILABLE_RAM_GIB: float = 12.0
+DEFAULT_POOL_MAX_PARKED: int = 2
+DEFAULT_PARKED_IDLE_S: int = 1200
+
+
+def pool_slot_key(recipe: Recipe) -> PoolSlotKey:
+    """将配方映射为多进程热停泊池的唯一槽位键 (process_group, backbone, decoder_kind)。"""
+    if isinstance(recipe, ImageRecipe):
+        if recipe.model == "ideogram-4.6":
+            return ("ideogram", "ideogram-4.6", "vae")
+        return ("h3", "tela-image", "vae")
+    proc_group = "h3_relay" if recipe.upscaler == "relayvsr-x2" else "h3"
+    dec_kind = "dwd" if recipe.decoder == "dwd" else "vae"
+    return (proc_group, recipe.model, dec_kind)
+
+
+def estimate_slot_parked_ram_gib(recipe: Recipe) -> float:
+    """估算单个模型经 tela_free_vram 热停泊至主机内存后占用的进程 RAM（GiB）。"""
+    if isinstance(recipe, ImageRecipe):
+        return 10.0 if recipe.model == "ideogram-4.6" else 20.0
+    if recipe.upscaler == "relayvsr-x2":
+        return 25.0
+    if recipe.model in ("tela-w4a8", "tela-ref2va-w4a8"):
+        return 11.5
+    if recipe.model == "tela-ref2va-int8":
+        return 21.0
+    return 20.0
+
+
+def _is_tight_vram_job(recipe: Recipe, size: tuple[int, int]) -> bool:
+    """高显存峰值任务（22.5 GiB L4 下需收缩多余停泊进程的 0.21 GiB CUDA 上下文）。"""
+    if isinstance(recipe, ImageRecipe):
+        return recipe.model != "ideogram-4.6" and (size[0] * size[1] > 4_200_000)
+    if recipe.upscaler == "relayvsr-x2":
+        return True
+    return recipe.model == "tela-ref2va-int8"
+
+
+def _is_cuda_oom_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "out of memory",
+            "cuda_error_out_of_memory",
+            "cudamalloc",
+            "cuda error 2",
+            "oom",
+        )
+    )
+
+
+def _default_available_ram_gib() -> float:
+    try:
+        return round(float(psutil.virtual_memory().available) / 2**30, 2)
+    except Exception:
+        return 32.0
+
+
+@dataclass(frozen=True)
+class ParkedSlotInfo:
+    """热停泊池中某个驻留主机内存的 Tela 子进程元信息。"""
+
+    slot_key: PoolSlotKey
+    recipe: Recipe
+    video_mode: Literal["t2v", "fl2va", "ref2va"] | None
+    est_ram_gib: float
+    parked_at: float
+    idle_remaining_s: float
+
+
+class TelaSessionPool:
+    """多子进程 Tela 显存热停泊池：1 活跃显存进程 + 1~2 主机内存热停泊进程（~6s 跨模型秒切）。"""
+
+    def __init__(
+        self,
+        idle_s: int,
+        *,
+        hf_token: str | None = None,
+        cache_dir: Path | None = None,
+        parked_idle_s: int = DEFAULT_PARKED_IDLE_S,
+        ram_budget_gib: float = DEFAULT_POOL_RAM_BUDGET_GIB,
+        min_available_ram_gib: float = DEFAULT_POOL_MIN_AVAILABLE_RAM_GIB,
+        max_parked: int = DEFAULT_POOL_MAX_PARKED,
+        available_ram_gib_fn: Callable[[], float] | None = None,
+        session_factory: Callable[[], TelaSession] | None = None,
+    ) -> None:
+        self._idle_s = idle_s
+        self.hf_token = hf_token
+        self.cache_dir = cache_dir
+        self.parked_idle_s = max(idle_s, int(parked_idle_s))
+        self.ram_budget_gib = max(0.0, float(ram_budget_gib))
+        self.min_available_ram_gib = max(0.0, float(min_available_ram_gib))
+        self.max_parked = max(0, int(max_parked))
+        self._available_ram_gib_fn = available_ram_gib_fn or _default_available_ram_gib
+        self._session_factory = session_factory or self._new_session
+        self._shared_runtime_cache: dict[bool, dict[str, Any]] = {}
+        self._active: TelaSession = self._session_factory()
+        self._parked_sessions: dict[PoolSlotKey, TelaSession] = {}
+
+    def _new_session(self) -> TelaSession:
+        sess = TelaSession(
+            self._idle_s,
+            hf_token=self.hf_token,
+            cache_dir=self.cache_dir,
+        )
+        sess._runtime_cache.update(self._shared_runtime_cache)
+        return sess
+
+    # --- 与单进程 TelaSession 100% 兼容的属性代理 ---
+
+    @property
+    def idle_s(self) -> int:
+        return self._idle_s
+
+    @idle_s.setter
+    def idle_s(self, value: int) -> None:
+        self._idle_s = value
+        self._active.idle_s = value
+        for sess in self._parked_sessions.values():
+            sess.idle_s = value
+
+    @property
+    def key(self) -> tuple[Any, ...] | None:
+        return self._active.key
+
+    @key.setter
+    def key(self, value: tuple[Any, ...] | None) -> None:
+        self._active.key = value
+
+    @property
+    def _process(self) -> mp.process.BaseProcess | None:
+        return self._active._process
+
+    @_process.setter
+    def _process(self, value: mp.process.BaseProcess | None) -> None:
+        self._active._process = value
+
+    @property
+    def active_recipe(self) -> Recipe | None:
+        return self._active.active_recipe
+
+    @active_recipe.setter
+    def active_recipe(self, value: Recipe | None) -> None:
+        self._active.active_recipe = value
+
+    @property
+    def active_video_mode(self) -> Literal["t2v", "fl2va", "ref2va"] | None:
+        return self._active.active_video_mode
+
+    @active_video_mode.setter
+    def active_video_mode(self, value: Literal["t2v", "fl2va", "ref2va"] | None) -> None:
+        self._active.active_video_mode = value
+
+    @property
+    def _parked(self) -> bool:
+        return self._active._parked
+
+    @_parked.setter
+    def _parked(self, value: bool) -> None:
+        self._active._parked = value
+
+    @property
+    def last_used(self) -> float:
+        return self._active.last_used
+
+    @last_used.setter
+    def last_used(self, value: float) -> None:
+        self._active.last_used = value
+
+    @property
+    def ready(self) -> bool:
+        return self._active.ready
+
+    @property
+    def parked(self) -> bool:
+        return self._active.parked
+
+    @property
+    def idle_remaining_s(self) -> float | None:
+        return self._active.idle_remaining_s
+
+    def _prune_dead_parked(self) -> None:
+        dead = [k for k, sess in self._parked_sessions.items() if not sess.ready]
+        for k in dead:
+            sess = self._parked_sessions.pop(k)
+            sess.close(abort=True)
+
+    def list_parked_slots(self) -> list[ParkedSlotInfo]:
+        """返回所有当前热停泊在主机 RAM 中的模型槽位（含已停泊的 _active 与池内槽位）。"""
+        self._prune_dead_parked()
+        now = time.monotonic()
+        result: dict[PoolSlotKey, ParkedSlotInfo] = {}
+        for skey, sess in self._parked_sessions.items():
+            if sess.active_recipe is None:
+                continue
+            anchor = sess._parked_at or sess.last_used or now
+            rem = max(0.0, self.parked_idle_s - (now - anchor))
+            result[skey] = ParkedSlotInfo(
+                slot_key=skey,
+                recipe=sess.active_recipe,
+                video_mode=sess.active_video_mode,
+                est_ram_gib=estimate_slot_parked_ram_gib(sess.active_recipe),
+                parked_at=anchor,
+                idle_remaining_s=round(rem, 1),
+            )
+        if self._active.parked and self._active.active_recipe is not None:
+            akey = pool_slot_key(self._active.active_recipe)
+            if akey not in result:
+                anchor = self._active._parked_at or self._active.last_used or now
+                rem = max(0.0, self._idle_s - (now - anchor))
+                result[akey] = ParkedSlotInfo(
+                    slot_key=akey,
+                    recipe=self._active.active_recipe,
+                    video_mode=self._active.active_video_mode,
+                    est_ram_gib=estimate_slot_parked_ram_gib(self._active.active_recipe),
+                    parked_at=anchor,
+                    idle_remaining_s=round(rem, 1),
+                )
+        return sorted(result.values(), key=lambda item: item.parked_at, reverse=True)
+
+    def parked_pool_ram_gib(self) -> float:
+        return round(sum(item.est_ram_gib for item in self.list_parked_slots()), 1)
+
+    def _evict_oldest_parked(self, *, keep_key: PoolSlotKey | None = None) -> bool:
+        """按 LRU 驱逐并彻底关闭一个最久未用的热停泊子进程。"""
+        candidates = [
+            (sess._parked_at or sess.last_used, skey)
+            for skey, sess in self._parked_sessions.items()
+            if skey != keep_key
+        ]
+        if not candidates:
+            return False
+        candidates.sort(key=lambda item: item[0])
+        _, oldest_key = candidates[0]
+        sess = self._parked_sessions.pop(oldest_key)
+        label = sess.active_recipe.label if sess.active_recipe is not None else str(oldest_key)
+        unload_s = sess.close()
+        logger.info(
+            "热停泊池 LRU 驱逐旧模型 %s（释放 RAM/CUDA 上下文，耗时 %.3fs）", label, unload_s
+        )
+        return True
+
+    def _enforce_budgets(
+        self,
+        *,
+        target_recipe: Recipe | None,
+        size: tuple[int, int] = (1024, 1024),
+        keep_key: PoolSlotKey | None = None,
+        extra_ram_gib: float = 0.0,
+    ) -> None:
+        """执行显存安全阀 + 主机 RAM 上限预算检查，必要时按 LRU 淘汰最老停泊进程。"""
+        self._prune_dead_parked()
+        max_allowed = self.max_parked
+        if target_recipe is not None and _is_tight_vram_job(target_recipe, size):
+            max_allowed = min(max_allowed, 1)
+
+        while len(self._parked_sessions) > max_allowed:
+            if not self._evict_oldest_parked(keep_key=keep_key):
+                break
+
+        def _parked_ram_sum() -> float:
+            total = extra_ram_gib
+            for sess in self._parked_sessions.values():
+                if sess.active_recipe is not None:
+                    total += estimate_slot_parked_ram_gib(sess.active_recipe)
+            return total
+
+        while self._parked_sessions and _parked_ram_sum() > self.ram_budget_gib:
+            if not self._evict_oldest_parked(keep_key=keep_key):
+                break
+
+        while self._parked_sessions and (
+            self._available_ram_gib_fn() - extra_ram_gib < self.min_available_ram_gib
+        ):
+            if not self._evict_oldest_parked(keep_key=keep_key):
+                break
+
+    def evict_all_parked(self) -> float:
+        """彻底清空所有热停泊槽位（保留当前 _active），返回累计耗时。"""
+        total_s = 0.0
+        for skey in list(self._parked_sessions.keys()):
+            sess = self._parked_sessions.pop(skey)
+            total_s += sess.close()
+        return round(total_s, 3)
+
+    def evict_slot(self, slot_key: PoolSlotKey) -> tuple[bool, float]:
+        """手动释放单个已热停泊模型的主机内存与 CUDA 上下文。"""
+        self._prune_dead_parked()
+        sess = self._parked_sessions.pop(slot_key, None)
+        if sess is not None:
+            return True, sess.close()
+        if (
+            self._active.parked
+            and self._active.active_recipe is not None
+            and pool_slot_key(self._active.active_recipe) == slot_key
+        ):
+            return True, self._active.close()
+        return False, 0.0
+
+    def park(self) -> tuple[bool, float]:
+        """软卸载当前活跃显存到主机内存，池中已有的其他热停泊模型保持不动。"""
+        return self._active.park()
+
+    def close(self, *, abort: bool = False) -> float:
+        """彻底释放活跃进程与全部热停泊池进程（归还全部显存与主机内存）。"""
+        t0 = time.monotonic()
+        self._active.close(abort=abort)
+        for skey in list(self._parked_sessions.keys()):
+            sess = self._parked_sessions.pop(skey)
+            sess.close(abort=abort)
+        return round(time.monotonic() - t0, 3)
+
+    def expire(self) -> None:
+        """定期检查：活跃进程空闲满 idle_s 热停泊；停泊池进程满 parked_idle_s 彻底释放。"""
+        self._active.expire()
+        self._prune_dead_parked()
+        now = time.monotonic()
+        for skey in list(self._parked_sessions.keys()):
+            sess = self._parked_sessions[skey]
+            anchor = sess._parked_at or sess.last_used
+            if anchor > 0.0 and (now - anchor) >= self.parked_idle_s:
+                self._parked_sessions.pop(skey, None)
+                label = sess.active_recipe.label if sess.active_recipe is not None else str(skey)
+                sess.close()
+                logger.info("热停泊池模型空闲超时已释放主机内存（%s）", label)
+
+    def _stash_active_into_pool(self) -> float:
+        """将当前活跃进程通过 tela_free_vram 热停泊入池；若停泊失败或预算不允许则关闭。"""
+        if not self._active.ready or self._active.active_recipe is None:
+            return self._active.close()
+        prev_key = pool_slot_key(self._active.active_recipe)
+        if self.max_parked <= 0:
+            return self._active.close()
+        ok, unload_s = self._active.park()
+        if not ok:
+            return unload_s
+        old_dup = self._parked_sessions.pop(prev_key, None)
+        if old_dup is not None and old_dup is not self._active:
+            old_dup.close()
+        self._parked_sessions[prev_key] = self._active
+        self._shared_runtime_cache.update(self._active._runtime_cache)
+        return unload_s
+
+    def warm_park(
+        self,
+        recipe: Recipe,
+        cancel: threading.Event,
+        notify: SessionNotify,
+        *,
+        video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None,
+    ) -> dict[str, Any]:
+        """GPU 空闲时专用：将目标模型载入后立即 tela_free_vram 热停泊入池，后续 6s 秒切。"""
+        self._prune_dead_parked()
+        target_key = pool_slot_key(recipe)
+        if (
+            self._active.ready
+            and self._active.active_recipe is not None
+            and pool_slot_key(self._active.active_recipe) == target_key
+        ):
+            return {
+                "already_vram": not self._active.parked,
+                "already_parked": self._active.parked,
+                "load_s": 0.0,
+                "unload_s": 0.0,
+            }
+        if target_key in self._parked_sessions and self._parked_sessions[target_key].ready:
+            return {"already_vram": False, "already_parked": True, "load_s": 0.0, "unload_s": 0.0}
+
+        # 先把当前活跃模型热停泊入池（不丢弃当前显存模型！），腾空显存给目标模型装载
+        if self._active.ready and not self._active.parked:
+            self._stash_active_into_pool()
+            self._active = self._session_factory()
+
+        est_gib = estimate_slot_parked_ram_gib(recipe)
+        # 留出 1 个停泊槽位给新模型
+        saved_max = self.max_parked
+        try:
+            self.max_parked = max(0, saved_max - 1)
+            self._enforce_budgets(
+                target_recipe=recipe,
+                extra_ram_gib=est_gib,
+            )
+        finally:
+            self.max_parked = saved_max
+
+        sess = self._session_factory()
+        sess._runtime_cache.update(self._shared_runtime_cache)
+        result = sess.warm_park(recipe, cancel, notify, video_mode=video_mode)
+        self._shared_runtime_cache.update(sess._runtime_cache)
+        self._parked_sessions[target_key] = sess
+        return result
+
+    def generate(
+        self,
+        recipe: Recipe,
+        size: tuple[int, int],
+        prompt: str,
+        seed: int,
+        output: Path,
+        cancel: threading.Event,
+        notify: SessionNotify,
+        *,
+        owner_id: str | None = None,
+        duration_sec: float = 5.0,
+        generate_audio: bool = True,
+        steps: int | None = None,
+        variation_seed: int | None = None,
+        variation_strength: int = 0,
+        reference_paths: tuple[Path, ...] = (),
+        reference_video_paths: tuple[Path, ...] = (),
+        reference_audio_paths: tuple[Path, ...] = (),
+        first_frame_path: Path | None = None,
+        last_frame_path: Path | None = None,
+        audio_mode: RequestedAudioMode = "auto",
+        video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None,
+    ) -> dict[str, Any]:
+        self._prune_dead_parked()
+        target_key = pool_slot_key(recipe)
+        same_active = (
+            self._active.ready
+            and self._active.active_recipe is not None
+            and pool_slot_key(self._active.active_recipe) == target_key
+        )
+        prev_park_s = 0.0
+        if not same_active:
+            if self._active.ready and self._active.active_recipe is not None:
+                prev_park_s = self._stash_active_into_pool()
+            pooled = self._parked_sessions.pop(target_key, None)
+            if pooled is not None and pooled.ready:
+                pooled._runtime_cache.update(self._shared_runtime_cache)
+                self._active = pooled
+            else:
+                self._active = self._session_factory()
+                self._active._runtime_cache.update(self._shared_runtime_cache)
+
+        self._enforce_budgets(target_recipe=recipe, size=size)
+
+        def _invoke() -> dict[str, Any]:
+            return self._active.generate(
+                recipe,
+                size,
+                prompt,
+                seed,
+                output,
+                cancel,
+                notify,
+                owner_id=owner_id,
+                duration_sec=duration_sec,
+                generate_audio=generate_audio,
+                steps=steps,
+                variation_seed=variation_seed,
+                variation_strength=variation_strength,
+                reference_paths=reference_paths,
+                reference_video_paths=reference_video_paths,
+                reference_audio_paths=reference_audio_paths,
+                first_frame_path=first_frame_path,
+                last_frame_path=last_frame_path,
+                audio_mode=audio_mode,
+                video_mode=video_mode,
+            )
+
+        try:
+            result = _invoke()
+        except RuntimeError as exc:
+            if _is_cuda_oom_error(exc) and self._parked_sessions and not cancel.is_set():
+                evicted_s = self.evict_all_parked()
+                logger.warning(
+                    "检测到显存不足（%s），已自动释放全部热停泊备用模型（耗时 %.3fs）并重试",
+                    exc,
+                    evicted_s,
+                )
+                notify("检测到显存紧张，已自动释放热停泊备用模型并重试…", None, 0, None)
+                result = _invoke()
+            else:
+                raise
+
+        self._shared_runtime_cache.update(self._active._runtime_cache)
+        if prev_park_s > 0.0 and "prev_unload_s" not in result:
+            result["prev_unload_s"] = prev_park_s
+        return result

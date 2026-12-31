@@ -137,6 +137,8 @@ export interface ModelResidencyItem {
   is_resident_vram: boolean;
   is_parked_ram: boolean;
   can_prewarm?: boolean;
+  can_evict?: boolean;
+  parked_ram_gib?: number;
   ram_cached_pct: number;
   disk_only_pct: number;
   ram_cached_gib: number;
@@ -169,6 +171,8 @@ export interface ModelPrewarmStatus {
 export interface ModelResidencyResponse {
   page_cache_probe_supported: boolean;
   models_ram_cached_gib?: number;
+  parked_pool_count?: number;
+  parked_pool_ram_gib?: number;
   prewarm?: ModelPrewarmStatus;
   models: ModelResidencyItem[];
 }
@@ -275,6 +279,7 @@ export interface RecipeCatalog {
   default_tela: VideoRecipe;
   quality_tela: VideoRecipe;
   quality_relay_tela?: VideoRecipe;
+  quality_int4_tela?: VideoRecipe;
   balanced_tela: VideoRecipe;
   fast_tela: VideoRecipe;
   anyflow_tela: VideoRecipe;
@@ -588,6 +593,7 @@ export interface LogQueryResponse {
 
 export type TelaWeightBundleId =
   | "pih3_vae"
+  | "pih3_int4"
   | "ref2va"
   | "ref2va_int4"
   | "pih3_dwd"

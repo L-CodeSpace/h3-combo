@@ -39,7 +39,7 @@ function isBranchVideoRecipe(
   return sampler !== "piflow2" && sampler !== "piflow4";
 }
 
-export function analyzeBackboneSwitch(
+function analyzeBackboneSwitch(
   resident: ResidentModelInfo | null | undefined,
   target: BackboneSwitchTarget | null,
   parked: boolean

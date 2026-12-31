@@ -340,15 +340,24 @@ def list_model_residency(container: ContainerDep) -> ModelResidencyResponse:
     response_model=ModelResidencyResponse,
     status_code=status.HTTP_202_ACCEPTED,
     operation_id="prewarmModelToRam",
-    summary="手动后台将指定模型权重预载入主机内存（Linux Page Cache，不占显存、支持并行推理）",
+    summary="手动后台预载模型权重到内存（GPU 空闲默认热停泊入池 ~6s 秒切，忙碌走 DiT 优先页缓存）",
     tags=["系统状态"],
 )
 def prewarm_model_to_ram(
     model_id: str,
     container: ContainerDep,
+    mode: Annotated[
+        Literal["auto", "page_cache", "warm_park"],
+        Query(
+            description=(
+                "预载模式：auto（GPU 空闲默认热停泊入池 ~6s 秒切，忙碌走 DiT 优先页缓存）"
+                " / page_cache（强制纯页缓存） / warm_park（强制热停泊入池，仅空闲可用）。"
+            )
+        ),
+    ] = "auto",
 ) -> ModelResidencyResponse:
     try:
-        return container.queue.start_manual_model_prewarm(model_id)
+        return container.queue.start_manual_model_prewarm(model_id, mode=mode)
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
@@ -357,6 +366,25 @@ def prewarm_model_to_ram(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
         ) from exc
+
+
+@router.post(
+    "/system/models/{model_id}/evict",
+    response_model=ModelResidencyResponse,
+    operation_id="evictParkedModel",
+    summary="手动释放热停泊池中指定模型的主机内存与 CUDA 上下文",
+    tags=["系统状态"],
+)
+def evict_parked_model(
+    model_id: str,
+    container: ContainerDep,
+) -> ModelResidencyResponse:
+    try:
+        return container.queue.evict_parked_model(model_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.post(

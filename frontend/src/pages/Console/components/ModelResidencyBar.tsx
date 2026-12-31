@@ -31,11 +31,13 @@ interface ModelResidencyBarProps {
   residency: ModelResidencyResponse | null;
   memory?: LiveMemoryTelemetry | null;
   hardware?: HardwareProfile | null;
+  isGpuBusy?: boolean;
   isRefreshing?: boolean;
   onRefresh?: () => void;
   onSelectModel: (item: ModelResidencyItem) => void;
   onPrewarmModel?: (modelId: string, shortLabel: string) => void;
   onCancelPrewarm?: () => void;
+  onEvictParkedModel?: (modelId: string, shortLabel: string) => void;
 }
 
 function tierCardStyle(tier: ResidencyTier): string {
@@ -95,17 +97,21 @@ export function ModelResidencyBar({
   residency,
   memory,
   hardware,
+  isGpuBusy = false,
   isRefreshing = false,
   onRefresh,
   onSelectModel,
   onPrewarmModel,
   onCancelPrewarm,
+  onEvictParkedModel,
 }: ModelResidencyBarProps) {
   if (!residency || residency.models.length === 0) {
     return null;
   }
 
   const prewarm = residency.prewarm;
+  const parkedPoolCount = residency.parked_pool_count ?? 0;
+  const parkedPoolRamGb = residency.parked_pool_ram_gib ?? 0;
   const totalRamGb =
     memory?.ram_total_gb && memory.ram_total_gb > 0
       ? memory.ram_total_gb
@@ -207,6 +213,11 @@ export function ModelResidencyBar({
               <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
                 <MemoryStick className="size-3.5 text-slate-600 dark:text-slate-300" />
                 内存已用 {usedRamGb.toFixed(1)} / {totalRamGb.toFixed(1)} GB
+                {parkedPoolCount > 0 && (
+                  <span className="rounded bg-sky-500/15 px-1.5 py-[1px] text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                    热停泊 {parkedPoolCount} 个 ≈ {parkedPoolRamGb.toFixed(0)}G
+                  </span>
+                )}
               </span>
               <span className="inline-flex items-center gap-1 text-sky-700 dark:text-sky-300">
                 <span className="size-2 rounded-xs bg-sky-500" />
@@ -311,8 +322,8 @@ export function ModelResidencyBar({
         </div>
       )}
 
-      {/* 按显存 → 内存 → 内存+硬盘 → 硬盘 → 未下载排序的模型列表 */}
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7">
+      {/* 按显存 → 内存(热停泊/DiT页缓存) → 内存+硬盘 → 硬盘 → 未下载排序的模型列表（2×4 清晰布局） */}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         {residency.models.map((item) => {
           const isImage = item.category === "image";
           const isPrewarmingThis = Boolean(
@@ -460,11 +471,25 @@ export function ModelResidencyBar({
                       ? `${Math.round(prewarm.progress * 100)}%`
                       : "载入中"}
                   </span>
+                ) : item.can_evict && onEvictParkedModel ? (
+                  <button
+                    type="button"
+                    onClick={() => onEvictParkedModel(item.id, item.short_label)}
+                    title={`释放 ${item.short_label} 在热停泊池中占用的主机内存（约 ${(item.parked_ram_gib ?? 20).toFixed(0)} GiB）`}
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded border border-border/70 bg-background/80 px-1.5 py-[1px] font-sans text-[10px] font-medium text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive"
+                  >
+                    <X className="size-2.5" />
+                    卸载
+                  </button>
                 ) : item.can_prewarm && onPrewarmModel ? (
                   <button
                     type="button"
                     onClick={() => onPrewarmModel(item.id, item.short_label)}
-                    title={`在后台将 ${item.short_label} 仍在硬盘的 ${item.disk_only_gib.toFixed(1)} GiB 权重预载到内存（不切换页面、不占显存）`}
+                    title={
+                      isGpuBusy
+                        ? `GPU 忙碌中：后台低速预载 ${item.short_label} 核心 DiT 到页缓存（不干扰当前渲染）`
+                        : `GPU 空闲：将 ${item.short_label} 热停泊入主机内存池（完成后约 6s 秒切）`
+                    }
                     className="inline-flex shrink-0 items-center gap-0.5 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-[1px] font-sans text-[10px] font-medium text-sky-700 transition-colors hover:bg-sky-500/20 dark:text-sky-300"
                   >
                     <Download className="size-2.5" />

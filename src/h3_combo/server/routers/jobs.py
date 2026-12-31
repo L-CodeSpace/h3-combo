@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
@@ -346,7 +347,7 @@ def _parse_time_bound(raw: str | None, *, end_of_day: bool = False) -> float | N
             numeric /= 1000.0
         if numeric < 0:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"时间参数无效：{raw}",
             )
         return numeric
@@ -356,7 +357,7 @@ def _parse_time_bound(raw: str | None, *, end_of_day: bool = False) -> float | N
             dt = datetime.fromisoformat(text).replace(tzinfo=UTC)
         except ValueError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"日期格式无效（期望 Unix 时间戳或 ISO-8601）：{raw}",
             ) from exc
         if end_of_day:
@@ -368,7 +369,7 @@ def _parse_time_bound(raw: str | None, *, end_of_day: bool = False) -> float | N
         dt = datetime.fromisoformat(iso_text)
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"时间格式无效（期望 Unix 时间戳或 ISO-8601）：{raw}",
         ) from exc
     if dt.tzinfo is None:
@@ -693,6 +694,36 @@ def download_job_reference(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
+def _resolve_authorized_artifact(
+    container: ContainerDep,
+    identity: ClientIdentityDep,
+    job_id: str,
+    filename: str,
+    *,
+    required_prefix: str,
+    invalid_media_detail: str,
+) -> Path:
+    """校验任务访问权限、解析产物路径并验证 MIME 类型前缀。"""
+    try:
+        container.queue.assert_job_access(
+            job_id,
+            owner_id=identity.user_id,
+            is_admin=identity.is_admin,
+        )
+        src_path, content_type = container.queue.resolve_artifact_path(job_id, filename)
+    except (JobNotFoundError, ArtifactNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+    if not content_type.startswith(required_prefix):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=invalid_media_detail,
+        )
+    return src_path
+
+
 @router.post(
     "/jobs/{job_id}/artifacts/{filename}/remove-background",
     response_model=JobProgressSnapshot,
@@ -708,23 +739,14 @@ async def remove_artifact_background(
     body: RemoveBackgroundRequest | None = None,
 ) -> JobProgressSnapshot:
     req = body or RemoveBackgroundRequest()
-    try:
-        container.queue.assert_job_access(
-            job_id,
-            owner_id=identity.user_id,
-            is_admin=identity.is_admin,
-        )
-        src_path, content_type = container.queue.resolve_artifact_path(job_id, filename)
-    except (JobNotFoundError, ArtifactNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except PermissionError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
-
-    if not content_type.startswith("image/"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="一键去背景仅支持图片产物（PNG / JPG / WebP）。",
-        )
+    src_path = _resolve_authorized_artifact(
+        container,
+        identity,
+        job_id,
+        filename,
+        required_prefix="image/",
+        invalid_media_detail="一键去背景仅支持图片产物（PNG / JPG / WebP）。",
+    )
 
     base_stem = src_path.stem
     for suffix in ("_transparent_ben2", "_transparent_birefnet", "_transparent"):
@@ -783,23 +805,14 @@ async def interpolate_video_artifact(
     body: InterpolateVideoRequest | None = None,
 ) -> JobProgressSnapshot:
     req = body or InterpolateVideoRequest()
-    try:
-        container.queue.assert_job_access(
-            job_id,
-            owner_id=identity.user_id,
-            is_admin=identity.is_admin,
-        )
-        src_path, content_type = container.queue.resolve_artifact_path(job_id, filename)
-    except (JobNotFoundError, ArtifactNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except PermissionError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
-
-    if not content_type.startswith("video/"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="48fps 插帧仅支持视频产物（MP4）。",
-        )
+    src_path = _resolve_authorized_artifact(
+        container,
+        identity,
+        job_id,
+        filename,
+        required_prefix="video/",
+        invalid_media_detail="48fps 插帧仅支持视频产物（MP4）。",
+    )
 
     base_stem = src_path.stem
     for suffix in ("_48fps", "_2x"):

@@ -94,24 +94,43 @@ def recipe_affinity(recipe: Recipe, *, parked: bool = False) -> AffinityState:
     )
 
 
+def _affinity_matches_parked(target: AffinityState, parked: AffinityState) -> bool:
+    """判断目标模型是否命中已热停泊在主机 RAM 中的同槽位进程（~6s 恢复）。"""
+    if target.process_group != parked.process_group or target.backbone != parked.backbone:
+        return False
+    target_dwd = target.lora.endswith(":dwd")
+    parked_dwd = parked.lora.endswith(":dwd")
+    return target_dwd == parked_dwd
+
+
 def classify_transition(
     prev: AffinityState | None,
     nxt: AffinityState,
+    *,
+    parked_affinities: Sequence[AffinityState] = (),
 ) -> TransitionKind:
-    """根据前后两个模型亲和状态判定权重载入/切换档位。"""
+    """根据前后两个模型亲和状态（以及多进程热停泊池）判定权重载入/切换档位。"""
+    if (
+        prev is not None
+        and prev.process_group == nxt.process_group
+        and prev.backbone == nxt.backbone
+    ):
+        if prev.parked:
+            return "park_resume"
+        if prev.lora != nxt.lora:
+            # DWD 适配器直接折叠进 DiT 权重，切换 DWD 步数或 DWD↔VAE 需重读整份 DiT（~70s）；
+            # 非 DWD 的 :branch LoRA（如 π-H3 4步 VAE ↔ AnyFlow）才走 ~7s 轻切路径。
+            if prev.lora.endswith(":dwd") or nxt.lora.endswith(":dwd"):
+                if any(_affinity_matches_parked(nxt, p) for p in parked_affinities):
+                    return "park_resume"
+                return "backbone_switch"
+            return "lora_switch"
+        return "reuse"
+    if any(_affinity_matches_parked(nxt, p) for p in parked_affinities):
+        return "park_resume"
     if prev is None or prev.process_group != nxt.process_group:
         return "cold_ideogram" if nxt.backbone == "ideogram-4.6" else "cold_h3"
-    if prev.backbone != nxt.backbone:
-        return "backbone_switch"
-    if prev.parked:
-        return "park_resume"
-    if prev.lora != nxt.lora:
-        # DWD 适配器直接折叠进 DiT 权重，切换 DWD 步数或 DWD↔VAE 需重读整份 DiT（~70s）；
-        # 非 DWD 的 :branch LoRA（如 π-H3 4步 VAE ↔ AnyFlow）才走 ~7s 轻切路径。
-        if prev.lora.endswith(":dwd") or nxt.lora.endswith(":dwd"):
-            return "backbone_switch"
-        return "lora_switch"
-    return "reuse"
+    return "backbone_switch"
 
 
 def recipe_bundle_ids(recipe: Recipe, payload: dict[str, Any]) -> tuple[str, ...]:
@@ -127,6 +146,8 @@ def recipe_bundle_ids(recipe: Recipe, payload: dict[str, Any]) -> tuple[str, ...
             bundles.append("ref2va_int4")
         elif recipe.model == "tela-ref2va-int8":
             bundles.append("ref2va")
+        elif recipe.model == "tela-w4a8":
+            bundles.append("pih3_int4")
         elif recipe.decoder == "dwd":
             bundles.append("pih3_dwd")
         else:
@@ -364,17 +385,9 @@ def pick_next_index(
     *,
     jump_budget_s: float = DEFAULT_AFFINITY_JUMP_BUDGET_S,
     hotness_fn: Callable[[Recipe], float] | None = None,
+    parked_affinities: Sequence[AffinityState] = (),
 ) -> int:
-    """确定性 120s 时间预算双层亲和选单（一阶同主干 + 二阶 Page Cache 热度）：返回出队下标。
-
-    规则：
-    1. 队列 ≤ 1 条、队首是非 Tela 任务（如对比测试）、或队首已耗尽 jump_budget_s → 直接选队首 0。
-    2. 一阶亲和（最高优先级）：若有当前驻留/热停泊模型，队首已是同主干则直接选 0；
-       否则向后查找最早一条同主干且不超防饿死预算的任务（0s 重载 / 3.6s 热恢复）。
-    3. 二阶 Page Cache 热度亲和：当队列中无一阶同主干任务且提供了 hotness_fn 时，
-       若后面存在权重在 Linux Page Cache 驻留率 >= 50% 且比队首热至少 +25% 的候选任务，
-       且不超防饿死预算，则优先切向内存里最热的模型，减少冷读盘。
-    """
+    """确定性 120s 时间预算三层亲和选单（显存 → 热停泊池 → Page Cache）：返回出队下标。"""
     if len(pending) <= 1:
         return 0
     head = pending[0]
@@ -399,14 +412,32 @@ def pick_next_index(
                 cand_aff.process_group == current_state.process_group
                 and cand_aff.backbone == current_state.backbone
             ):
-                trans = classify_transition(current_state, cand_aff)
+                trans = classify_transition(
+                    current_state, cand_aff, parked_affinities=parked_affinities
+                )
                 cand_cost = estimator.estimate_load_s(trans) + estimator.estimate_infer_s(
                     cand.recipe, cand.payload, cold_encoder=False
                 )
                 if head.skipped_budget_s + cand_cost <= jump_budget_s:
                     return idx
 
-    # 二阶亲和：无同主干驻留任务时，优先切向 Linux Page Cache 中仍热的模型
+    # Tier-1.5 亲和：队首未命中热停泊池时，优先调度已热停泊在主机 RAM 中的模型（~6s 秒切）
+    if parked_affinities:
+        if any(_affinity_matches_parked(head_aff, p) for p in parked_affinities):
+            return 0
+        for idx in range(1, len(pending)):
+            cand = pending[idx]
+            if cand.recipe is None:
+                continue
+            cand_aff = recipe_affinity(cand.recipe)
+            if any(_affinity_matches_parked(cand_aff, p) for p in parked_affinities):
+                cand_cost = estimator.estimate_load_s("park_resume") + estimator.estimate_infer_s(
+                    cand.recipe, cand.payload, cold_encoder=False
+                )
+                if head.skipped_budget_s + cand_cost <= jump_budget_s:
+                    return idx
+
+    # 二阶亲和：无同主干驻留或热停泊任务时，优先切向 Linux Page Cache 中仍热的模型
     if hotness_fn is not None:
         head_hot = max(0.0, min(1.0, float(hotness_fn(head.recipe))))
         best_idx = 0
@@ -419,7 +450,9 @@ def pick_next_index(
             if cand_hot < PAGE_CACHE_HOT_MIN_RATIO or cand_hot < head_hot + PAGE_CACHE_HOT_MARGIN:
                 continue
             cand_aff = recipe_affinity(cand.recipe)
-            trans = classify_transition(current_state, cand_aff)
+            trans = classify_transition(
+                current_state, cand_aff, parked_affinities=parked_affinities
+            )
             cold_enc = trans in ("cold_ideogram", "cold_h3")
             cand_cost = estimator.estimate_load_s(trans) + estimator.estimate_infer_s(
                 cand.recipe, cand.payload, cold_encoder=cold_enc
@@ -449,11 +482,13 @@ def simulate_queue(
     jump_budget_s: float = DEFAULT_AFFINITY_JUMP_BUDGET_S,
     missing_gib_fn: Callable[[Recipe, dict[str, Any]], float] | None = None,
     hotness_fn: Callable[[Recipe], float] | None = None,
+    parked_affinities: Sequence[AffinityState] = (),
 ) -> tuple[dict[str, JobEstimate], float]:
     """按确定性亲和调度顺序模拟全队列，返回每个任务的预估快照与队列总剩余秒数。"""
     estimates: dict[str, JobEstimate] = {}
     cursor_s = 0.0
     sim_state = resident_state
+    sim_parked: list[AffinityState] = list(parked_affinities)
 
     # 1. 估算当前正在运行任务的剩余秒数
     if running_job_id is not None:
@@ -509,6 +544,7 @@ def simulate_queue(
             estimator,
             jump_budget_s=jump_budget_s,
             hotness_fn=hotness_fn,
+            parked_affinities=sim_parked,
         )
         chosen = sim_pending.pop(pick_idx)
         position += 1
@@ -516,7 +552,7 @@ def simulate_queue(
         trans_out: TransitionKind | None = None
         if chosen.recipe is not None:
             next_aff = recipe_affinity(chosen.recipe, parked=False)
-            trans = classify_transition(sim_state, next_aff)
+            trans = classify_transition(sim_state, next_aff, parked_affinities=sim_parked)
             trans_out = trans
             load_s = estimator.estimate_load_s(trans)
             cold_enc = trans in ("cold_ideogram", "cold_h3")
@@ -526,6 +562,25 @@ def simulate_queue(
             miss_gib = (
                 missing_gib_fn(chosen.recipe, chosen.payload) if missing_gib_fn is not None else 0.0
             )
+            if sim_state is not None and not _affinity_matches_parked(next_aff, sim_state):
+                sim_parked = [
+                    p
+                    for p in sim_parked
+                    if not _affinity_matches_parked(next_aff, p)
+                    and not _affinity_matches_parked(sim_state, p)
+                ]
+                sim_parked.insert(
+                    0,
+                    AffinityState(
+                        process_group=sim_state.process_group,
+                        backbone=sim_state.backbone,
+                        lora=sim_state.lora,
+                        parked=True,
+                    ),
+                )
+                sim_parked = sim_parked[:2]
+            else:
+                sim_parked = [p for p in sim_parked if not _affinity_matches_parked(next_aff, p)]
             sim_state = next_aff
         else:
             load_s = 0.0

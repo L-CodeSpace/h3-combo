@@ -200,6 +200,15 @@ QUALITY_TELA = VideoRecipe(
 
 QUALITY_RELAY_TELA = QUALITY_TELA.model_copy(update={"upscaler": "relayvsr-x2"})
 
+QUALITY_INT4_TELA = VideoRecipe(
+    model="tela-w4a8",
+    encoder="text-w4a8",
+    sampler="piflow4",
+    attention="dense",
+    spectral="off",
+    decoder="vae-fp16",
+)
+
 BALANCED_TELA = VideoRecipe(
     model="tela-int8",
     encoder="text-w4a8",
@@ -310,6 +319,7 @@ class RecipeCatalog(BaseModel):
     default_tela: VideoRecipe = DEFAULT_TELA
     quality_tela: VideoRecipe = QUALITY_TELA
     quality_relay_tela: VideoRecipe = QUALITY_RELAY_TELA
+    quality_int4_tela: VideoRecipe = QUALITY_INT4_TELA
     balanced_tela: VideoRecipe = BALANCED_TELA
     fast_tela: VideoRecipe = FAST_TELA
     anyflow_tela: VideoRecipe = ANYFLOW_TELA

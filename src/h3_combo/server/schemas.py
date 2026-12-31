@@ -108,6 +108,7 @@ class TelaWeightPrefetchRequest(BaseModel):
 
     bundle_id: Literal[
         "pih3_vae",
+        "pih3_int4",
         "ref2va",
         "ref2va_int4",
         "pih3_dwd",

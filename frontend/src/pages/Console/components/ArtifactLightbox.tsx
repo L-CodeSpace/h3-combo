@@ -17,6 +17,11 @@ import {
 } from "@/components/ui/dialog";
 import { buildArtifactDownloadUrl, formatBytes } from "../constants";
 import {
+  type AlphaBackdropMode,
+  BACKDROP_OPTIONS,
+  CHECKERBOARD_STAGE_STYLE,
+} from "../services/backdropPresets";
+import {
   buildVersionedMediaUrl,
   ensureCachedMediaUrl,
   peekCachedMediaUrl,
@@ -24,48 +29,7 @@ import {
 import type { LightboxMediaItem } from "../types";
 import { formatLocalizedTimestamp } from "./JobCardPrimitives";
 
-type ImageBackdropMode = "default" | "checkerboard" | "black" | "white" | "chroma";
-
-const BACKDROP_OPTIONS: ReadonlyArray<{
-  id: Exclude<ImageBackdropMode, "default">;
-  label: string;
-  swatchClass: string;
-  swatchStyle?: CSSProperties;
-}> = [
-  {
-    id: "checkerboard",
-    label: "棋盘格",
-    swatchClass: "border border-border/80",
-    swatchStyle: {
-      backgroundColor: "#e2e8f0",
-      backgroundImage:
-        "conic-gradient(#94a3b8 90deg, transparent 90deg 180deg, #94a3b8 180deg 270deg, transparent 270deg)",
-      backgroundSize: "6px 6px",
-    },
-  },
-  {
-    id: "black",
-    label: "纯黑",
-    swatchClass: "bg-black border border-white/30",
-  },
-  {
-    id: "white",
-    label: "纯白",
-    swatchClass: "bg-white border border-border",
-  },
-  {
-    id: "chroma",
-    label: "绿幕",
-    swatchClass: "bg-[#00b140] border border-emerald-900/30",
-  },
-];
-
-const CHECKERBOARD_STAGE_STYLE: CSSProperties = {
-  backgroundColor: "var(--muted)",
-  backgroundImage:
-    "conic-gradient(rgba(148,163,184,0.34) 90deg, transparent 90deg 180deg, rgba(148,163,184,0.34) 180deg 270deg, transparent 270deg)",
-  backgroundSize: "18px 18px",
-};
+type ImageBackdropMode = "default" | AlphaBackdropMode;
 
 interface ArtifactLightboxProps {
   artifact: LightboxMediaItem | null;

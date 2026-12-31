@@ -798,7 +798,7 @@ export function JobReuseActions({
   );
 }
 
-export function formatEtaBrief(seconds: number | null | undefined): string | null {
+function formatEtaBrief(seconds: number | null | undefined): string | null {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) {
     return null;
   }

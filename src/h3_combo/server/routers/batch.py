@@ -303,6 +303,44 @@ def _iter_spooled_file(spool: tempfile.SpooledTemporaryFile[bytes]) -> Iterator[
         spool.close()
 
 
+def _resolve_completed_image_artifact(
+    container: AppContainer,
+    jid: str,
+    *,
+    owner_id: str | None,
+    is_admin: bool,
+    video_skip_reason: str,
+    missing_image_reason: str,
+) -> tuple[Path | None, BatchMattingSkippedItem | None]:
+    """校验批量任务访问权限、完成状态与主图产物，失败时返回跳过原因。"""
+    try:
+        container.queue.assert_job_access(jid, owner_id=owner_id, is_admin=is_admin)
+        snap = container.queue.get_job_snapshot(jid)
+    except JobNotFoundError:
+        return None, BatchMattingSkippedItem(job_id=jid, reason="任务不存在")
+    except PermissionError:
+        return None, BatchMattingSkippedItem(job_id=jid, reason="无权操作其他用户的任务")
+
+    if snap.status != JobStatus.COMPLETED:
+        return None, BatchMattingSkippedItem(
+            job_id=jid,
+            reason=f"任务尚未完成（当前状态：{snap.status.value}）",
+        )
+
+    non_thumb = [art for art in snap.artifacts if art.filename != "thumb.webp"]
+    image_arts = [art for art in non_thumb if art.content_type.startswith("image/")]
+    if not image_arts:
+        has_video = any(art.content_type.startswith("video/") for art in non_thumb)
+        reason = video_skip_reason if has_video else missing_image_reason
+        return None, BatchMattingSkippedItem(job_id=jid, reason=reason)
+
+    try:
+        src_path, _ = container.queue.resolve_artifact_path(jid, image_arts[0].filename)
+    except (JobNotFoundError, ArtifactNotFoundError):
+        return None, BatchMattingSkippedItem(job_id=jid, reason="图片产物文件不存在")
+    return src_path, None
+
+
 def _run_batch_matting_sync(
     container: AppContainer,
     *,
@@ -316,42 +354,17 @@ def _run_batch_matting_sync(
     eligible: list[tuple[str, Path, Path]] = []
 
     for jid in job_ids:
-        try:
-            container.queue.assert_job_access(
-                jid,
-                owner_id=owner_id,
-                is_admin=is_admin,
-            )
-            snap = container.queue.get_job_snapshot(jid)
-        except JobNotFoundError:
-            skipped.append(BatchMattingSkippedItem(job_id=jid, reason="任务不存在"))
-            continue
-        except PermissionError:
-            skipped.append(BatchMattingSkippedItem(job_id=jid, reason="无权操作其他用户的任务"))
-            continue
-
-        if snap.status != JobStatus.COMPLETED:
-            skipped.append(
-                BatchMattingSkippedItem(
-                    job_id=jid,
-                    reason=f"任务尚未完成（当前状态：{snap.status.value}）",
-                )
-            )
-            continue
-
-        non_thumb = [art for art in snap.artifacts if art.filename != "thumb.webp"]
-        image_arts = [art for art in non_thumb if art.content_type.startswith("image/")]
-        if not image_arts:
-            has_video = any(art.content_type.startswith("video/") for art in non_thumb)
-            reason = "视频任务不支持透明抠图" if has_video else "任务不包含可抠图的图片产物"
-            skipped.append(BatchMattingSkippedItem(job_id=jid, reason=reason))
-            continue
-
-        primary = image_arts[0]
-        try:
-            src_path, _ = container.queue.resolve_artifact_path(jid, primary.filename)
-        except (JobNotFoundError, ArtifactNotFoundError):
-            skipped.append(BatchMattingSkippedItem(job_id=jid, reason="图片产物文件不存在"))
+        src_path, skip_item = _resolve_completed_image_artifact(
+            container,
+            jid,
+            owner_id=owner_id,
+            is_admin=is_admin,
+            video_skip_reason="视频任务不支持透明抠图",
+            missing_image_reason="任务不包含可抠图的图片产物",
+        )
+        if skip_item is not None or src_path is None:
+            if skip_item is not None:
+                skipped.append(skip_item)
             continue
 
         input_path, base_stem = _resolve_double_matting_source(src_path)
@@ -553,42 +566,17 @@ def batch_submit_fl2va(
     skipped: list[BatchMattingSkippedItem] = []
 
     for jid in _dedupe_job_ids(body.job_ids):
-        try:
-            container.queue.assert_job_access(
-                jid,
-                owner_id=identity.user_id,
-                is_admin=identity.is_admin,
-            )
-            snap = container.queue.get_job_snapshot(jid)
-        except JobNotFoundError:
-            skipped.append(BatchMattingSkippedItem(job_id=jid, reason="任务不存在"))
-            continue
-        except PermissionError:
-            skipped.append(BatchMattingSkippedItem(job_id=jid, reason="无权操作其他用户的任务"))
-            continue
-
-        if snap.status != JobStatus.COMPLETED:
-            skipped.append(
-                BatchMattingSkippedItem(
-                    job_id=jid,
-                    reason=f"任务尚未完成（当前状态：{snap.status.value}）",
-                )
-            )
-            continue
-
-        non_thumb = [art for art in snap.artifacts if art.filename != "thumb.webp"]
-        image_arts = [art for art in non_thumb if art.content_type.startswith("image/")]
-        if not image_arts:
-            has_video = any(art.content_type.startswith("video/") for art in non_thumb)
-            reason = "视频任务不能作为图生视频输入" if has_video else "任务不包含可用图片产物"
-            skipped.append(BatchMattingSkippedItem(job_id=jid, reason=reason))
-            continue
-
-        primary = image_arts[0]
-        try:
-            src_path, _ = container.queue.resolve_artifact_path(jid, primary.filename)
-        except (JobNotFoundError, ArtifactNotFoundError):
-            skipped.append(BatchMattingSkippedItem(job_id=jid, reason="图片产物文件不存在"))
+        src_path, skip_item = _resolve_completed_image_artifact(
+            container,
+            jid,
+            owner_id=identity.user_id,
+            is_admin=identity.is_admin,
+            video_skip_reason="视频任务不能作为图生视频输入",
+            missing_image_reason="任务不包含可用图片产物",
+        )
+        if skip_item is not None or src_path is None:
+            if skip_item is not None:
+                skipped.append(skip_item)
             continue
 
         input_path = (

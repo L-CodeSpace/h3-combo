@@ -97,12 +97,19 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
             residency={consoleData.modelResidency}
             memory={consoleData.systemStatus?.memory}
             hardware={consoleData.systemStatus?.hardware}
+            isGpuBusy={Boolean(
+              consoleData.systemStatus?.queue.running_feature ||
+                (consoleData.systemStatus?.queue.total_queued ?? 0) > 0
+            )}
             isRefreshing={consoleData.isRefreshing}
             onRefresh={() => void consoleData.refreshAll(true)}
             onPrewarmModel={(modelId, shortLabel) =>
               void consoleData.handlePrewarmModel(modelId, shortLabel)
             }
             onCancelPrewarm={() => void consoleData.handleCancelPrewarm()}
+            onEvictParkedModel={(modelId, shortLabel) =>
+              void consoleData.handleEvictParkedModel(modelId, shortLabel)
+            }
             onSelectModel={(item) => {
               setActiveView("studio");
               const toastText = item.is_resident_vram

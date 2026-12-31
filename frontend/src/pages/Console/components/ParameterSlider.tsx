@@ -1,4 +1,4 @@
-import { Dices, RotateCcw } from "lucide-react";
+import { RotateCcw } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -203,65 +203,6 @@ export function ParameterSlider({
           {unit ?? ""}
         </span>
       </div>
-    </div>
-  );
-}
-
-interface SeedFieldProps {
-  value: string;
-  onChange: (value: string) => void;
-  className?: string;
-}
-
-export function SeedField({ value, onChange, className }: SeedFieldProps) {
-  const inputId = useId();
-
-  const rollRandomSeed = () => {
-    const next = Math.floor(Math.random() * 2_147_483_647);
-    onChange(String(next));
-  };
-
-  return (
-    <div
-      className={cn(
-        "flex flex-col justify-between space-y-2 rounded-lg border border-border/75 bg-[var(--surface-subtle)] p-2.5",
-        className
-      )}
-    >
-      <div className="flex items-center justify-between gap-2">
-        <Label
-          htmlFor={inputId}
-          className="text-xs font-medium text-muted-foreground"
-        >
-          随机种子 Seed
-        </Label>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                onClick={rollRandomSeed}
-                className="h-5.5 gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-              />
-            }
-          >
-            <Dices className="size-3" />
-            随机
-          </TooltipTrigger>
-          <TooltipContent>生成随机种子</TooltipContent>
-        </Tooltip>
-      </div>
-
-      <Input
-        id={inputId}
-        type="number"
-        min={0}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="h-7.5 bg-background font-mono text-xs tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-      />
     </div>
   );
 }

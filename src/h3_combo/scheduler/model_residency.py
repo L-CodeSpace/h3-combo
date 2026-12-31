@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import importlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -14,6 +14,7 @@ from h3_combo.benchmark_recipes import (
     FAST_TELA,
     IDEOGRAM_DEFAULT,
     IMAGE_QUALITY,
+    QUALITY_INT4_TELA,
     QUALITY_RELAY_TELA,
     QUALITY_TELA,
     REF2VA_DEFAULT,
@@ -33,6 +34,7 @@ from h3_combo.scheduler.prewarmer import (
     sample_file_page_cache_ratio,
 )
 from h3_combo.tela_assets import Weight
+from h3_combo.tela_session import ParkedSlotInfo, pool_slot_key
 
 Recipe = ImageRecipe | VideoRecipe
 ResidencyTier = Literal["vram", "ram", "hybrid", "disk", "not_downloaded"]
@@ -83,6 +85,8 @@ class ModelResidencyItem(BaseModel):
     is_resident_vram: bool = False
     is_parked_ram: bool = False
     can_prewarm: bool = False
+    can_evict: bool = False
+    parked_ram_gib: float = Field(default=0.0, ge=0.0)
     ram_cached_pct: float = Field(ge=0.0, le=100.0)
     disk_only_pct: float = Field(ge=0.0, le=100.0)
     ram_cached_gib: float = Field(ge=0.0)
@@ -131,6 +135,16 @@ class ModelResidencyResponse(BaseModel):
         ge=0.0,
         description="全部模型权重去重后实际驻留在系统 Page Cache 中的总容量（GiB）。",
     )
+    parked_pool_count: int = Field(
+        default=0,
+        ge=0,
+        description="当前热停泊在主机 RAM 池中待命（~6s 秒切）的模型数量。",
+    )
+    parked_pool_ram_gib: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="当前热停泊池估算占用的主机进程内存总量（GiB）。",
+    )
     prewarm: ModelPrewarmStatus = Field(default_factory=ModelPrewarmStatus)
     models: tuple[ModelResidencyItem, ...] = ()
 
@@ -173,6 +187,15 @@ _DEFAULT_MODEL_SLOTS: tuple[_ModelSlotSpec, ...] = (
         tab="tela",
         video_mode="t2v",
         recipe=QUALITY_TELA,
+    ),
+    _ModelSlotSpec(
+        slot_id="pih3_int4",
+        name="π-H3 1.5 · INT4 轻量",
+        short_label="π-H3 INT4 轻量",
+        category="video",
+        tab="tela",
+        video_mode="t2v",
+        recipe=QUALITY_INT4_TELA,
     ),
     _ModelSlotSpec(
         slot_id="pih3_relay",
@@ -228,6 +251,8 @@ def _match_resident_slot(recipe: Recipe) -> str:
         return "ref2va_w4a8"
     if recipe.model == "tela-ref2va-int8":
         return "ref2va_int8"
+    if recipe.model == "tela-w4a8":
+        return "pih3_int4"
     if recipe.upscaler == "relayvsr-x2":
         return "pih3_relay"
     if recipe.decoder == "dwd":
@@ -291,12 +316,13 @@ def build_model_residency_snapshot(
     tela_resident: bool,
     tela_parked: bool,
     estimator: QueueTimingEstimator,
+    parked_slots: Sequence[ParkedSlotInfo] = (),
     prewarm_status: dict[str, Any] | None = None,
     mock: bool = False,
     lookup_cached_fn: Callable[[Weight], Path | None] | None = None,
     sample_ram_fn: Callable[[Path], float | None] | None = None,
 ) -> ModelResidencyResponse:
-    """扫描各模型在显存/内存(热停泊+Page Cache)/硬盘的分布并估算切换耗时，严格按层级排序。"""
+    """扫描各模型在显存/内存(热停泊池+Page Cache)/硬盘的分布并估算切换耗时，按层级排序。"""
     lookup = lookup_cached_fn or _default_lookup_cached
     sampler = sample_ram_fn or sample_file_page_cache_ratio
 
@@ -305,6 +331,13 @@ def build_model_residency_snapshot(
     if tela_resident and resident_recipe is not None:
         resident_slot_id = _match_resident_slot(resident_recipe)
         resident_aff = recipe_affinity(resident_recipe, parked=tela_parked)
+
+    parked_by_slot_id: dict[str, ParkedSlotInfo] = {}
+    parked_affinities: list[AffinityState] = []
+    for pinfo in parked_slots:
+        psid = _match_resident_slot(pinfo.recipe)
+        parked_by_slot_id[psid] = pinfo
+        parked_affinities.append(recipe_affinity(pinfo.recipe, parked=True))
 
     # 共享权重（如 32B 文本编码器、Video VAE）在同次请求中只查一次 HF 缓存与 mincore(2)
     weight_probe_cache: dict[tuple[str, str, str], tuple[Path | None, float | None, int]] = {}
@@ -333,13 +366,20 @@ def build_model_residency_snapshot(
 
     for default_idx, slot in enumerate(_DEFAULT_MODEL_SLOTS):
         is_matched = resident_slot_id == slot.slot_id and resident_recipe is not None
+        parked_info = parked_by_slot_id.get(slot.slot_id)
         eff_recipe: Recipe = (
-            resident_recipe if is_matched and resident_recipe is not None else slot.recipe
+            resident_recipe
+            if is_matched and resident_recipe is not None
+            else (parked_info.recipe if parked_info is not None else slot.recipe)
         )
         eff_vmode = (
             resident_video_mode
             if (is_matched and slot.tab == "tela" and resident_video_mode is not None)
-            else slot.video_mode
+            else (
+                parked_info.video_mode
+                if (parked_info is not None and slot.tab == "tela" and parked_info.video_mode)
+                else slot.video_mode
+            )
         )
         eff_short = (
             resident_short_label if (is_matched and resident_short_label) else slot.short_label
@@ -350,6 +390,8 @@ def build_model_residency_snapshot(
         cached_disk_bytes = 0
         ram_bytes = 0
         missing_bytes = 0
+        dit_total_bytes = 0
+        dit_ram_bytes = 0
         components: list[ModelWeightComponent] = []
 
         for w in weights:
@@ -360,6 +402,11 @@ def build_model_residency_snapshot(
             ratio = (
                 max(0.0, min(1.0, float(raw_ratio))) if (cached and raw_ratio is not None) else 0.0
             )
+            role = _weight_role(w)
+            if role == "DiT 主干":
+                dit_total_bytes += w_size
+                if cached:
+                    dit_ram_bytes += round(w_size * ratio)
             if cached:
                 cached_disk_bytes += w_size
                 ram_bytes += round(w_size * ratio)
@@ -368,7 +415,7 @@ def build_model_residency_snapshot(
             components.append(
                 ModelWeightComponent(
                     name=Path(w.path).name,
-                    role=_weight_role(w),
+                    role=role,
                     size_gib=round(w_size / 2**30, 2),
                     cached_on_disk=cached,
                     ram_pct=round(ratio * 100.0, 1),
@@ -377,6 +424,11 @@ def build_model_residency_snapshot(
 
         total_bytes = max(1, total_bytes)
         ram_pct = round(min(100.0, max(0.0, 100.0 * ram_bytes / total_bytes)), 1)
+        dit_ram_pct = (
+            round(min(100.0, max(0.0, 100.0 * dit_ram_bytes / dit_total_bytes)), 1)
+            if dit_total_bytes > 0
+            else ram_pct
+        )
         disk_only_bytes = max(0, cached_disk_bytes - ram_bytes)
         disk_only_pct = round(min(100.0, max(0.0, 100.0 * disk_only_bytes / total_bytes)), 1)
         ram_gib = round(ram_bytes / 2**30, 2)
@@ -385,10 +437,22 @@ def build_model_residency_snapshot(
         total_gib = round(total_bytes / 2**30, 2)
 
         target_aff = recipe_affinity(eff_recipe, parked=False)
-        transition = classify_transition(resident_aff, target_aff)
+        transition = classify_transition(
+            resident_aff, target_aff, parked_affinities=parked_affinities
+        )
 
         is_vram = is_matched and tela_resident and not tela_parked
-        is_parked = is_matched and tela_resident and tela_parked
+        is_parked = (not is_vram) and (
+            (is_matched and tela_resident and tela_parked) or parked_info is not None
+        )
+        parked_ram_gib = parked_info.est_ram_gib if parked_info is not None else 0.0
+        # 若跨槽位热停泊恢复需要先把当前显存进程 park (<1s)，额外计 +1s
+        has_other_vram = (
+            tela_resident
+            and not tela_parked
+            and resident_recipe is not None
+            and pool_slot_key(resident_recipe) != pool_slot_key(eff_recipe)
+        )
 
         if is_vram:
             tier: ResidencyTier = "vram"
@@ -400,7 +464,9 @@ def build_model_residency_snapshot(
         elif is_parked:
             tier = "ram"
             state_label = "内存热停泊"
-            est_switch_s = estimator.estimate_load_s("park_resume")
+            est_switch_s = round(
+                estimator.estimate_load_s("park_resume") + (1.0 if has_other_vram else 0.0), 1
+            )
             transition = "park_resume"
             ram_pct = 100.0
             disk_only_pct = 0.0
@@ -412,13 +478,20 @@ def build_model_residency_snapshot(
             base_s = estimator.estimate_load_s(transition)
             if transition == "backbone_switch":
                 base_s = min(base_s, estimator.estimate_load_s("cold_h3"))
-            if isinstance(eff_recipe, VideoRecipe) and eff_recipe.model == "tela-ref2va-w4a8":
-                base_s = min(base_s, 40.0)
+            if isinstance(eff_recipe, VideoRecipe) and eff_recipe.model in (
+                "tela-ref2va-w4a8",
+                "tela-w4a8",
+            ):
+                base_s = min(base_s, 36.0)
             est_switch_s = round(max(8.0, base_s * (1.0 - 0.70 * (ram_pct / 100.0))), 1)
         else:
+            eff_ram_for_speed = max(ram_pct, dit_ram_pct * 0.90) if dit_ram_pct >= 85.0 else ram_pct
             if ram_pct >= 85.0:
                 tier = "ram"
                 state_label = f"内存 {ram_pct:.0f}%"
+            elif dit_ram_pct >= 85.0:
+                tier = "ram"
+                state_label = f"DiT 已入内存 ({dit_ram_pct:.0f}%)"
             elif ram_pct >= 5.0:
                 tier = "hybrid"
                 state_label = f"内存 {ram_pct:.0f}% · 硬盘 {disk_only_pct:.0f}%"
@@ -434,10 +507,15 @@ def build_model_residency_snapshot(
                 base_s = estimator.estimate_load_s(transition)
                 if transition == "backbone_switch":
                     base_s = min(base_s, estimator.estimate_load_s("cold_h3"))
-                if isinstance(eff_recipe, VideoRecipe) and eff_recipe.model == "tela-ref2va-w4a8":
-                    base_s = min(base_s, 40.0)
+                if isinstance(eff_recipe, VideoRecipe) and eff_recipe.model in (
+                    "tela-ref2va-w4a8",
+                    "tela-w4a8",
+                ):
+                    base_s = min(base_s, 36.0)
                 min_floor = 5.0 if transition == "cold_ideogram" else 8.0
-                est_switch_s = round(max(min_floor, base_s * (1.0 - 0.70 * (ram_pct / 100.0))), 1)
+                est_switch_s = round(
+                    max(min_floor, base_s * (1.0 - 0.70 * (eff_ram_for_speed / 100.0))), 1
+                )
 
         switch_label = _format_switch_label(
             tier=tier,
@@ -446,7 +524,8 @@ def build_model_residency_snapshot(
             missing_gib=missing_gib,
         )
 
-        can_prewarm = not is_vram and not is_parked and missing_bytes == 0 and ram_pct < 95.0
+        can_prewarm = not is_vram and not is_parked and missing_bytes == 0 and dit_ram_pct < 95.0
+        can_evict = is_parked
         item = ModelResidencyItem(
             id=slot.slot_id,
             name=slot.name,
@@ -461,6 +540,8 @@ def build_model_residency_snapshot(
             is_resident_vram=is_vram,
             is_parked_ram=is_parked,
             can_prewarm=can_prewarm,
+            can_evict=can_evict,
+            parked_ram_gib=round(parked_ram_gib, 1),
             ram_cached_pct=ram_pct,
             disk_only_pct=disk_only_pct,
             ram_cached_gib=ram_gib,
@@ -493,9 +574,13 @@ def build_model_residency_snapshot(
         if prewarm_status is not None
         else ModelPrewarmStatus()
     )
+    parked_pool_count = sum(1 for _, m in items if m.is_parked_ram)
+    parked_pool_ram_gib = round(sum(m.parked_ram_gib for _, m in items if m.is_parked_ram), 1)
     return ModelResidencyResponse(
         page_cache_probe_supported=probe_supported,
         models_ram_cached_gib=models_ram_cached_gib,
+        parked_pool_count=parked_pool_count,
+        parked_pool_ram_gib=parked_pool_ram_gib,
         prewarm=prewarm,
         models=tuple(item for _, item in items),
     )

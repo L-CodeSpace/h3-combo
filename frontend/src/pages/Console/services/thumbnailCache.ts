@@ -56,61 +56,6 @@ export async function compressImageFileForVision(
   }
 }
 
-export async function extractVideoKeyframeForVision(
-  file: File
-): Promise<string | null> {
-  if (typeof window === "undefined") return null;
-  const objectUrl = URL.createObjectURL(file);
-  try {
-    return await new Promise<string | null>((resolve) => {
-      const video = document.createElement("video");
-      video.muted = true;
-      video.playsInline = true;
-      video.preload = "auto";
-      let settled = false;
-      const finish = (val: string | null) => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timer);
-        video.pause();
-        video.removeAttribute("src");
-        video.load();
-        resolve(val);
-      };
-      const timer = window.setTimeout(() => finish(null), 3000);
-
-      const capture = () => {
-        try {
-          finish(
-            renderScaledDataUrl(
-              video,
-              video.videoWidth,
-              video.videoHeight,
-              VISION_MAX_EDGE,
-              VISION_JPEG_QUALITY
-            )
-          );
-        } catch {
-          finish(null);
-        }
-      };
-
-      video.onloadeddata = () => {
-        if (video.duration && Number.isFinite(video.duration) && video.duration > 0.2) {
-          video.onseeked = capture;
-          video.currentTime = Math.min(0.2, video.duration * 0.1);
-        } else {
-          capture();
-        }
-      };
-      video.onerror = () => finish(null);
-      video.src = objectUrl;
-    });
-  } finally {
-    URL.revokeObjectURL(objectUrl);
-  }
-}
-
 export async function generateImageThumbnail(
   imageUrl: string
 ): Promise<string | undefined> {

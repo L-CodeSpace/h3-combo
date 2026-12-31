@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 import gc
 import logging
-import os
 import shutil
 import tempfile
 import threading
@@ -12,25 +11,20 @@ import time
 import traceback
 import uuid
 from collections import defaultdict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
-from PIL import Image, ImageDraw
-from pydantic import BaseModel, ConfigDict, Field
+from PIL import Image
 
 from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
 from h3_combo.catalog import FEATURES, FeatureId, QualityPreset
 from h3_combo.config import EngineMode, HardwareProfile
 from h3_combo.pipelines.media_io import (
-    build_artifact_metadata,
     extract_video_frame,
-    mux_video_and_audio_mp4,
-    save_png_with_metadata,
     save_thumbnail_webp,
 )
 from h3_combo.pipelines.onnx_matting import MattingModelId, OnnxMattingService
@@ -63,226 +57,46 @@ from h3_combo.scheduler.history_store import (
     load_snapshot_from_disk,
     persist_snapshot_meta,
 )
+from h3_combo.scheduler.mock_runner import render_mock_tela
 from h3_combo.scheduler.model_residency import (
     ModelResidencyResponse,
     build_model_residency_snapshot,
     resolve_model_slot,
 )
+from h3_combo.scheduler.models import (
+    ArtifactMeta,
+    BenchmarkResult,
+    BenchmarkRunner,
+    JobProgressSnapshot,
+    JobStage,
+    JobStatus,
+    ProgressReporter,
+    QueueSummary,
+    ReferenceInputMeta,
+    ReferenceRole,
+    ResidentModelInfo,
+    build_resident_model_info,
+)
 from h3_combo.scheduler.prewarmer import WeightPageCachePrewarmer
-from h3_combo.tela_session import TelaSession
+from h3_combo.scheduler.reference_archiver import archive_job_references
+from h3_combo.tela_session import TelaSessionPool, pool_slot_key
 
 logger = logging.getLogger(__name__)
 
-
-class JobStatus(StrEnum):
-    """排队任务的生命周期状态。"""
-
-    QUEUED = "queued"
-    RUNNING = "running"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-
-
-class JobStage(StrEnum):
-    """进度遥测中上报的细粒度流水线阶段。"""
-
-    QUEUED = "queued"
-    BENCHMARK = "benchmark"
-    TELA = "tela"
-    DONE = "done"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-
-
-class ArtifactMeta(BaseModel):
-    """严格归属于单个 job_id 的单个输出文件元信息。"""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    filename: str = Field(description="产物文件名（如 output.png 或 output.mp4）。")
-    content_type: str = Field(description="MIME 媒体类型。")
-    size_bytes: int = Field(description="文件字节大小。")
-    sha256: str = Field(description="文件 SHA-256 校验摘要。")
-    download_url: str = Field(description="按 job_id 隔离的下载路径。")
-    generated_at: float | None = Field(
-        default=None,
-        description="产物生成开始时间的 Unix 秒级时间戳（任务 started_at，缺失回退 created_at）。",
-    )
-
-
-ReferenceRole = Literal["first_frame", "last_frame", "image", "video", "audio"]
-
-
-class ReferenceInputMeta(BaseModel):
-    """任务生成时所参考的输入素材元信息（归档在 outputs/<job_id>/refs/ 下）。"""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    role: ReferenceRole = Field(
-        description="参考角色：first_frame / last_frame / image / video / audio。"
-    )
-    label: str = Field(description="展示标签，如 首帧、尾帧、<Picture 1>、<Video 1>、<Audio 1>。")
-    filename: str = Field(description="归档文件名（位于 outputs/<job_id>/refs/ 下）。")
-    original_filename: str = Field(default="", description="原始上传文件名。")
-    content_type: str = Field(description="MIME 媒体类型。")
-    size_bytes: int = Field(description="文件字节大小。")
-    download_url: str = Field(
-        description="按 job_id 隔离的参考素材读取路径 /jobs/{job_id}/references/{filename}。"
-    )
-    thumbnail_url: str | None = Field(
-        default=None, description="可选轻量封面路径（用于参考视频缩略图）。"
-    )
-
-
-class JobProgressSnapshot(BaseModel):
-    """单个 job_id 的不可变实时进度、队列顺位与产物快照。"""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    job_id: str = Field(description="全局唯一任务 ID（UUID）。")
-    owner_id: str | None = Field(default=None, description="提交该任务的用户标识。")
-    feature_id: FeatureId = Field(description="该任务调用的 Tela 功能 ID。")
-    prompt_preview: str = Field(default="", description="任务提示词摘要（最多 500 字）。")
-    params_summary: dict[str, Any] = Field(
-        default_factory=dict,
-        description="任务关键参数摘要（宽、高、时长、步数、Seed、配方等），便于跨刷新回显与复用。",
-    )
-    metrics: dict[str, Any] = Field(default_factory=dict, description="Tela 实测指标。")
-    status: JobStatus = Field(description="任务状态（queued/running/completed/failed/cancelled）。")
-    stage: JobStage = Field(description="当前执行阶段（queued/tela/benchmark/done）。")
-    step: int = Field(description="已完成去噪步数或对比测试轮次。")
-    total_steps: int = Field(description="总去噪步数或对比测试轮次。")
-    progress: float = Field(description="进度百分比（0.0 ~ 1.0）。")
-    message: str = Field(description="当前阶段状态描述。")
-    queue_position: int | None = Field(description="排队中的实际执行顺位（运行或完成后为 null）。")
-    created_at: datetime = Field(description="入队时间（UTC）。")
-    started_at: datetime | None = Field(description="开始执行时间（UTC）。")
-    started_at_ts: float | None = Field(
-        default=None,
-        description="任务开始生成的 Unix 秒级时间戳（未开始时回退 created_at）。",
-    )
-    finished_at: datetime | None = Field(description="结束时间（UTC）。")
-    step_duration_s: float | None = Field(default=None, description="平均每步耗时（秒/步）。")
-    eta_seconds: float | None = Field(default=None, description="预计剩余完成时间（秒）。")
-    queue_wait_seconds: float | None = Field(
-        default=None,
-        description="排队中距离开始执行的预计等待秒数（含前序任务与模型切换载入）。",
-    )
-    estimated_load_seconds: float | None = Field(
-        default=None,
-        description="本任务预计的模型切换/权重载入秒数（0 表示免重载热复用）。",
-    )
-    missing_weights_gib: float | None = Field(
-        default=None,
-        description="所需权重尚未缓存到本地时的缺失体积（GiB，不含首次下载网速耗时）。",
-    )
-    thumbnail_url: str | None = Field(
-        default=None, description="轻量缩略图下载路径（如视频封面 thumb.webp）。"
-    )
-    preview_data_url: str | None = Field(
-        default=None,
-        description=(
-            "去噪进行中的实时低清预览图（data:image/webp;base64,...，≤320px）。"
-            "仅在 status=running 实时推送，任务结束后自动清空，不落盘。"
-        ),
-    )
-    artifacts: tuple[ArtifactMeta, ...] = Field(description="该任务生成的产物清单。")
-    references: tuple[ReferenceInputMeta, ...] = Field(
-        default=(),
-        description="该任务生成时所参考的输入素材清单（首尾帧、参考图、参考视频、参考音频）。",
-    )
-    error: str | None = Field(description="失败时的错误详情（成功时为 null）。")
-
-
-class ResidentModelInfo(BaseModel):
-    """当前驻留于显存（或热停泊于主机内存）的 Tela 模型信息，供顶部栏展示与一键切换使用。"""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tab: Literal["tela", "image_tela"] = Field(description="对应工作台主标签页。")
-    model_id: str = Field(description="底层模型标识（如 ideogram-4.6 / tela-image / tela-int8）。")
-    short_label: str = Field(description="顶部状态栏展示的精简模型名。")
-    detail_label: str = Field(description="完整配方说明（用于悬停提示）。")
-    video_mode: Literal["t2v", "fl2va", "ref2va"] | None = Field(
-        default=None, description="视频模型对应的创作模式。"
-    )
-    recipe: dict[str, Any] = Field(
-        default_factory=dict, description="完整配方字典，点击后直接回填实现零重载复用。"
-    )
-
-
-def _build_resident_model_info(
-    recipe: VideoRecipe | ImageRecipe,
-    video_mode: str | None = None,
-) -> ResidentModelInfo:
-    if isinstance(recipe, ImageRecipe):
-        short = "Ideogram 4.6" if recipe.model == "ideogram-4.6" else "H3-Image"
-        return ResidentModelInfo(
-            tab="image_tela",
-            model_id=recipe.model,
-            short_label=short,
-            detail_label=recipe.label,
-            video_mode=None,
-            recipe=recipe.model_dump(),
-        )
-
-    eff_mode: Literal["t2v", "fl2va", "ref2va"]
-    if recipe.model in ("tela-ref2va-int8", "tela-ref2va-w4a8"):
-        eff_mode = "ref2va"
-        prefix = "Ref2VA INT4" if recipe.model == "tela-ref2va-w4a8" else "Ref2VA"
-        short = f"{prefix} · Pika Flex" if recipe.sampler == "pika6" else f"{prefix} · AnyFlow"
-    else:
-        eff_mode = "fl2va" if video_mode == "fl2va" else "t2v"
-        if recipe.decoder == "dwd":
-            short = f"π-H3 1.5 DWD {recipe.steps}步"
-        elif recipe.sampler in ("piflow2", "piflow4"):
-            short = f"π-H3 1.5 {recipe.steps}步"
-        elif recipe.sampler in ("anyflow4", "anyflow6"):
-            short = f"AnyFlow {recipe.steps}步"
-        else:
-            short = "Turbo 4步"
-    return ResidentModelInfo(
-        tab="tela",
-        model_id=recipe.model,
-        short_label=short,
-        detail_label=recipe.label,
-        video_mode=eff_mode,
-        recipe=recipe.model_dump(),
-    )
-
-
-class QueueSummary(BaseModel):
-    """匿名队列深度统计，绝不暴露其他用户的 job_id 或产物信息。"""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    tela_resident: bool = False
-    tela_parked: bool = False
-    tela_idle_s: int = 0
-    tela_idle_remaining_s: float | None = None
-    resident_model: ResidentModelInfo | None = None
-    total_queued: int = Field(description="当前总排队任务数。")
-    running_feature: FeatureId | None = Field(description="当前正在 GPU 上运行的功能 ID。")
-    queued_by_feature: dict[FeatureId, int] = Field(description="按功能统计的排队任务数。")
-    estimated_queue_remaining_seconds: float | None = Field(
-        default=None,
-        description="当前运行任务与全部排队任务的预计总剩余完成秒数（空闲时为 null）。",
-    )
-
-
-ProgressReporter = Callable[[JobStage, int, int, str], None]
-
-
-@dataclass(frozen=True)
-class BenchmarkResult:
-    artifacts: list[Path]
-    metrics: dict[str, Any]
-    error: str | None
-
-
-BenchmarkRunner = Callable[
-    [Path, threading.Event, Callable[[int, str, float | None], None]], BenchmarkResult
+_build_resident_model_info = build_resident_model_info
+__all__ = [
+    "ArtifactMeta",
+    "BenchmarkResult",
+    "BenchmarkRunner",
+    "JobProgressSnapshot",
+    "JobStage",
+    "JobStatus",
+    "ProgressReporter",
+    "QueueSummary",
+    "ReferenceInputMeta",
+    "ReferenceRole",
+    "ResidentModelInfo",
+    "VramPriorityJobQueue",
 ]
 
 
@@ -334,93 +148,6 @@ class _JobRecord:
         return FEATURES[self.feature_id].display_name
 
 
-def _render_mock_tela(
-    rec: _JobRecord,
-    recipe: VideoRecipe | ImageRecipe,
-    output: Path,
-    notify: Callable[[str, float | None, int | None, str | None], None],
-) -> tuple[dict[str, Any], list[Path]]:
-    """无 CUDA 显卡或 mock 仿真模式下的快速占位渲染，保障全链路单测与本地前端联调。"""
-    from h3_combo.tela_benchmark import encode_preview_data_url
-
-    t0 = time.monotonic()
-    image = isinstance(recipe, ImageRecipe)
-    width = int(rec.payload.get("width") or 1024)
-    height = int(rec.payload.get("height") or (1024 if image else 768))
-    if width <= 0 or height <= 0:
-        width, height = 1024, 1024
-    steps = int(rec.payload.get("steps") or recipe.steps)
-    preview_img = Image.new("RGB", (160, 96 if not image else 160), color=(36, 54, 88))
-    preview_draw = ImageDraw.Draw(preview_img)
-    preview_draw.rectangle(
-        [4, 4, preview_img.width - 5, preview_img.height - 5], outline=(96, 178, 255), width=2
-    )
-    preview_url = encode_preview_data_url(
-        preview_img.tobytes(), preview_img.width, preview_img.height, max_side=160
-    )
-    notify(f"模拟 Tela 执行（{recipe.label}）", 0.5, max(1, steps // 2), preview_url)
-    if rec.cancel_event.is_set():
-        raise InterruptedError("Mock Tela 任务已取消")
-
-    if isinstance(recipe, ImageRecipe):
-        canvas = Image.new("RGB", (min(width, 1024), min(height, 1024)), color=(28, 36, 56))
-        draw = ImageDraw.Draw(canvas)
-        draw.rectangle(
-            [12, 12, canvas.width - 12, canvas.height - 12], outline=(110, 175, 255), width=3
-        )
-        draw.text((28, 28), f"Mock Tela: {recipe.model}", fill=(240, 248, 255))
-        draw.text((28, 56), rec.prompt_preview[:80], fill=(195, 220, 255))
-        meta = build_artifact_metadata(
-            job_id=rec.job_id,
-            feature_id=rec.feature_id.value,
-            payload=rec.payload,
-        )
-        save_png_with_metadata(canvas, output, meta)
-        outputs = [output]
-        media: dict[str, Any] = {
-            "width": canvas.width,
-            "height": canvas.height,
-            "format": "png",
-        }
-    else:
-        frame = Image.new("RGB", (min(width, 640), min(height, 384)), color=(24, 42, 68))
-        draw = ImageDraw.Draw(frame)
-        draw.text((24, 24), f"Mock Tela Video: {recipe.sampler}", fill=(240, 248, 255))
-        draw.text((24, 52), rec.prompt_preview[:80], fill=(195, 220, 255))
-        mux_video_and_audio_mp4(
-            [frame, frame],
-            None,
-            32000,
-            output,
-            fps=24,
-            metadata_tag=f"job={rec.job_id};mock=1",
-            allow_mock=True,
-        )
-        thumb = rec.output_dir / "thumb.webp"
-        save_thumbnail_webp(frame, thumb)
-        outputs = [output, thumb]
-        media = {
-            "width": width,
-            "height": height,
-            "duration_sec": float(rec.payload.get("duration_sec", 5.0)),
-            "has_audio": bool(rec.payload.get("generate_audio", True)),
-        }
-
-    elapsed = round(max(time.monotonic() - t0, 0.001), 4)
-    metrics: dict[str, Any] = {
-        "engine": "mock_tela",
-        "elapsed_s": elapsed,
-        "total_s": elapsed,
-        "load_s": 0.0,
-        "fetch_s": 0.0,
-        "session_run": 1,
-        "steps": steps,
-        "stage_wall_s": {"mock": elapsed},
-        "media": media,
-    }
-    return metrics, outputs
-
-
 class VramPriorityJobQueue:
     """纯 Tela 单卡串行队列：支持会话热复用、空闲释放、取消、SSE 进度推送与产物隔离。"""
 
@@ -445,7 +172,20 @@ class VramPriorityJobQueue:
         self._hardware = hardware
         self._output_root = output_root
         self._output_root.mkdir(parents=True, exist_ok=True)
-        self._tela = TelaSession(tela_idle_s, hf_token=hf_token, cache_dir=cache_dir)
+        pool_ram_budget = max(21.0, min(34.0, float(hardware.total_ram_gb) - 18.0))
+        self._tela = TelaSessionPool(
+            tela_idle_s,
+            hf_token=hf_token,
+            cache_dir=cache_dir,
+            ram_budget_gib=pool_ram_budget,
+        )
+        self._warm_park_req: (
+            tuple[str, str, VideoRecipe | ImageRecipe, Literal["t2v", "fl2va", "ref2va"] | None]
+            | None
+        ) = None
+        self._warm_park_active = False
+        self._warm_park_cancel = threading.Event()
+        self._warm_park_status: dict[str, Any] | None = None
         self._matting = matting or OnnxMattingService(
             mock=hardware.effective_engine == EngineMode.MOCK,
             hf_token=hf_token,
@@ -583,6 +323,8 @@ class VramPriorityJobQueue:
         self._prewarmer.stop()
         with self._lock:
             self._stop_event.set()
+            self._warm_park_req = None
+            self._warm_park_cancel.set()
             if self._running_job_id and self._running_job_id in self._jobs:
                 self._jobs[self._running_job_id].cancel_event.set()
             self._cond.notify_all()
@@ -634,7 +376,11 @@ class VramPriorityJobQueue:
     @property
     def busy(self) -> bool:
         with self._lock:
-            return self._running_job_id is not None or bool(self._pending_ids)
+            return (
+                self._running_job_id is not None
+                or bool(self._pending_ids)
+                or self._warm_park_active
+            )
 
     @property
     def benchmark_active(self) -> bool:
@@ -653,11 +399,16 @@ class VramPriorityJobQueue:
     def release_idle_tela(
         self, *, mode: Literal["vram", "full"] = "vram"
     ) -> tuple[bool, bool, float]:
-        """释放空闲 Tela 引擎：vram 模式热停泊至主机内存（显存归零、秒恢复）；full 模式彻底关闭。"""
+        """释放空闲 Tela 引擎：vram 模式热停泊当前显存；full 模式彻底关闭活跃进程与全部热停泊池。"""
         with self._lock:
-            if self.tela_active or not self._tela.key:
+            if self.tela_active or self._warm_park_active:
+                return False, False, 0.0
+            has_any = bool(self._tela.key) or bool(self._tela.list_parked_slots())
+            if not has_any:
                 return False, False, 0.0
             if mode == "vram":
+                if not self._tela.key:
+                    return False, False, 0.0
                 parked, unload_s = self._tela.park()
                 if parked:
                     return True, True, unload_s
@@ -730,6 +481,10 @@ class VramPriorityJobQueue:
             self._archive_references_locked(rec, payload)
             self._jobs[job_id] = rec
             self._pending_ids.append(job_id)
+            # 若存在空闲热停泊预载任务，立即取消以优先响应用户真实生成任务
+            if self._warm_park_req is not None or self._warm_park_active:
+                self._warm_park_req = None
+                self._warm_park_cancel.set()
             estimates, _ = self._simulate_queue_locked()
             self._persist_job_meta_locked(rec)
             snapshot = self._build_snapshot_locked(rec, estimates=estimates)
@@ -739,82 +494,14 @@ class VramPriorityJobQueue:
 
     def _archive_references_locked(self, rec: _JobRecord, payload: dict[str, Any]) -> None:
         """将任务提交时的参考素材归档至 outputs/<job_id>/refs/（硬链接优先，零额外磁盘占用）。"""
-        entries: list[tuple[ReferenceRole, str, str, Path]] = []
-        first_frame = payload.get("first_frame_path")
-        if isinstance(first_frame, (str, Path)) and str(first_frame).strip():
-            entries.append(("first_frame", "首帧", "first_frame", Path(first_frame)))
-        last_frame = payload.get("last_frame_path")
-        if isinstance(last_frame, (str, Path)) and str(last_frame).strip():
-            entries.append(("last_frame", "尾帧", "last_frame", Path(last_frame)))
-        for idx, raw in enumerate(payload.get("reference_image_paths") or (), start=1):
-            if isinstance(raw, (str, Path)) and str(raw).strip():
-                entries.append(("image", f"<Picture {idx}>", f"picture_{idx}", Path(raw)))
-        for idx, raw in enumerate(payload.get("reference_video_paths") or (), start=1):
-            if isinstance(raw, (str, Path)) and str(raw).strip():
-                entries.append(("video", f"<Video {idx}>", f"video_{idx}", Path(raw)))
-        for idx, raw in enumerate(payload.get("reference_audio_paths") or (), start=1):
-            if isinstance(raw, (str, Path)) and str(raw).strip():
-                entries.append(("audio", f"<Audio {idx}>", f"audio_{idx}", Path(raw)))
-
-        if not entries:
-            return
-
-        refs_dir = rec.output_dir / "refs"
-        allow_mock = self._hardware.effective_engine == EngineMode.MOCK
-        for role, label, prefix, src in entries:
-            if not src.is_file():
-                continue
-            refs_dir.mkdir(parents=True, exist_ok=True)
-            suffix = src.suffix.lower() or ".bin"
-            dst_name = f"{prefix}{suffix}"
-            dst_path = refs_dir / dst_name
-            try:
-                if dst_path.exists():
-                    dst_path.unlink()
-                try:
-                    os.link(src, dst_path)
-                except OSError:
-                    shutil.copy2(src, dst_path)
-            except OSError as exc:
-                logger.warning("归档参考素材失败（job=%s, src=%s）：%s", rec.job_id, src, exc)
-                continue
-
-            resolved = dst_path.resolve()
-            ctype = guess_mime(resolved.name)
-            thumb_url: str | None = None
-            if role == "video":
-                thumb_name = f"{prefix}.thumb.webp"
-                thumb_path = refs_dir / thumb_name
-                try:
-                    with tempfile.TemporaryDirectory() as tmp_dir:
-                        frame_png = Path(tmp_dir) / f"{prefix}.png"
-                        extract_video_frame(
-                            resolved,
-                            frame_png,
-                            position="first",
-                            allow_mock=allow_mock,
-                        )
-                        with Image.open(frame_png) as frame_img:
-                            save_thumbnail_webp(frame_img.convert("RGB"), thumb_path)
-                    if thumb_path.is_file():
-                        rec.reference_paths[thumb_name] = thumb_path.resolve()
-                        thumb_url = f"/jobs/{rec.job_id}/references/{thumb_name}"
-                except Exception as exc:
-                    logger.debug("生成参考视频封面失败（%s）：%s", resolved.name, exc)
-
-            rec.reference_paths[dst_name] = resolved
-            rec.references.append(
-                ReferenceInputMeta(
-                    role=role,
-                    label=label,
-                    filename=dst_name,
-                    original_filename=src.name,
-                    content_type=ctype,
-                    size_bytes=resolved.stat().st_size,
-                    download_url=f"/jobs/{rec.job_id}/references/{dst_name}",
-                    thumbnail_url=thumb_url,
-                )
-            )
+        refs, ref_paths = archive_job_references(
+            job_id=rec.job_id,
+            output_dir=rec.output_dir,
+            payload=payload,
+            allow_mock=self._hardware.effective_engine == EngineMode.MOCK,
+        )
+        rec.references.extend(refs)
+        rec.reference_paths.update(ref_paths)
 
     def _register_artifact_locked(
         self,
@@ -1300,9 +987,17 @@ class VramPriorityJobQueue:
                 active_recipe = self._tela.active_recipe
                 active_vmode = self._tela.active_video_mode
                 short_label = _build_resident_model_info(active_recipe, active_vmode).short_label
+            parked_slots = self._tela.list_parked_slots()
+            warm_status = dict(self._warm_park_status) if self._warm_park_status else None
             is_mock = self._hardware.effective_engine == EngineMode.MOCK
             estimator = self._estimator
 
+        pw_status = self._prewarmer.status_snapshot()
+        eff_prewarm = (
+            warm_status
+            if (warm_status and warm_status.get("active"))
+            else (pw_status if pw_status.get("active") else (warm_status or pw_status))
+        )
         # mincore(2) 与 HF 缓存探测在锁外执行，零磁盘读取且不阻塞排队锁
         return build_model_residency_snapshot(
             resident_recipe=active_recipe,
@@ -1311,12 +1006,18 @@ class VramPriorityJobQueue:
             tela_resident=resident,
             tela_parked=parked,
             estimator=estimator,
-            prewarm_status=self._prewarmer.status_snapshot(),
+            parked_slots=parked_slots,
+            prewarm_status=eff_prewarm,
             mock=is_mock,
         )
 
-    def start_manual_model_prewarm(self, model_id: str) -> ModelResidencyResponse:
-        """手动触发后台将指定模型权重读入 Linux Page Cache（支持与当前推理任务并行执行）。"""
+    def start_manual_model_prewarm(
+        self,
+        model_id: str,
+        *,
+        mode: Literal["auto", "page_cache", "warm_park"] = "auto",
+    ) -> ModelResidencyResponse:
+        """手动预载模型到内存：GPU 空闲默认热停泊入池（~6s 秒切），忙碌走 DiT 优先页缓存。"""
         slot = resolve_model_slot(model_id)
         if slot is None:
             raise KeyError(f"未知模型槽位：{model_id}")
@@ -1332,16 +1033,83 @@ class VramPriorityJobQueue:
                     f"{matched.short_label} 本地磁盘缺失 {matched.missing_gib:.1f} GiB 权重，"
                     "请先在顶部「权重预下载」中拉取到本地。"
                 )
-        self._prewarmer.schedule_manual(
-            slot.recipe,
-            model_id=slot.slot_id,
-            label=slot.short_label,
-        )
+
+        use_warm_park = False
+        with self._lock:
+            gpu_idle = self._running_job_id is None and not self._pending_ids
+            is_cuda = self._hardware.effective_engine != EngineMode.MOCK
+            if mode == "warm_park":
+                if not gpu_idle:
+                    raise ValueError(
+                        "当前 GPU 正在执行任务，无法热停泊入池，请改用页缓存预载或等待任务结束。"
+                    )
+                use_warm_park = is_cuda
+            elif mode == "auto" and gpu_idle and is_cuda:
+                use_warm_park = True
+
+            if use_warm_park:
+                self._prewarmer.cancel()
+                self._warm_park_cancel.clear()
+                self._warm_park_req = (
+                    slot.slot_id,
+                    slot.short_label,
+                    slot.recipe,
+                    slot.video_mode,
+                )
+                self._warm_park_status = {
+                    "active": True,
+                    "source": "manual",
+                    "model_id": slot.slot_id,
+                    "model_label": slot.short_label,
+                    "current_file": "热停泊入池（完成后约 6s 秒切）",
+                    "files_done": 0,
+                    "files_total": 1,
+                    "bytes_done": 0,
+                    "bytes_total": 0,
+                    "progress": 0.05,
+                    "speed_mib_s": None,
+                    "message": f"正在将 {slot.short_label} 热停泊入内存池（完成后约 6s 秒切）…",
+                    "last_error": None,
+                }
+                self._cond.notify_all()
+            else:
+                self._warm_park_status = None
+
+        if not use_warm_park:
+            self._prewarmer.schedule_manual(
+                slot.recipe,
+                model_id=slot.slot_id,
+                label=slot.short_label,
+            )
         return self.get_model_residency()
 
     def cancel_model_prewarm(self) -> ModelResidencyResponse:
-        """立即取消正在进行的后台内存预载。"""
+        """立即取消正在进行的后台内存预载（页缓存预载或空闲热停泊预载）。"""
         self._prewarmer.cancel()
+        with self._lock:
+            was_wp = self._warm_park_req is not None or self._warm_park_active
+            self._warm_park_req = None
+            self._warm_park_cancel.set()
+            if was_wp and self._warm_park_status is not None:
+                self._warm_park_status = {
+                    **self._warm_park_status,
+                    "active": False,
+                    "current_file": None,
+                    "speed_mib_s": None,
+                    "message": "已取消后台热停泊预载",
+                }
+        return self.get_model_residency()
+
+    def evict_parked_model(self, model_id: str) -> ModelResidencyResponse:
+        """手动释放热停泊池中指定模型的主机内存与 CUDA 上下文。"""
+        slot = resolve_model_slot(model_id)
+        if slot is None:
+            raise KeyError(f"未知模型槽位：{model_id}")
+        with self._lock:
+            evicted, unload_s = self._tela.evict_slot(pool_slot_key(slot.recipe))
+            if not evicted:
+                raise ValueError(f"{slot.short_label} 当前不在热停泊池中，无需卸载。")
+            logger.info("用户手动释放热停泊模型 %s（耗时 %.3fs）", slot.short_label, unload_s)
         return self.get_model_residency()
 
     def get_live_queue_view(
@@ -1431,56 +1199,18 @@ class VramPriorityJobQueue:
     ) -> dict[str, Any]:
         """无副作用地模拟向当前实时队列追加 count 条任务，返回切换状态、排队位次与耗时预估。"""
         eff_count = max(1, int(count))
+        hyp_ids = [f"__estimate_{idx}__" for idx in range(eff_count)]
+        extra_specs = [
+            QueuedJobSpec(
+                job_id=hid,
+                recipe=recipe,
+                payload=dict(payload),
+                skipped_budget_s=0.0,
+            )
+            for hid in hyp_ids
+        ]
         with self._lock:
-            running_rec = (
-                self._jobs[self._running_job_id]
-                if self._running_job_id and self._running_job_id in self._jobs
-                else None
-            )
-            running_elapsed = 0.0
-            if running_rec is not None and running_rec.started_at is not None:
-                running_elapsed = max(
-                    0.0, (datetime.now(UTC) - running_rec.started_at).total_seconds()
-                )
-            pending_specs = [
-                QueuedJobSpec(
-                    job_id=jid,
-                    recipe=self._jobs[jid].tela_recipe,
-                    payload=self._jobs[jid].payload,
-                    skipped_budget_s=self._jobs[jid].skipped_budget_s,
-                )
-                for jid in self._pending_ids
-                if jid in self._jobs
-            ]
-            hyp_ids = [f"__estimate_{idx}__" for idx in range(eff_count)]
-            for hid in hyp_ids:
-                pending_specs.append(
-                    QueuedJobSpec(
-                        job_id=hid,
-                        recipe=recipe,
-                        payload=dict(payload),
-                        skipped_budget_s=0.0,
-                    )
-                )
-
-            estimates, _ = simulate_queue(
-                running_job_id=running_rec.job_id if running_rec is not None else None,
-                running_recipe=running_rec.tela_recipe if running_rec is not None else None,
-                running_payload=running_rec.payload if running_rec is not None else None,
-                running_elapsed_s=running_elapsed,
-                running_step=running_rec.step if running_rec is not None else 0,
-                running_total_steps=running_rec.total_steps if running_rec is not None else 0,
-                running_step_duration_s=(
-                    running_rec.step_duration_s if running_rec is not None else None
-                ),
-                running_load_s=running_rec.planned_load_s if running_rec is not None else 0.0,
-                resident_state=self._current_resident_affinity_locked(),
-                pending=pending_specs,
-                estimator=self._estimator,
-                jump_budget_s=self._jump_budget_s,
-                missing_gib_fn=self._missing_weights_fn,
-                hotness_fn=self._recipe_hotness,
-            )
+            estimates, _ = self._simulate_queue_locked(extra_pending=extra_specs)
 
         first_est = estimates[hyp_ids[0]]
         last_est = estimates[hyp_ids[-1]]
@@ -1543,6 +1273,11 @@ class VramPriorityJobQueue:
             return self._mock_last_affinity
         return None
 
+    def _current_parked_affinities_locked(self) -> list[AffinityState]:
+        return [
+            recipe_affinity(info.recipe, parked=True) for info in self._tela.list_parked_slots()
+        ]
+
     def _recipe_hotness(self, recipe: VideoRecipe | ImageRecipe) -> float:
         """返回配方在 Linux Page Cache 中的热度 (0~1)；非 Linux 或 Mock 回退最近使用时间衰减。"""
         if self._custom_hotness_fn is not None:
@@ -1560,7 +1295,11 @@ class VramPriorityJobQueue:
             return 0.0
         return round(0.85 * (1.0 - age_s / 600.0), 4)
 
-    def _simulate_queue_locked(self) -> tuple[dict[str, JobEstimate], float]:
+    def _simulate_queue_locked(
+        self,
+        *,
+        extra_pending: Sequence[QueuedJobSpec] = (),
+    ) -> tuple[dict[str, JobEstimate], float]:
         running_rec = (
             self._jobs[self._running_job_id]
             if self._running_job_id and self._running_job_id in self._jobs
@@ -1579,6 +1318,8 @@ class VramPriorityJobQueue:
             for jid in self._pending_ids
             if jid in self._jobs
         ]
+        if extra_pending:
+            pending_specs.extend(extra_pending)
         return simulate_queue(
             running_job_id=running_rec.job_id if running_rec is not None else None,
             running_recipe=running_rec.tela_recipe if running_rec is not None else None,
@@ -1596,6 +1337,7 @@ class VramPriorityJobQueue:
             jump_budget_s=self._jump_budget_s,
             missing_gib_fn=self._missing_weights_fn,
             hotness_fn=self._recipe_hotness,
+            parked_affinities=self._current_parked_affinities_locked(),
         )
 
     def _broadcast_queued_snapshots_locked(
@@ -1698,19 +1440,21 @@ class VramPriorityJobQueue:
             for jid in self._pending_ids
             if jid in self._jobs
         ]
+        parked_affs = self._current_parked_affinities_locked()
         pick_idx = pick_next_index(
             pending_specs,
             current_state,
             self._estimator,
             jump_budget_s=self._jump_budget_s,
             hotness_fn=self._recipe_hotness,
+            parked_affinities=parked_affs,
         )
         head_before_pick = self._jobs.get(self._pending_ids[0]) if self._pending_ids else None
         chosen_id = self._pending_ids.pop(pick_idx)
         rec = self._jobs[chosen_id]
         if rec.tela_recipe is not None:
             next_aff = recipe_affinity(rec.tela_recipe, parked=False)
-            trans = classify_transition(current_state, next_aff)
+            trans = classify_transition(current_state, next_aff, parked_affinities=parked_affs)
             est_load = self._estimator.estimate_load_s(trans)
             est_infer = self._estimator.estimate_infer_s(
                 rec.tela_recipe,
@@ -2040,7 +1784,17 @@ class VramPriorityJobQueue:
 
         if self._hardware.effective_engine == EngineMode.MOCK:
             try:
-                metrics, outputs = _render_mock_tela(rec, recipe, output, mock_notify)
+                metrics, outputs = render_mock_tela(
+                    job_id=rec.job_id,
+                    feature_id=rec.feature_id,
+                    payload=rec.payload,
+                    prompt_preview=rec.prompt_preview,
+                    output_dir=rec.output_dir,
+                    cancel_event=rec.cancel_event,
+                    recipe=recipe,
+                    output=output,
+                    notify=mock_notify,
+                )
             except InterruptedError:
                 if not rec.cancel_event.is_set():
                     raise
@@ -2196,19 +1950,133 @@ class VramPriorityJobQueue:
             return next_rec.tela_recipe
         return None
 
+    def _run_warm_park(
+        self,
+        slot_id: str,
+        label: str,
+        recipe: VideoRecipe | ImageRecipe,
+        video_mode: Literal["t2v", "fl2va", "ref2va"] | None,
+    ) -> None:
+        def _notify(
+            msg: str,
+            fraction: float | None,
+            _step: int | None,
+            _preview: str | None,
+        ) -> None:
+            with self._lock:
+                if self._warm_park_status is not None and self._warm_park_status.get("active"):
+                    prog = (
+                        max(0.05, min(0.95, float(fraction)))
+                        if fraction is not None
+                        else self._warm_park_status.get("progress")
+                    )
+                    self._warm_park_status = {
+                        **self._warm_park_status,
+                        "progress": prog,
+                        "current_file": msg[:80],
+                        "message": f"正在热停泊 {label}：{msg}",
+                    }
+
+        try:
+            res = self._tela.warm_park(
+                recipe,
+                self._warm_park_cancel,
+                _notify,
+                video_mode=video_mode,
+            )
+            with self._lock:
+                self._warm_park_status = {
+                    "active": False,
+                    "source": "manual",
+                    "model_id": slot_id,
+                    "model_label": label,
+                    "current_file": None,
+                    "files_done": 1,
+                    "files_total": 1,
+                    "bytes_done": 0,
+                    "bytes_total": 0,
+                    "progress": 1.0,
+                    "speed_mib_s": None,
+                    "message": (
+                        f"{label} 已热停泊入内存池（耗时 {res.get('total_s', 0.0)}s，切换约 6s）"
+                    ),
+                    "last_error": None,
+                }
+            logger.info("空闲热停泊预载完成：%s（%s）", label, res)
+        except InterruptedError:
+            with self._lock:
+                self._warm_park_status = {
+                    "active": False,
+                    "source": "manual",
+                    "model_id": slot_id,
+                    "model_label": label,
+                    "current_file": None,
+                    "files_done": 0,
+                    "files_total": 1,
+                    "bytes_done": 0,
+                    "bytes_total": 0,
+                    "progress": 0.0,
+                    "speed_mib_s": None,
+                    "message": f"已中断 {label} 热停泊预载",
+                    "last_error": None,
+                }
+        except Exception as exc:
+            logger.warning("空闲热停泊预载失败（%s）：%s", label, exc)
+            with self._lock:
+                self._warm_park_status = {
+                    "active": False,
+                    "source": "manual",
+                    "model_id": slot_id,
+                    "model_label": label,
+                    "current_file": None,
+                    "files_done": 0,
+                    "files_total": 1,
+                    "bytes_done": 0,
+                    "bytes_total": 0,
+                    "progress": 0.0,
+                    "speed_mib_s": None,
+                    "message": f"热停泊 {label} 失败：{exc}",
+                    "last_error": str(exc),
+                }
+
     def _worker_loop(self) -> None:
         while True:
+            warm_req: (
+                tuple[str, str, VideoRecipe | ImageRecipe, Literal["t2v", "fl2va", "ref2va"] | None]
+                | None
+            ) = None
             with self._lock:
-                while not self._pending_ids and not self._stop_event.is_set():
+                while (
+                    not self._pending_ids
+                    and self._warm_park_req is None
+                    and not self._stop_event.is_set()
+                ):
                     self._tela.expire()
                     self._cond.wait(timeout=0.2)
                 if self._stop_event.is_set():
                     self._tela.close()
                     return
-                rec = self._pick_next_job_locked()
-                if rec is None:
-                    continue
+                if not self._pending_ids and self._warm_park_req is not None:
+                    warm_req = self._warm_park_req
+                    self._warm_park_req = None
+                    self._warm_park_active = True
+                    rec = None
+                else:
+                    rec = self._pick_next_job_locked()
+                    if rec is None:
+                        continue
 
+            if warm_req is not None:
+                try:
+                    self._run_warm_park(*warm_req)
+                finally:
+                    with self._lock:
+                        self._warm_park_active = False
+                        self._cond.notify_all()
+                continue
+
+            assert rec is not None
+            with self._lock:
                 rec.status = JobStatus.RUNNING
                 rec.stage = JobStage.BENCHMARK if rec.benchmark else JobStage.TELA
                 if rec.started_at is None:
