@@ -98,8 +98,12 @@ if ($DryRun) {
 
 # 若提供了旧实例 ID 且新机需复用同一 FRP 代理名，可按需在部署前/后停旧机；
 # 为避免 FRP 代理名冲突，默认先确认新会话存在并启动服务，再停旧机（如需先停旧机请手动 colab stop）。
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 $statusOut = (& colab status -s $SessionName 2>&1 | Out-String)
-if ($LASTEXITCODE -ne 0) {
+$statusExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($statusExit -ne 0) {
     Write-Host "会话 '$SessionName' 不存在，正在分配 $Gpu 运行时..."
     & colab new -s $SessionName --gpu $Gpu
     if ($LASTEXITCODE -ne 0) {
