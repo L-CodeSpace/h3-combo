@@ -206,10 +206,12 @@ export interface RecipeCatalog {
   image_fast_large_pixels: number;
   default_tela: VideoRecipe;
   quality_tela: VideoRecipe;
+  quality_relay_tela?: VideoRecipe;
   balanced_tela: VideoRecipe;
   fast_tela: VideoRecipe;
   anyflow_tela: VideoRecipe;
   ref2va_default: VideoRecipe;
+  ref2va_fast?: VideoRecipe;
   ref2va_pika: VideoRecipe;
   choices: VideoRecipe[];
   ref2va_choices: VideoRecipe[];
@@ -242,6 +244,10 @@ export interface InferenceMetrics {
   matting_model?: MattingModelId;
   matting_s?: number;
   matting_provider?: string;
+  rife_s?: number;
+  rife_provider?: string;
+  rife_fps?: number;
+  rife_frames?: number;
   diagnostics?: string[];
   stage_wall_s?: Record<string, number>;
   summary?: {
@@ -294,6 +300,7 @@ export interface JobProgressSnapshot {
   estimated_load_seconds?: number | null;
   missing_weights_gib?: number | null;
   thumbnail_url?: string | null;
+  preview_data_url?: string | null;
   artifacts: ArtifactMeta[];
   references?: ReferenceInputMeta[];
   error: string | null;
@@ -514,11 +521,13 @@ export interface LogQueryResponse {
 export type TelaWeightBundleId =
   | "pih3_vae"
   | "ref2va"
+  | "ref2va_int4"
   | "pih3_dwd"
   | "h3_image"
   | "ideogram_46"
   | "matting_ben2"
-  | "matting_birefnet";
+  | "matting_birefnet"
+  | "rife_v425";
 
 export interface TelaWeightBundleStatus {
   bundle_id: TelaWeightBundleId;

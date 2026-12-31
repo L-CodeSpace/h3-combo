@@ -123,7 +123,9 @@ def recipe_bundle_ids(recipe: Recipe, payload: dict[str, Any]) -> tuple[str, ...
             m = str(payload.get("matting_model") or "ben2")
             bundles.append("matting_birefnet" if m == "birefnet" else "matting_ben2")
     else:
-        if recipe.model == "tela-ref2va-int8":
+        if recipe.model == "tela-ref2va-w4a8":
+            bundles.append("ref2va_int4")
+        elif recipe.model == "tela-ref2va-int8":
             bundles.append("ref2va")
         elif recipe.decoder == "dwd":
             bundles.append("pih3_dwd")
@@ -247,7 +249,7 @@ class QueueTimingEstimator:
             if recipe.model == "ideogram-4.6":
                 return "ideogram_1mp_12"
             return "h3_image_4mp" if recipe.canvas == "min-4mp" else "h3_image_1mp"
-        if recipe.model == "tela-ref2va-int8":
+        if recipe.model in ("tela-ref2va-int8", "tela-ref2va-w4a8"):
             return "video_ref2va_480_3s"
         if recipe.decoder == "dwd":
             return "video_dwd_480_3s"
@@ -299,7 +301,13 @@ class QueueTimingEstimator:
         dur = float(payload.get("duration_sec") or 5.0)
         steps = int(payload.get("steps") or recipe.steps)
         base_pixels = 832 * 480
-        pix_scale = (pixels / base_pixels) ** 0.85
+        # RelayVSR ×2 在半分辨率 (W/2 × H/2) 执行主去噪，再加 1 步轻量超分 (~12s)
+        eff_pixels = (
+            max((width // 2) * (height // 2), 256 * 256)
+            if recipe.upscaler == "relayvsr-x2"
+            else pixels
+        )
+        pix_scale = (eff_pixels / base_pixels) ** 0.85
         if bucket == "video_dwd_480_3s":
             dur_scale = dur / 3.0
             step_scale = steps / 2.0
@@ -311,7 +319,7 @@ class QueueTimingEstimator:
             step_scale = steps / 4.0
         est = max(12.0, base * max(0.5, pix_scale) * max(0.5, dur_scale) * max(0.5, step_scale))
         if recipe.upscaler == "relayvsr-x2":
-            est *= 1.35
+            est += 12.0
         if cold_encoder:
             est += 12.0
         return round(est, 1)

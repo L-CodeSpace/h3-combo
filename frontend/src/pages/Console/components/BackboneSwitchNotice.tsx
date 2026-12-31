@@ -22,6 +22,7 @@ interface SwitchAnalysis {
 function estimateBackboneEta(modelId: string, sampler?: string): string {
   if (modelId === "ideogram-4.6") return "30–35 秒";
   if (modelId === "tela-image") return "22–55 秒";
+  if (modelId === "tela-ref2va-w4a8") return "25–40 秒";
   if (modelId === "tela-ref2va-int8") return "50–65 秒";
   if (modelId === "tela-w4a8") return "20–35 秒";
   if (sampler === "piflow2" || sampler === "piflow4") return "60–75 秒";
@@ -34,7 +35,7 @@ function isBranchVideoRecipe(
   decoder?: string
 ): boolean {
   if (decoder === "dwd") return false;
-  if (modelId === "tela-w4a8") return true;
+  if (modelId === "tela-w4a8" || modelId === "tela-ref2va-w4a8") return true;
   return sampler !== "piflow2" && sampler !== "piflow4";
 }
 
@@ -129,9 +130,16 @@ export function videoRecipeToSwitchTarget(
 ): BackboneSwitchTarget | null {
   if (!recipe) return null;
   let shortLabel = "π-H3 1.5";
-  if (recipe.model === "tela-ref2va-int8") {
+  if (
+    recipe.model === "tela-ref2va-int8" ||
+    recipe.model === "tela-ref2va-w4a8"
+  ) {
+    const prefix =
+      recipe.model === "tela-ref2va-w4a8" ? "Ref2VA INT4" : "Ref2VA";
     shortLabel =
-      recipe.sampler === "pika6" ? "Ref2VA · Pika Flex" : "Ref2VA · AnyFlow";
+      recipe.sampler === "pika6"
+        ? `${prefix} · Pika Flex`
+        : `${prefix} · AnyFlow`;
   } else if (recipe.decoder === "dwd") {
     shortLabel = `π-H3 1.5 DWD ${recipe.sampler === "piflow2" ? "2" : "4"}步`;
   } else if (recipe.sampler === "piflow2") {

@@ -1,8 +1,10 @@
 import {
+  Ban,
   CalendarClock,
   Clapperboard,
   Clock,
   Eraser,
+  FastForward,
   FileAudio,
   FileVideo,
   Film,
@@ -62,6 +64,8 @@ export function JobBackendDetails({ metrics }: { metrics?: InferenceMetrics }) {
           {metrics.resumed_from_park && " · 内存热恢复"}
           {metrics.matting_s != null &&
             ` · 抠图 ${time(metrics.matting_s)}${metrics.matting_model ? ` (${metrics.matting_model.toUpperCase()})` : ""}`}
+          {metrics.rife_s != null &&
+            ` · 插帧 ${time(metrics.rife_s)}${metrics.rife_fps ? ` (${metrics.rife_fps}fps)` : ""}`}
           {metrics.tela_peak_gib != null &&
             ` · 引擎峰值 ${metrics.tela_peak_gib.toFixed(2)} GiB`}
           {metrics.diagnostics &&
@@ -624,6 +628,8 @@ export function JobReuseActions({
   onAddArtifactRef,
   onRemoveBackground,
   mattingBusyModel,
+  onInterpolateVideo,
+  rifeBusy,
 }: {
   jobId: string;
   artifact: ArtifactMeta;
@@ -636,10 +642,15 @@ export function JobReuseActions({
   ) => Promise<void>;
   onRemoveBackground?: (model: MattingModelId) => Promise<void>;
   mattingBusyModel?: MattingModelId | null;
+  onInterpolateVideo?: () => Promise<void>;
+  rifeBusy?: boolean;
 }) {
   const isImage = artifact.content_type.startsWith("image/");
   const isVideo = artifact.content_type.startsWith("video/");
-  if ((!onAddArtifactRef && !onRemoveBackground) || (!isImage && !isVideo)) {
+  if (
+    (!onAddArtifactRef && !onRemoveBackground && !onInterpolateVideo) ||
+    (!isImage && !isVideo)
+  ) {
     return null;
   }
 
@@ -722,6 +733,24 @@ export function JobReuseActions({
           </Button>
         </>
       )}
+      {isVideo && onInterpolateVideo && (
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          disabled={Boolean(rifeBusy)}
+          onClick={() => void onInterpolateVideo()}
+          title="使用零 PyTorch ONNX GPU（RIFE 4.25 Lite）将 24fps 视频一键补帧为 48fps 丝滑播放并保留原音轨"
+          className="h-6 gap-1 border-sky-500/35 bg-sky-500/8 px-1.5 text-[11px] text-sky-700 hover:bg-sky-500/15 dark:text-sky-300"
+        >
+          {rifeBusy ? (
+            <Loader2 className="size-3 animate-spin" />
+          ) : (
+            <FastForward className="size-3" />
+          )}
+          {compact ? "48fps 插帧" : "48fps 丝滑插帧"}
+        </Button>
+      )}
       {isVideo && onAddArtifactRef && (
         <>
           <Button
@@ -788,8 +817,10 @@ export function formatEtaBrief(seconds: number | null | undefined): string | nul
 
 export function JobActiveProgress({
   snap,
+  onCancel,
 }: {
   snap: JobProgressSnapshot;
+  onCancel?: () => void;
 }) {
   if (snap.status === "queued") {
     const pos = snap.queue_position;
@@ -843,9 +874,38 @@ export function JobActiveProgress({
     snap.missing_weights_gib > 0.01
       ? snap.missing_weights_gib
       : null;
+  const previewUrl = snap.preview_data_url || null;
 
   return (
-    <div className="space-y-1">
+    <div className="space-y-1.5">
+      {previewUrl && (
+        <div className="relative overflow-hidden rounded-lg border border-border/80 bg-black/85">
+          <img
+            src={previewUrl}
+            alt="实时去噪预览草图"
+            className="mx-auto max-h-44 w-full object-contain"
+          />
+          <div className="pointer-events-none absolute top-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white backdrop-blur-xs">
+            实时去噪草图
+            {snap.step > 0 && snap.total_steps > 0
+              ? ` · 第 ${snap.step}/${snap.total_steps} 步`
+              : ""}
+          </div>
+          {onCancel && (
+            <Button
+              type="button"
+              size="xs"
+              variant="destructive"
+              onClick={onCancel}
+              title="在当前步边界立即中止，保留已驻留显存权重，免去下次冷重载"
+              className="absolute right-1.5 bottom-1.5 h-6 gap-1 px-2 text-[10.5px] shadow-sm"
+            >
+              <Ban className="size-3" />
+              立即取消止损
+            </Button>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
         <span>{snap.message || JOB_STAGE_LABELS[snap.stage]}</span>
         {remLabel && (

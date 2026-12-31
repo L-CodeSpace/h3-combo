@@ -25,7 +25,10 @@ import {
   buildArtifactDownloadUrl,
   formatBytes,
 } from "../constants";
-import { removeArtifactBackground } from "../services/h3Api";
+import {
+  interpolateVideoArtifact,
+  removeArtifactBackground,
+} from "../services/h3Api";
 import type {
   ArtifactReuseTarget,
   CachedArtifactSummary,
@@ -99,6 +102,7 @@ export function JobCard({
   const [selectedFilename, setSelectedFilename] = useState<string | null>(null);
   const [mattingBusyModel, setMattingBusyModel] =
     useState<MattingModelId | null>(null);
+  const [rifeBusy, setRifeBusy] = useState(false);
   const [playingVideos, setPlayingVideos] = useState<Record<string, boolean>>(
     {}
   );
@@ -226,13 +230,54 @@ export function JobCard({
 
   const canRemoveBackground = Boolean(!isActive && originalImageArtifact);
 
+  const originalVideoArtifact =
+    displayArtifacts.find(
+      (a) =>
+        a.content_type.startsWith("video/") && !a.filename.includes("_48fps")
+    ) ??
+    (primaryArtifact?.content_type.startsWith("video/")
+      ? primaryArtifact
+      : null);
+
+  const canInterpolateVideo = Boolean(!isActive && originalVideoArtifact);
+
   const artifactShortLabel = (filename: string): string => {
     const lower = filename.toLowerCase();
     if (lower.includes("_transparent_birefnet")) return "透明 (BiRefNet)";
     if (lower.includes("_transparent_ben2")) return "透明 (BEN2)";
     if (lower.includes("_transparent")) return "透明 PNG";
+    if (lower.includes("_48fps")) return "48fps 丝滑";
+    if (lower.endsWith(".mp4") && lower.startsWith("output."))
+      return "原片 24fps";
     if (lower.startsWith("output.")) return "原图";
     return filename;
+  };
+
+  const handleInterpolateVideo = async () => {
+    if (!originalVideoArtifact || rifeBusy) return;
+    setRifeBusy(true);
+    try {
+      const updated = await interpolateVideoArtifact(
+        jobId,
+        originalVideoArtifact.filename,
+        2
+      );
+      const newest = updated.artifacts[0]?.filename ?? null;
+      if (newest) {
+        setSelectedFilename(newest);
+      }
+      await onRefresh(jobId);
+      const rawRife = updated.metrics?.rife_s;
+      const outFps = updated.metrics?.rife_fps ?? 48;
+      const elapsedSuffix =
+        typeof rawRife === "number" ? `（耗时 ${rawRife.toFixed(1)}s）` : "";
+      toast.success(`已完成 ${outFps}fps 丝滑插帧${elapsedSuffix}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "插帧失败";
+      toast.error(`48fps 插帧失败：${message}`);
+    } finally {
+      setRifeBusy(false);
+    }
   };
 
   const handleRemoveBackground = async (model: MattingModelId) => {
@@ -309,6 +354,7 @@ export function JobCard({
       snap.feature_id === "video_tela" &&
       meta?.params?.video_mode !== "ref2va" &&
       meta?.params?.tela_recipe?.model !== "tela-ref2va-int8" &&
+      meta?.params?.tela_recipe?.model !== "tela-ref2va-w4a8" &&
       (Math.max(paramW, paramH) < 1024 ||
         meta?.params?.tela_recipe?.decoder === "dwd" ||
         meta?.params?.tela_recipe?.sampler === "piflow2")
@@ -399,7 +445,12 @@ export function JobCard({
             </span>
           </div>
 
-          {isActive && <JobActiveProgress snap={snap} />}
+          {isActive && (
+            <JobActiveProgress
+              snap={snap}
+              onCancel={() => void onCancel(jobId)}
+            />
+          )}
 
           {meta?.prompt && meta.source !== "manual" && (
             <p
@@ -435,6 +486,10 @@ export function JobCard({
                 canRemoveBackground ? handleRemoveBackground : undefined
               }
               mattingBusyModel={mattingBusyModel}
+              onInterpolateVideo={
+                canInterpolateVideo ? handleInterpolateVideo : undefined
+              }
+              rifeBusy={rifeBusy}
             />
           )}
 
@@ -881,7 +936,12 @@ export function JobCard({
             </div>
           </div>
 
-          {isActive && <JobActiveProgress snap={snap} />}
+          {isActive && (
+            <JobActiveProgress
+              snap={snap}
+              onCancel={() => void onCancel(jobId)}
+            />
+          )}
 
           {meta?.prompt && meta.source !== "manual" && (
             <p className="line-clamp-3 text-xs leading-relaxed text-foreground/90">
@@ -916,6 +976,10 @@ export function JobCard({
                 canRemoveBackground ? handleRemoveBackground : undefined
               }
               mattingBusyModel={mattingBusyModel}
+              onInterpolateVideo={
+                canInterpolateVideo ? handleInterpolateVideo : undefined
+              }
+              rifeBusy={rifeBusy}
             />
             <a
               href={buildArtifactDownloadUrl(primaryArtifact.download_url)}

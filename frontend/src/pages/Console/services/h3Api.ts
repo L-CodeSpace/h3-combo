@@ -599,6 +599,22 @@ export async function removeArtifactBackground(
   return data;
 }
 
+export async function interpolateVideoArtifact(
+  jobId: string,
+  filename: string,
+  factor: 2 = 2
+): Promise<JobProgressSnapshot> {
+  const { data } = await apiRequest<JobProgressSnapshot>(
+    `/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(filename)}/interpolate`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ factor }),
+    }
+  );
+  return data;
+}
+
 function parseContentDispositionFilename(
   header: string | null
 ): string | null {

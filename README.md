@@ -14,15 +14,16 @@
 - 核心推理完全运行在原生 C++/CUDA 库 **[Tela 0.6.3](https://github.com/sfumato-ai/tela/releases/tag/v0.6.3)**（R580+ 自动启用 `cu134` `L2::cache_hint`，含切片 Pinned DMA、H3 step-cache 与实时显存 VAE 预算；SM 8.9 请求中间 SLERP 变体时按需加载 `libtela-slerp.so`）之上，Python 端零 `torch` / `diffusers` / `transformers` / `peft` 依赖。
 - **驻留子进程、显存热停泊与 Page Cache 后台预热**：单卡工作台支持空闲自动热停泊（`tela_free_vram` 将显存归还至 ~0.2 GB、权重保留主机内存，下次秒级恢复），并仅在**视频纯 GPU 去噪期且真正未分配内存（`free`）≥ 12 GiB** 时低干扰预热下一主干权重到 Linux Page Cache（避免与载入抢盘或挤出活跃编码器）；支持 `POST /system/tela/release` 手动热停泊或彻底释放；顶部状态栏直接展示**当前显存驻留/热停泊模型**并支持一键切换复用。
 - **120s 亲和排队、持久化 EMA 与实时队列抽屉**：单卡队列按同主干亲和防饿死调度，并将实测载入/推理耗时 EMA 持久化到 `timing_ema.json`；前端支持点击顶部排队/运行胶囊查看实时队列抽屉（`GET /system/queue`，隐私脱敏 + 一键取消排队），并在提交前无副作用实时预估换模与等待耗时（`POST /system/queue/estimate`）。
-- **权重预下载管理**：内置 7 组按需权重包（`pih3_vae` / `ref2va` / `pih3_dwd` / `h3_image` / `ideogram_46` / `matting_ben2` / `matting_birefnet`），支持状态查看与后台预拉取。
+- **权重预下载管理**：内置 9 组按需权重包（`pih3_vae` / `ref2va` / `ref2va_int4` / `pih3_dwd` / `h3_image` / `ideogram_46` / `matting_ben2` / `matting_birefnet` / `rife_v425`），支持状态查看与后台预拉取。
 
-### 2. Tela 视频创作（T2V / FL2VA / Ref2VA）
-- **文生视频（`t2v`）**：支持 **π-H3 1.5** 4 步（`Video VAE FP16` / `DWD 直出`）、2 步极速（`Spark + Spectral` + 可选 **RelayVSR ×2**）与 **AnyFlow 2.0**；自由宽高滑块（32px 对齐）、3～15 秒、24fps、同步 32kHz 立体声与 `TelaNoise` SLERP 随机度。
-- **首尾帧图生视频（`fl2va`）**：支持首帧/尾帧输入及「首尾同图（无缝循环）」。
+### 2. Tela 视频创作（T2V / FL2VA / Ref2VA + 实时预览止损 + 48fps 插帧）
+- **文生视频（`t2v`）**：支持 **π-H3 1.5** 4 步（`Video VAE FP16` / `720p 提速 RelayVSR ×2` / `DWD 直出`）、2 步极速（`Spark 全程稀疏 + Spectral`）与 **AnyFlow 2.0**；自由宽高滑块（32px 对齐）、3～15 秒、24fps、同步 32kHz 立体声与 `TelaNoise` SLERP 随机度。
+- **首尾帧图生视频（`fl2va`）**：支持首帧/尾帧输入、「首尾同图（无缝循环）」与 `RelayVSR ×2` 720p 提速。
 - **多图 / 视频 / 音频参考生视频（`ref2va`）**：
   - 最高支持 **8 张参考图（`<Picture 1..8>`）+ 4 段参考视频（`<Video 1..4>`）+ 4 段参考音频（`<Audio 1..4>`）** 混传；
   - 提示词框支持 `@` 联想插入、实时标签高亮与缩略图预览条；
-  - 内置 **AnyFlow 2.0（4 步）** 与 **Pika Flex（6 步）** 双 LoRA 档位，智能音轨策略（`auto / generate / forced / none`）。
+  - 内置 **AnyFlow 2.0（4 步 INT8）**、**轻量极速 Singularity INT4（`tela-ref2va-w4a8`，10.96 GiB 省 44% 体积与显存）** 与 **Pika Flex（6 步）** 档位，智能音轨策略（`auto / generate / forced / none`）。
+- **实时去噪草图预览 + `tela_cancel` 热取消止损 + ONNX GPU 48fps 插帧**：创作任务每步去噪实时流式推送 `≤320px` 低清草图，发现构图崩坏可立即在步边界优雅取消并**保留驻留显存权重**；已完成视频支持通过 `POST /jobs/{job_id}/artifacts/{filename}/interpolate` 一键 **RIFE 4.25 Lite ONNX GPU 2× 插帧至 48fps**（22 MB，无损保留 32kHz 立体声音轨）。
 
 ### 3. Tela 图像创作（H3-Image + Ideogram 4.6 dev + ONNX 透明抠图）
 - **MiniMax H3-Image**：6 步 PDD 极速生图，最高支持 **16.82 MP（4K）**，支持高质量（≥4MP 超采降噪）/ 均衡 / 极速（Spectral + 大图 Spark）三档与 `0%～100%` SLERP 随机度，单次最多 10 张连抽。

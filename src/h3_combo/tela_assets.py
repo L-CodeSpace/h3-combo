@@ -267,6 +267,13 @@ INT8 = Weight(
 REF2VA_INT8 = Weight(
     H3, REV, "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors", 20970379616
 )
+REF2VA_INT4 = Weight(
+    "sfumato-ai/MiniMax-H3-Singularity",
+    "c96841823fd9c86fcd0243dd514a399b0587bd52",
+    "v1.3/minimax-h3-singularity-v1.3-ref2va-int4.safetensors",
+    11773627872,
+    local_rel="minimax-h3-singularity-v1.3-ref2va-int4.safetensors",
+)
 INT4 = Weight(
     "sfumato-ai/MiniMax-H3-INT4",
     "8d84e5ea06fcb341efb78478c2f5a947452f34d9",
@@ -378,6 +385,13 @@ BIREFNET_MATTING_ONNX = Weight(
     "0d58d809b3a360b44c556223d2f5812aeace9ba3",
     "birefnet-matting.onnx",
     940840787,
+)
+# 零 PyTorch ONNX Runtime 视频 2× 插帧权重（RIFE 4.25 Lite，MIT 开源，24fps → 48fps）
+RIFE_V425_ONNX = Weight(
+    "t9749/rife-4.25-lite-onnx",
+    "8d1488a82e19fd2f2ca5b3ee1d1bfacd6787b9df",
+    "rife_v425lite.onnx",
+    22677513,
 )
 
 
@@ -581,6 +595,24 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
         ),
     ),
     WeightBundle(
+        bundle_id="ref2va_int4",
+        name="MiniMax-H3 Ref2VA W4A8 轻量极速（Singularity INT4）",
+        description=(
+            "10.96 GiB INT4 量化 Ref2VA 主干（体积比 INT8 直降 44%、冷载入快约 2 倍、"
+            "峰值显存约 17 GiB），共享 AnyFlow / Pika Flex 与编解码 VAE（按需下载）"
+        ),
+        category="video",
+        weights=(
+            ("diffusion_models", REF2VA_INT4),
+            ("text_encoders", TEXT_INT4),
+            ("loras", ANYFLOW_REF2VA),
+            ("loras", PIKA_FLEX),
+            ("vae", AUDIO),
+            ("vae", VIDEO),
+            ("vae", VIDEO_FP16),
+        ),
+    ),
+    WeightBundle(
         bundle_id="pih3_dwd",
         name="π-H3 1.5 极速/均衡视频（DWD 免解码）",
         description=(
@@ -636,10 +668,20 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
         name="BiRefNet Matting 发丝精细抠图（ONNX · 897 MB）",
         description=(
             "高精度连续 Alpha 抠图引擎，擅长复杂发丝与玻璃/轻纱等半透明边缘，"
-            "CPU 独立运行（按需下载）"
+            "支持空闲 GPU 极速抠图或 CPU 独立运行（按需下载）"
         ),
         category="image",
         weights=(("onnx", BIREFNET_MATTING_ONNX),),
+    ),
+    WeightBundle(
+        bundle_id="rife_v425",
+        name="RIFE 4.25 Lite 视频 2× 插帧（ONNX · 22 MB）",
+        description=(
+            "MIT 开源零 PyTorch ONNX GPU 2× 补帧模型，将 24fps 视频一键升级至 48fps 丝滑播放，"
+            "无损保留 32kHz 立体声音轨（按需下载）"
+        ),
+        category="video",
+        weights=(("onnx", RIFE_V425_ONNX),),
     ),
 )
 

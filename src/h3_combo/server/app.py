@@ -94,7 +94,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             level="INFO",
             logger_name="h3_combo.server",
             message=(
-                f"H3-Combo v0.7.2 服务已启动（引擎={container.hardware.effective_engine.value}，"
+                f"H3-Combo v0.8.0 服务已启动（引擎={container.hardware.effective_engine.value}，"
                 f"设备={container.hardware.device_name}，日志={container.log_store.log_file}）"
             ),
         )
@@ -103,12 +103,14 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             yield
         finally:
             container.queue.stop()
+            container.rife.release()
+            container.matting.release()
             container.prompt_llm.close()
             container.log_store.close()
 
     app = FastAPI(
         title="H3-Combo：纯 Tela 原生视频与图像创作引擎",
-        version="0.7.2",
+        version="0.8.0",
         description=(
             "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务（项目仓库："
             "https://github.com/L-CodeSpace/h3-combo/ ）。\n\n"
@@ -119,9 +121,14 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             "### 核心能力\n"
             "- **Tela 视频生成**（`POST /jobs/video/tela`，1～4 条批量；批量图生 "
             "`POST /jobs/batch-fl2va`，1～10 条）：支持文生视频 `t2v`"
-            "（π-H3 1.5 / AnyFlow 2.0）、首尾帧图生 `fl2va`（支持首尾同图循环）与多模态参考"
+            "（π-H3 1.5 / AnyFlow 2.0，支持 4 步 VAE + RelayVSR ×2 720p 提速与 Spark-Full）、"
+            "首尾帧图生 `fl2va`（支持首尾同图循环与 RelayVSR ×2）与多模态参考"
             " `ref2va`（最多 8 张参考图 `<Picture 1..8>` + 4 段参考视频 `<Video 1..4>` + "
-            "4 段参考音频 `<Audio 1..4>`，AnyFlow 2.0 / Pika Flex / RelayVSR ×2 / 立体声）。\n"
+            "4 段参考音频 `<Audio 1..4>`，AnyFlow 2.0 / Pika Flex / "
+            "Singularity W4A8 INT4 轻量主干 / 立体声）；支持去噪步实时低清草图预览"
+            "（`preview_data_url`）与 `tela_cancel` 步边界热取消止损（保留驻留显存权重），"
+            "以及零 PyTorch ONNX GPU RIFE 4.25 Lite 一键 48fps 插帧"
+            "（`POST /jobs/{job_id}/artifacts/{filename}/interpolate`）。\n"
             "- **Tela 图像生成**（`POST /jobs/image/tela`，1～10 张批量）：支持 MiniMax-H3-Image"
             "（最高 16.82 MP、6 步 PDD、SLERP 随机度）与 Ideogram 4.6 dev（精准文字排版与 "
             "1～4 张参考图 `--snapback` 编辑）。\n"

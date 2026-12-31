@@ -109,11 +109,13 @@ class TelaWeightPrefetchRequest(BaseModel):
     bundle_id: Literal[
         "pih3_vae",
         "ref2va",
+        "ref2va_int4",
         "pih3_dwd",
         "h3_image",
         "ideogram_46",
         "matting_ben2",
         "matting_birefnet",
+        "rife_v425",
     ]
 
 
@@ -686,6 +688,17 @@ class RemoveBackgroundRequest(BaseModel):
     )
 
 
+class InterpolateVideoRequest(BaseModel):
+    """对历史视频产物执行零 PyTorch ONNX GPU 2× 补帧（RIFE 4.25 Lite，24fps → 48fps）。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    factor: Literal[2] = Field(
+        default=2,
+        description="插帧倍率（当前固定支持 2×，将 24fps 视频补帧为 48fps 并无损保留音轨）。",
+    )
+
+
 class BatchDeleteJobsRequest(BaseModel):
     """批量真删除历史任务及其磁盘产物。job_ids 省略时清空当前权限范围内所有已结束任务。"""
 
@@ -721,6 +734,7 @@ __all__ = [
     "BatchDeleteJobsRequest",
     "BatchDeleteJobsResponse",
     "BenchmarkRequest",
+    "InterpolateVideoRequest",
     "JobArtifactsResponse",
     "JobListResponse",
     "JobOwnerSummary",

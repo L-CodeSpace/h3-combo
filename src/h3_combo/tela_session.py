@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,10 +23,17 @@ from h3_combo.pipelines.media_io import (
     decode_reference_audio_for_tela,
     decode_reference_video_for_tela,
 )
+from h3_combo.tela_native import TelaCancelledError
 
 Recipe = ImageRecipe | VideoRecipe
 RequestedAudioMode = Literal["auto", "generate", "forced", "none"]
 ResolvedAudioMode = Literal["generate", "forced", "none"]
+SessionNotify = Callable[[str, float | None, int | None, str | None], None]
+
+
+class _HotCancelledError(InterruptedError):
+    """子进程已通过原生 tela_cancel 优雅中止当前任务，常驻显存权重与进程保持完好。"""
+
 
 if sys.platform == "win32":
     from multiprocessing.connection import PipeConnection as Connection
@@ -116,8 +124,9 @@ def _build_case(
 ) -> Any:
     from h3_combo.tela_benchmark import NativeCase
 
+    # 创作会话默认启用 preview=on，每步去噪实时流式推送低清草图（Benchmark 仍保持 preview=off）
     if isinstance(recipe, ImageRecipe):
-        return NativeCase.from_image(recipe, width, height, steps=steps)
+        return NativeCase.from_image(recipe, width, height, steps=steps, preview=True)
     return NativeCase.from_recipe(
         recipe,
         (width, height),
@@ -127,6 +136,7 @@ def _build_case(
         first_frame_path=first_frame_path,
         last_frame_path=last_frame_path,
         steps=steps,
+        preview=True,
     )
 
 
@@ -139,11 +149,37 @@ def _worker(
     from h3_combo.tela_assets import prepare_runtime
     from h3_combo.tela_benchmark import native_session
 
-    def progress(message: str, fraction: float | None = None) -> None:
-        channel.send(("progress", message, fraction, None))
+    cancel_signal: Any = init_params.get("cancel_signal")
 
-    def step_progress(message: str, fraction: float | None, step_num: int | None) -> None:
-        channel.send(("progress", message, fraction, step_num))
+    def progress(message: str, fraction: float | None = None) -> None:
+        channel.send(("progress", message, fraction, None, None))
+
+    def step_progress(
+        message: str,
+        fraction: float | None,
+        step_num: int | None,
+        preview_data_url: str | None = None,
+    ) -> None:
+        channel.send(("progress", message, fraction, step_num, preview_data_url))
+
+    active_engine_ref: list[Any] = [None]
+    stop_watcher = threading.Event()
+
+    def _watch_cancel() -> None:
+        while not stop_watcher.is_set():
+            if cancel_signal is not None and cancel_signal.wait(timeout=0.15):
+                eng = active_engine_ref[0]
+                if eng is not None:
+                    with suppress(Exception):
+                        eng.cancel()
+                time.sleep(0.1)
+
+    watcher_thread: threading.Thread | None = None
+    if cancel_signal is not None:
+        watcher_thread = threading.Thread(
+            target=_watch_cancel, name="h3-tela-cancel-watch", daemon=True
+        )
+        watcher_thread.start()
 
     with channel:
         try:
@@ -270,7 +306,9 @@ def _worker(
                     if first_req is None:
                         return
                     if isinstance(first_req, tuple) and first_req and first_req[0] == "park":
-                        channel.send(("parked", {"parked": False, "unload_s": 0.0}, None, None))
+                        channel.send(
+                            ("parked", {"parked": False, "unload_s": 0.0}, None, None, None)
+                        )
                         continue
                     first_prepared = _prepare_request(first_req)
 
@@ -293,7 +331,13 @@ def _worker(
                                 ok, unload_s = current.park_vram()
                                 parked = ok
                                 channel.send(
-                                    ("parked", {"parked": ok, "unload_s": unload_s}, None, None)
+                                    (
+                                        "parked",
+                                        {"parked": ok, "unload_s": unload_s},
+                                        None,
+                                        None,
+                                        None,
+                                    )
                                 )
                                 continue
                             pending = _prepare_request(request)
@@ -310,6 +354,11 @@ def _worker(
                             decoded_audios,
                         ) = pending
                         pending = None
+                        if cancel_signal is not None and cancel_signal.is_set():
+                            cancel_signal.clear()
+                            channel.send(("cancelled", "Tela 任务已优雅取消", None, None, None))
+                            del prompt, decoded_videos, decoded_audios
+                            continue
                         reconf_fetch_s = 0.0
                         reconfigure_s = 0.0
                         active_opts = list(report["options"])
@@ -325,18 +374,41 @@ def _worker(
                         resumed_from_park = parked
                         parked = False
                         output = folder / ("output.png" if next_case.is_image else "output.mp4")
-                        metrics, media = current.generate(
-                            prompt,
-                            seed,
-                            output,
-                            progress,
-                            variation_seed,
-                            variation_strength,
-                            reference_paths=ref_paths,
-                            decoded_videos=decoded_videos,
-                            decoded_audios=decoded_audios,
-                            step_progress=step_progress,
-                        )
+                        active_engine_ref[0] = current
+                        try:
+                            metrics, media = current.generate(
+                                prompt,
+                                seed,
+                                output,
+                                progress,
+                                variation_seed,
+                                variation_strength,
+                                reference_paths=ref_paths,
+                                decoded_videos=decoded_videos,
+                                decoded_audios=decoded_audios,
+                                step_progress=step_progress,
+                            )
+                        except (TelaCancelledError, InterruptedError, RuntimeError) as exc:
+                            if isinstance(exc, (TelaCancelledError, InterruptedError)) or (
+                                cancel_signal is not None and cancel_signal.is_set()
+                            ):
+                                if cancel_signal is not None:
+                                    cancel_signal.clear()
+                                channel.send(
+                                    (
+                                        "cancelled",
+                                        "Tela 任务已在步边界优雅取消（驻留显存权重已保留）",
+                                        None,
+                                        None,
+                                        None,
+                                    )
+                                )
+                                count += 1
+                                del prompt, decoded_videos, decoded_audios
+                                continue
+                            raise
+                        finally:
+                            active_engine_ref[0] = None
                         eff_load_s = (
                             round(float(report["load_s"]) + reconfigure_s, 3)
                             if not count
@@ -365,39 +437,64 @@ def _worker(
                             load_s=eff_load_s,
                             checkpoint_changed=checkpoint_changed,
                         )
-                        channel.send(("done", metrics, None, None))
+                        channel.send(("done", metrics, None, None, None))
                         count += 1
                         del prompt, decoded_videos, decoded_audios
         except (EOFError, BrokenPipeError):
             return
         except Exception as exc:
             error = re.sub(r"https?://\S+|hf_[a-zA-Z0-9]{20,}", "[已隐藏]", str(exc))
-            channel.send(("error", f"{type(exc).__name__}: {error[:1500]}", None, None))
+            channel.send(("error", f"{type(exc).__name__}: {error[:1500]}", None, None, None))
+        finally:
+            stop_watcher.set()
+            if watcher_thread is not None and watcher_thread.is_alive():
+                watcher_thread.join(timeout=1.0)
 
 
 def _receive(
     channel: Connection,
     cancel: threading.Event,
     start: float,
-    notify: Callable[[str, float | None, int | None], None],
+    notify: SessionNotify,
+    *,
+    cancel_signal: Any = None,
+    cancel_grace_s: float = 8.0,
 ) -> dict[str, Any]:
-    while not cancel.is_set():
-        if time.monotonic() - start > 7200:
+    cancel_sent_at: float | None = None
+    while True:
+        now = time.monotonic()
+        if now - start > 7200:
             raise TimeoutError("Tela 任务超时")
-        if not channel.poll(0.2):
+        if cancel.is_set():
+            if cancel_signal is None:
+                raise InterruptedError("Tela 任务已取消")
+            if cancel_sent_at is None:
+                cancel_signal.set()
+                cancel_sent_at = now
+                notify("正在步边界优雅中止渲染（保留驻留显存权重）…", None, None, None)
+            elif now - cancel_sent_at >= cancel_grace_s:
+                raise InterruptedError("Tela 优雅取消超时，将回退强停子进程")
+        if not channel.poll(0.15):
             continue
         packet = channel.recv()
         kind, result, fraction = packet[0], packet[1], packet[2]
         step_num = packet[3] if len(packet) > 3 else None
+        preview_url = packet[4] if len(packet) > 4 else None
         if kind == "progress":
-            notify(result, fraction, step_num)
+            if cancel_sent_at is None:
+                notify(result, fraction, step_num, preview_url)
             continue
+        if kind == "cancelled":
+            raise _HotCancelledError(str(result or "Tela 任务已优雅取消"))
         if kind == "error":
+            if cancel_sent_at is not None:
+                raise InterruptedError("Tela 任务已取消")
             raise RuntimeError(result)
         if kind != "done" or not isinstance(result, dict):
             raise RuntimeError("Tela 子进程返回无效结果")
+        if cancel_sent_at is not None:
+            raise _HotCancelledError("Tela 任务在收尾阶段取消（驻留显存已保留）")
         return result
-    raise InterruptedError("Tela 任务已取消")
 
 
 def _owner_cache_dir(cache_dir: Path | None, owner_id: str | None) -> str | None:
@@ -431,6 +528,7 @@ class TelaSession:
         self._runtime_cache: dict[bool, dict[str, Any]] = {}
         self._process: mp.process.BaseProcess | None = None
         self._channel: Connection | None = None
+        self._cancel_signal: Any = None
         self._scratch: tempfile.TemporaryDirectory[str] | None = None
 
     @property
@@ -518,6 +616,7 @@ class TelaSession:
         if self._scratch:
             self._scratch.cleanup()
             self._scratch = None
+        self._cancel_signal = None
         unload_s = round(time.monotonic() - t0, 3)
         if had_proc:
             logger.info("已彻底释放 Tela 引擎（含主机内存，耗时 %.3fs）", unload_s)
@@ -526,11 +625,13 @@ class TelaSession:
     def _start(self, recipe: Recipe, init_params: dict[str, Any]) -> None:
         ctx = mp.get_context("spawn")
         self._scratch = tempfile.TemporaryDirectory(prefix="h3-tela-")
+        self._cancel_signal = ctx.Event()
+        worker_params = {**init_params, "cancel_signal": self._cancel_signal}
         self._channel, child = ctx.Pipe()
         with child:
             process = ctx.Process(
                 target=_worker,
-                args=(child, Path(self._scratch.name), recipe, init_params),
+                args=(child, Path(self._scratch.name), recipe, worker_params),
                 name="h3-tela",
                 daemon=True,
             )
@@ -545,7 +646,7 @@ class TelaSession:
         seed: int,
         output: Path,
         cancel: threading.Event,
-        notify: Callable[[str, float | None, int | None], None],
+        notify: SessionNotify,
         *,
         owner_id: str | None = None,
         duration_sec: float = 5.0,
@@ -594,18 +695,20 @@ class TelaSession:
             if not reuse_existing:
                 prev_unload_s = self.close()
                 if prev_label:
-                    notify(f"正在卸载 {prev_label} 并切换载入 {next_label}…", None, 0)
+                    notify(f"正在卸载 {prev_label} 并切换载入 {next_label}…", None, 0, None)
                 else:
-                    notify(f"首次装载 Tela 引擎（{next_label}）…", None, 0)
+                    notify(f"首次装载 Tela 引擎（{next_label}）…", None, 0, None)
                 self._start(recipe, init_params)
                 spawned_new = True
             elif self._parked:
-                notify("从主机内存热恢复 Tela 引擎（跳过磁盘重读）", None, 0)
+                notify("从主机内存热恢复 Tela 引擎（跳过磁盘重读）", None, 0, None)
             else:
-                notify("复用已驻留的 Tela 引擎", None, 0)
+                notify("复用已驻留的 Tela 引擎", None, 0, None)
             spawn_s = round(time.monotonic() - spawn_t0, 3) if spawned_new else 0.0
             channel = self._channel
             assert channel and self._scratch
+            if self._cancel_signal is not None:
+                self._cancel_signal.clear()
             channel.send(
                 (
                     recipe,
@@ -625,12 +728,30 @@ class TelaSession:
                     audio_mode,
                 )
             )
-            result = _receive(channel, cancel, start, notify)
+            result = _receive(
+                channel,
+                cancel,
+                start,
+                notify,
+                cancel_signal=self._cancel_signal,
+            )
             rt_cache = result.pop("_runtime_cache", None)
             if isinstance(rt_cache, dict) and rt_cache.get("binary"):
                 self._runtime_cache[needs_slerp] = rt_cache
             filename = "output.png" if image else "output.mp4"
             shutil.move(Path(self._scratch.name) / filename, output)
+        except _HotCancelledError:
+            # 优雅热取消成功：保留常驻进程与已装载的 DiT 权重，下次提交 0s 复用
+            self.key = key
+            self.active_recipe = recipe
+            self.active_video_mode = None if image else video_mode
+            self._parked = False
+            self._parked_at = 0.0
+            self.last_used = time.monotonic()
+            if self._cancel_signal is not None:
+                self._cancel_signal.clear()
+            logger.info("Tela 任务已热取消并保留常驻显存权重（%s）", recipe.label)
+            raise InterruptedError("Tela 任务已在步边界优雅取消（已保留驻留显存权重）") from None
         except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
             self.close(abort=True)
             raise RuntimeError("Tela 子进程异常退出，请检查 CUDA 日志") from exc

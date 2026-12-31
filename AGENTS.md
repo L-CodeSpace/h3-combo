@@ -6,7 +6,7 @@ Repository: https://github.com/L-CodeSpace/h3-combo/
 H3-Combo is a **zero-PyTorch, zero-Diffusers** native C++/CUDA media generation server & single-file web workbench for Google Colab CUDA (NVIDIA L4 / A100 / H100), powered by **[Tela 0.6.3](https://github.com/sfumato-ai/tela)** (`libtela.so` `cu134`/`cu128` + on-demand SM 8.9 `libtela-slerp.so`), FastAPI + OpenAPI, and Vite + React.
 
 Supported models & capabilities:
-- **MiniMax-H3 Video (`POST /jobs/video/tela`)**: `t2v` (π-H3 1.5 / AnyFlow 2.0), `fl2va` (first/last frame I2V), `ref2va` (up to 8 ref images `<Picture 1..8>`, 4 ref videos `<Video 1..4>`, 4 ref audios `<Audio 1..4>`, AnyFlow 2.0 4-step / Pika Flex 6-step / RelayVSR ×2 / 32kHz stereo audio).
+- **MiniMax-H3 Video (`POST /jobs/video/tela`)**: `t2v` (π-H3 1.5 / AnyFlow 2.0, including 4-step Video VAE + RelayVSR ×2 720p speedup & Spark-Full), `fl2va` (first/last frame I2V + RelayVSR ×2), `ref2va` (up to 8 ref images `<Picture 1..8>`, 4 ref videos `<Video 1..4>`, 4 ref audios `<Audio 1..4>`, AnyFlow 2.0 4-step / Singularity W4A8 INT4 10.96 GiB / Pika Flex 6-step / 32kHz stereo audio), live denoising step preview (`STAGE_STEP_X0` → `preview_data_url`), graceful `tela_cancel` hot-cancel (keeps resident VRAM DiT intact), and post-hoc zero-PyTorch ONNX GPU RIFE 4.25 Lite 48fps interpolation (`POST /jobs/{job_id}/artifacts/{filename}/interpolate`).
 - **MiniMax-H3-Image & Ideogram 4.6 dev (`POST /jobs/image/tela`)**: H3-Image up to 16.82 MP (6-step PDD, SLERP variation) and Ideogram 4.6 dev (typography + 1–4 ref image `--snapback` editing).
 - **Dynamic Prompts**: zero-dependency recursive-descent parser shared symmetrically in Python (`src/h3_combo/pipelines/dynamic_prompts.py`) and TypeScript (`frontend/src/pages/Console/services/dynamicPrompts.ts`). Supports `{A|B|C}`, empty branches, weights `{3::A|1::B}`, multi-select/range/custom separator `{2$$、$$A|B|C}`, nesting, escapes, `random` (batch-deduped) & `combinatorial` (lazy Cartesian).
 - **Zero-PyTorch Transparent PNG Matting & Batch Actions**: ONNX Runtime (`BEN2` 213 MB / `BiRefNet` 897 MB) with async GPU/CPU post-processing overlap during inline batch generation, automatic Tela hot-park + `CUDAExecutionProvider` burst acceleration (`onnxruntime-gpu` on Linux) for idle batch matting (`POST /jobs/batch-remove-background`), post-hoc cutout via `POST /jobs/{job_id}/artifacts/{filename}/remove-background`, zero-upload batch FL2VA loop video via `POST /jobs/batch-fl2va`, two-stage draft fast-screening → same-seed 2K/4K/720p HD refine, and zero-recompression batch download via `POST /jobs/batch-zip`.
@@ -34,7 +34,7 @@ src/h3_combo/
 ├── config.py                  # AppSettings, hardware detection, live memory sampling
 ├── benchmark_recipes.py       # Validated ImageRecipe / VideoRecipe catalogs & constraints
 ├── tela_native.py             # ctypes C ABI bindings for libtela.so / libtela-slerp.so
-├── tela_assets.py             # HuggingFace weight bundles & prefetch catalog (7 bundles)
+├── tela_assets.py             # HuggingFace weight bundles & prefetch catalog (9 bundles)
 ├── tela_session.py            # Persistent CUDA worker subprocess, hot-reconfigure, hot-parking
 ├── tela_benchmark.py          # Recipe execution & benchmark runner
 ├── supervisor.py / deployment.py  # Colab zero-downtime hot-update supervisor
@@ -42,7 +42,8 @@ src/h3_combo/
 ├── pipelines/
 │   ├── dynamic_prompts.py     # Zero-dependency Dynamic Prompts parser & expander
 │   ├── prompt_llm.py          # Skills-free structured PromptCallContext LLM refiner
-│   ├── onnx_matting.py        # ONNX Runtime CPU BEN2 / BiRefNet RGBA cutout engine
+│   ├── onnx_matting.py        # ONNX Runtime CPU/GPU BEN2 / BiRefNet RGBA cutout engine
+│   ├── onnx_rife.py           # ONNX Runtime GPU/CPU RIFE 4.25 Lite 2x 48fps video interpolation
 │   └── media_io.py            # PyAV video/audio decoding & thumbnail extraction
 ├── scheduler/
 │   ├── queue.py               # Single-GPU affinity queue, job lifecycle, ref archival, filters

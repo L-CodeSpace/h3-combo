@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes as ct
 import hashlib
 import importlib
+import io
 import math
 import os
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -36,7 +38,10 @@ from h3_combo.tela_native import (
     Inputs,
     Outputs,
     Picture,
+    PreviewFrame,
+    ProgressEventCallback,
     Video,
+    cancel_engine,
     free_vram,
     load_library,
     open_engine,
@@ -73,6 +78,7 @@ class NativeCase:
     use_pika_knots: bool = False
     is_dwd: bool = False
     snapback: bool = True
+    preview: bool = False
 
     @property
     def is_ideogram(self) -> bool:
@@ -84,13 +90,13 @@ class NativeCase:
 
     @property
     def is_ref2va(self) -> bool:
-        return self.checkpoint == assets.REF2VA_INT8
+        return self.checkpoint in (assets.REF2VA_INT8, assets.REF2VA_INT4)
 
     @property
     def uses_branch_lora(self) -> bool:
         if self.is_image or self.is_dwd or self.adapter is None:
             return False
-        int4 = self.checkpoint == assets.INT4
+        int4 = self.checkpoint in (assets.INT4, assets.REF2VA_INT4)
         return not (self.use_piflow and not int4)
 
     @property
@@ -126,6 +132,7 @@ class NativeCase:
         height: int,
         *,
         steps: int | None = None,
+        preview: bool = False,
     ) -> NativeCase:
         if recipe.model == "ideogram-4.6":
             eff_steps = steps if steps is not None else recipe.steps
@@ -143,6 +150,7 @@ class NativeCase:
                 clean_flat=False,
                 generate_audio=False,
                 snapback=recipe.snapback == "on",
+                preview=preview,
             )
         return cls(
             width=width,
@@ -157,6 +165,7 @@ class NativeCase:
             spectral=recipe.spectral == "on",
             text_encoder=assets.TEXT_INT4 if recipe.encoder == "text-w4a8" else assets.TEXT,
             generate_audio=False,
+            preview=preview,
         )
 
     @classmethod
@@ -171,6 +180,7 @@ class NativeCase:
         first_frame_path: str | None = None,
         last_frame_path: str | None = None,
         steps: int | None = None,
+        preview: bool = False,
     ) -> NativeCase:
         if isinstance(resolution, tuple):
             width, height = resolution
@@ -186,13 +196,14 @@ class NativeCase:
             "tela-int8": assets.INT8,
             "tela-w4a8": assets.INT4,
             "tela-ref2va-int8": assets.REF2VA_INT8,
+            "tela-ref2va-w4a8": assets.REF2VA_INT4,
         }[recipe.model]
         is_piflow = recipe.sampler in ("piflow2", "piflow4")
         is_dwd = recipe.decoder == "dwd"
         if (first_frame_path or last_frame_path) and is_dwd:
             raise ValueError("首尾帧图生视频不支持 DWD 免解码，请切换为 Video VAE（高质量档）。")
 
-        if recipe.model == "tela-ref2va-int8":
+        if recipe.model in ("tela-ref2va-int8", "tela-ref2va-w4a8"):
             adapter = {
                 "anyflow4": assets.ANYFLOW_REF2VA,
                 "pika6": assets.PIKA_FLEX,
@@ -234,6 +245,7 @@ class NativeCase:
             use_piflow=is_piflow,
             use_pika_knots=use_pika_knots,
             is_dwd=is_dwd,
+            preview=preview,
         )
 
     def weights(self) -> list[tuple[str, assets.Weight]]:
@@ -258,6 +270,7 @@ class NativeCase:
         return files
 
     def options(self) -> list[str]:
+        preview_opt = "preview=on" if self.preview else "preview=off"
         if self.is_ideogram:
             return [
                 f"checkpoint={self.checkpoint.name}",
@@ -267,24 +280,24 @@ class NativeCase:
                 f"vae={self.image_decoder.name}",
                 f"steps={self.steps}",
                 "sampler=euler",
-                "preview=off",
+                preview_opt,
                 "one-shot=off",
                 f"snapback={'on' if self.snapback else 'off'}",
             ]
 
-        int4 = self.checkpoint == assets.INT4
+        int4 = self.checkpoint in (assets.INT4, assets.REF2VA_INT4)
         opts = [
             f"checkpoint={self.checkpoint.name}",
             "quant=dit=w4a8" if int4 else "quant=dit=int8",
             "quant=text=w4a8" if self.text_encoder == assets.TEXT_INT4 else "quant=text=int8",
             f"text-encoder={self.text_encoder.name}",
-            "preview=off",
+            preview_opt,
             "spark=off" if self.attention == "dense" else "spark=on",
             "spectral=on" if self.spectral else "spectral=off",
             "one-shot=off",
         ]
         if self.checkpoint == assets.IMAGE:
-            # Tela 0.6.1 仅在未指定 steps/knots 时采用权重内的六步 PDD 时间表。
+            # Tela 仅在未指定 steps/knots 时采用权重内的六步 PDD 时间表。
             if self.attention == "spark":
                 opts.append("spark-min-rows=0")
             return [
@@ -304,12 +317,13 @@ class NativeCase:
             opts.append(f"first-frame={self.first_frame_path}")
         if self.last_frame_path:
             opts.append(f"last-frame={self.last_frame_path}")
+        # RelayVSR ×2 双引擎共享 L4 22.5 GiB 显存：对 DWD 与 Video VAE 统一加 16 GiB 预算护栏
+        if self.relay_x2:
+            opts.extend(["spark-min-rows=0", "vram-budget=16gb"])
+        if self.attention == "spark-full":
+            opts.extend(["spark-warmup=0", "spark-topk=0.2"])
         if self.is_dwd:
             assert self.adapter is not None
-            if self.relay_x2:
-                opts.extend(["spark-min-rows=0", "vram-budget=16gb"])
-            if self.attention == "spark-full":
-                opts.extend(["spark-warmup=0", "spark-topk=0.2"])
             return [
                 *opts,
                 "lora=none",
@@ -558,7 +572,38 @@ def _load_audio_buffers(
 
 
 Progress = Callable[[str, float | None], None]
-StepProgress = Callable[[str, float | None, int | None], None]
+StepProgress = Callable[[str, float | None, int | None, str | None], None]
+
+
+def encode_preview_data_url(
+    rgb_bytes: bytes,
+    width: int,
+    height: int,
+    *,
+    max_side: int = 320,
+) -> str | None:
+    """将 Tela STAGE_STEP_X0 拷贝出的 RGB24 中间草图编码为轻量 WebP/JPEG data URL（≤320px）。"""
+    if width <= 0 or height <= 0 or len(rgb_bytes) < width * height * 3:
+        return None
+    with suppress(Exception):
+        img = Image.frombytes("RGB", (width, height), rgb_bytes[: width * height * 3])
+        if max(width, height) > max_side:
+            scale = max_side / max(width, height)
+            img = img.resize(
+                (max(16, round(width * scale)), max(16, round(height * scale))),
+                Image.Resampling.BILINEAR,
+            )
+        buf = io.BytesIO()
+        try:
+            img.save(buf, format="WEBP", quality=72, method=0)
+            mime = "image/webp"
+        except Exception:
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=75)
+            mime = "image/jpeg"
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -657,6 +702,13 @@ class NativeEngine:
         ok = free_vram(self.lib, self.handle)
         return ok, round(time.monotonic() - t0, 3)
 
+    def cancel(self) -> bool:
+        """调用原生 tela_cancel 在当前去噪步边界优雅中止渲染并保留驻留显存权重。"""
+        ok = cancel_engine(self.lib, self.handle)
+        if self.relay_handle:
+            ok = cancel_engine(self.lib, self.relay_handle) or ok
+        return ok
+
     def generate(
         self,
         prompt: str,
@@ -750,22 +802,31 @@ class NativeEngine:
         if 0 < variation_strength < 100 and variation_seed is None:
             raise ValueError("缺少变化种子")
 
-        on_native_event: Callable[[int, int, int, float], None] | None = None
+        on_native_event: ProgressEventCallback | None = None
         if step_progress is not None:
 
-            def _handle_event(stage: int, step_idx: int, total_steps: int, stage_ms: float) -> None:
+            def _handle_event(
+                stage: int,
+                step_idx: int,
+                total_steps: int,
+                stage_ms: float,
+                preview: PreviewFrame | None,
+            ) -> None:
                 denom = max(1, total_steps or case.steps)
                 if stage == STAGE_ENCODE_START:
-                    step_progress("正在编码提示词与参考素材…", 0.04, 0)
+                    step_progress("正在编码提示词与参考素材…", 0.04, 0, None)
                 elif stage == STAGE_SAMPLE_START:
-                    step_progress(f"开始去噪 · 0/{denom} 步 · {size}", 0.08, 0)
+                    step_progress(f"开始去噪 · 0/{denom} 步 · {size}", 0.08, 0, None)
                 elif stage == STAGE_STEP_X0:
                     done = min(denom, max(1, step_idx + 1))
                     frac = 0.08 + 0.84 * (done / denom)
                     sec_hint = f"（{stage_ms / 1000:.1f}s）" if stage_ms > 0 else ""
-                    step_progress(f"去噪第 {done}/{denom} 步{sec_hint} · {size}", frac, done)
+                    preview_url = encode_preview_data_url(*preview) if preview is not None else None
+                    step_progress(
+                        f"去噪第 {done}/{denom} 步{sec_hint} · {size}", frac, done, preview_url
+                    )
                 elif stage == STAGE_DECODE_START:
-                    step_progress("正在 VAE 解码输出…", 0.94, denom)
+                    step_progress("正在 VAE 解码输出…", 0.94, denom, None)
 
             on_native_event = _handle_event
 

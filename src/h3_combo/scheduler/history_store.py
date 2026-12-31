@@ -72,7 +72,7 @@ def persist_snapshot_meta(output_dir: Path, job_id: str, snapshot: Any) -> None:
         return
     try:
         meta_path(output_dir).write_text(
-            snapshot.model_dump_json(indent=2),
+            snapshot.model_dump_json(indent=2, exclude={"preview_data_url"}),
             encoding="utf-8",
         )
     except OSError as exc:

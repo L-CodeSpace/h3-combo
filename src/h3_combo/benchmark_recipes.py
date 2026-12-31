@@ -81,7 +81,7 @@ IDEOGRAM_DEFAULT = ImageRecipe(
 class VideoRecipe(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    model: Literal["tela-int8", "tela-w4a8", "tela-ref2va-int8"]
+    model: Literal["tela-int8", "tela-w4a8", "tela-ref2va-int8", "tela-ref2va-w4a8"]
     encoder: Literal["text-w4a8", "text-int8"]
     sampler: Literal["piflow2", "piflow4", "anyflow4", "anyflow6", "turbo4", "pika6"]
     attention: TelaAttention
@@ -116,6 +116,7 @@ LABELS: dict[str, str] = {
     "tela-int8": "Tela INT8",
     "tela-w4a8": "Tela W4A8",
     "tela-ref2va-int8": "Ref2VA INT8",
+    "tela-ref2va-w4a8": "Ref2VA W4A8 (轻量)",
     "text-w4a8": "32B W4A8",
     "text-int8": "32B INT8",
     "qwen3vl-8b-int8": "Qwen3-VL 8B INT8",
@@ -158,20 +159,19 @@ def _supported() -> tuple[VideoRecipe, ...]:
         ("vae-fp16", "vae-int8", "dwd"),
         ("auto", "host"),
     ):
-        is_piflow = sampler in ("piflow2", "piflow4")
         # DWD 仅用于 pi-H3 1.5 的 2/4 步；非 pi-H3 采样器不能选 DWD。
         if decoder == "dwd" and sampler not in ("piflow2", "piflow4"):
             continue
-        # spark-full（warmup=0）仅用于 2 步 pi-H3。
-        if attention == "spark-full" and sampler != "piflow2":
+        # spark-full（warmup=0, topk=0.2）开放给 2/4 步蒸馏采样器（piflow2 / piflow4 / anyflow4）。
+        if attention == "spark-full" and sampler not in ("piflow2", "piflow4", "anyflow4"):
             continue
         if decoder == "dwd":
             if model != "tela-int8" or refiner != "auto":
                 continue
+            if attention == "spark-full" and sampler != "piflow2":
+                continue
             if spectral == "on" and attention != "spark-full":
                 continue
-        if is_piflow and decoder != "dwd" and attention == "spark-full":
-            continue
         variants.append(
             VideoRecipe.model_validate(
                 dict(
@@ -188,7 +188,7 @@ def _supported() -> tuple[VideoRecipe, ...]:
     return tuple(variants)
 
 
-# 默认主力视频组合：pi-H3 1.5 双模式（VAE FP16 4 步 / DWD 4 步 / DWD 2 步）+ AnyFlow 对照
+# 默认主力视频组合：pi-H3 1.5 双模式（VAE FP16 / RelayVSR ×2 / DWD）+ AnyFlow 对照
 QUALITY_TELA = VideoRecipe(
     model="tela-int8",
     encoder="text-w4a8",
@@ -197,6 +197,8 @@ QUALITY_TELA = VideoRecipe(
     spectral="off",
     decoder="vae-fp16",
 )
+
+QUALITY_RELAY_TELA = QUALITY_TELA.model_copy(update={"upscaler": "relayvsr-x2"})
 
 BALANCED_TELA = VideoRecipe(
     model="tela-int8",
@@ -228,10 +230,11 @@ ANYFLOW_TELA = VideoRecipe(
 
 def _ref2va_supported() -> tuple[VideoRecipe, ...]:
     variants: list[VideoRecipe] = []
-    for encoder, sampler, attention, spectral, decoder, refiner in product(
+    for model, encoder, sampler, attention, spectral, decoder, refiner in product(
+        ("tela-ref2va-int8", "tela-ref2va-w4a8"),
         ("text-w4a8", "text-int8"),
         ("anyflow4", "pika6"),
-        ("spark", "dense"),
+        ("spark", "dense", "spark-full"),
         ("off", "on"),
         ("vae-fp16", "vae-int8"),
         ("auto", "host"),
@@ -239,7 +242,7 @@ def _ref2va_supported() -> tuple[VideoRecipe, ...]:
         variants.append(
             VideoRecipe.model_validate(
                 dict(
-                    model="tela-ref2va-int8",
+                    model=model,
                     encoder=encoder,
                     sampler=sampler,
                     attention=attention,
@@ -252,7 +255,7 @@ def _ref2va_supported() -> tuple[VideoRecipe, ...]:
     return tuple(variants)
 
 
-# Ref2VA 多图 + 视频参考主力组合：AnyFlow 2.0 4 步（默认）+ Pika Flex 6 步（可选）
+# Ref2VA 多图 + 视频参考主力组合：AnyFlow 2.0 4 步（默认）+ Singularity INT4 轻量 + Pika Flex 6 步
 REF2VA_DEFAULT = VideoRecipe(
     model="tela-ref2va-int8",
     encoder="text-w4a8",
@@ -260,6 +263,15 @@ REF2VA_DEFAULT = VideoRecipe(
     attention="spark",
     spectral="off",
     decoder="vae-fp16",
+)
+
+REF2VA_FAST = VideoRecipe(
+    model="tela-ref2va-w4a8",
+    encoder="text-w4a8",
+    sampler="anyflow4",
+    attention="spark",
+    spectral="off",
+    decoder="vae-int8",
 )
 
 REF2VA_PIKA = VideoRecipe(
@@ -278,6 +290,11 @@ SUPPORTED = (
     *_supported(),
     FAST_TELA.model_copy(update={"upscaler": "relayvsr-x2"}),
     BALANCED_TELA.model_copy(update={"upscaler": "relayvsr-x2"}),
+    QUALITY_RELAY_TELA,
+    QUALITY_TELA.model_copy(update={"attention": "spark", "upscaler": "relayvsr-x2"}),
+    QUALITY_TELA.model_copy(update={"attention": "spark-full", "upscaler": "relayvsr-x2"}),
+    ANYFLOW_TELA.model_copy(update={"upscaler": "relayvsr-x2"}),
+    ANYFLOW_TELA.model_copy(update={"attention": "spark", "upscaler": "relayvsr-x2"}),
 )
 ALL_VIDEO_SUPPORTED = (*SUPPORTED, *REF2VA_SUPPORTED)
 
@@ -292,23 +309,27 @@ class RecipeCatalog(BaseModel):
     image_fast_large_pixels: int = IMAGE_FAST_LARGE_PIXELS
     default_tela: VideoRecipe = DEFAULT_TELA
     quality_tela: VideoRecipe = QUALITY_TELA
+    quality_relay_tela: VideoRecipe = QUALITY_RELAY_TELA
     balanced_tela: VideoRecipe = BALANCED_TELA
     fast_tela: VideoRecipe = FAST_TELA
     anyflow_tela: VideoRecipe = ANYFLOW_TELA
     ref2va_default: VideoRecipe = REF2VA_DEFAULT
+    ref2va_fast: VideoRecipe = REF2VA_FAST
     ref2va_pika: VideoRecipe = REF2VA_PIKA
     choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: SUPPORTED)
     ref2va_choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: REF2VA_SUPPORTED)
     labels: dict[str, str] = LABELS
     max_groups: int = MAX_RECIPES
     sources: dict[str, str] = {
-        "Tela 0.6.1 · 量化/采样/稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.1/README.md#benchmarks",
+        "Tela 0.6.3 · 量化/采样/稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#benchmarks",
         "Ideogram 4.6 dev (9.3B INT8)": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
         "π-H3 1.5 (DWD & Video VAE)": "https://huggingface.co/Lakonik/pi-H3",
         "AnyFlow 2.0 (T2VA / Ref2VA)": "https://huggingface.co/sfumato-ai/AnyFlow2-H3-safetensors",
+        "Singularity Ref2VA W4A8 (INT4)": "https://huggingface.co/sfumato-ai/MiniMax-H3-Singularity",
         "Pika Flex Ref2VA (6 步)": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-        "Spectral 叠加 Spark": "https://github.com/sfumato-ai/tela/blob/v0.6.1/README.md#spectral-tracing---spectral",
+        "Spectral 叠加 Spark": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#spectral-tracing---spectral",
         "RelayVSR ×2": "https://huggingface.co/Comfy-Org/RelayVSR",
+        "RIFE 4.25 Lite ONNX (2× 插帧)": "https://huggingface.co/t9749/rife-4.25-lite-onnx",
         "Turbo": "https://huggingface.co/lightx2v/Minimax-h3-Turbo",
     }
 

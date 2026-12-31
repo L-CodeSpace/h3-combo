@@ -1,4 +1,4 @@
-"""Tela 0.6.1 的最小 C ABI 绑定，按发行包 native/include/tela/engine.h 校验布局。"""
+"""Tela 0.6.3 的最小 C ABI 绑定，按发行包 native/include/tela/engine.h 校验布局。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,14 @@ import ctypes as ct
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+
+PreviewFrame = tuple[bytes, int, int]
+ProgressEventCallback = Callable[[int, int, int, float, PreviewFrame | None], None]
+
+
+class TelaCancelledError(InterruptedError):
+    """Tela 原生 tela_cancel 在步边界优雅中止渲染（驻留显存权重保持完好）。"""
+
 
 STAGE_ENCODE_START = 0
 STAGE_ENCODE_DONE = 1
@@ -184,6 +192,9 @@ def load_library(path: Path) -> ct.CDLL:
     if hasattr(lib, "tela_free_vram"):
         lib.tela_free_vram.argtypes = [ct.c_void_p]
         lib.tela_free_vram.restype = ct.c_int
+    if hasattr(lib, "tela_cancel"):
+        lib.tela_cancel.argtypes = [ct.c_void_p]
+        lib.tela_cancel.restype = None
     if hasattr(lib, "tela_set_progress") and hasattr(lib, "tela_progress_event_bytes"):
         lib.tela_progress_event_bytes.restype = ct.c_size_t
         if lib.tela_progress_event_bytes() == ct.sizeof(ProgressEvent):
@@ -231,11 +242,19 @@ def free_vram(lib: ct.CDLL, engine: int) -> bool:
     return True
 
 
+def cancel_engine(lib: ct.CDLL, engine: int) -> bool:
+    """调用原生 tela_cancel 在当前步边界优雅中止渲染，保留已驻留显存权重。"""
+    if not engine or not hasattr(lib, "tela_cancel"):
+        return False
+    lib.tela_cancel(engine)
+    return True
+
+
 @contextmanager
 def progress_scope(
     lib: ct.CDLL,
     engine: int,
-    on_event: Callable[[int, int, int, float], None] | None,
+    on_event: ProgressEventCallback | None,
 ) -> Iterator[None]:
     """在单次 render 期间挂载轻量原生进度回调，退出时自动清除（零额外开销）。"""
     if on_event is None or not getattr(lib, "_h3_progress_supported", False):
@@ -246,8 +265,16 @@ def progress_scope(
         if not ptr:
             return
         ev = ptr.contents
+        stage = int(ev.stage)
+        preview: PreviewFrame | None = None
+        if stage == STAGE_STEP_X0 and ev.decoded_rgb and ev.decoded_w > 0 and ev.decoded_h > 0:
+            # 必须在 C 回调返回前立即拷贝 RGB24 字节，指针在回调返回后即失效
+            with suppress(Exception):
+                w, h = int(ev.decoded_w), int(ev.decoded_h)
+                if w <= 4096 and h <= 4096:
+                    preview = (ct.string_at(ev.decoded_rgb, w * h * 3), w, h)
         with suppress(Exception):
-            on_event(int(ev.stage), int(ev.step), int(ev.steps), float(ev.stage_ms))
+            on_event(stage, int(ev.step), int(ev.steps), float(ev.stage_ms), preview)
 
     cb = PROGRESS_CB_TYPE(_trampoline)
     lib.tela_set_progress(engine, ct.cast(cb, ct.c_void_p), None)
@@ -263,7 +290,7 @@ def render(
     inputs: Inputs,
     variation_seed: int | None = None,
     variation_strength: int = 0,
-    on_progress: Callable[[int, int, int, float], None] | None = None,
+    on_progress: ProgressEventCallback | None = None,
 ) -> Outputs:
     result = Outputs()
     with progress_scope(lib, engine, on_progress):
@@ -279,5 +306,8 @@ def render(
                 engine, ct.byref(inputs), ct.byref(result), variation_seed, variation_strength
             )
     if error:
-        raise RuntimeError(lib.tela_error(engine).decode(errors="replace"))
+        err_msg = lib.tela_error(engine).decode(errors="replace")
+        if "cancel" in err_msg.lower():
+            raise TelaCancelledError(err_msg)
+        raise RuntimeError(err_msg)
     return result

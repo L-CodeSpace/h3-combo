@@ -175,6 +175,13 @@ class JobProgressSnapshot(BaseModel):
     thumbnail_url: str | None = Field(
         default=None, description="轻量缩略图下载路径（如视频封面 thumb.webp）。"
     )
+    preview_data_url: str | None = Field(
+        default=None,
+        description=(
+            "去噪进行中的实时低清预览图（data:image/webp;base64,...，≤320px）。"
+            "仅在 status=running 实时推送，任务结束后自动清空，不落盘。"
+        ),
+    )
     artifacts: tuple[ArtifactMeta, ...] = Field(description="该任务生成的产物清单。")
     references: tuple[ReferenceInputMeta, ...] = Field(
         default=(),
@@ -216,9 +223,10 @@ def _build_resident_model_info(
         )
 
     eff_mode: Literal["t2v", "fl2va", "ref2va"]
-    if recipe.model == "tela-ref2va-int8":
+    if recipe.model in ("tela-ref2va-int8", "tela-ref2va-w4a8"):
         eff_mode = "ref2va"
-        short = "Ref2VA · Pika Flex" if recipe.sampler == "pika6" else "Ref2VA · AnyFlow"
+        prefix = "Ref2VA INT4" if recipe.model == "tela-ref2va-w4a8" else "Ref2VA"
+        short = f"{prefix} · Pika Flex" if recipe.sampler == "pika6" else f"{prefix} · AnyFlow"
     else:
         eff_mode = "fl2va" if video_mode == "fl2va" else "t2v"
         if recipe.decoder == "dwd":
@@ -305,6 +313,7 @@ class _JobRecord:
     tela_recipe: VideoRecipe | ImageRecipe | None = None
     benchmark: BenchmarkRunner | None = None
     stage_progress: float | None = None
+    preview_data_url: str | None = None
     skipped_budget_s: float = 0.0
     planned_load_s: float = 0.0
     planned_transition: TransitionKind = "reuse"
@@ -324,9 +333,11 @@ def _render_mock_tela(
     rec: _JobRecord,
     recipe: VideoRecipe | ImageRecipe,
     output: Path,
-    notify: Callable[[str, float | None], None],
+    notify: Callable[[str, float | None, int | None, str | None], None],
 ) -> tuple[dict[str, Any], list[Path]]:
     """无 CUDA 显卡或 mock 仿真模式下的快速占位渲染，保障全链路单测与本地前端联调。"""
+    from h3_combo.tela_benchmark import encode_preview_data_url
+
     t0 = time.monotonic()
     image = isinstance(recipe, ImageRecipe)
     width = int(rec.payload.get("width") or 1024)
@@ -334,7 +345,15 @@ def _render_mock_tela(
     if width <= 0 or height <= 0:
         width, height = 1024, 1024
     steps = int(rec.payload.get("steps") or recipe.steps)
-    notify(f"模拟 Tela 执行（{recipe.label}）", 0.5)
+    preview_img = Image.new("RGB", (160, 96 if not image else 160), color=(36, 54, 88))
+    preview_draw = ImageDraw.Draw(preview_img)
+    preview_draw.rectangle(
+        [4, 4, preview_img.width - 5, preview_img.height - 5], outline=(96, 178, 255), width=2
+    )
+    preview_url = encode_preview_data_url(
+        preview_img.tobytes(), preview_img.width, preview_img.height, max_side=160
+    )
+    notify(f"模拟 Tela 执行（{recipe.label}）", 0.5, max(1, steps // 2), preview_url)
     if rec.cancel_event.is_set():
         raise InterruptedError("Mock Tela 任务已取消")
 
@@ -1571,6 +1590,7 @@ class VramPriorityJobQueue:
             estimated_load_seconds=est_load,
             missing_weights_gib=missing_gib,
             thumbnail_url=thumb_url,
+            preview_data_url=rec.preview_data_url if rec.status == JobStatus.RUNNING else None,
             artifacts=tuple(rec.artifacts),
             references=tuple(rec.references),
             error=rec.error,
@@ -1685,6 +1705,7 @@ class VramPriorityJobQueue:
         self, rec: _JobRecord, output_paths: list[Path], failure: str | None = None
     ) -> None:
         with self._lock:
+            rec.preview_data_url = None
             cancelled = rec.cancel_event.is_set()
             if not cancelled or rec.benchmark is not None:
                 for path in output_paths:
@@ -1854,13 +1875,20 @@ class VramPriorityJobQueue:
         last_step_seen = 0
         prewarm_triggered = False
 
-        def notify(message: str, fraction: float | None, step_num: int | None = None) -> None:
+        def notify(
+            message: str,
+            fraction: float | None,
+            step_num: int | None = None,
+            preview_data_url: str | None = None,
+        ) -> None:
             nonlocal denoise_start_t, last_step_seen, prewarm_triggered
             logger.info("Tela [%s] %s", rec.job_id[:8], message)
             now_t = time.monotonic()
             next_prewarm: VideoRecipe | ImageRecipe | None = None
             with self._lock:
                 rec.stage_progress = fraction
+                if preview_data_url is not None:
+                    rec.preview_data_url = preview_data_url
                 step_val = rec.step if step_num is None else max(0, min(rec.total_steps, step_num))
                 entering_denoise = False
                 if step_num is not None:
@@ -1890,8 +1918,13 @@ class VramPriorityJobQueue:
             if next_prewarm is not None:
                 self._prewarmer.schedule(next_prewarm)
 
-        def mock_notify(message: str, fraction: float | None) -> None:
-            notify(message, fraction, None)
+        def mock_notify(
+            message: str,
+            fraction: float | None,
+            step_num: int | None = None,
+            preview_data_url: str | None = None,
+        ) -> None:
+            notify(message, fraction, step_num, preview_data_url)
 
         image = isinstance(recipe, ImageRecipe)
         output = rec.output_dir / ("output.png" if image else "output.mp4")

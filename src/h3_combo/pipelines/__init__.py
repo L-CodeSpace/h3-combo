@@ -21,6 +21,10 @@ from h3_combo.pipelines.onnx_matting import (
     MattingResult,
     OnnxMattingService,
 )
+from h3_combo.pipelines.onnx_rife import (
+    InterpolationResult,
+    OnnxRifeService,
+)
 from h3_combo.pipelines.prompt_llm import (
     PromptLlmConfigPublic,
     PromptLlmError,
@@ -32,9 +36,11 @@ __all__ = [
     "AssetStore",
     "DynamicPromptInfo",
     "DynamicPromptMode",
+    "InterpolationResult",
     "MattingModelId",
     "MattingResult",
     "OnnxMattingService",
+    "OnnxRifeService",
     "PromptLlmConfigPublic",
     "PromptLlmError",
     "PromptLlmService",

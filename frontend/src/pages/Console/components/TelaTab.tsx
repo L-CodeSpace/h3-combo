@@ -235,9 +235,18 @@ export function TelaTab({
       ? [
           {
             name: "AnyFlow 2.0",
-            sub: "4 步 · 推荐",
+            sub: "4 步 · INT8 推荐",
             value: catalog.ref2va_default,
           },
+          ...(catalog.ref2va_fast
+            ? [
+                {
+                  name: "轻量极速",
+                  sub: "Singularity INT4 · 省44%",
+                  value: catalog.ref2va_fast,
+                },
+              ]
+            : []),
           {
             name: "Pika Flex",
             sub: "6 步 · 强参考",
@@ -251,6 +260,15 @@ export function TelaTab({
               sub: "π-H3 1.5 · 4步 VAE",
               value: catalog.quality_tela,
             },
+            ...(catalog.quality_relay_tela
+              ? [
+                  {
+                    name: "720p 提速",
+                    sub: "RelayVSR ×2 · 4步 VAE",
+                    value: catalog.quality_relay_tela,
+                  },
+                ]
+              : []),
             ...(catalog.anyflow_tela
               ? [
                   {
@@ -267,6 +285,15 @@ export function TelaTab({
               sub: "π-H3 1.5 · 4步 VAE",
               value: catalog.quality_tela,
             },
+            ...(catalog.quality_relay_tela
+              ? [
+                  {
+                    name: "720p 提速",
+                    sub: "RelayVSR ×2 · 4步 VAE",
+                    value: catalog.quality_relay_tela,
+                  },
+                ]
+              : []),
             {
               name: "均衡",
               sub: "π-H3 1.5 · 4步 DWD",
@@ -343,9 +370,22 @@ export function TelaTab({
   }
 
   function updateActiveRecipe(nextRecipe: VideoRecipe) {
+    let nextWidth = draft.width;
+    let nextHeight = draft.height;
+    if (nextRecipe.upscaler === "relayvsr-x2") {
+      if (nextWidth < 512 || nextHeight < 512) {
+        nextWidth = 1280;
+        nextHeight = 768;
+      } else {
+        nextWidth = Math.max(512, Math.round(nextWidth / 64) * 64);
+        nextHeight = Math.max(512, Math.round(nextHeight / 64) * 64);
+      }
+    }
     if (isRef2va) {
       onChange({
         ...draft,
+        width: nextWidth,
+        height: nextHeight,
         ref2vaRecipe: nextRecipe,
         steps: null,
         ref2vaCustomRecipe: custom,
@@ -353,6 +393,8 @@ export function TelaTab({
     } else {
       onChange({
         ...draft,
+        width: nextWidth,
+        height: nextHeight,
         recipe: nextRecipe,
         steps: null,
         customRecipe: custom,

@@ -16,9 +16,11 @@
    - `ideogram-4.6` (Ideogram 4.6 dev): typography & 1..4 reference image editing (`reference_asset_ids`, `match_ref_size`, `steps: 4..24`, width/height multiples of 16).
    - Optional transparent PNG cutout (zero-PyTorch ONNX Runtime, async GPU/CPU pipeline overlap during batch generation + auto-park CUDA acceleration for idle batch matting): set `remove_background: true` and `matting_model: "ben2" | "birefnet"` (keeps original PNG + outputs `output_transparent.png`).
 2. **Video Generation (`POST /jobs/video/tela`, batch `count: 1..4`; `POST /jobs/batch-fl2va`, batch 1..10 images)**
-   - `mode: "t2v"`: Text-to-Video (`π-H3 1.5` 4-step/2-step or `AnyFlow 2.0`, 3..15s, 24fps, optional 32kHz stereo audio, optional RelayVSR ×2).
-   - `mode: "fl2va"`: First/Last-Frame Image-to-Video (`first_frame_asset_id`, optional `last_frame_asset_id`; pass identical ID for seamless loop). Use `POST /jobs/batch-fl2va` to queue 1..10 completed image jobs directly from disk (zero-upload, defaults to `loop_same_frame: true`, `match_image_aspect: true`, `audio_mode: "none"`, auto-fallback to original PNG when transparent).
-   - `mode: "ref2va"`: Multi-reference Video (`reference_image_asset_ids` up to 8 `<Picture 1..8>`, `reference_video_asset_ids` up to 4 `<Video 1..4>`, `reference_audio_asset_ids` up to 4 `<Audio 1..4>`, `audio_mode: "auto" | "generate" | "forced" | "none"`).
+   - `mode: "t2v"`: Text-to-Video (`π-H3 1.5` 4-step/2-step or `AnyFlow 2.0`, 3..15s, 24fps, optional 32kHz stereo audio, **RelayVSR ×2** on 4-step Video VAE / AnyFlow / DWD for fast 720p `640×384 → 1280×768`, and **Spark-Full** on 2/4-step samplers).
+   - `mode: "fl2va"`: First/Last-Frame Image-to-Video (`first_frame_asset_id`, optional `last_frame_asset_id`; pass identical ID for seamless loop; supports `quality_relay_tela` RelayVSR ×2). Use `POST /jobs/batch-fl2va` to queue 1..10 completed image jobs directly from disk (zero-upload, defaults to `loop_same_frame: true`, `match_image_aspect: true`, `audio_mode: "none"`, auto-fallback to original PNG when transparent).
+   - `mode: "ref2va"`: Multi-reference Video (`reference_image_asset_ids` up to 8 `<Picture 1..8>`, `reference_video_asset_ids` up to 4 `<Video 1..4>`, `reference_audio_asset_ids` up to 4 `<Audio 1..4>`, `audio_mode: "auto" | "generate" | "forced" | "none"`). Supports standard `tela-ref2va-int8` and lightweight **Singularity `tela-ref2va-w4a8` (INT4, 10.96 GiB, -44% disk/VRAM)** (`ref2va_fast`).
+   - **Live Denoising Preview & Hot-Cancel**: Creation jobs stream lightweight `≤ 320px` WebP step previews in `JobProgressSnapshot.preview_data_url` (cleared on finish, never persisted to disk). Cancelling a running job via `POST /jobs/{job_id}/cancel` invokes native `tela_cancel` at the step boundary **without killing the worker or evicting the resident DiT from VRAM**.
+   - **Zero-PyTorch ONNX GPU 48fps Interpolation (`POST /jobs/{job_id}/artifacts/{filename}/interpolate`)**: Upscale any 24fps video artifact to smooth 48fps (`output_48fps.mp4`, lossless original audio preserved) using MIT-licensed RIFE 4.25 Lite ONNX (`22 MB`) with automatic Tela hot-park + CUDA burst when idle.
 3. **Dynamic Prompts (Enabled by Default on Both Image & Video)**
    - Fields: `prompt` (template up to 16,000 chars; each expanded prompt must be 1..4,000 chars), `dynamic_prompts: true | false` (default `true`), `dynamic_prompt_mode: "random" | "combinatorial"` (default `"random"`).
    - Syntax:
@@ -51,6 +53,7 @@
    - Artifacts: `GET /jobs/{job_id}/artifacts/{filename}`
    - Archived inputs: `GET /jobs/{job_id}/references/{filename}`
    - Post-hoc transparent PNG cutout on any generated image: `POST /jobs/{job_id}/artifacts/{filename}/remove-background` (`{"model": "ben2" | "birefnet"}`)
+   - Post-hoc 48fps video interpolation on any generated video: `POST /jobs/{job_id}/artifacts/{filename}/interpolate` (`{"factor": 2}`)
    - Batch cutout (1..20 jobs): `POST /jobs/batch-remove-background` (`{"job_ids": [...], "matting_model": "ben2" | "birefnet"}`)
    - Batch ZIP download (1..50 jobs): `POST /jobs/batch-zip` (`{"job_ids": [...], "include_transparent_only": false}`)
 6. **Search historical jobs & artifacts**:
@@ -90,6 +93,6 @@ POST /jobs/image/tela
 - `GET /system/queue` — inspect live affinity-ordered running & queued tasks (with privacy redaction and `can_cancel`).
 - `POST /system/queue/estimate` — side-effect-free pre-submit model switch, wait, and ETA estimate.
 - `GET /benchmarks/options` — list all supported video/image presets and valid `recipe` combinations.
-- `GET /system/weights` & `POST /system/weights/prefetch` — inspect or pre-download weight bundles (`pih3_vae`, `ref2va`, `pih3_dwd`, `h3_image`, `ideogram_46`, `matting_ben2`, `matting_birefnet`).
+- `GET /system/weights` & `POST /system/weights/prefetch` — inspect or pre-download weight bundles (`pih3_vae`, `ref2va`, `ref2va_int4`, `pih3_dwd`, `h3_image`, `ideogram_46`, `matting_ben2`, `matting_birefnet`, `rife_v425`).
 - `POST /system/tela/release` — free VRAM (`{"mode": "vram"}` hot-parks in RAM for fast resume; `{"mode": "full"}` exits worker).
 - `GET /system/logs` — query runtime logs.

@@ -15,6 +15,7 @@ from h3_combo.benchmark_recipes import RecipeCatalog
 from h3_combo.catalog import FeatureId, QualityPreset
 from h3_combo.config import EngineMode
 from h3_combo.pipelines.dynamic_prompts import expand_dynamic_prompts, has_dynamic_syntax
+from h3_combo.pipelines.onnx_matting import probe_free_vram_gb
 from h3_combo.scheduler import (
     ArtifactNotFoundError,
     BenchmarkBusyError,
@@ -33,6 +34,7 @@ from h3_combo.server.schemas import (
     BatchDeleteJobsRequest,
     BatchDeleteJobsResponse,
     BenchmarkRequest,
+    InterpolateVideoRequest,
     JobArtifactsResponse,
     JobListResponse,
     JobOwnerSummary,
@@ -762,5 +764,84 @@ async def remove_artifact_background(
             "matting_model": result.model,
             "matting_s": result.elapsed_s,
             "matting_provider": result.provider,
+        },
+    )
+
+
+@router.post(
+    "/jobs/{job_id}/artifacts/{filename}/interpolate",
+    response_model=JobProgressSnapshot,
+    operation_id="interpolateVideoArtifact",
+    summary="对已有视频产物执行零 PyTorch ONNX GPU 2× 插帧（RIFE 4.25 Lite，24fps → 48fps）",
+    tags=["产物获取"],
+)
+async def interpolate_video_artifact(
+    job_id: str,
+    filename: str,
+    container: ContainerDep,
+    identity: ClientIdentityDep,
+    body: InterpolateVideoRequest | None = None,
+) -> JobProgressSnapshot:
+    req = body or InterpolateVideoRequest()
+    try:
+        container.queue.assert_job_access(
+            job_id,
+            owner_id=identity.user_id,
+            is_admin=identity.is_admin,
+        )
+        src_path, content_type = container.queue.resolve_artifact_path(job_id, filename)
+    except (JobNotFoundError, ArtifactNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+    if not content_type.startswith("video/"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="48fps 插帧仅支持视频产物（MP4）。",
+        )
+
+    base_stem = src_path.stem
+    for suffix in ("_48fps", "_2x"):
+        if base_stem.endswith(suffix):
+            base_stem = base_stem[: -len(suffix)] or "output"
+            break
+    input_path = src_path
+    if base_stem != src_path.stem:
+        candidate = src_path.parent / f"{base_stem}.mp4"
+        if candidate.is_file():
+            input_path = candidate
+    out_path = src_path.parent / f"{base_stem}_48fps.mp4"
+
+    want_gpu = not container.queue.busy and container.rife.cuda_available()
+    if want_gpu:
+        free_gb = await asyncio.to_thread(probe_free_vram_gb)
+        if free_gb is not None and free_gb < 2.5:
+            await asyncio.to_thread(container.queue.release_idle_tela, mode="vram")
+
+    try:
+        result = await asyncio.to_thread(
+            container.rife.interpolate_video,
+            input_path,
+            out_path,
+            factor=req.factor,
+            prefer_gpu=want_gpu,
+            release_gpu_after=want_gpu,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"ONNX RIFE 视频插帧失败：{exc}",
+        ) from exc
+
+    return container.queue.register_derived_artifact(
+        job_id,
+        result.output_path,
+        prepend=True,
+        matting_meta={
+            "rife_s": result.elapsed_s,
+            "rife_provider": result.provider,
+            "rife_fps": result.output_fps,
+            "rife_frames": result.output_frames,
         },
     )
