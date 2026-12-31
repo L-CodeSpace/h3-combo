@@ -126,6 +126,11 @@ class ModelResidencyResponse(BaseModel):
     page_cache_probe_supported: bool = Field(
         description="当前系统是否支持 Linux mincore(2) 内存页缓存探测（Windows/Mock 为 false）。"
     )
+    models_ram_cached_gib: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="全部模型权重去重后实际驻留在系统 Page Cache 中的总容量（GiB）。",
+    )
     prewarm: ModelPrewarmStatus = Field(default_factory=ModelPrewarmStatus)
     models: tuple[ModelResidencyItem, ...] = ()
 
@@ -302,24 +307,26 @@ def build_model_residency_snapshot(
         resident_aff = recipe_affinity(resident_recipe, parked=tela_parked)
 
     # 共享权重（如 32B 文本编码器、Video VAE）在同次请求中只查一次 HF 缓存与 mincore(2)
-    weight_probe_cache: dict[tuple[str, str, str], tuple[Path | None, float | None]] = {}
+    weight_probe_cache: dict[tuple[str, str, str], tuple[Path | None, float | None, int]] = {}
     probe_supported = False
 
     def _probe_weight(w: Weight) -> tuple[Path | None, float | None]:
         nonlocal probe_supported
         key = (w.repo, w.revision, w.path)
         if key in weight_probe_cache:
-            return weight_probe_cache[key]
+            p_cached, r_cached, _ = weight_probe_cache[key]
+            return p_cached, r_cached
+        w_size = max(1, int(w.size))
         if mock and lookup_cached_fn is None:
-            weight_probe_cache[key] = (Path(w.name), 0.0)
-            return weight_probe_cache[key]
+            weight_probe_cache[key] = (Path(w.name), 0.0, w_size)
+            return Path(w.name), 0.0
         path = lookup(w)
         ratio: float | None = None
         if path is not None:
             ratio = sampler(path)
             if ratio is not None:
                 probe_supported = True
-        weight_probe_cache[key] = (path, ratio)
+        weight_probe_cache[key] = (path, ratio, w_size)
         return path, ratio
 
     items: list[tuple[tuple[Any, ...], ModelResidencyItem]] = []
@@ -476,6 +483,11 @@ def build_model_residency_snapshot(
         items.append((sort_key, item))
 
     items.sort(key=lambda pair: pair[0])
+    unique_models_ram_bytes = 0
+    for path_c, ratio_c, size_c in weight_probe_cache.values():
+        if path_c is not None and ratio_c is not None and ratio_c > 0.0:
+            unique_models_ram_bytes += round(size_c * max(0.0, min(1.0, float(ratio_c))))
+    models_ram_cached_gib = round(unique_models_ram_bytes / 2**30, 2)
     prewarm = (
         ModelPrewarmStatus.model_validate(prewarm_status)
         if prewarm_status is not None
@@ -483,6 +495,7 @@ def build_model_residency_snapshot(
     )
     return ModelResidencyResponse(
         page_cache_probe_supported=probe_supported,
+        models_ram_cached_gib=models_ram_cached_gib,
         prewarm=prewarm,
         models=tuple(item for _, item in items),
     )

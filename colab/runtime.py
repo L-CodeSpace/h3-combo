@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import os
@@ -20,6 +21,48 @@ ROOT = Path(__file__).resolve().parents[1]
 UV_RUN = ["uv", "run", "--locked", "--extra", "colab"]
 BENCHMARK_DIR = Path("/content/h3_benchmarks")
 TUNNEL_LOG = Path("/content/h3_combo_tunnel.log")
+TUNNEL_URL_JSON = Path("/content/tunnel_url.json")
+
+
+def _write_tunnel_state(
+    path: Path,
+    *,
+    public_url: str,
+    provider: str = "",
+    port: int = 0,
+) -> bool:
+    """原子写入 /content/tunnel_url.json，供外部 FRP 302 重定向服务读取最新公网入口。"""
+    if not path.parent.exists():
+        return False
+    payload = {
+        "public_url": public_url.strip().rstrip("/"),
+        "provider": provider,
+        "port": int(port),
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except OSError:
+        return False
+    else:
+        return True
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
 
 
 def _stop(proc: subprocess.Popen[bytes] | None) -> None:
@@ -35,11 +78,19 @@ def _stop(proc: subprocess.Popen[bytes] | None) -> None:
 class ColabRuntime:
     server_log = Path("/content/h3_combo_server.log")
 
-    def __init__(self, source: tempfile.TemporaryDirectory[str] | None = None) -> None:
+    def __init__(
+        self,
+        source: tempfile.TemporaryDirectory[str] | None = None,
+        *,
+        tunnel_url_path: Path = TUNNEL_URL_JSON,
+    ) -> None:
         # 保持本次解压目录有效，uv 的虚拟环境不能在同步后搬迁。
         self.source = source
         self.server: subprocess.Popen[bytes] | None = None
         self.tunnel: subprocess.Popen[bytes] | None = None
+        self.tunnel_port = 0
+        self.public_url = ""
+        self.tunnel_url_path = tunnel_url_path
         self.port = 0
         self.control: tempfile.TemporaryDirectory[str] | None = None
 
@@ -52,7 +103,7 @@ class ColabRuntime:
         subprocess.run(["uv", "sync", "--locked", "--extra", "colab"], cwd=ROOT, check=True)
         subprocess.run([*UV_RUN, "python", "-m", "h3_combo.colab"], cwd=ROOT, check=True)
 
-    def stop(self) -> None:
+    def stop(self, *, keep_tunnel: bool = False) -> None:
         if self.server and self.server.poll() is None:
             url = f"http://127.0.0.1:{self.port}/system/status"
             with urllib.request.urlopen(url, timeout=5) as response:
@@ -60,15 +111,27 @@ class ColabRuntime:
             queue = status["queue"]
             if queue["running_feature"] or queue["total_queued"]:
                 raise RuntimeError("服务正在处理任务，请等待空闲后再更新或重启。")
-        _stop(self.tunnel)
+        if not keep_tunnel:
+            had_tunnel = self.tunnel is not None or bool(self.public_url)
+            _stop(self.tunnel)
+            self.tunnel = None
+            self.tunnel_port = 0
+            self.public_url = ""
+            if had_tunnel and self.tunnel_url_path.exists():
+                _write_tunnel_state(self.tunnel_url_path, public_url="")
         _stop(self.server)
+        self.server = None
         if self.control:
             self.control.cleanup()
             self.control = None
 
     def start(self, env: dict[str, str]) -> subprocess.Popen[bytes]:
-        self.stop()
-        self.port = int(env["H3_PORT"])
+        next_port = int(env["H3_PORT"])
+        preserve_tunnel = (
+            self.tunnel is not None and self.tunnel.poll() is None and self.tunnel_port == next_port
+        )
+        self.stop(keep_tunnel=preserve_tunnel)
+        self.port = next_port
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1", self.port)) == 0:
                 raise RuntimeError(f"端口 {self.port} 已被占用，请检查已有服务。")
@@ -82,6 +145,8 @@ class ColabRuntime:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+        if preserve_tunnel and self.public_url:
+            print(f"已保活现有公网隧道（端口 {self.port}）：{self.public_url}")
         return self.server
 
     def wait_ready(self) -> None:
@@ -136,6 +201,15 @@ class ColabRuntime:
                 raise RuntimeError(f"未能获取 {provider} 入口，请查看 {TUNNEL_LOG}")
 
         base = str(url).rstrip("/")
+        self.tunnel_port = int(port)
+        self.public_url = base
+        if _write_tunnel_state(
+            self.tunnel_url_path,
+            public_url=base,
+            provider=provider,
+            port=port,
+        ):
+            print(f"公网地址已同步写入 {self.tunnel_url_path}")
         print(f"H3-Combo · {provider} · {base}")
         entries = {
             "创作台": "/",

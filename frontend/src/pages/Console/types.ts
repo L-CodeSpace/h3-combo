@@ -168,6 +168,7 @@ export interface ModelPrewarmStatus {
 
 export interface ModelResidencyResponse {
   page_cache_probe_supported: boolean;
+  models_ram_cached_gib?: number;
   prewarm?: ModelPrewarmStatus;
   models: ModelResidencyItem[];
 }

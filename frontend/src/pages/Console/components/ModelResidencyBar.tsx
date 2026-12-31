@@ -112,17 +112,32 @@ export function ModelResidencyBar({
       : (hardware?.total_ram_gb ?? 0);
   const usedRamGb = memory?.ram_used_gb ?? 0;
   const cachedRamGb = memory?.ram_cached_gb ?? 0;
-  const availRamGb = memory?.ram_available_gb ?? 0;
+  const availRamGb =
+    memory?.ram_available_gb && memory.ram_available_gb > 0
+      ? memory.ram_available_gb
+      : Math.max(0, totalRamGb - usedRamGb);
   const freeRamGb =
     typeof memory?.ram_free_gb === "number" && memory.ram_free_gb >= 0
       ? memory.ram_free_gb
       : Math.max(0, totalRamGb - usedRamGb - cachedRamGb);
 
+  // 去重后的真实模型权重页缓存（与 Linux 其他可回收系统缓存区分，避免满条深蓝误导）
+  const rawModelsRamGb = residency.models_ram_cached_gib ?? 0;
+  const modelsRamGb = Math.min(cachedRamGb, Math.max(0, rawModelsRamGb));
+  const otherCacheGb = Math.max(0, cachedRamGb - modelsRamGb);
+
   const usedPct =
     totalRamGb > 0 ? Math.min(100, (usedRamGb / totalRamGb) * 100) : 0;
-  const cachedPct =
+  const modelsCachePct =
     totalRamGb > 0
-      ? Math.min(100 - usedPct, (cachedRamGb / totalRamGb) * 100)
+      ? Math.min(100 - usedPct, (modelsRamGb / totalRamGb) * 100)
+      : 0;
+  const otherCachePct =
+    totalRamGb > 0
+      ? Math.min(
+          100 - usedPct - modelsCachePct,
+          (otherCacheGb / totalRamGb) * 100
+        )
       : 0;
   const safePrewarmHeadroomGb = Math.max(0, availRamGb - 8.0);
 
@@ -180,7 +195,7 @@ export function ModelResidencyBar({
         </div>
       </div>
 
-      {/* 系统内存容量 3 段可视条（进程占用 / 权重页缓存 / 纯空闲） */}
+      {/* 系统内存容量可视条（主指标对齐 Colab：进程已用 / 总内存，并区分模型缓存与可回收系统缓存） */}
       {totalRamGb > 0 && memory && (
         <Tooltip>
           <TooltipTrigger
@@ -190,50 +205,56 @@ export function ModelResidencyBar({
           >
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] tabular-nums">
               <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                <MemoryStick className="size-3.5 text-sky-600 dark:text-sky-400" />
-                系统内存 {totalRamGb.toFixed(1)} GB
-              </span>
-              <span className="inline-flex items-center gap-1 text-muted-foreground">
-                <span className="size-2 rounded-xs bg-slate-500/80" />
-                进程 {usedRamGb.toFixed(1)} GB
+                <MemoryStick className="size-3.5 text-slate-600 dark:text-slate-300" />
+                内存已用 {usedRamGb.toFixed(1)} / {totalRamGb.toFixed(1)} GB
               </span>
               <span className="inline-flex items-center gap-1 text-sky-700 dark:text-sky-300">
                 <span className="size-2 rounded-xs bg-sky-500" />
-                权重页缓存 {cachedRamGb.toFixed(1)} GB
+                模型缓存 {modelsRamGb.toFixed(1)} GB
               </span>
               <span className="inline-flex items-center gap-1 text-muted-foreground">
-                <span className="size-2 rounded-xs border border-border bg-muted" />
-                纯空闲 {freeRamGb.toFixed(1)} GB
+                <span className="size-2 rounded-xs border border-sky-500/30 bg-sky-500/18" />
+                系统缓存 {otherCacheGb.toFixed(1)} GB
+                <span className="text-[10px] opacity-75">（可回收）</span>
               </span>
-              <span className="font-mono text-[10.5px] text-emerald-700 dark:text-emerald-300">
-                可预载余量 ≈ {safePrewarmHeadroomGb.toFixed(1)} GB
+              <span className="font-mono text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                可用 {availRamGb.toFixed(1)} GB
               </span>
             </div>
 
             <div className="flex h-2 w-full shrink-0 overflow-hidden rounded-full bg-muted sm:w-52">
               {usedPct > 0 && (
                 <div
-                  className="h-full bg-slate-500/80 transition-all duration-300"
+                  className="h-full bg-slate-600/85 dark:bg-slate-400/85 transition-all duration-300"
                   style={{ width: `${usedPct}%` }}
                 />
               )}
-              {cachedPct > 0 && (
+              {modelsCachePct > 0 && (
                 <div
                   className="h-full bg-sky-500 transition-all duration-300"
-                  style={{ width: `${cachedPct}%` }}
+                  style={{ width: `${modelsCachePct}%` }}
+                />
+              )}
+              {otherCachePct > 0 && (
+                <div
+                  className="h-full bg-sky-500/18 dark:bg-sky-400/20 transition-all duration-300"
+                  style={{ width: `${otherCachePct}%` }}
                 />
               )}
             </div>
           </TooltipTrigger>
           <TooltipContent side="bottom" className="max-w-sm space-y-1 text-xs">
             <p className="font-medium">
-              宿主机总内存 {totalRamGb.toFixed(1)} GB（可用{" "}
-              {availRamGb.toFixed(1)} GB）
+              宿主机内存：已用 {usedRamGb.toFixed(1)} / {totalRamGb.toFixed(1)}{" "}
+              GB（与 Colab「系统 RAM」口径一致）
             </p>
             <p className="opacity-90">
-              「权重页缓存」为 Linux Page Cache 中已热缓的权重文件，系统缺内存时可随时透明回收，永不
-              OOM。手动预载保留至少 8 GB 安全余量，当前可从容预载约{" "}
-              {safePrewarmHeadroomGb.toFixed(1)} GB 权重。
+              深灰为进程实际占用；蓝色为已热缓的 H3/Ideogram 权重页缓存（去重共{" "}
+              {modelsRamGb.toFixed(1)} GB）；淡蓝为 Linux 系统文件缓存（
+              {otherCacheGb.toFixed(1)} GB）与纯空闲（{freeRamGb.toFixed(1)}{" "}
+              GB），缺内存时内核毫秒级自动回收，不会 OOM。当前可用{" "}
+              {availRamGb.toFixed(1)} GB（留 8 GB 安全余量，可手动预载约{" "}
+              {safePrewarmHeadroomGb.toFixed(1)} GB）。
             </p>
           </TooltipContent>
         </Tooltip>
