@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import importlib
 import json
@@ -9,9 +10,11 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -39,6 +42,113 @@ _GPU_MIN_FREE_VRAM_GB: dict[MattingModelId, float] = {
 _INPUT_SIZE = (1024, 1024)
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
+
+_CUDA_PRELOAD_LOCK = threading.Lock()
+_CUDA_PRELOAD_DONE = False
+_CUDNN_READY = False
+
+# 按依赖顺序预加载宿主机预装的 CUDA 12 / cuDNN 9 共享库，
+# 使隔离的 uv venv 内的 onnxruntime-gpu 无需重复下载 1.6GB nvidia-* wheel 即可启用 CUDA EP。
+_CUDA_SO_ORDER: tuple[str, ...] = (
+    "libnvJitLink.so.12",
+    "libcudart.so.12",
+    "libcublasLt.so.12",
+    "libcublas.so.12",
+    "libcufft.so.11",
+    "libcurand.so.10",
+    "libnvrtc.so.12",
+    "libcudnn.so.9",
+    "libcudnn_ops.so.9",
+    "libcudnn_cnn.so.9",
+    "libcudnn_adv.so.9",
+    "libcudnn_graph.so.9",
+    "libcudnn_heuristic.so.9",
+    "libcudnn_engines_runtime_compiled.so.9",
+    "libcudnn_engines_precompiled.so.9",
+)
+
+
+def _discover_cuda_lib_dirs() -> list[Path]:
+    """发现 Linux 宿主机（如 Google Colab）及 venv 中预装的 CUDA / cuDNN 共享库目录。"""
+    candidates: list[Path] = []
+    for raw in (
+        "/usr/local/cuda/lib64",
+        "/usr/local/cuda-12/lib64",
+        "/usr/local/cuda-12.8/lib64",
+        "/usr/local/cuda-12.6/lib64",
+        "/usr/local/cuda-12.5/lib64",
+        "/usr/local/cuda-12.4/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+    ):
+        p = Path(raw)
+        if p.is_dir():
+            candidates.append(p)
+    for base in (Path("/usr/local/lib"), Path("/usr/lib"), Path(sys.prefix) / "lib"):
+        if not base.is_dir():
+            continue
+        for sub in sorted(base.glob("python*/dist-packages/nvidia/*/lib")):
+            if sub.is_dir():
+                candidates.append(sub)
+        for sub in sorted(base.glob("python*/site-packages/nvidia/*/lib")):
+            if sub.is_dir():
+                candidates.append(sub)
+    seen: set[Path] = set()
+    ordered: list[Path] = []
+    for d in candidates:
+        resolved = d.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            ordered.append(resolved)
+    return ordered
+
+
+def preload_onnx_cuda_libs(ort: Any | None = None) -> bool:
+    """预加载系统/venv 中的 CUDA 12 + cuDNN 9 共享库，返回 cuDNN 9 是否就绪。"""
+    global _CUDA_PRELOAD_DONE, _CUDNN_READY
+    if not sys.platform.startswith("linux"):
+        return False
+    if _CUDA_PRELOAD_DONE:
+        return _CUDNN_READY
+
+    with _CUDA_PRELOAD_LOCK:
+        if _CUDA_PRELOAD_DONE:
+            return _CUDNN_READY
+        if ort is not None and hasattr(ort, "preload_dlls"):
+            with suppress(Exception):
+                ort.preload_dlls(cuda=True, cudnn=True)
+
+        lib_dirs = _discover_cuda_lib_dirs()
+        loaded: list[str] = []
+        rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
+        for soname in _CUDA_SO_ORDER:
+            found = False
+            try:
+                ctypes.CDLL(soname, mode=rtld_global)
+                loaded.append(soname)
+                found = True
+            except OSError:
+                pass
+            if found:
+                continue
+            for d in lib_dirs:
+                cand = d / soname
+                if cand.is_file():
+                    try:
+                        ctypes.CDLL(str(cand), mode=rtld_global)
+                        loaded.append(f"{soname}@{d}")
+                        break
+                    except OSError:
+                        continue
+
+        _CUDNN_READY = any(item.startswith("libcudnn.so.9") for item in loaded)
+        _CUDA_PRELOAD_DONE = True
+        logger.info(
+            "ONNX CUDA 共享库探测完成（cudnn9_ready=%s，已加载 %d 项，搜索目录 %d 个）",
+            _CUDNN_READY,
+            len(loaded),
+            len(lib_dirs),
+        )
+        return _CUDNN_READY
 
 
 @dataclass(frozen=True)
@@ -170,7 +280,11 @@ class OnnxMattingService:
             providers = list(ort.get_available_providers())
         except Exception:
             return False
-        return "CUDAExecutionProvider" in providers and probe_free_vram_gb() is not None
+        return (
+            "CUDAExecutionProvider" in providers
+            and probe_free_vram_gb() is not None
+            and (not sys.platform.startswith("linux") or preload_onnx_cuda_libs(ort))
+        )
 
     def _can_use_cuda(self, ort: Any, model: MattingModelId) -> bool:
         try:
@@ -178,6 +292,8 @@ class OnnxMattingService:
         except Exception:
             return False
         if "CUDAExecutionProvider" not in providers:
+            return False
+        if sys.platform.startswith("linux") and not preload_onnx_cuda_libs(ort):
             return False
         free_gb = probe_free_vram_gb()
         if free_gb is None:
@@ -208,7 +324,10 @@ class OnnxMattingService:
                 active_providers = list(session.get_providers())
                 if active_providers and active_providers[0] == "CUDAExecutionProvider":
                     return session, "CUDAExecutionProvider"
-                # 若 CUDA EP 回退到了 CPU，直接复用当前会话并标记实际 provider
+                logger.warning(
+                    "ONNX CUDAExecutionProvider 未生效（实际 providers=%s），已降级至 CPU",
+                    active_providers,
+                )
                 return session, (
                     active_providers[0] if active_providers else "CPUExecutionProvider"
                 )
