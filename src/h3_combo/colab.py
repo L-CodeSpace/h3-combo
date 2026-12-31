@@ -41,7 +41,7 @@ def check_runtime() -> None:
     if not (root / "src/h3_combo/web/index.html").is_file():
         raise RuntimeError(
             "项目缺少已构建的前端 src/h3_combo/web/index.html，"
-            "请运行 pnpm --dir frontend run build 或检查 web-bundle Release 产物。"
+            "请运行 pnpm --dir frontend run build 或检查 Latest Release 是否包含 index.html。"
         )
     _check_dependencies()
     for package in ("h3-combo", "huggingface-hub", "av", "numpy", "pillow"):

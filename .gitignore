@@ -26,7 +26,7 @@ colab/uploads/
 .env.*
 !.env.colab.example
 
-# Frontend dependencies & compiled single-file HTML (built locally or published via GitHub Actions web-bundle release)
+# Frontend dependencies & compiled single-file HTML (built locally and attached to each GitHub Release alongside the wheel)
 frontend/node_modules/
 frontend/pnpm-lock.yaml
 src/h3_combo/web/index.html

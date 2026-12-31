@@ -17,7 +17,6 @@ from pathlib import Path
 
 MARKER = ".h3-source.json"
 WEB_BUNDLE_RELPATH = "src/h3_combo/web/index.html"
-WEB_BUNDLE_TAG = "web-bundle"
 REQUIRED = {
     "pyproject.toml",
     "uv.lock",
@@ -99,47 +98,39 @@ def validate(root: Path, repo: str, commit: str) -> None:
 
 
 def ensure_web_bundle(dest: Path, repo: str) -> Path:
-    """确保解压目录内存在单文件前端产物；源码包不含构建产物时从 GitHub Release 自动拉取。"""
+    """确保解压目录内存在单文件前端产物；源码包不含构建产物时从 GitHub Latest Release 自动拉取。"""
     target = dest / WEB_BUNDLE_RELPATH
     if target.is_file() and target.stat().st_size > 0:
         return target
 
     repo = repository(repo)
     override = os.environ.get("H3_WEB_BUNDLE_URL", "").strip()
-    if override:
-        candidates = [override]
-    else:
-        stamp = time.time_ns()
-        candidates = [
-            f"https://github.com/{repo}/releases/download/{WEB_BUNDLE_TAG}/index.html?t={stamp}",
-            f"https://github.com/{repo}/releases/latest/download/index.html?t={stamp}",
-        ]
+    url = (
+        override
+        if override
+        else f"https://github.com/{repo}/releases/latest/download/index.html?t={time.time_ns()}"
+    )
 
-    last_error: Exception | None = None
-    for url in candidates:
-        req = urllib.request.Request(url, headers={"User-Agent": "H3-Combo-Deploy"})
-        try:
-            with urllib.request.urlopen(req, timeout=60) as response:
-                data = response.read(MAX_WEB_BUNDLE + 1)
-        except (urllib.error.URLError, OSError) as exc:
-            last_error = exc
-            continue
-        if len(data) > MAX_WEB_BUNDLE:
-            raise ValueError("前端单文件产物超过大小限制")
-        head = data[:512].lstrip().lower()
-        if len(data) < 64 or (b"<!doctype html" not in head and b"<html" not in head):
-            last_error = ValueError(f"前端产物内容无效: {url}")
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".html.tmp")
-        tmp.write_bytes(data)
-        tmp.replace(target)
-        return target
+    req = urllib.request.Request(url, headers={"User-Agent": "H3-Combo-Deploy"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            data = response.read(MAX_WEB_BUNDLE + 1)
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(
+            f"无法从 GitHub Latest Release 下载前端产物 {WEB_BUNDLE_RELPATH}: {url}"
+        ) from exc
 
-    raise RuntimeError(
-        f"无法获取前端单文件产物 {WEB_BUNDLE_RELPATH}"
-        f"（请确认 GitHub Release `{WEB_BUNDLE_TAG}` 已发布）"
-    ) from last_error
+    if len(data) > MAX_WEB_BUNDLE:
+        raise ValueError("前端单文件产物超过大小限制")
+    head = data[:512].lstrip().lower()
+    if len(data) < 64 or (b"<!doctype html" not in head and b"<html" not in head):
+        raise ValueError(f"前端产物内容无效: {url}")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".html.tmp")
+    tmp.write_bytes(data)
+    tmp.replace(target)
+    return target
 
 
 def unpack(archive: tarfile.TarFile, dest: Path, repo: str, expected: str | None = None) -> str:
