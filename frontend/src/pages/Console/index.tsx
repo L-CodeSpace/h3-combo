@@ -136,6 +136,9 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
             onRerollJob={(entry) =>
               workbenchRef.current?.applyReuseJob(entry, true)
             }
+            onHdRefineJob={(entry, tier) =>
+              workbenchRef.current?.applyHdRefineJob(entry, tier)
+            }
             onAddArtifactRef={async (jobId, artifact, target) => {
               await workbenchRef.current?.addArtifactToReference(
                 jobId,

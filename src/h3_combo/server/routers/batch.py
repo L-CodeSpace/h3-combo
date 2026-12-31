@@ -313,6 +313,7 @@ def _run_batch_matting_sync(
 ) -> BatchMattingResponse:
     processed: list[BatchMattingProcessedItem] = []
     skipped: list[BatchMattingSkippedItem] = []
+    eligible: list[tuple[str, Path, Path]] = []
 
     for jid in job_ids:
         try:
@@ -355,46 +356,68 @@ def _run_batch_matting_sync(
 
         input_path, base_stem = _resolve_double_matting_source(src_path)
         out_path = src_path.parent / f"{base_stem}_transparent_{matting_model}.png"
+        eligible.append((jid, input_path, out_path))
 
-        try:
-            result = container.matting.remove_background(
-                input_path,
-                out_path,
-                model=matting_model,
+    # 当 GPU 队列空闲且环境支持 ONNX CUDA 时：
+    # 若批量 >= 2 张或使用重型 BiRefNet，且 Tela 当前占满显存，先自动热停泊 Tela（~3-5s），
+    # 再全批走 ONNX GPU（10 张 BiRefNet 从 ~210s 压至 ~6s），批末立刻归还显存供 Tela 热恢复。
+    want_gpu = False
+    if eligible and not container.queue.busy and container.matting.cuda_available():
+        want_gpu = True
+        summary = container.queue.get_queue_summary()
+        if (
+            summary.tela_resident
+            and not summary.tela_parked
+            and (len(eligible) >= 2 or matting_model == "birefnet")
+        ):
+            container.queue.release_idle_tela(mode="vram")
+
+    try:
+        for jid, input_path, out_path in eligible:
+            try:
+                result = container.matting.remove_background(
+                    input_path,
+                    out_path,
+                    model=matting_model,
+                    prefer_gpu=want_gpu and not container.queue.busy,
+                    release_gpu_after=False,
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                skipped.append(
+                    BatchMattingSkippedItem(
+                        job_id=jid,
+                        reason=f"ONNX 抠图失败：{exc}",
+                    )
+                )
+                continue
+
+            updated = container.queue.register_derived_artifact(
+                jid,
+                result.output_path,
+                prepend=True,
+                matting_meta={
+                    "matting_model": result.model,
+                    "matting_s": result.elapsed_s,
+                    "matting_provider": result.provider,
+                },
             )
-        except (OSError, RuntimeError, ValueError) as exc:
-            skipped.append(
-                BatchMattingSkippedItem(
+            out_name = result.output_path.name
+            download_url = next(
+                (art.download_url for art in updated.artifacts if art.filename == out_name),
+                f"/jobs/{jid}/artifacts/{out_name}",
+            )
+            processed.append(
+                BatchMattingProcessedItem(
                     job_id=jid,
-                    reason=f"ONNX 抠图失败：{exc}",
+                    source_filename=input_path.name,
+                    transparent_filename=out_name,
+                    download_url=download_url,
+                    elapsed_s=result.elapsed_s,
                 )
             )
-            continue
-
-        updated = container.queue.register_derived_artifact(
-            jid,
-            result.output_path,
-            prepend=True,
-            matting_meta={
-                "matting_model": result.model,
-                "matting_s": result.elapsed_s,
-                "matting_provider": result.provider,
-            },
-        )
-        out_name = result.output_path.name
-        download_url = next(
-            (art.download_url for art in updated.artifacts if art.filename == out_name),
-            f"/jobs/{jid}/artifacts/{out_name}",
-        )
-        processed.append(
-            BatchMattingProcessedItem(
-                job_id=jid,
-                source_filename=input_path.name,
-                transparent_filename=out_name,
-                download_url=download_url,
-                elapsed_s=result.elapsed_s,
-            )
-        )
+    finally:
+        if want_gpu:
+            container.matting.release_gpu()
 
     parts = [f"批量抠图完成：成功 {len(processed)} 张"]
     if skipped:

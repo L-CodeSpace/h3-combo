@@ -6,6 +6,7 @@ import {
   Repeat2,
   Sparkles,
   Volume2,
+  Zap,
 } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
@@ -789,6 +790,33 @@ export function TelaTab({
                     className="h-8 text-xs"
                   >
                     我的组合
+                  </Button>
+                )}
+                {videoMode === "t2v" && catalog.fast_tela && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      onChange({
+                        ...draft,
+                        recipe: catalog.fast_tela,
+                        width: 832,
+                        height: 480,
+                        durationSec: 3,
+                        generateAudio: false,
+                        audioMode: "none",
+                        steps: null,
+                      });
+                      toast.success("已切换 2 步 DWD 草图快筛（832×480 · 3s 静音）", {
+                        description: "确认运镜构图满意后，可在作品卡片一键同 Seed「720p 精拍」",
+                      });
+                    }}
+                    title="2 步 DWD · 480p · 3 秒静音极速验证构图与运镜，满意后再同 Seed 升 720p 4 步 VAE"
+                    className="ml-auto h-8 gap-1 border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 hover:bg-amber-500/20 dark:text-amber-300"
+                  >
+                    <Zap className="size-3.5" />
+                    <span>草图快筛 (2步)</span>
                   </Button>
                 )}
               </div>

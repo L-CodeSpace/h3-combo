@@ -6,9 +6,9 @@ import sys
 from pathlib import Path
 
 root = Path(sys.argv[1]).resolve()
-revision = "f606750be9eb8a3dc5a6f14f314ebca2c767b374"
+revision = "2fad9cdcaf5e39f2874c142f259dcad89a1a098e"
 if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() != revision:
-    raise RuntimeError("Expected Tela v0.6.1")
+    raise RuntimeError("Expected Tela v0.6.3")
 src = root / "native/src"
 shutil.copyfile(Path(__file__).with_name("slerp.h"), src / "slerp.h")
 

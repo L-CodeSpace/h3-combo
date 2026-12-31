@@ -13,6 +13,7 @@ import traceback
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -449,6 +450,8 @@ class VramPriorityJobQueue:
         self._pending_ids: list[str] = []
         self._enqueue_counter = 0
         self._running_job_id: str | None = None
+        self._postprocessing_ids: set[str] = set()
+        self._post_executor: ThreadPoolExecutor | None = None
 
         self._subscribers: dict[
             str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[JobProgressSnapshot]]]
@@ -522,7 +525,7 @@ class VramPriorityJobQueue:
             return []
 
         with self._lock:
-            active_ids = set(self._pending_ids)
+            active_ids = set(self._pending_ids) | set(self._postprocessing_ids)
             if self._running_job_id is not None:
                 active_ids.add(self._running_job_id)
             return cleanup_output_dirs(
@@ -537,6 +540,11 @@ class VramPriorityJobQueue:
 
     def start(self) -> None:
         with self._lock:
+            if self._post_executor is None:
+                self._post_executor = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="h3-postprocess",
+                )
             if self._worker is not None and self._worker.is_alive():
                 return
             self._stop_event.clear()
@@ -555,8 +563,12 @@ class VramPriorityJobQueue:
                 self._jobs[self._running_job_id].cancel_event.set()
             self._cond.notify_all()
             worker = self._worker
+            post_exec = self._post_executor
+            self._post_executor = None
         if worker is not None:
             worker.join(timeout=timeout_s)
+        if post_exec is not None:
+            post_exec.shutdown(wait=True)
 
     @staticmethod
     def _extract_display_meta(
@@ -1715,6 +1727,127 @@ class VramPriorityJobQueue:
                         message=f"任务已取消 {rec.job_id[:8]}",
                     )
 
+    def _run_async_matting_postprocess(
+        self,
+        rec: _JobRecord,
+        output: Path,
+        matting_model: MattingModelId,
+    ) -> None:
+        """在独立后台后处理线程执行 ONNX 透明抠图，使 GPU 立即投入下一条任务的去噪。"""
+        transparent_path = rec.output_dir / "output_transparent.png"
+
+        def _matting_progress(msg: str, frac: float | None) -> None:
+            with self._lock:
+                if rec.status != JobStatus.RUNNING:
+                    return
+                rec.stage_progress = 0.96 if frac is None else min(0.99, 0.95 + 0.04 * frac)
+                rec.progress = rec.stage_progress
+                rec.message = msg
+                self._publish_locked(self._build_snapshot_locked(rec))
+
+        try:
+            if rec.cancel_event.is_set():
+                self._finish_single_job(rec, [])
+                return
+
+            with self._lock:
+                gpu_idle = self._running_job_id is None and not self._pending_ids
+                tela_using_vram = self._tela.ready and not self._tela.parked
+            prefer_gpu = gpu_idle and not tela_using_vram and self._matting.cuda_available()
+
+            m_res = self._matting.remove_background(
+                output,
+                transparent_path,
+                model=matting_model,
+                prefer_gpu=prefer_gpu,
+                release_gpu_after=prefer_gpu,
+                progress=_matting_progress,
+            )
+
+            with self._lock:
+                rec.metrics["matting_model"] = m_res.model
+                rec.metrics["matting_s"] = m_res.elapsed_s
+                rec.metrics["matting_provider"] = m_res.provider
+                stages = rec.metrics.get("stage_wall_s")
+                if isinstance(stages, dict):
+                    stages["matting"] = m_res.elapsed_s
+                if rec.cancel_event.is_set():
+                    rec.status = JobStatus.CANCELLED
+                    rec.stage = JobStage.CANCELLED
+                    rec.message = "任务已在后处理过程中取消。"
+                    rec.finished_at = datetime.now(UTC)
+                else:
+                    self._register_artifact_locked(rec, m_res.output_path, prepend=True)
+                    rec.status = JobStatus.COMPLETED
+                    rec.stage = JobStage.DONE
+                    rec.progress = 1.0
+                    rec.step = max(rec.total_steps, 1)
+                    rec.eta_seconds = 0.0
+                    rec.message = "已完成"
+                    rec.finished_at = datetime.now(UTC)
+                self._persist_job_meta_locked(rec)
+                self._publish_locked(self._build_snapshot_locked(rec))
+                if self._activity is not None and rec.status == JobStatus.COMPLETED:
+                    self._activity.record_event(
+                        level=ActivityEventLevel.SUCCESS,
+                        phase=ActivityPhase.INFERENCING,
+                        feature_id=rec.feature_id,
+                        job_id=rec.job_id,
+                        message=(
+                            f"任务完成 {rec.job_id[:8]}"
+                            f"（{rec.display_name}，产出 {len(rec.artifacts)} 个文件，"
+                            f"异步抠图 {m_res.elapsed_s:.2f}s）"
+                        ),
+                    )
+        except Exception as exc:
+            logger.exception("任务 %s 异步 ONNX 抠图失败", rec.job_id[:8])
+            with self._lock:
+                rec.status = JobStatus.FAILED
+                rec.stage = JobStage.FAILED
+                rec.error = f"{type(exc).__name__}: {exc}"
+                rec.message = "异步 ONNX 抠图失败"
+                rec.eta_seconds = None
+                rec.finished_at = datetime.now(UTC)
+                self._persist_job_meta_locked(rec)
+                self._publish_locked(self._build_snapshot_locked(rec))
+                if self._activity is not None:
+                    self._activity.record_event(
+                        level=ActivityEventLevel.ERROR,
+                        phase=ActivityPhase.INFERENCING,
+                        feature_id=rec.feature_id,
+                        job_id=rec.job_id,
+                        message=f"异步抠图失败 {rec.job_id[:8]}：{rec.error}",
+                        set_last_error=True,
+                    )
+        finally:
+            with self._lock:
+                self._postprocessing_ids.discard(rec.job_id)
+
+    def _handoff_async_matting(
+        self,
+        rec: _JobRecord,
+        base_outputs: list[Path],
+        output: Path,
+        matting_model: MattingModelId,
+    ) -> bool:
+        """将 ONNX 抠图交由后台线程池异步执行并释放 GPU；若线程池未启用返回 False。"""
+        with self._lock:
+            post_exec = self._post_executor
+            if post_exec is None or self._stop_event.is_set():
+                return False
+            for path in base_outputs:
+                self._register_artifact_locked(rec, path)
+            rec.progress = 0.96
+            rec.stage_progress = 0.96
+            rec.message = (
+                f"原图已生成，后台异步 ONNX 透明抠图中（{matting_model.upper()} · GPU 已释放）…"
+            )
+            self._postprocessing_ids.add(rec.job_id)
+            self._persist_job_meta_locked(rec)
+            self._publish_locked(self._build_snapshot_locked(rec))
+            post_exec.submit(self._run_async_matting_postprocess, rec, output, matting_model)
+            return True
+
     def _run_tela(self, rec: _JobRecord, recipe: VideoRecipe | ImageRecipe) -> None:
         report = self._make_progress_reporter(rec)
         denoise_start_t: float | None = None
@@ -1793,7 +1926,6 @@ class VramPriorityJobQueue:
         if self._hardware.effective_engine == EngineMode.MOCK:
             try:
                 metrics, outputs = _render_mock_tela(rec, recipe, output, mock_notify)
-                outputs = _maybe_run_matting(metrics, outputs)
             except InterruptedError:
                 if not rec.cancel_event.is_set():
                     raise
@@ -1803,6 +1935,16 @@ class VramPriorityJobQueue:
                 rec.metrics = metrics
                 self._mock_last_affinity = recipe_affinity(recipe, parked=False)
                 self._backbone_last_used[self._mock_last_affinity.backbone] = time.monotonic()
+            if (
+                want_matting
+                and output.is_file()
+                and not rec.cancel_event.is_set()
+                and self._handoff_async_matting(rec, outputs, output, matting_model)
+            ):
+                return
+            outputs = _maybe_run_matting(metrics, outputs)
+            with self._lock:
+                rec.metrics = metrics
             self._finish_single_job(rec, outputs)
             return
 
@@ -1861,7 +2003,21 @@ class VramPriorityJobQueue:
                     base_outputs.append(thumb_path)
             except Exception as exc:
                 logger.debug("生成视频封面缩略图失败（job=%s）：%s", rec.job_id[:8], exc)
-        final_outputs = _maybe_run_matting(metrics, base_outputs)
+        with self._lock:
+            rec.metrics = metrics
+            self._backbone_last_used[recipe_affinity(recipe).backbone] = time.monotonic()
+            self._prewarmer.invalidate_hotness_cache()
+            obs_load = float(metrics.get("load_s") or 0.0) + float(
+                metrics.get("reconfigure_s") or 0.0
+            )
+            obs_elapsed = float(metrics.get("elapsed_s") or 0.0)
+            self._estimator.record_observation(
+                transition=rec.planned_transition,
+                recipe=recipe,
+                payload=rec.payload,
+                load_s=obs_load,
+                elapsed_s=obs_elapsed,
+            )
         logger.info(
             "Tela [%s] 会话第 %s 条 · 装载/切参 %ss · 生成 %ss · 阶段 %s · 诊断 %s",
             rec.job_id[:8],
@@ -1871,23 +2027,16 @@ class VramPriorityJobQueue:
             metrics.get("stage_wall_s"),
             metrics.get("diagnostics", []),
         )
+        if (
+            want_matting
+            and output.is_file()
+            and not rec.cancel_event.is_set()
+            and self._handoff_async_matting(rec, base_outputs, output, matting_model)
+        ):
+            return
+        final_outputs = _maybe_run_matting(metrics, base_outputs)
         with self._lock:
             rec.metrics = metrics
-            self._backbone_last_used[recipe_affinity(recipe).backbone] = time.monotonic()
-            self._prewarmer.invalidate_hotness_cache()
-            obs_load = float(metrics.get("load_s") or 0.0) + float(
-                metrics.get("reconfigure_s") or 0.0
-            )
-            obs_elapsed = float(metrics.get("elapsed_s") or 0.0) + float(
-                metrics.get("matting_s") or 0.0
-            )
-            self._estimator.record_observation(
-                transition=rec.planned_transition,
-                recipe=recipe,
-                payload=rec.payload,
-                load_s=obs_load,
-                elapsed_s=obs_elapsed,
-            )
         self._finish_single_job(rec, final_outputs)
 
     def _run_benchmark(self, rec: _JobRecord, run: BenchmarkRunner) -> None:

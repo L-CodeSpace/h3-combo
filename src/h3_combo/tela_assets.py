@@ -20,12 +20,12 @@ from typing import Any
 
 import httpx
 
-VERSION = "0.6.1"
+VERSION = "0.6.3"
 SLERP_RELEASE = "tela-slerp-v0.6.1-1"
 SLERP_SHA256 = "df11f775ceaac9791013b79fa930b7e832bdb04cc0b07fab7bc9c9d2044ef148"
 ARCHIVES = {
-    "cu128": "265fb60569fff1948731a032e005fd6744498f740cf517f0d237d2cab4b0be03",
-    "cu134": "f98abb5fc3c8865473b71198e2b5e3337b21c600a2b50ee260498bc363d81b42",
+    "cu128": "d96497dcbb8c9d11392de5737e4914a652366796f8f5e2db6816a799f9eef363",
+    "cu134": "a649931eaaf68bf9c1e70bc02c8d792a72a076d38955d011eb9cdcb58247ca76",
 }
 
 
@@ -172,6 +172,7 @@ def prepare_runtime(
     *,
     check_cancel: Callable[[], None] | None = None,
     creation: bool = False,
+    need_slerp: bool = False,
 ) -> Path:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError("Tela 仅支持 Linux x86_64 CUDA 环境")
@@ -193,8 +194,9 @@ def prepare_runtime(
         .split(",", 1)
     )
     build = cuda_build(driver)
-    # 扩展与官方 cu128 包同目录加载，复用其 CUDA 运行库。对比测试仍使用原版。
-    use_slerp = creation and capability.strip() == "8.9"
+    # 常规创作与对比均优先使用官方最新 Tela（R580+ 自动启用 cu134 L2::cache_hint）；
+    # 仅在 SM 8.9 显式请求中间 SLERP 随机度 (1..99%) 时按需加载 cu128 + libtela-slerp.so。
+    use_slerp = creation and need_slerp and capability.strip() == "8.9"
     if use_slerp:
         build = "cu128"
     info: dict[str, Any] = {

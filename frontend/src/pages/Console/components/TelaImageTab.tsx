@@ -10,6 +10,7 @@ import {
   Sparkles,
   Wand2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   useEffect,
@@ -384,6 +385,36 @@ export function TelaImageTab({
     }
   }
 
+  function applyImageDraftMode() {
+    const aspect = width > 0 && height > 0 ? width / height : 1;
+    const targetArea = 768 * 768;
+    const dw = snapToStep(
+      Math.sqrt(targetArea * aspect),
+      DIMENSION_STEP,
+      512,
+      1024
+    );
+    const dh = snapToStep(
+      Math.sqrt(targetArea / aspect),
+      DIMENSION_STEP,
+      512,
+      1024
+    );
+    const nextCount = count < 4 ? 4 : count;
+    onChange({
+      ...draft,
+      modelFamily: "tela-image",
+      mode: "balanced",
+      width: dw,
+      height: dh,
+      count: nextCount,
+      steps: null,
+    });
+    toast.success(`已切换草图快筛（${dw}×${dh} · 原分辨率 ~4s/张）`, {
+      description: "选好满意构图后，可在作品卡片一键同 Seed「2K / 4K 精绘」",
+    });
+  }
+
   function h3OptionRow<
     K extends "encoder" | "attention" | "spectral" | "decoder" | "canvas" | "cleanup",
   >(key: K, title: string, values: ReadonlyArray<ImageRecipe[K]>) {
@@ -494,6 +525,17 @@ export function TelaImageTab({
                     {label}
                   </Button>
                 ))}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={applyImageDraftMode}
+                  title="切换为 ~768px native 原分辨率 4 连抽（约 4s/张），选好构图后再一键 2K/4K 精绘"
+                  className="ml-auto gap-1 border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300"
+                >
+                  <Zap className="size-3.5" />
+                  <span>草图快筛</span>
+                </Button>
               </div>
               {mode === "custom" ? (
                 <div className="space-y-2">

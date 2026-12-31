@@ -10,6 +10,7 @@ import {
   Link2,
   Maximize2,
   RefreshCw,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import { motion } from "motion/react";
@@ -28,6 +29,7 @@ import { removeArtifactBackground } from "../services/h3Api";
 import type {
   ArtifactReuseTarget,
   CachedArtifactSummary,
+  HdRefineTier,
   JobCacheEntry,
   LightboxMediaItem,
   MattingModelId,
@@ -65,6 +67,7 @@ interface JobCardProps {
   onPreviewArtifact: (artifact: LightboxMediaItem) => void;
   onReuseJob?: (entry: StoredJobEntry) => void;
   onRerollJob?: (entry: StoredJobEntry) => void;
+  onHdRefineJob?: (entry: StoredJobEntry, tier: HdRefineTier) => void;
   onAddArtifactRef?: (
     jobId: string,
     artifact: CachedArtifactSummary,
@@ -87,6 +90,7 @@ export function JobCard({
   onPreviewArtifact,
   onReuseJob,
   onRerollJob,
+  onHdRefineJob,
   onAddArtifactRef,
 }: JobCardProps) {
   const [copied, setCopied] = useState(false);
@@ -288,6 +292,28 @@ export function JobCard({
       }
     : undefined;
 
+  const isCompleted = snap.status === "completed";
+  const paramW = meta?.params?.width ?? 0;
+  const paramH = meta?.params?.height ?? 0;
+  const canHdRefineImage = Boolean(
+    isCompleted &&
+      onHdRefineJob &&
+      reuseEntry &&
+      snap.feature_id === "image_t2i" &&
+      (paramW <= 0 || paramH <= 0 || paramW * paramH < 2_500_000)
+  );
+  const canHdRefineVideo = Boolean(
+    isCompleted &&
+      onHdRefineJob &&
+      reuseEntry &&
+      snap.feature_id === "video_tela" &&
+      meta?.params?.video_mode !== "ref2va" &&
+      meta?.params?.tela_recipe?.model !== "tela-ref2va-int8" &&
+      (Math.max(paramW, paramH) < 1024 ||
+        meta?.params?.tela_recipe?.decoder === "dwd" ||
+        meta?.params?.tela_recipe?.sampler === "piflow2")
+  );
+
   const creator = FEATURE_CREATOR_LABELS[snap.feature_id] ?? snap.feature_id;
   const statusLabel = JOB_STATUS_LABELS[snap.status];
 
@@ -446,6 +472,45 @@ export function JobCard({
                     >
                       <Dices className="size-3" />
                       再拍
+                    </Button>
+                  )}
+                  {canHdRefineImage && onHdRefineJob && (
+                    <>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => onHdRefineJob(reuseEntry, "2k")}
+                        title="保持相同 Seed 与提示词，升级为 2K 高质量档高清精绘"
+                        className="h-6.5 gap-1 border-primary/40 bg-primary/8 px-2 text-[11px] text-primary hover:bg-primary/15"
+                      >
+                        <Sparkles className="size-3" />
+                        2K 精绘
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => onHdRefineJob(reuseEntry, "4k")}
+                        title="保持相同 Seed 与提示词，升级为 4K 高质量档高清精绘"
+                        className="h-6.5 gap-1 border-emerald-500/40 bg-emerald-500/10 px-2 text-[11px] text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                      >
+                        <Sparkles className="size-3" />
+                        4K 精绘
+                      </Button>
+                    </>
+                  )}
+                  {canHdRefineVideo && onHdRefineJob && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => onHdRefineJob(reuseEntry, "720p_vae")}
+                      title="保持相同 Seed 与提示词，升级为 720p · 4 步 Video VAE FP16 高清重拍"
+                      className="h-6.5 gap-1 border-primary/40 bg-primary/8 px-2 text-[11px] text-primary hover:bg-primary/15"
+                    >
+                      <Sparkles className="size-3" />
+                      720p 精拍
                     </Button>
                   )}
                 </>
@@ -704,6 +769,45 @@ export function JobCard({
                     >
                       <Dices className="size-3" />
                       换灵感再拍
+                    </Button>
+                  )}
+                  {canHdRefineImage && onHdRefineJob && (
+                    <>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => onHdRefineJob(reuseEntry, "2k")}
+                        title="保持相同 Seed 与提示词，升级为 2K 高质量档高清精绘"
+                        className="h-6.5 gap-1 border-primary/40 bg-primary/8 px-2 text-[11px] text-primary hover:bg-primary/15"
+                      >
+                        <Sparkles className="size-3" />
+                        2K 精绘
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => onHdRefineJob(reuseEntry, "4k")}
+                        title="保持相同 Seed 与提示词，升级为 4K 高质量档高清精绘"
+                        className="h-6.5 gap-1 border-emerald-500/40 bg-emerald-500/10 px-2 text-[11px] text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                      >
+                        <Sparkles className="size-3" />
+                        4K 精绘
+                      </Button>
+                    </>
+                  )}
+                  {canHdRefineVideo && onHdRefineJob && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => onHdRefineJob(reuseEntry, "720p_vae")}
+                      title="保持相同 Seed 与提示词，升级为 720p · 4 步 Video VAE FP16 高清重拍"
+                      className="h-6.5 gap-1 border-primary/40 bg-primary/8 px-2 text-[11px] text-primary hover:bg-primary/15"
+                    >
+                      <Sparkles className="size-3" />
+                      720p 精拍
                     </Button>
                   )}
                 </>

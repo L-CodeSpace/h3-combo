@@ -164,16 +164,22 @@ def _worker(
                     report["tela_cache_dir"] = str(persistent_cache)
 
                 cached_rt = init_params.get("cached_runtime")
+                need_slerp = bool(init_params.get("need_slerp", False))
                 binary: Path | None = None
                 if isinstance(cached_rt, dict):
                     cand_bin = Path(str(cached_rt.get("binary", "")))
                     cand_slerp = cached_rt.get("slerp_library")
-                    if cand_bin.is_file() and (not cand_slerp or Path(str(cand_slerp)).is_file()):
+                    slerp_matches = (
+                        bool(cand_slerp) and Path(str(cand_slerp)).is_file()
+                        if need_slerp
+                        else not cand_slerp
+                    )
+                    if cand_bin.is_file() and slerp_matches:
                         binary = cand_bin
                         if cand_slerp:
                             report["slerp_library"] = Path(str(cand_slerp))
                 if binary is None:
-                    binary = prepare_runtime(root, report, creation=True)
+                    binary = prepare_runtime(root, report, creation=True, need_slerp=need_slerp)
 
                 runtime_cache_payload = {
                     "binary": str(binary),
@@ -422,7 +428,7 @@ class TelaSession:
         self.active_video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None
         self._parked = False
         self._parked_at = 0.0
-        self._runtime_cache: dict[str, Any] | None = None
+        self._runtime_cache: dict[bool, dict[str, Any]] = {}
         self._process: mp.process.BaseProcess | None = None
         self._channel: Connection | None = None
         self._scratch: tempfile.TemporaryDirectory[str] | None = None
@@ -560,13 +566,24 @@ class TelaSession:
         is_ideogram = isinstance(recipe, ImageRecipe) and recipe.model == "ideogram-4.6"
         relay_x2 = isinstance(recipe, VideoRecipe) and recipe.upscaler == "relayvsr-x2"
         eff_steps = steps if steps is not None else recipe.steps
-        # 同模型家族（H3 家族共用 libtela-slerp.so，Ideogram 4.6 独立 libtela.so）
-        # 跨用户共享常驻 CUDA 子进程与持久化文本编码缓存，避免多用户排队时重复 65s 冷重载。
-        key: tuple[Any, ...] = (is_ideogram, relay_x2)
+        needs_slerp = (0 < variation_strength < 100) and not is_ideogram
+        # 同模型家族跨用户共享常驻 CUDA 子进程与持久化文本编码缓存：
+        # 常规任务走官方最新 Tela v0.6.3（R580+ cu134 L2::cache_hint），
+        # 仅在显式请求中间 SLERP 随机度 (1..99%) 时按需切换 SM 8.9 libtela-slerp.so；
+        # 若当前已驻留 SLERP 子进程，后续 0%/100% 任务继续复用避免无谓重装。
+        reuse_existing = (
+            self.ready
+            and self.key is not None
+            and self.key[:2] == (is_ideogram, relay_x2)
+            and (not needs_slerp or bool(self.key[2]))
+        )
+        eff_slerp = bool(self.key[2]) if (reuse_existing and self.key is not None) else needs_slerp
+        key: tuple[Any, ...] = (is_ideogram, relay_x2, eff_slerp)
         init_params: dict[str, Any] = {
             "hf_token": self.hf_token,
             "tela_cache_dir": _owner_cache_dir(self.cache_dir, None),
-            "cached_runtime": self._runtime_cache,
+            "need_slerp": eff_slerp,
+            "cached_runtime": self._runtime_cache.get(eff_slerp),
         }
         prev_unload_s = 0.0
         spawn_t0 = time.monotonic()
@@ -574,7 +591,7 @@ class TelaSession:
         prev_label = self.active_recipe.label if self.active_recipe is not None else None
         next_label = recipe.label
         try:
-            if not self.ready or self.key != key:
+            if not reuse_existing:
                 prev_unload_s = self.close()
                 if prev_label:
                     notify(f"正在卸载 {prev_label} 并切换载入 {next_label}…", None, 0)
@@ -611,7 +628,7 @@ class TelaSession:
             result = _receive(channel, cancel, start, notify)
             rt_cache = result.pop("_runtime_cache", None)
             if isinstance(rt_cache, dict) and rt_cache.get("binary"):
-                self._runtime_cache = rt_cache
+                self._runtime_cache[needs_slerp] = rt_cache
             filename = "output.png" if image else "output.mp4"
             shutil.move(Path(self._scratch.name) / filename, output)
         except (EOFError, BrokenPipeError, ConnectionResetError) as exc:

@@ -1,11 +1,14 @@
-"""零 PyTorch ONNX Runtime 透明通道 PNG 抠图服务（BEN2 极速 / BiRefNet Matting 精细）。"""
+"""零 PyTorch ONNX Runtime 透明通道 PNG 抠图服务（BEN2 / BiRefNet，支持错峰 GPU 加速）。"""
 
 from __future__ import annotations
 
+import gc
 import importlib
 import json
 import logging
 import os
+import shutil
+import subprocess
 import threading
 import time
 from collections.abc import Callable
@@ -27,6 +30,12 @@ _MODEL_WEIGHTS: dict[MattingModelId, assets.Weight] = {
     "birefnet": assets.BIREFNET_MATTING_ONNX,
 }
 
+# 启用 ONNX CUDAExecutionProvider 所需的最低空闲显存安全阈值（GiB）
+_GPU_MIN_FREE_VRAM_GB: dict[MattingModelId, float] = {
+    "ben2": 2.0,
+    "birefnet": 3.2,
+}
+
 _INPUT_SIZE = (1024, 1024)
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -40,6 +49,29 @@ class MattingResult:
     model: MattingModelId
     elapsed_s: float
     provider: str
+
+
+def probe_free_vram_gb() -> float | None:
+    """零 PyTorch 探测 0 号 GPU 当前剩余空闲显存（GiB），无显卡或失败返回 None。"""
+    if not shutil.which("nvidia-smi"):
+        return None
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "-i",
+                "0",
+                "--query-gpu=memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip()
+        first = out.splitlines()[0].strip() if out else ""
+        free_mib = float(first)
+        return max(0.0, free_mib / 1024.0)
+    except Exception:
+        return None
 
 
 def _preserve_png_metadata(src_img: Image.Image, *, model: MattingModelId) -> PngInfo | None:
@@ -114,7 +146,7 @@ def _postprocess_alpha_mask(
 
 
 class OnnxMattingService:
-    """纯 ONNX Runtime CPU 抠图服务：惰性单会话驻留、零 PyTorch、零显存占用。"""
+    """零 PyTorch ONNX Runtime 抠图服务：默认 CPU 零抢占，显存空闲/热停泊时自动 CUDA 提速 30×。"""
 
     def __init__(
         self,
@@ -126,19 +158,87 @@ class OnnxMattingService:
         self._hf_token = hf_token
         self._lock = threading.Lock()
         self._active_model: MattingModelId | None = None
+        self._active_provider: str | None = None
         self._session: Any | None = None
+
+    def cuda_available(self) -> bool:
+        """探测当前环境是否具备可用的 ONNX Runtime CUDAExecutionProvider。"""
+        if self._mock:
+            return False
+        try:
+            ort = importlib.import_module("onnxruntime")
+            providers = list(ort.get_available_providers())
+        except Exception:
+            return False
+        return "CUDAExecutionProvider" in providers and probe_free_vram_gb() is not None
+
+    def _can_use_cuda(self, ort: Any, model: MattingModelId) -> bool:
+        try:
+            providers = list(ort.get_available_providers())
+        except Exception:
+            return False
+        if "CUDAExecutionProvider" not in providers:
+            return False
+        free_gb = probe_free_vram_gb()
+        if free_gb is None:
+            return False
+        min_need = _GPU_MIN_FREE_VRAM_GB[model]
+        return free_gb >= min_need
+
+    def _build_session(
+        self,
+        ort: Any,
+        model_path: Path,
+        *,
+        use_cuda: bool,
+    ) -> tuple[Any, str]:
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = min(8, max(1, os.cpu_count() or 4))
+        sess_opts.inter_op_num_threads = 1
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+        if use_cuda:
+            try:
+                cuda_opts: dict[str, Any] = {"arena_extend_strategy": "kSameAsRequested"}
+                session = ort.InferenceSession(
+                    str(model_path),
+                    sess_options=sess_opts,
+                    providers=[("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"],
+                )
+                active_providers = list(session.get_providers())
+                if active_providers and active_providers[0] == "CUDAExecutionProvider":
+                    return session, "CUDAExecutionProvider"
+                # 若 CUDA EP 回退到了 CPU，直接复用当前会话并标记实际 provider
+                return session, (
+                    active_providers[0] if active_providers else "CPUExecutionProvider"
+                )
+            except Exception as exc:
+                logger.warning("ONNX CUDAExecutionProvider 初始化失败，自动回退 CPU：%s", exc)
+
+        session = ort.InferenceSession(
+            str(model_path),
+            sess_options=sess_opts,
+            providers=["CPUExecutionProvider"],
+        )
+        return session, "CPUExecutionProvider"
 
     def _get_session_locked(
         self,
         model: MattingModelId,
+        *,
+        prefer_gpu: bool = False,
         progress: Callable[[str, float | None], None] | None = None,
-    ) -> Any:
-        if self._session is not None and self._active_model == model:
-            return self._session
+    ) -> tuple[Any, str, Path, Any]:
+        try:
+            ort = importlib.import_module("onnxruntime")
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "未安装 onnxruntime：请在 CUDA/Colab 环境中安装 "
+                "`onnxruntime-gpu` 或 `onnxruntime` 后重试。"
+            ) from exc
 
-        # 切换模型时先释放旧会话，避免在内存中同时保留两份 ONNX 权重
-        self._session = None
-        self._active_model = None
+        want_cuda = prefer_gpu and self._can_use_cuda(ort, model)
+        target_provider = "CUDAExecutionProvider" if want_cuda else "CPUExecutionProvider"
 
         weight = _MODEL_WEIGHTS[model]
         model_path = assets.resolve_onnx_weight(
@@ -146,34 +246,49 @@ class OnnxMattingService:
             hf_token=self._hf_token,
             progress=progress,
         )
-        try:
-            ort = importlib.import_module("onnxruntime")
-        except ModuleNotFoundError as exc:
-            raise RuntimeError(
-                "未安装 onnxruntime：请在 CUDA/Colab 环境中安装 `onnxruntime>=1.22.0` 后重试。"
-            ) from exc
 
+        if (
+            self._session is not None
+            and self._active_model == model
+            and self._active_provider == target_provider
+        ):
+            return self._session, target_provider, model_path, ort
+
+        # 切换模型或设备时先释放旧会话，避免同时占两份权重或残留显存
+        prev_was_cuda = self._active_provider == "CUDAExecutionProvider"
+        self._session = None
+        self._active_model = None
+        self._active_provider = None
+        if prev_was_cuda:
+            gc.collect()
+
+        dev_label = "GPU" if want_cuda else "CPU"
         if progress is not None:
-            progress(f"正在装载 ONNX 抠图会话（{model.upper()} · CPU）…", None)
+            progress(f"正在装载 ONNX 抠图会话（{model.upper()} · {dev_label}）…", None)
 
-        sess_opts = ort.SessionOptions()
-        sess_opts.intra_op_num_threads = min(8, max(1, os.cpu_count() or 4))
-        sess_opts.inter_op_num_threads = 1
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-
-        session = ort.InferenceSession(
-            str(model_path),
-            sess_options=sess_opts,
-            providers=["CPUExecutionProvider"],
-        )
+        session, actual_provider = self._build_session(ort, model_path, use_cuda=want_cuda)
         self._session = session
         self._active_model = model
-        return session
+        self._active_provider = actual_provider
+        return session, actual_provider, model_path, ort
 
     def release(self) -> None:
         with self._lock:
+            was_cuda = self._active_provider == "CUDAExecutionProvider"
             self._session = None
             self._active_model = None
+            self._active_provider = None
+            if was_cuda:
+                gc.collect()
+
+    def release_gpu(self) -> None:
+        """仅当当前驻留的是 CUDA 会话时释放并立即归还显存，保留 CPU 会话免重装。"""
+        with self._lock:
+            if self._active_provider == "CUDAExecutionProvider":
+                self._session = None
+                self._active_model = None
+                self._active_provider = None
+                gc.collect()
 
     def remove_background(
         self,
@@ -181,9 +296,11 @@ class OnnxMattingService:
         output_path: Path,
         *,
         model: MattingModelId = "ben2",
+        prefer_gpu: bool = False,
+        release_gpu_after: bool = False,
         progress: Callable[[str, float | None], None] | None = None,
     ) -> MattingResult:
-        """对单张图片执行透明通道抠图，输出 32-bit RGBA PNG（不触碰 GPU 显存）。"""
+        """对单张图片执行透明通道抠图，输出 32-bit RGBA PNG（显存安全时自动 GPU 提速）。"""
         t0 = time.monotonic()
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -201,18 +318,45 @@ class OnnxMattingService:
                 output_path=output_path,
                 model=model,
                 elapsed_s=round(max(time.monotonic() - t0, 0.001), 4),
-                provider="mock_cpu",
+                provider="mock_cuda" if prefer_gpu else "mock_cpu",
             )
 
         np_mod = importlib.import_module("numpy")
         inp_tensor = _preprocess_rgb_nchw(rgb, np_mod)
 
-        with self._lock:
-            session = self._get_session_locked(model, progress=progress)
-            if progress is not None:
-                progress(f"正在 ONNX 透明抠图（{model.upper()} · CPU）…", None)
-            input_name = session.get_inputs()[0].name
-            outputs = session.run(None, {input_name: inp_tensor})
+        provider = "CPUExecutionProvider"
+        outputs: Any = None
+        try:
+            with self._lock:
+                session, provider, model_path, ort = self._get_session_locked(
+                    model,
+                    prefer_gpu=prefer_gpu,
+                    progress=progress,
+                )
+                dev_label = "GPU" if provider == "CUDAExecutionProvider" else "CPU"
+                if progress is not None:
+                    progress(f"正在 ONNX 透明抠图（{model.upper()} · {dev_label}）…", None)
+                input_name = session.get_inputs()[0].name
+                try:
+                    outputs = session.run(None, {input_name: inp_tensor})
+                except Exception as exc:
+                    if provider != "CUDAExecutionProvider":
+                        raise
+                    logger.warning("ONNX GPU 推理异常，自动降级为 CPU 重试：%s", exc)
+                    self._session = None
+                    self._active_model = None
+                    self._active_provider = None
+                    gc.collect()
+                    session, provider = self._build_session(ort, model_path, use_cuda=False)
+                    self._session = session
+                    self._active_model = model
+                    self._active_provider = provider
+                    if progress is not None:
+                        progress(f"GPU 抠图回退至 CPU（{model.upper()}）…", None)
+                    outputs = session.run(None, {session.get_inputs()[0].name: inp_tensor})
+        finally:
+            if release_gpu_after:
+                self.release_gpu()
 
         if not outputs:
             raise RuntimeError(f"ONNX 抠图模型 {model} 未返回有效输出张量。")
@@ -228,15 +372,16 @@ class OnnxMattingService:
 
         elapsed_s = round(time.monotonic() - t0, 4)
         logger.info(
-            "ONNX 透明抠图完成（model=%s，size=%dx%d，耗时 %.2fs，provider=CPUExecutionProvider）",
+            "ONNX 透明抠图完成（model=%s，size=%dx%d，耗时 %.2fs，provider=%s）",
             model,
             orig_size[0],
             orig_size[1],
             elapsed_s,
+            provider,
         )
         return MattingResult(
             output_path=output_path,
             model=model,
             elapsed_s=elapsed_s,
-            provider="CPUExecutionProvider",
+            provider=provider,
         )

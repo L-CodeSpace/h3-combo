@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: sfumato-ai/tela
-          ref: f606750be9eb8a3dc5a6f14f314ebca2c767b374
+          ref: 2fad9cdcaf5e39f2874c142f259dcad89a1a098e
           path: tela
           persist-credentials: false
       - name: Verify noise endpoints, interpolation and repeatability

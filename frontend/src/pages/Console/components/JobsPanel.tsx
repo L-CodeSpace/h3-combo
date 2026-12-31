@@ -51,6 +51,7 @@ import { RECENT_FETCH_LIMIT } from "../services/jobStorage";
 import type {
   ArtifactReuseTarget,
   CachedArtifactSummary,
+  HdRefineTier,
   JobCacheEntry,
   JobOwnerSummary,
   JobProgressSnapshot,
@@ -113,6 +114,7 @@ interface JobsPanelProps {
   onClearHistory: () => Promise<void>;
   onReuseJob: (entry: StoredJobEntry) => void;
   onRerollJob: (entry: StoredJobEntry) => void;
+  onHdRefineJob?: (entry: StoredJobEntry, tier: HdRefineTier) => void;
   onAddArtifactRef: (
     jobId: string,
     artifact: CachedArtifactSummary,
@@ -192,6 +194,7 @@ export function JobsPanel({
   onClearHistory,
   onReuseJob,
   onRerollJob,
+  onHdRefineJob,
   onAddArtifactRef,
   onBatchJobsSubmitted,
 }: JobsPanelProps) {
@@ -1091,6 +1094,7 @@ export function JobsPanel({
                 onPreviewArtifact={setPreviewArtifact}
                 onReuseJob={onReuseJob}
                 onRerollJob={onRerollJob}
+                onHdRefineJob={onHdRefineJob}
                 onAddArtifactRef={onAddArtifactRef}
               />
             </div>

@@ -309,6 +309,8 @@ export type ArtifactReuseTarget =
   | "video-ref-image"
   | "video-ref-video";
 
+export type HdRefineTier = "2k" | "4k" | "720p_vae" | "720p_relay";
+
 export type DynamicPromptMode = "random" | "combinatorial";
 
 export interface StoredJobParams {

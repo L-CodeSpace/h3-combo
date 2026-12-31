@@ -11,7 +11,7 @@
 ## 核心特性
 
 ### 1. 纯 Tela 零 PyTorch 原生架构与亲和排队
-- 核心推理完全运行在原生 C++/CUDA 库 **[Tela 0.6.1](https://github.com/sfumato-ai/tela/releases/tag/v0.6.1)**（`libtela.so` + SM 8.9 `libtela-slerp.so`）之上，Python 端零 `torch` / `diffusers` / `transformers` / `peft` 依赖。
+- 核心推理完全运行在原生 C++/CUDA 库 **[Tela 0.6.3](https://github.com/sfumato-ai/tela/releases/tag/v0.6.3)**（R580+ 自动启用 `cu134` `L2::cache_hint`，含切片 Pinned DMA、H3 step-cache 与实时显存 VAE 预算；SM 8.9 请求中间 SLERP 变体时按需加载 `libtela-slerp.so`）之上，Python 端零 `torch` / `diffusers` / `transformers` / `peft` 依赖。
 - **驻留子进程、显存热停泊与 Page Cache 后台预热**：单卡工作台支持空闲自动热停泊（`tela_free_vram` 将显存归还至 ~0.2 GB、权重保留主机内存，下次秒级恢复），并仅在**视频纯 GPU 去噪期且真正未分配内存（`free`）≥ 12 GiB** 时低干扰预热下一主干权重到 Linux Page Cache（避免与载入抢盘或挤出活跃编码器）；支持 `POST /system/tela/release` 手动热停泊或彻底释放；顶部状态栏直接展示**当前显存驻留/热停泊模型**并支持一键切换复用。
 - **120s 亲和排队、持久化 EMA 与实时队列抽屉**：单卡队列按同主干亲和防饿死调度，并将实测载入/推理耗时 EMA 持久化到 `timing_ema.json`；前端支持点击顶部排队/运行胶囊查看实时队列抽屉（`GET /system/queue`，隐私脱敏 + 一键取消排队），并在提交前无副作用实时预估换模与等待耗时（`POST /system/queue/estimate`）。
 - **权重预下载管理**：内置 7 组按需权重包（`pih3_vae` / `ref2va` / `pih3_dwd` / `h3_image` / `ideogram_46` / `matting_ben2` / `matting_birefnet`），支持状态查看与后台预拉取。
@@ -28,7 +28,7 @@
 - **MiniMax H3-Image**：6 步 PDD 极速生图，最高支持 **16.82 MP（4K）**，支持高质量（≥4MP 超采降噪）/ 均衡 / 极速（Spectral + 大图 Spark）三档与 `0%～100%` SLERP 随机度，单次最多 10 张连抽。
 - **Ideogram 4.6 dev**：9.3B INT8-ConvRot + FLUX.2 VAE，精准文字排版与 **1～4 张参考图** 多图融合/局部编辑（`--snapback` 背景锁定、`match_ref_size` 自动跟随主参考图尺寸、快捷编辑模板与参考图拖拽/`←`/`→` 换序）。
   - > 注意：`Ideogram/ideogram-4.6-dev` 为 HuggingFace 门控仓库，首次下载前需在页面同意许可并配置 `HF_TOKEN`。
-- **零 PyTorch 透明通道 PNG 抠图与灯箱 Alpha 检查**：基于 **ONNX Runtime CPU**（不抢占 Tela 显存），支持 **BEN2**（默认极速 213 MB）与 **BiRefNet**（发丝/半透明精细 897 MB）；生图面板可直接勾选「输出透明背景（RGBA PNG）」（同时保留原图），支持历史单条/批量抠图（`POST /jobs/batch-remove-background`），灯箱内置 `棋盘格 / 纯黑 / 纯白 / 绿幕` 4 模背景切换检查边缘。
+- **零 PyTorch 透明通道 PNG 抠图（异步重叠 + 错峰 GPU 加速）与两段式精绘**：基于 **ONNX Runtime**（Linux CUDA 自动安装 `onnxruntime-gpu` 依然零 PyTorch），支持 **BEN2**（213 MB）与 **BiRefNet**（897 MB）；批量生图开启去背景时，GPU 写完原图即释放给下一张去噪、ONNX 抠图在后台线程异步重叠完成；空闲批量抠图（`POST /jobs/batch-remove-background`）支持自动热停泊 Tela 并切至 ONNX CUDA 加速（提速 25～35×），批末立即归还显存；工作台内置 **「草图快筛 → 同 Seed 2K/4K/720p 精绘」** 两段式加速流。
 
 ### 4. Dynamic Prompts（动态提示词）与结构化提示词润色
 - 图像与视频提交接口默认开启（`dynamic_prompts=true`），支持最高 **16,000 字符**模板（单条展开后校验 `1..4000` 字符）：

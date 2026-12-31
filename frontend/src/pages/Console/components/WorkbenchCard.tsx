@@ -43,6 +43,7 @@ import type {
   ArtifactReuseTarget,
   AssetRecord,
   CachedArtifactSummary,
+  HdRefineTier,
   JobProgressSnapshot,
   PromptEnhanceMode,
   PromptEnhanceVisualItem,
@@ -70,6 +71,7 @@ import { EnhancePromptAction } from "./WorkbenchPrimitives";
 export interface WorkbenchHandle {
   applyResidentModel: (model: ResidentModelInfo, parked?: boolean) => void;
   applyReuseJob: (entry: StoredJobEntry, randomizeSeed?: boolean) => void;
+  applyHdRefineJob: (entry: StoredJobEntry, tier: HdRefineTier) => void;
   addArtifactToReference: (
     jobId: string,
     artifact: CachedArtifactSummary,
@@ -1045,6 +1047,154 @@ export function WorkbenchCard({
                 : "已填入同款视频设置"
           );
         }
+      },
+
+      applyHdRefineJob(entry: StoredJobEntry, tier: HdRefineTier) {
+        const p = entry.params;
+        const refs = entry.references ?? [];
+        const srcW = p?.width && p.width >= 256 ? p.width : 1024;
+        const srcH = p?.height && p.height >= 256 ? p.height : 1024;
+        const aspect = srcW / srcH;
+
+        const scaleToArea = (
+          targetArea: number,
+          align: number,
+          minDim: number,
+          maxDim: number,
+          maxPixels: number
+        ): [number, number] => {
+          const effArea = Math.min(targetArea, maxPixels);
+          let w = Math.round(Math.sqrt(effArea * aspect) / align) * align;
+          let h = Math.round(Math.sqrt(effArea / aspect) / align) * align;
+          w = Math.max(minDim, Math.min(maxDim, w));
+          h = Math.max(minDim, Math.min(maxDim, h));
+          while (w * h > maxPixels && Math.max(w, h) > minDim) {
+            if (w >= h) w -= align;
+            else h -= align;
+          }
+          return [w, h];
+        };
+
+        if (tier === "2k" || tier === "4k") {
+          const [nextW, nextH] = scaleToArea(
+            tier === "4k" ? 3072 * 3072 : 2048 * 2048,
+            32,
+            512,
+            4736,
+            3552 * 4736
+          );
+          setActiveTab("image_tela");
+          setTelaImage((prev) => ({
+            ...prev,
+            modelFamily: "tela-image",
+            prompt: entry.prompt || prev.prompt,
+            dynamicPrompts: false,
+            ...noiseDraft(p, false),
+            strength: 0,
+            width: nextW,
+            height: nextH,
+            count: 1,
+            steps: null,
+            mode: "quality",
+            removeBackground: Boolean(p?.remove_background),
+            mattingModel: p?.matting_model ?? prev.mattingModel,
+          }));
+          scrollIntoViewSmooth();
+          toast.success(
+            `已载入同 Seed ${tier.toUpperCase()} 高清精绘（${nextW}×${nextH} · 高质量档）`,
+            { description: "已锁定原构图提示词与 Seed，直接点击生成即可出高清终版" }
+          );
+          return;
+        }
+
+        const useRelay = tier === "720p_relay";
+        const [nextW, nextH] = scaleToArea(
+          1280 * 768,
+          useRelay ? 64 : 32,
+          512,
+          1920,
+          1920 * 1280
+        );
+        const cat = catalogRef.current;
+        const baseQuality = cat?.quality_tela ?? cat?.default_tela;
+        const upgradedRecipe = baseQuality
+          ? useRelay
+            ? { ...baseQuality, upscaler: "relayvsr-x2" }
+            : baseQuality
+          : undefined;
+        const hasFl2vaRefs = refs.some(
+          (r) => r.role === "first_frame" || r.role === "last_frame"
+        );
+        const nextMode =
+          p?.video_mode === "fl2va" || hasFl2vaRefs ? "fl2va" : "t2v";
+
+        setActiveTab("tela");
+        setTela((prev) => ({
+          ...prev,
+          videoMode: nextMode,
+          prompt: entry.prompt || prev.prompt,
+          dynamicPrompts: false,
+          ...noiseDraft(p, false),
+          strength: 0,
+          width: nextW,
+          height: nextH,
+          durationSec: Math.max(5, Math.round(p?.duration_sec ?? 5)),
+          generateAudio: true,
+          audioMode: "generate",
+          count: 1,
+          steps: null,
+          recipe: upgradedRecipe ?? prev.recipe,
+          firstFrameFiles: nextMode === "fl2va" ? [] : prev.firstFrameFiles,
+          lastFrameFiles: nextMode === "fl2va" ? [] : prev.lastFrameFiles,
+          batch: false,
+        }));
+        scrollIntoViewSmooth();
+
+        if (nextMode === "fl2va" && refs.length > 0) {
+          void Promise.all(
+            refs
+              .filter((r) => r.role === "first_frame" || r.role === "last_frame")
+              .map(async (ref) => {
+                try {
+                  let assetId: string | null = null;
+                  try {
+                    const rec = await createAssetFromArtifact(
+                      entry.job_id,
+                      ref.filename,
+                      "none",
+                      "reference"
+                    );
+                    assetId = rec.asset_id;
+                  } catch {
+                    // fallback to direct upload
+                  }
+                  const file = await fetchJobReferenceAsFile(ref);
+                  if (assetId) {
+                    serverAssetMapRef.current.set(file, assetId);
+                  }
+                  return { role: ref.role, file };
+                } catch {
+                  return null;
+                }
+              })
+          ).then((items) => {
+            const valid = items.filter(
+              (x): x is { role: (typeof refs)[number]["role"]; file: File } =>
+                x !== null
+            );
+            const first = valid.find((x) => x.role === "first_frame")?.file;
+            const last = valid.find((x) => x.role === "last_frame")?.file;
+            setTela((prev) => ({
+              ...prev,
+              firstFrameFiles: first ? [first] : prev.firstFrameFiles,
+              lastFrameFiles: last ? [last] : prev.lastFrameFiles,
+            }));
+          });
+        }
+        toast.success(
+          `已载入同 Seed 720p 精拍（${nextW}×${nextH} · 4 步 Video VAE FP16）`,
+          { description: "已保留原构图 Seed 与提示词，直接点击生成出高清终版" }
+        );
       },
 
       async addArtifactToReference(

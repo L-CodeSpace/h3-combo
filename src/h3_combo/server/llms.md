@@ -14,7 +14,7 @@
 1. **Image Generation (`POST /jobs/image/tela`, batch `count: 1..10`)**
    - `tela-image` (MiniMax H3-Image, default): up to 16.82 MP (width/height multiples of 32), fixed 6 steps, SLERP `variation_strength: 0..100`.
    - `ideogram-4.6` (Ideogram 4.6 dev): typography & 1..4 reference image editing (`reference_asset_ids`, `match_ref_size`, `steps: 4..24`, width/height multiples of 16).
-   - Optional transparent PNG cutout (ONNX Runtime CPU, zero GPU contention): set `remove_background: true` and `matting_model: "ben2" | "birefnet"` (keeps original PNG + outputs `output_transparent.png`).
+   - Optional transparent PNG cutout (zero-PyTorch ONNX Runtime, async GPU/CPU pipeline overlap during batch generation + auto-park CUDA acceleration for idle batch matting): set `remove_background: true` and `matting_model: "ben2" | "birefnet"` (keeps original PNG + outputs `output_transparent.png`).
 2. **Video Generation (`POST /jobs/video/tela`, batch `count: 1..4`; `POST /jobs/batch-fl2va`, batch 1..10 images)**
    - `mode: "t2v"`: Text-to-Video (`π-H3 1.5` 4-step/2-step or `AnyFlow 2.0`, 3..15s, 24fps, optional 32kHz stereo audio, optional RelayVSR ×2).
    - `mode: "fl2va"`: First/Last-Frame Image-to-Video (`first_frame_asset_id`, optional `last_frame_asset_id`; pass identical ID for seamless loop). Use `POST /jobs/batch-fl2va` to queue 1..10 completed image jobs directly from disk (zero-upload, defaults to `loop_same_frame: true`, `match_image_aspect: true`, `audio_mode: "none"`, auto-fallback to original PNG when transparent).

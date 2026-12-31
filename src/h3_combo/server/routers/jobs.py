@@ -738,12 +738,15 @@ async def remove_artifact_background(
                 break
     out_path = src_path.parent / f"{base_stem}_transparent_{req.model}.png"
 
+    prefer_gpu = not container.queue.busy and container.matting.cuda_available()
     try:
         result = await asyncio.to_thread(
             container.matting.remove_background,
             input_path,
             out_path,
             model=req.model,
+            prefer_gpu=prefer_gpu,
+            release_gpu_after=prefer_gpu,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         raise HTTPException(
