@@ -336,7 +336,7 @@ class QueueTimingEstimator:
         """基于真实 CUDA 完成指标对载入与推理基准做轻量 EMA 平滑校准。"""
         a = self._alpha
         updated = False
-        if transition != "reuse" and 0.2 <= load_s <= 300.0:
+        if transition != "reuse" and 0.2 <= load_s <= 150.0:
             old_load = self._load_ema.get(transition, load_s)
             self._load_ema[transition] = round((1.0 - a) * old_load + a * load_s, 2)
             updated = True

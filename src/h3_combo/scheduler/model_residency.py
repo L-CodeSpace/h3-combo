@@ -403,9 +403,11 @@ def build_model_residency_snapshot(
             tier = "not_downloaded"
             state_label = f"未下载 · 缺 {missing_gib:.1f}G"
             base_s = estimator.estimate_load_s(transition)
+            if transition == "backbone_switch":
+                base_s = min(base_s, estimator.estimate_load_s("cold_h3"))
             if isinstance(eff_recipe, VideoRecipe) and eff_recipe.model == "tela-ref2va-w4a8":
                 base_s = min(base_s, 40.0)
-            est_switch_s = round(max(5.0, base_s * (1.0 - 0.45 * (ram_pct / 100.0))), 1)
+            est_switch_s = round(max(8.0, base_s * (1.0 - 0.70 * (ram_pct / 100.0))), 1)
         else:
             if ram_pct >= 85.0:
                 tier = "ram"
@@ -423,9 +425,12 @@ def build_model_residency_snapshot(
                 est_switch_s = estimator.estimate_load_s(transition)
             else:
                 base_s = estimator.estimate_load_s(transition)
+                if transition == "backbone_switch":
+                    base_s = min(base_s, estimator.estimate_load_s("cold_h3"))
                 if isinstance(eff_recipe, VideoRecipe) and eff_recipe.model == "tela-ref2va-w4a8":
                     base_s = min(base_s, 40.0)
-                est_switch_s = round(max(5.0, base_s * (1.0 - 0.45 * (ram_pct / 100.0))), 1)
+                min_floor = 5.0 if transition == "cold_ideogram" else 8.0
+                est_switch_s = round(max(min_floor, base_s * (1.0 - 0.70 * (ram_pct / 100.0))), 1)
 
         switch_label = _format_switch_label(
             tier=tier,

@@ -662,6 +662,29 @@ class WeightPageCachePrewarmer:
             if source == "manual":
                 self._message = f"正在后台预载 {label} 到内存…"
 
+        # 手动预载前先用 POSIX_FADV_DONTNEED 腾出其他非共享旧模型的过期页缓存，
+        # 避免 Linux 2-list LRU 在低 free RAM 下优先淘汰刚单次顺序读入的新模型页（自驱逐）。
+        if source == "manual" and valid_entries:
+            target_paths = {resolved for resolved, _, _ in valid_entries}
+            needed_bytes = 0
+            for resolved, fsize, _ in valid_entries:
+                ratio = self._sample_file_ratio_fn(resolved)
+                if ratio is None or ratio < DEFAULT_MANUAL_SKIP_HOT_RATIO:
+                    needed_bytes += fsize
+            try:
+                cur_free = int(self._available_ram_fn())
+            except Exception:
+                cur_free = 0
+            if needed_bytes > 0 and cur_free < (needed_bytes + 2 * 2**30):
+                evicted_bytes = self._evict_other_models_page_cache(target_paths)
+                if evicted_bytes > 0:
+                    self.invalidate_hotness_cache()
+                    logger.info(
+                        "手动预载 %s 前已释放旧模型过期页缓存 %.2f GiB（POSIX_FADV_DONTNEED）",
+                        label,
+                        evicted_bytes / 2**30,
+                    )
+
         t0 = self._clock()
         warmed_files = 0
         warmed_bytes = 0
@@ -746,6 +769,61 @@ class WeightPageCachePrewarmer:
                 warmed_bytes / 2**30,
                 elapsed,
             )
+
+    def _evict_other_models_page_cache(self, keep_paths: set[Path]) -> int:
+        """在 Linux 上用 POSIX_FADV_DONTNEED 释放非目标模型的旧页缓存，防止手动预载自驱逐。"""
+        fadvise = getattr(os, "posix_fadvise", None)
+        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        if not callable(fadvise) or dontneed is None:
+            return 0
+        try:
+            from h3_combo.benchmark_recipes import (
+                FAST_TELA,
+                IDEOGRAM_DEFAULT,
+                IMAGE_QUALITY,
+                QUALITY_RELAY_TELA,
+                QUALITY_TELA,
+                REF2VA_DEFAULT,
+                REF2VA_FAST,
+            )
+
+            all_recipes: tuple[Recipe, ...] = (
+                IMAGE_QUALITY,
+                IDEOGRAM_DEFAULT,
+                QUALITY_TELA,
+                QUALITY_RELAY_TELA,
+                FAST_TELA,
+                REF2VA_DEFAULT,
+                REF2VA_FAST,
+            )
+        except Exception:
+            return 0
+
+        candidates: set[Path] = set()
+        for r in all_recipes:
+            try:
+                for p in self._resolve_paths_fn(r):
+                    resolved = p.resolve()
+                    if resolved not in keep_paths and resolved.is_file():
+                        candidates.add(resolved)
+            except Exception:
+                continue
+
+        evicted_bytes = 0
+        for path in candidates:
+            try:
+                fsize = path.stat().st_size
+                fd = os.open(path, os.O_RDONLY)
+            except OSError:
+                continue
+            try:
+                fadvise(fd, 0, 0, dontneed)
+                evicted_bytes += fsize
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+        return evicted_bytes
 
     def _warm_file(
         self,
