@@ -202,8 +202,8 @@ _DEFAULT_MODEL_SLOTS: tuple[_ModelSlotSpec, ...] = (
     ),
     _ModelSlotSpec(
         slot_id="pih3_int4",
-        name="π-H3 1.5 · INT4 轻量",
-        short_label="π-H3 INT4 轻量",
+        name="AnyFlow 2.0 · INT4 轻量",
+        short_label="AnyFlow INT4",
         category="video",
         tab="tela",
         video_mode="t2v",

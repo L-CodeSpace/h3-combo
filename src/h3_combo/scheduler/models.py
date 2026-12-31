@@ -193,7 +193,7 @@ def build_resident_model_info(
     else:
         eff_mode = "fl2va" if video_mode == "fl2va" else "t2v"
         if recipe.model == "tela-w4a8":
-            short = "π-H3 INT4 轻量"
+            short = "AnyFlow INT4" if recipe.sampler.startswith("anyflow") else "Turbo INT4"
         elif recipe.decoder == "dwd":
             short = f"π-H3 1.5 DWD {recipe.steps}步"
         elif recipe.sampler in ("piflow2", "piflow4"):

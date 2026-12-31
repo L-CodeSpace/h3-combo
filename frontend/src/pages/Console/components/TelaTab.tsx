@@ -319,7 +319,7 @@ export function TelaTab({
               ? [
                   {
                     name: "INT4 轻量",
-                    sub: "π-H3 1.5 · 4步 · 11G",
+                    sub: "AnyFlow 2.0 · 4步 · 11G",
                     value: catalog.quality_int4_tela,
                   },
                 ]
@@ -363,7 +363,7 @@ export function TelaTab({
               ? [
                   {
                     name: "INT4 轻量",
-                    sub: "π-H3 1.5 · 4步 · 11G",
+                    sub: "AnyFlow 2.0 · 4步 · 11G",
                     value: catalog.quality_int4_tela,
                   },
                 ]

@@ -177,6 +177,9 @@ def _supported() -> tuple[VideoRecipe, ...]:
         ("vae-fp16", "vae-int8", "dwd"),
         ("auto", "host"),
     ):
+        # pi-H3 1.5 (piflow2/piflow4) 含 DiT 权重覆写层，仅支持 INT8 :fold，禁止绑定 W4A8。
+        if model == "tela-w4a8" and sampler in ("piflow2", "piflow4"):
+            continue
         # DWD 仅用于 pi-H3 1.5 的 2/4 步；非 pi-H3 采样器不能选 DWD。
         if decoder == "dwd" and sampler not in ("piflow2", "piflow4"):
             continue
@@ -221,7 +224,7 @@ QUALITY_RELAY_TELA = QUALITY_TELA.model_copy(update={"upscaler": "relayvsr-x2"})
 QUALITY_INT4_TELA = VideoRecipe(
     model="tela-w4a8",
     encoder="text-w4a8",
-    sampler="piflow4",
+    sampler="anyflow4",
     attention="dense",
     spectral="off",
     decoder="vae-fp16",

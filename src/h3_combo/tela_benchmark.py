@@ -106,8 +106,7 @@ class NativeCase:
     def uses_branch_lora(self) -> bool:
         if self.is_image or self.is_dwd or self.is_viggle_remake or self.adapter is None:
             return False
-        int4 = self.checkpoint in (assets.INT4, assets.REF2VA_INT4)
-        return not (self.use_piflow and not int4)
+        return not self.use_piflow
 
     @property
     def needs_video_encoder(self) -> bool:
@@ -215,6 +214,11 @@ class NativeCase:
         is_piflow = recipe.sampler in ("piflow2", "piflow4")
         is_dwd = recipe.decoder == "dwd"
         is_viggle = recipe.model in ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8")
+        if recipe.model == "tela-w4a8" and is_piflow:
+            raise ValueError(
+                "W4A8 INT4 基座不支持含 DiT 权重覆写层的 π-H3 1.5 适配器（需 INT8 :fold），"
+                "请改用 AnyFlow 2.0 / Turbo 4 步，或切换为 INT8 基座。"
+            )
         if (first_frame_path or last_frame_path) and is_dwd:
             raise ValueError("首尾帧图生视频不支持 DWD 免解码，请切换为 Video VAE（高质量档）。")
 
