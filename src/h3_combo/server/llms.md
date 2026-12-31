@@ -81,6 +81,7 @@ POST /jobs/image/tela
 - **Batch by resident model**: check `GET /system/status` (`queue.resident_model`) & `POST /system/queue/estimate`. Same-backbone reuse has `0s` load (`~4.2s`/image on L4), whereas switching backbones reloads `19.5 GiB` (`~68–73s`) or `18 GiB` Ideogram (`~27–36s`).
 - **True `:branch` LoRA (~6.4s) vs folded `dwd-adapter` (~72s)**: swapping `piflow4` VAE ↔ `anyflow4` VAE or `Ref2VA` AnyFlow ↔ Pika Flex takes `~6.4s`; switching `piflow2 DWD` ↔ `piflow4 DWD` or `DWD` ↔ `VAE` folds into DiT and triggers a full `~72s` reload.
 - **Hot-park VRAM (`{"mode": "vram"}`) over full exit**: `tela_free_vram` frees VRAM to `0.21 GB` and resumes in **`3.58s`** (20× faster than cold load).
+- **RAM weight-loading trade-offs**: Page Cache prewarming only runs during **video pure-GPU denoising** when **truly free RAM (`virtual_memory().free`) >= 12 GiB** (never `available`, which double-counts Page Cache and evicts active text encoders), uses kernel Page Cache + `mincore(2)` instead of `mlock` to avoid OOM, and works best with 1 large backbone + Ideogram on 48–53 GiB hosts.
 - **Right model for the job**: `H3-Image` for fast batching / 4K / SLERP / Dynamic Prompts (`canvas="native"` fast vs `"min-4mp"` high-detail small images); `Ideogram 4.6` for crisp quoted typography & 1–4 ref editing (`--snapback`); `fl2va` with `first_frame_asset_id == last_frame_asset_id` for seamless loops; `ref2va` with `<Picture 1..8>`, `<Video 1..4>`, `<Audio 1..4>`.
 - **Full guide & benchmarks**: fetch `GET /tips.md` (or read `src/h3_combo/server/tips.md`).
 

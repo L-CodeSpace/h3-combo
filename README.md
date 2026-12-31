@@ -12,7 +12,7 @@
 
 ### 1. 纯 Tela 零 PyTorch 原生架构与亲和排队
 - 核心推理完全运行在原生 C++/CUDA 库 **[Tela 0.6.1](https://github.com/sfumato-ai/tela/releases/tag/v0.6.1)**（`libtela.so` + SM 8.9 `libtela-slerp.so`）之上，Python 端零 `torch` / `diffusers` / `transformers` / `peft` 依赖。
-- **驻留子进程、显存热停泊与 Page Cache 后台预热**：单卡工作台支持空闲自动热停泊（`tela_free_vram` 将显存归还至 ~0.2 GB、权重保留主机内存，下次秒级恢复），并在 Linux 可用内存 ≥ 15 GiB 时自动预热下一主干权重到 Page Cache；支持 `POST /system/tela/release` 手动热停泊或彻底释放；顶部状态栏直接展示**当前显存驻留/热停泊模型**并支持一键切换复用。
+- **驻留子进程、显存热停泊与 Page Cache 后台预热**：单卡工作台支持空闲自动热停泊（`tela_free_vram` 将显存归还至 ~0.2 GB、权重保留主机内存，下次秒级恢复），并仅在**视频纯 GPU 去噪期且真正未分配内存（`free`）≥ 12 GiB** 时低干扰预热下一主干权重到 Linux Page Cache（避免与载入抢盘或挤出活跃编码器）；支持 `POST /system/tela/release` 手动热停泊或彻底释放；顶部状态栏直接展示**当前显存驻留/热停泊模型**并支持一键切换复用。
 - **120s 亲和排队、持久化 EMA 与实时队列抽屉**：单卡队列按同主干亲和防饿死调度，并将实测载入/推理耗时 EMA 持久化到 `timing_ema.json`；前端支持点击顶部排队/运行胶囊查看实时队列抽屉（`GET /system/queue`，隐私脱敏 + 一键取消排队），并在提交前无副作用实时预估换模与等待耗时（`POST /system/queue/estimate`）。
 - **权重预下载管理**：内置 7 组按需权重包（`pih3_vae` / `ref2va` / `pih3_dwd` / `h3_image` / `ideogram_46` / `matting_ben2` / `matting_birefnet`），支持状态查看与后台预拉取。
 

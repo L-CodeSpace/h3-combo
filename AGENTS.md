@@ -11,7 +11,7 @@ Supported models & capabilities:
 - **Dynamic Prompts**: zero-dependency recursive-descent parser shared symmetrically in Python (`src/h3_combo/pipelines/dynamic_prompts.py`) and TypeScript (`frontend/src/pages/Console/services/dynamicPrompts.ts`). Supports `{A|B|C}`, empty branches, weights `{3::A|1::B}`, multi-select/range/custom separator `{2$$、$$A|B|C}`, nesting, escapes, `random` (batch-deduped) & `combinatorial` (lazy Cartesian).
 - **Zero-PyTorch Transparent PNG Matting & Batch Actions**: ONNX Runtime CPU (`BEN2` 213 MB / `BiRefNet` 897 MB) inline during generation, post-hoc via `POST /jobs/{job_id}/artifacts/{filename}/remove-background`, batch via `POST /jobs/batch-remove-background`, zero-upload batch FL2VA loop video via `POST /jobs/batch-fl2va`, and zero-recompression batch download via `POST /jobs/batch-zip`.
 - **Skills-Free Prompt Refinement (`POST /prompts/enhance`)**: directly forwards structured invocation parameters (`PromptCallContext`: target model, mode, resolution, steps, audio/matting flags, refs, recipe) + optional multimodal images to the LLM with no hardcoded prompt skills directory.
-- **Queue Scheduling, Page Cache Prewarmer & Persistent EMA**: 120s time-budget model-affinity queue, background Linux Page Cache prewarmer (`WeightPageCachePrewarmer`, >= 15 GiB RAM guard), persistent timing EMA (`cache_dir/timing_ema.json`), live queue inspection (`GET /system/queue`), and side-effect-free pre-submit estimation (`POST /system/queue/estimate`).
+- **Queue Scheduling, Page Cache Prewarmer & Persistent EMA**: 120s time-budget Tier-1 same-backbone + Tier-2 `mincore(2)` Page Cache hotness affinity queue, denoiser-deferred background Linux Page Cache prewarmer (`WeightPageCachePrewarmer`, truly free RAM `>= 12 GiB` guard), persistent timing EMA (`cache_dir/timing_ema.json`), live queue inspection (`GET /system/queue`), and side-effect-free pre-submit estimation (`POST /system/queue/estimate`).
 - **Operational, Gallery & MCP Features**: VRAM hot-parking (`tela_free_vram` / `POST /system/tela/release`), resident model awareness (`queue.resident_model`), reference archival & zero-upload reuse (`POST /assets/from-artifact`), Unix start timestamps & filtering (`GET /artifacts`, `GET /jobs`), browser Cache Storage video caching (`mediaCache.ts`), frontend IndexedDB recent reference images cache (`recentReferences.ts`), dual-image split curtain compare (`ImageCompareModal.tsx`), lightbox alpha backdrop switcher, agent discovery (`GET /llms.txt`, `GET /tips.md`, `/openapi.json`), and zero-extra-dependency stdio MCP server (`h3-combo-mcp` / `src/h3_combo/mcp_server.py`).
 
 ## 2. Hard Invariants (NEVER Violate)
@@ -47,7 +47,7 @@ src/h3_combo/
 ├── scheduler/
 │   ├── queue.py               # Single-GPU affinity queue, job lifecycle, ref archival, filters
 │   ├── eta.py                 # Model-load & inference ETA estimator with persistent timing_ema.json
-│   ├── prewarmer.py           # Background Linux Page Cache prewarmer (>= 15 GiB RAM guard)
+│   ├── prewarmer.py           # Denoiser-deferred Linux Page Cache prewarmer (free RAM >= 12 GiB guard) + mincore(2) hotness
 │   └── history_store.py       # Disk meta.json persistence & startup recovery
 ├── server/
 │   ├── app.py                 # FastAPI factory, OpenAPI metadata, selective GZip & CORS
