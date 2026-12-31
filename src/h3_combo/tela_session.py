@@ -911,7 +911,7 @@ class TelaSession:
 PoolSlotKey = tuple[str, str, str]
 
 DEFAULT_POOL_RAM_BUDGET_GIB: float = 34.0
-DEFAULT_POOL_MIN_AVAILABLE_RAM_GIB: float = 12.0
+DEFAULT_POOL_MIN_AVAILABLE_RAM_GIB: float = 6.0
 DEFAULT_POOL_MAX_PARKED: int = 2
 DEFAULT_PARKED_IDLE_S: int = 1200
 
@@ -1188,6 +1188,8 @@ class TelaSessionPool:
         ):
             if not self._evict_oldest_parked(keep_key=keep_key):
                 break
+            # 等待内核完成已关闭子进程的 RSS 页回收后再复查，防止连续误杀刚停泊的模型
+            time.sleep(0.15)
 
     def evict_all_parked(self) -> float:
         """彻底清空所有热停泊槽位（保留当前 _active），返回累计耗时。"""
