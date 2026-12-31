@@ -47,16 +47,25 @@ _CUDA_PRELOAD_LOCK = threading.Lock()
 _CUDA_PRELOAD_DONE = False
 _CUDNN_READY = False
 
-# 按依赖顺序预加载宿主机预装的 CUDA 12 / cuDNN 9 共享库，
+# 按依赖顺序预加载宿主机预装的 CUDA 13/12 与 cuDNN 9 共享库，
 # 使隔离的 uv venv 内的 onnxruntime-gpu 无需重复下载 1.6GB nvidia-* wheel 即可启用 CUDA EP。
 _CUDA_SO_ORDER: tuple[str, ...] = (
+    # CUDA 13 (Colab 2026 / onnxruntime-gpu >= 1.30)
+    "libnvJitLink.so.13",
+    "libcudart.so.13",
+    "libcublasLt.so.13",
+    "libcublas.so.13",
+    "libcufft.so.12",
+    "libnvrtc.so.13",
+    # CUDA 12 fallback
     "libnvJitLink.so.12",
     "libcudart.so.12",
     "libcublasLt.so.12",
     "libcublas.so.12",
     "libcufft.so.11",
-    "libcurand.so.10",
     "libnvrtc.so.12",
+    # Shared across CUDA 12 & 13
+    "libcurand.so.10",
     "libcudnn.so.9",
     "libcudnn_ops.so.9",
     "libcudnn_cnn.so.9",
@@ -73,16 +82,21 @@ def _discover_cuda_lib_dirs() -> list[Path]:
     candidates: list[Path] = []
     for raw in (
         "/usr/local/cuda/lib64",
+        "/usr/local/cuda-13/lib64",
+        "/usr/local/cuda-13.4/lib64",
+        "/usr/local/cuda-13.1/lib64",
+        "/usr/local/cuda-13.0/lib64",
         "/usr/local/cuda-12/lib64",
         "/usr/local/cuda-12.8/lib64",
         "/usr/local/cuda-12.6/lib64",
-        "/usr/local/cuda-12.5/lib64",
-        "/usr/local/cuda-12.4/lib64",
         "/usr/lib/x86_64-linux-gnu",
     ):
         p = Path(raw)
         if p.is_dir():
             candidates.append(p)
+    for sub in sorted(Path("/usr/local").glob("cuda-*/targets/x86_64-linux/lib")):
+        if sub.is_dir():
+            candidates.append(sub)
     for base in (Path("/usr/local/lib"), Path("/usr/lib"), Path(sys.prefix) / "lib"):
         if not base.is_dir():
             continue
@@ -119,7 +133,6 @@ def preload_onnx_cuda_libs(ort: Any | None = None) -> bool:
 
         lib_dirs = _discover_cuda_lib_dirs()
         loaded: list[str] = []
-        missing: list[str] = []
         rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
         for soname in _CUDA_SO_ORDER:
             found = False
@@ -137,20 +150,20 @@ def preload_onnx_cuda_libs(ort: Any | None = None) -> bool:
                     try:
                         ctypes.CDLL(str(cand), mode=rtld_global)
                         loaded.append(f"{soname}@{d}")
-                        found = True
                         break
                     except OSError:
                         continue
-            if not found:
-                missing.append(soname)
 
-        _CUDNN_READY = any(item.startswith("libcudnn.so.9") for item in loaded)
+        loaded_names = [x.split("@")[0] for x in loaded]
+        has_cudnn = any(name == "libcudnn.so.9" for name in loaded_names)
+        has_cudart = any(name.startswith("libcudart.so.") for name in loaded_names)
+        has_cublas = any(name.startswith("libcublas.so.") for name in loaded_names)
+        _CUDNN_READY = has_cudnn and has_cudart and has_cublas
         _CUDA_PRELOAD_DONE = True
         logger.info(
-            "ONNX CUDA 共享库探测完成（cudnn9_ready=%s，已加载=%s，缺失=%s）",
+            "ONNX CUDA 共享库探测完成（ready=%s，已加载=%s）",
             _CUDNN_READY,
-            [x.split("@")[0] for x in loaded],
-            missing,
+            loaded_names,
         )
         return _CUDNN_READY
 
