@@ -119,6 +119,7 @@ def preload_onnx_cuda_libs(ort: Any | None = None) -> bool:
 
         lib_dirs = _discover_cuda_lib_dirs()
         loaded: list[str] = []
+        missing: list[str] = []
         rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
         for soname in _CUDA_SO_ORDER:
             found = False
@@ -136,17 +137,20 @@ def preload_onnx_cuda_libs(ort: Any | None = None) -> bool:
                     try:
                         ctypes.CDLL(str(cand), mode=rtld_global)
                         loaded.append(f"{soname}@{d}")
+                        found = True
                         break
                     except OSError:
                         continue
+            if not found:
+                missing.append(soname)
 
         _CUDNN_READY = any(item.startswith("libcudnn.so.9") for item in loaded)
         _CUDA_PRELOAD_DONE = True
         logger.info(
-            "ONNX CUDA 共享库探测完成（cudnn9_ready=%s，已加载 %d 项，搜索目录 %d 个）",
+            "ONNX CUDA 共享库探测完成（cudnn9_ready=%s，已加载=%s，缺失=%s）",
             _CUDNN_READY,
-            len(loaded),
-            len(lib_dirs),
+            [x.split("@")[0] for x in loaded],
+            missing,
         )
         return _CUDNN_READY
 
@@ -316,10 +320,11 @@ class OnnxMattingService:
         if use_cuda:
             try:
                 cuda_opts: dict[str, Any] = {"arena_extend_strategy": "kSameAsRequested"}
+                # 仅传 CUDAExecutionProvider 以获取真实的初始化失败原因，再由 except 明确降级 CPU
                 session = ort.InferenceSession(
                     str(model_path),
                     sess_options=sess_opts,
-                    providers=[("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"],
+                    providers=[("CUDAExecutionProvider", cuda_opts)],
                 )
                 active_providers = list(session.get_providers())
                 if active_providers and active_providers[0] == "CUDAExecutionProvider":
@@ -327,9 +332,6 @@ class OnnxMattingService:
                 logger.warning(
                     "ONNX CUDAExecutionProvider 未生效（实际 providers=%s），已降级至 CPU",
                     active_providers,
-                )
-                return session, (
-                    active_providers[0] if active_providers else "CPUExecutionProvider"
                 )
             except Exception as exc:
                 logger.warning("ONNX CUDAExecutionProvider 初始化失败，自动回退 CPU：%s", exc)
