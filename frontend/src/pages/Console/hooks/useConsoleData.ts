@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
+  getModelResidency,
   getPromptLlmConfig,
   getSystemStatus,
   subscribeActivityEvents,
   updatePromptLlmConfig,
 } from "../services/h3Api";
 import type {
+  ModelResidencyResponse,
   PromptLlmConfigPublic,
   PromptLlmConfigUpdatePayload,
   ServerActivitySnapshot,
@@ -16,6 +18,8 @@ import type {
 export function useConsoleData() {
   const [systemStatus, setSystemStatus] =
     useState<SystemStatusResponse | null>(null);
+  const [modelResidency, setModelResidency] =
+    useState<ModelResidencyResponse | null>(null);
   const [promptLlmConfig, setPromptLlmConfig] =
     useState<PromptLlmConfigPublic | null>(null);
   const [activity, setActivity] = useState<ServerActivitySnapshot | null>(null);
@@ -28,12 +32,16 @@ export function useConsoleData() {
   const refreshAll = useCallback(async (silent = false) => {
     setIsRefreshing(true);
     try {
-      const [sys, llmCfg] = await Promise.all([
+      const [sys, llmCfg, residency] = await Promise.all([
         getSystemStatus(),
         getPromptLlmConfig(),
+        getModelResidency().catch(() => null),
       ]);
       setSystemStatus(sys);
       setPromptLlmConfig(llmCfg);
+      if (residency) {
+        setModelResidency(residency);
+      }
       if (sys.activity) {
         setActivity(sys.activity);
       }
@@ -100,6 +108,7 @@ export function useConsoleData() {
 
   return {
     systemStatus,
+    modelResidency,
     promptLlmConfig,
     activity,
     isInitialLoading,

@@ -63,6 +63,10 @@ from h3_combo.scheduler.history_store import (
     load_snapshot_from_disk,
     persist_snapshot_meta,
 )
+from h3_combo.scheduler.model_residency import (
+    ModelResidencyResponse,
+    build_model_residency_snapshot,
+)
 from h3_combo.scheduler.prewarmer import WeightPageCachePrewarmer
 from h3_combo.tela_session import TelaSession
 
@@ -1261,6 +1265,43 @@ class VramPriorityJobQueue:
                 queued_by_feature=by_feat,
                 estimated_queue_remaining_seconds=est_total_rem,
             )
+
+    def get_model_residency(self) -> ModelResidencyResponse:
+        """返回按显存 → 内存(热停泊/Page Cache) → 内存+硬盘 → 硬盘排序的全部可切换模型列表。"""
+        with self._lock:
+            running_rec = (
+                self._jobs[self._running_job_id]
+                if self._running_job_id and self._running_job_id in self._jobs
+                else None
+            )
+            tela_active = self.tela_active
+            resident = bool(self._tela.key) if tela_active else self._tela.ready
+            parked = (not tela_active) and self._tela.parked
+            active_recipe: VideoRecipe | ImageRecipe | None = None
+            active_vmode: Literal["t2v", "fl2va", "ref2va"] | None = None
+            short_label: str | None = None
+            if tela_active and running_rec is not None and running_rec.tela_recipe is not None:
+                active_recipe = running_rec.tela_recipe
+                raw_mode = running_rec.payload.get("mode")
+                active_vmode = raw_mode if raw_mode in ("t2v", "fl2va", "ref2va") else None
+                short_label = _build_resident_model_info(active_recipe, active_vmode).short_label
+            elif resident and self._tela.active_recipe is not None:
+                active_recipe = self._tela.active_recipe
+                active_vmode = self._tela.active_video_mode
+                short_label = _build_resident_model_info(active_recipe, active_vmode).short_label
+            is_mock = self._hardware.effective_engine == EngineMode.MOCK
+            estimator = self._estimator
+
+        # mincore(2) 与 HF 缓存探测在锁外执行，零磁盘读取且不阻塞排队锁
+        return build_model_residency_snapshot(
+            resident_recipe=active_recipe,
+            resident_video_mode=active_vmode,
+            resident_short_label=short_label,
+            tela_resident=resident,
+            tela_parked=parked,
+            estimator=estimator,
+            mock=is_mock,
+        )
 
     def get_live_queue_view(
         self,

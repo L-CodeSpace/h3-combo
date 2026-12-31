@@ -1,0 +1,444 @@
+"""模型显存/内存(热停泊与 Page Cache)/硬盘驻留视图与切换耗时预估（零磁盘读取）。"""
+
+from __future__ import annotations
+
+import importlib
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from h3_combo.benchmark_recipes import (
+    FAST_TELA,
+    IDEOGRAM_DEFAULT,
+    IMAGE_QUALITY,
+    QUALITY_RELAY_TELA,
+    QUALITY_TELA,
+    REF2VA_DEFAULT,
+    REF2VA_FAST,
+    ImageRecipe,
+    VideoRecipe,
+)
+from h3_combo.scheduler.eta import (
+    AffinityState,
+    QueueTimingEstimator,
+    TransitionKind,
+    classify_transition,
+    recipe_affinity,
+)
+from h3_combo.scheduler.prewarmer import (
+    resolve_recipe_weights,
+    sample_file_page_cache_ratio,
+)
+from h3_combo.tela_assets import Weight
+
+Recipe = ImageRecipe | VideoRecipe
+ResidencyTier = Literal["vram", "ram", "hybrid", "disk", "not_downloaded"]
+
+_TIER_RANK: dict[ResidencyTier, int] = {
+    "vram": 0,
+    "ram": 1,
+    "hybrid": 2,
+    "disk": 3,
+    "not_downloaded": 4,
+}
+
+
+class ModelWeightComponent(BaseModel):
+    """单个模型所依赖的某份权重文件在本地磁盘与内存 Page Cache 中的状态。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    role: str
+    size_gib: float
+    cached_on_disk: bool
+    ram_pct: float
+
+
+class ModelResidencyItem(BaseModel):
+    """单个可一键切换模型的显存/内存/硬盘层级、占比与切换预估时长。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str
+    name: str
+    short_label: str
+    detail_label: str
+    category: Literal["image", "video"]
+    tab: Literal["image_tela", "tela"]
+    video_mode: Literal["t2v", "fl2va", "ref2va"] | None = None
+    model_id: str
+    tier: ResidencyTier = Field(
+        description=(
+            "驻留层级：vram(显存中) / ram(内存中) / hybrid(内存+硬盘) / "
+            "disk(硬盘) / not_downloaded(未下载)。"
+        )
+    )
+    state_label: str = Field(
+        description="中文状态摘要（如 显存中 / 内存热停泊 / 内存 62% · 硬盘 38%）。"
+    )
+    is_resident_vram: bool = False
+    is_parked_ram: bool = False
+    ram_cached_pct: float = Field(ge=0.0, le=100.0)
+    disk_only_pct: float = Field(ge=0.0, le=100.0)
+    ram_cached_gib: float = Field(ge=0.0)
+    disk_only_gib: float = Field(ge=0.0)
+    missing_gib: float = Field(ge=0.0)
+    total_gib: float = Field(ge=0.0)
+    estimated_switch_seconds: float = Field(ge=0.0)
+    switch_label: str = Field(
+        description="精简切换耗时文案（如 0s 免重载 / 约 5s 热恢复 / 约 42s）。"
+    )
+    transition: TransitionKind
+    recipe: dict[str, Any] = Field(default_factory=dict)
+    components: tuple[ModelWeightComponent, ...] = ()
+
+
+class ModelResidencyResponse(BaseModel):
+    """按 显存 → 内存 → 内存+硬盘 → 硬盘 → 未下载 排序的全部可切换模型列表。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    page_cache_probe_supported: bool = Field(
+        description="当前系统是否支持 Linux mincore(2) 内存页缓存探测（Windows/Mock 为 false）。"
+    )
+    models: tuple[ModelResidencyItem, ...] = ()
+
+
+@dataclass(frozen=True)
+class _ModelSlotSpec:
+    slot_id: str
+    name: str
+    short_label: str
+    category: Literal["image", "video"]
+    tab: Literal["image_tela", "tela"]
+    video_mode: Literal["t2v", "fl2va", "ref2va"] | None
+    recipe: Recipe
+
+
+_DEFAULT_MODEL_SLOTS: tuple[_ModelSlotSpec, ...] = (
+    _ModelSlotSpec(
+        slot_id="h3_image",
+        name="MiniMax H3-Image",
+        short_label="H3-Image",
+        category="image",
+        tab="image_tela",
+        video_mode=None,
+        recipe=IMAGE_QUALITY,
+    ),
+    _ModelSlotSpec(
+        slot_id="ideogram_46",
+        name="Ideogram 4.6 dev",
+        short_label="Ideogram 4.6",
+        category="image",
+        tab="image_tela",
+        video_mode=None,
+        recipe=IDEOGRAM_DEFAULT,
+    ),
+    _ModelSlotSpec(
+        slot_id="pih3_vae",
+        name="π-H3 1.5 · 4步 VAE",
+        short_label="π-H3 1.5 4步",
+        category="video",
+        tab="tela",
+        video_mode="t2v",
+        recipe=QUALITY_TELA,
+    ),
+    _ModelSlotSpec(
+        slot_id="pih3_relay",
+        name="π-H3 1.5 · 720p 提速",
+        short_label="π-H3 RelayVSR ×2",
+        category="video",
+        tab="tela",
+        video_mode="t2v",
+        recipe=QUALITY_RELAY_TELA,
+    ),
+    _ModelSlotSpec(
+        slot_id="pih3_dwd",
+        name="π-H3 1.5 · 2步极速 DWD",
+        short_label="π-H3 DWD 2步",
+        category="video",
+        tab="tela",
+        video_mode="t2v",
+        recipe=FAST_TELA,
+    ),
+    _ModelSlotSpec(
+        slot_id="ref2va_int8",
+        name="Ref2VA · 多图视频参考",
+        short_label="Ref2VA INT8",
+        category="video",
+        tab="tela",
+        video_mode="ref2va",
+        recipe=REF2VA_DEFAULT,
+    ),
+    _ModelSlotSpec(
+        slot_id="ref2va_w4a8",
+        name="Ref2VA · INT4 轻量极速",
+        short_label="Ref2VA INT4",
+        category="video",
+        tab="tela",
+        video_mode="ref2va",
+        recipe=REF2VA_FAST,
+    ),
+)
+
+
+def _match_resident_slot(recipe: Recipe) -> str:
+    if isinstance(recipe, ImageRecipe):
+        return "ideogram_46" if recipe.model == "ideogram-4.6" else "h3_image"
+    if recipe.model == "tela-ref2va-w4a8":
+        return "ref2va_w4a8"
+    if recipe.model == "tela-ref2va-int8":
+        return "ref2va_int8"
+    if recipe.upscaler == "relayvsr-x2":
+        return "pih3_relay"
+    if recipe.decoder == "dwd":
+        return "pih3_dwd"
+    return "pih3_vae"
+
+
+def _weight_role(weight: Weight) -> str:
+    p = weight.path.lower()
+    if "diffusion_models" in p or "dit/" in p or "singularity" in p:
+        return "DiT 主干"
+    if "text_encoders" in p or "qwen3vl" in p:
+        return "文本编码器"
+    if "loras" in p or "adapter" in p or "anyflow" in p or "turbo" in p:
+        return "适配器"
+    if "audio" in p:
+        return "音频 VAE"
+    return "解码器 VAE"
+
+
+def _format_switch_label(
+    *,
+    tier: ResidencyTier,
+    transition: TransitionKind,
+    seconds: float,
+    missing_gib: float,
+) -> str:
+    if tier == "vram" or (transition == "reuse" and seconds <= 0.1):
+        return "0s 免重载"
+    sec_i = max(1, round(seconds))
+    if tier == "not_downloaded" and missing_gib > 0.01:
+        return f"缺 {missing_gib:.1f}G · 约 {sec_i}s"
+    if transition == "park_resume":
+        return f"约 {sec_i}s 热恢复"
+    if transition == "lora_switch":
+        return f"约 {sec_i}s 切适配器"
+    return f"约 {sec_i}s"
+
+
+def _default_lookup_cached(weight: Weight) -> Path | None:
+    try:
+        hub: Any = importlib.import_module("huggingface_hub")
+        found = hub.try_to_load_from_cache(
+            weight.repo,
+            weight.path,
+            revision=weight.revision,
+        )
+    except Exception:
+        return None
+    if not isinstance(found, str):
+        return None
+    p = Path(found).resolve()
+    return p if p.is_file() else None
+
+
+def build_model_residency_snapshot(
+    *,
+    resident_recipe: Recipe | None,
+    resident_video_mode: Literal["t2v", "fl2va", "ref2va"] | None,
+    resident_short_label: str | None,
+    tela_resident: bool,
+    tela_parked: bool,
+    estimator: QueueTimingEstimator,
+    mock: bool = False,
+    lookup_cached_fn: Callable[[Weight], Path | None] | None = None,
+    sample_ram_fn: Callable[[Path], float | None] | None = None,
+) -> ModelResidencyResponse:
+    """扫描各模型在显存/内存(热停泊+Page Cache)/硬盘的分布并估算切换耗时，严格按层级排序。"""
+    lookup = lookup_cached_fn or _default_lookup_cached
+    sampler = sample_ram_fn or sample_file_page_cache_ratio
+
+    resident_slot_id: str | None = None
+    resident_aff: AffinityState | None = None
+    if tela_resident and resident_recipe is not None:
+        resident_slot_id = _match_resident_slot(resident_recipe)
+        resident_aff = recipe_affinity(resident_recipe, parked=tela_parked)
+
+    # 共享权重（如 32B 文本编码器、Video VAE）在同次请求中只查一次 HF 缓存与 mincore(2)
+    weight_probe_cache: dict[tuple[str, str, str], tuple[Path | None, float | None]] = {}
+    probe_supported = False
+
+    def _probe_weight(w: Weight) -> tuple[Path | None, float | None]:
+        nonlocal probe_supported
+        key = (w.repo, w.revision, w.path)
+        if key in weight_probe_cache:
+            return weight_probe_cache[key]
+        if mock and lookup_cached_fn is None:
+            weight_probe_cache[key] = (Path(w.name), 0.0)
+            return weight_probe_cache[key]
+        path = lookup(w)
+        ratio: float | None = None
+        if path is not None:
+            ratio = sampler(path)
+            if ratio is not None:
+                probe_supported = True
+        weight_probe_cache[key] = (path, ratio)
+        return path, ratio
+
+    items: list[tuple[tuple[Any, ...], ModelResidencyItem]] = []
+
+    for default_idx, slot in enumerate(_DEFAULT_MODEL_SLOTS):
+        is_matched = resident_slot_id == slot.slot_id and resident_recipe is not None
+        eff_recipe: Recipe = (
+            resident_recipe if is_matched and resident_recipe is not None else slot.recipe
+        )
+        eff_vmode = (
+            resident_video_mode
+            if (is_matched and slot.tab == "tela" and resident_video_mode is not None)
+            else slot.video_mode
+        )
+        eff_short = (
+            resident_short_label if (is_matched and resident_short_label) else slot.short_label
+        )
+
+        weights = resolve_recipe_weights(eff_recipe)
+        total_bytes = 0
+        cached_disk_bytes = 0
+        ram_bytes = 0
+        missing_bytes = 0
+        components: list[ModelWeightComponent] = []
+
+        for w in weights:
+            w_size = max(1, int(w.size))
+            total_bytes += w_size
+            path, raw_ratio = _probe_weight(w)
+            cached = path is not None
+            ratio = (
+                max(0.0, min(1.0, float(raw_ratio))) if (cached and raw_ratio is not None) else 0.0
+            )
+            if cached:
+                cached_disk_bytes += w_size
+                ram_bytes += round(w_size * ratio)
+            else:
+                missing_bytes += w_size
+            components.append(
+                ModelWeightComponent(
+                    name=Path(w.path).name,
+                    role=_weight_role(w),
+                    size_gib=round(w_size / 2**30, 2),
+                    cached_on_disk=cached,
+                    ram_pct=round(ratio * 100.0, 1),
+                )
+            )
+
+        total_bytes = max(1, total_bytes)
+        ram_pct = round(min(100.0, max(0.0, 100.0 * ram_bytes / total_bytes)), 1)
+        disk_only_bytes = max(0, cached_disk_bytes - ram_bytes)
+        disk_only_pct = round(min(100.0, max(0.0, 100.0 * disk_only_bytes / total_bytes)), 1)
+        ram_gib = round(ram_bytes / 2**30, 2)
+        disk_only_gib = round(disk_only_bytes / 2**30, 2)
+        missing_gib = round(missing_bytes / 2**30, 2)
+        total_gib = round(total_bytes / 2**30, 2)
+
+        target_aff = recipe_affinity(eff_recipe, parked=False)
+        transition = classify_transition(resident_aff, target_aff)
+
+        is_vram = is_matched and tela_resident and not tela_parked
+        is_parked = is_matched and tela_resident and tela_parked
+
+        if is_vram:
+            tier: ResidencyTier = "vram"
+            state_label = "显存中"
+            est_switch_s = 0.0
+            transition = "reuse"
+            ram_pct = 0.0
+            disk_only_pct = 0.0
+        elif is_parked:
+            tier = "ram"
+            state_label = "内存热停泊"
+            est_switch_s = estimator.estimate_load_s("park_resume")
+            transition = "park_resume"
+            ram_pct = 100.0
+            disk_only_pct = 0.0
+            ram_gib = total_gib
+            disk_only_gib = 0.0
+        elif missing_bytes > 0:
+            tier = "not_downloaded"
+            state_label = f"未下载 · 缺 {missing_gib:.1f}G"
+            base_s = estimator.estimate_load_s(transition)
+            if isinstance(eff_recipe, VideoRecipe) and eff_recipe.model == "tela-ref2va-w4a8":
+                base_s = min(base_s, 40.0)
+            est_switch_s = round(max(5.0, base_s * (1.0 - 0.45 * (ram_pct / 100.0))), 1)
+        else:
+            if ram_pct >= 85.0:
+                tier = "ram"
+                state_label = f"内存 {ram_pct:.0f}%"
+            elif ram_pct >= 5.0:
+                tier = "hybrid"
+                state_label = f"内存 {ram_pct:.0f}% · 硬盘 {disk_only_pct:.0f}%"
+            else:
+                tier = "disk"
+                state_label = "硬盘已缓存"
+
+            if transition == "reuse":
+                est_switch_s = 0.0
+            elif transition in ("park_resume", "lora_switch"):
+                est_switch_s = estimator.estimate_load_s(transition)
+            else:
+                base_s = estimator.estimate_load_s(transition)
+                if isinstance(eff_recipe, VideoRecipe) and eff_recipe.model == "tela-ref2va-w4a8":
+                    base_s = min(base_s, 40.0)
+                est_switch_s = round(max(5.0, base_s * (1.0 - 0.45 * (ram_pct / 100.0))), 1)
+
+        switch_label = _format_switch_label(
+            tier=tier,
+            transition=transition,
+            seconds=est_switch_s,
+            missing_gib=missing_gib,
+        )
+
+        item = ModelResidencyItem(
+            id=slot.slot_id,
+            name=slot.name,
+            short_label=eff_short,
+            detail_label=eff_recipe.label,
+            category=slot.category,
+            tab=slot.tab,
+            video_mode=eff_vmode,
+            model_id=eff_recipe.model,
+            tier=tier,
+            state_label=state_label,
+            is_resident_vram=is_vram,
+            is_parked_ram=is_parked,
+            ram_cached_pct=ram_pct,
+            disk_only_pct=disk_only_pct,
+            ram_cached_gib=ram_gib,
+            disk_only_gib=disk_only_gib,
+            missing_gib=missing_gib,
+            total_gib=total_gib,
+            estimated_switch_seconds=round(est_switch_s, 1),
+            switch_label=switch_label,
+            transition=transition,
+            recipe=eff_recipe.model_dump(),
+            components=tuple(components),
+        )
+        sort_key = (
+            _TIER_RANK[tier],
+            0 if is_parked else 1,
+            -ram_pct,
+            est_switch_s,
+            default_idx,
+        )
+        items.append((sort_key, item))
+
+    items.sort(key=lambda pair: pair[0])
+    return ModelResidencyResponse(
+        page_cache_probe_supported=probe_supported,
+        models=tuple(item for _, item in items),
+    )

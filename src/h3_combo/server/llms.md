@@ -90,6 +90,7 @@ POST /jobs/image/tela
 
 ## Operational Endpoints
 - `GET /tips.md` — full Markdown usage tips, L4 benchmarks, and underlying engineering rationale.
+- `GET /system/models` — list all switchable models sorted by VRAM → RAM (hot-parked & Linux Page Cache) → Hybrid (partial RAM / partial Disk) → Disk → Not Downloaded, with per-file RAM % and switch ETA.
 - `GET /system/queue` — inspect live affinity-ordered running & queued tasks (with privacy redaction and `can_cancel`).
 - `POST /system/queue/estimate` — side-effect-free pre-submit model switch, wait, and ETA estimate.
 - `GET /benchmarks/options` — list all supported video/image presets and valid `recipe` combinations.

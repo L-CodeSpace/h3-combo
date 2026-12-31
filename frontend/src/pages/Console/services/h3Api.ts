@@ -13,6 +13,7 @@ import type {
   LiveQueueResponse,
   LogQueryResponse,
   MattingModelId,
+  ModelResidencyResponse,
   PromptEnhancePayload,
   PromptEnhanceResponse,
   PromptLlmConfigPublic,
@@ -226,6 +227,11 @@ export async function submitComparison(
 
 export async function getSystemStatus(): Promise<SystemStatusResponse> {
   const { data } = await apiRequest<SystemStatusResponse>("/system/status");
+  return data;
+}
+
+export async function getModelResidency(): Promise<ModelResidencyResponse> {
+  const { data } = await apiRequest<ModelResidencyResponse>("/system/models");
   return data;
 }
 

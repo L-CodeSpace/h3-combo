@@ -105,6 +105,52 @@ export interface ResidentModelInfo {
   recipe: Record<string, unknown>;
 }
 
+export type ResidencyTier =
+  | "vram"
+  | "ram"
+  | "hybrid"
+  | "disk"
+  | "not_downloaded";
+
+export interface ModelWeightComponent {
+  name: string;
+  role: string;
+  size_gib: number;
+  cached_on_disk: boolean;
+  ram_pct: number;
+}
+
+export interface ModelResidencyItem {
+  id: string;
+  name: string;
+  short_label: string;
+  detail_label: string;
+  category: "image" | "video";
+  tab: WorkbenchTab;
+  video_mode?: VideoCreationMode | null;
+  model_id: string;
+  tier: ResidencyTier;
+  state_label: string;
+  is_resident_vram: boolean;
+  is_parked_ram: boolean;
+  ram_cached_pct: number;
+  disk_only_pct: number;
+  ram_cached_gib: number;
+  disk_only_gib: number;
+  missing_gib: number;
+  total_gib: number;
+  estimated_switch_seconds: number;
+  switch_label: string;
+  transition: string;
+  recipe: Record<string, unknown>;
+  components: ModelWeightComponent[];
+}
+
+export interface ModelResidencyResponse {
+  page_cache_probe_supported: boolean;
+  models: ModelResidencyItem[];
+}
+
 export interface QueueSummary {
   tela_resident: boolean;
   tela_parked?: boolean;

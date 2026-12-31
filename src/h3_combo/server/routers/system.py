@@ -23,7 +23,7 @@ from h3_combo.benchmark_recipes import (
 from h3_combo.catalog import FeatureId
 from h3_combo.config import device_used_mib, sample_live_memory
 from h3_combo.deployment import current_commit
-from h3_combo.scheduler import JobStatus
+from h3_combo.scheduler import JobStatus, ModelResidencyResponse
 from h3_combo.scheduler.eta import TransitionKind
 from h3_combo.server.deps import ClientIdentityDep, ContainerDep, model_admission
 from h3_combo.server.log_store import LogQueryResponse
@@ -322,6 +322,17 @@ def release_tela_session(
         unload_s=unload_s,
         message=msg,
     )
+
+
+@router.get(
+    "/system/models",
+    response_model=ModelResidencyResponse,
+    operation_id="listModelResidency",
+    summary="查看各模型在显存/内存(热停泊与 Page Cache)/硬盘中的分布与切换预估时长",
+    tags=["系统状态"],
+)
+def list_model_residency(container: ContainerDep) -> ModelResidencyResponse:
+    return container.queue.get_model_residency()
 
 
 @router.get(

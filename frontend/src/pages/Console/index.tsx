@@ -15,6 +15,7 @@ import {
 } from "./components/ConsoleHeader";
 import { JobsPanel } from "./components/JobsPanel";
 import { LogsPage } from "./components/LogsPage";
+import { ModelResidencyBar } from "./components/ModelResidencyBar";
 import { PromptLlmCard } from "./components/PromptLlmCard";
 import { ServerActivityBar } from "./components/ServerActivityBar";
 import { TelaWeightsModal } from "./components/TelaWeightsModal";
@@ -92,6 +93,33 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
         {activeView === "logs" && <LogsPage active={activeView === "logs"} />}
 
         <div className={activeView === "studio" ? "space-y-5" : "hidden"}>
+          <ModelResidencyBar
+            residency={consoleData.modelResidency}
+            memory={consoleData.systemStatus?.memory}
+            isRefreshing={consoleData.isRefreshing}
+            onRefresh={() => void consoleData.refreshAll(true)}
+            onSelectModel={(item) => {
+              setActiveView("studio");
+              const toastText = item.is_resident_vram
+                ? `已切换至显存模型：${item.short_label}（0s 免重载）`
+                : item.is_parked_ram
+                  ? `已切换至内存热停泊模型：${item.short_label}（${item.switch_label}）`
+                  : `已切换至 ${item.short_label}（${item.state_label} · 切换${item.switch_label}）`;
+              workbenchRef.current?.applyResidentModel(
+                {
+                  tab: item.tab,
+                  model_id: item.model_id,
+                  short_label: item.short_label,
+                  detail_label: item.detail_label,
+                  video_mode: item.video_mode,
+                  recipe: item.recipe,
+                },
+                item.is_parked_ram,
+                toastText
+              );
+            }}
+          />
+
           <WorkbenchCard
             system={consoleData.systemStatus}
             refresh={() => void consoleData.refreshAll(true)}

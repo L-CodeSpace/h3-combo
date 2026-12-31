@@ -16,6 +16,12 @@ from h3_combo.scheduler.eta import (
     DEFAULT_AFFINITY_JUMP_BUDGET_S,
     QueueTimingEstimator,
 )
+from h3_combo.scheduler.model_residency import (
+    ModelResidencyItem,
+    ModelResidencyResponse,
+    ModelWeightComponent,
+    build_model_residency_snapshot,
+)
 from h3_combo.scheduler.prewarmer import WeightPageCachePrewarmer
 from h3_combo.scheduler.queue import (
     ArtifactMeta,
@@ -43,6 +49,9 @@ __all__ = [
     "JobProgressSnapshot",
     "JobStage",
     "JobStatus",
+    "ModelResidencyItem",
+    "ModelResidencyResponse",
+    "ModelWeightComponent",
     "QueueSummary",
     "QueueTimingEstimator",
     "SchedulerError",
@@ -50,4 +59,5 @@ __all__ = [
     "ServerActivityTracker",
     "VramPriorityJobQueue",
     "WeightPageCachePrewarmer",
+    "build_model_residency_snapshot",
 ]

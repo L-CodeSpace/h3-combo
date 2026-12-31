@@ -69,7 +69,11 @@ import { TelaTab, type TelaDraft } from "./TelaTab";
 import { EnhancePromptAction } from "./WorkbenchPrimitives";
 
 export interface WorkbenchHandle {
-  applyResidentModel: (model: ResidentModelInfo, parked?: boolean) => void;
+  applyResidentModel: (
+    model: ResidentModelInfo,
+    parked?: boolean,
+    customToast?: string
+  ) => void;
   applyReuseJob: (entry: StoredJobEntry, randomizeSeed?: boolean) => void;
   applyHdRefineJob: (entry: StoredJobEntry, tier: HdRefineTier) => void;
   addArtifactToReference: (
@@ -764,7 +768,7 @@ export function WorkbenchCard({
   };
 
   const applyResidentModel = useCallback(
-    (model: ResidentModelInfo, parked = false) => {
+    (model: ResidentModelInfo, parked = false, customToast?: string) => {
       if (model.tab === "image_tela") {
         const isIdeogram = model.model_id === "ideogram-4.6";
         const parsedImg = readImageRecipe(model.recipe);
@@ -783,6 +787,7 @@ export function WorkbenchCard({
         const parsedVid = readTelaRecipe(model.recipe);
         const isRef2va =
           model.model_id === "tela-ref2va-int8" ||
+          model.model_id === "tela-ref2va-w4a8" ||
           model.video_mode === "ref2va";
         const nextMode = isRef2va
           ? "ref2va"
@@ -790,19 +795,35 @@ export function WorkbenchCard({
             ? "fl2va"
             : "t2v";
         setActiveTab("tela");
-        setTela((prev) => ({
-          ...prev,
-          videoMode: nextMode,
-          steps: null,
-          recipe: !isRef2va && parsedVid ? parsedVid : prev.recipe,
-          ref2vaRecipe: isRef2va && parsedVid ? parsedVid : prev.ref2vaRecipe,
-          batch: false,
-        }));
+        setTela((prev) => {
+          let nextW = prev.width;
+          let nextH = prev.height;
+          if (parsedVid?.upscaler === "relayvsr-x2") {
+            if (nextW < 512 || nextH < 512) {
+              nextW = 1280;
+              nextH = 768;
+            } else {
+              nextW = Math.max(512, Math.round(nextW / 64) * 64);
+              nextH = Math.max(512, Math.round(nextH / 64) * 64);
+            }
+          }
+          return {
+            ...prev,
+            videoMode: nextMode,
+            width: nextW,
+            height: nextH,
+            steps: null,
+            recipe: !isRef2va && parsedVid ? parsedVid : prev.recipe,
+            ref2vaRecipe: isRef2va && parsedVid ? parsedVid : prev.ref2vaRecipe,
+            batch: false,
+          };
+        });
       }
       toast.success(
-        parked
-          ? `已切换至热停泊模型：${model.short_label}（秒级恢复）`
-          : `已切换至显存驻留模型：${model.short_label}（零重载直出）`
+        customToast ??
+          (parked
+            ? `已切换至热停泊模型：${model.short_label}（秒级恢复）`
+            : `已切换至显存驻留模型：${model.short_label}（零重载直出）`)
       );
       scrollIntoViewSmooth();
     },
