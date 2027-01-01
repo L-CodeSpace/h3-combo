@@ -495,10 +495,11 @@ class NativeCase:
         return [*opts, f"sampler={sampler}", f"lora={self.adapter.name}:1.0:{mode}"]
 
 
-def _metrics(out: Outputs, steps: int) -> dict[str, Any]:
-    if out.steps != steps or not out.step_ms:
+def _metrics(out: Outputs, steps: int, *, variable_steps: bool = False) -> dict[str, Any]:
+    valid_steps = (out.steps >= 1) if variable_steps else (out.steps == steps)
+    if not valid_steps or not out.step_ms:
         raise ValueError(f"Tela 未返回完整逐步计时，预期 {steps} 步，返回 {out.steps} 步")
-    times = list(out.step_ms[:steps])
+    times = list(out.step_ms[: out.steps])
     stages = {
         "encode": out.encode_ms,
         "pack": out.pack_ms,
@@ -973,7 +974,11 @@ class NativeEngine:
         # 显式保持参考图、参考视频与参考音频 buffer 引用直到 render 结束
         del ref_buffers, ref_array, vid_buffers, vid_array, aud_buffers, aud_array
         rendered = time.monotonic()
-        metrics = _metrics(out, case.steps)
+        metrics = _metrics(
+            out,
+            case.steps,
+            variable_steps=(case.denoise < 1.0 or case.facefix or bool(case.dub_video_path)),
+        )
         progress("正在封装成片", None)
         image_size = (case.width, case.height) if self.frames == 1 and case.width > 0 else None
         expect_audio = case.effective_audio_mode != "none"

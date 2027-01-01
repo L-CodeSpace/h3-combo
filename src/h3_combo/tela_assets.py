@@ -880,40 +880,53 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
 WEIGHT_BUNDLE_MAP: dict[str, WeightBundle] = {b.bundle_id: b for b in WEIGHT_BUNDLES}
 
 
-def _inspect_hf_repo_cache(hub: Any, repo_id: str, approx_bytes: int) -> tuple[int, int, int, bool]:
+def _inspect_hf_repo_cache(
+    _hub: Any, repo_id: str, approx_bytes: int
+) -> tuple[int, int, int, bool]:
     """零网络探测 HF Diffusers 整仓本地缓存状态，返回 (bytes, cached, total, ready)。"""
     try:
-        snap_dir_str = hub.snapshot_download(repo_id=repo_id, local_files_only=True)
-        snap_dir = Path(snap_dir_str)
-        if snap_dir.is_dir():
-            seen_inodes: set[tuple[int, int]] = set()
-            total_sz = 0
-            weight_files = 0
-            for p in snap_dir.rglob("*"):
-                if not p.is_file():
-                    continue
-                try:
-                    st = p.resolve().stat()
-                except OSError:
-                    continue
-                key = (st.st_dev, st.st_ino)
-                if key in seen_inodes:
-                    continue
-                seen_inodes.add(key)
-                total_sz += st.st_size
-                if p.suffix == ".safetensors":
-                    weight_files += 1
-            if weight_files > 0 and total_sz >= int(approx_bytes * 0.7):
-                return max(total_sz, approx_bytes), weight_files, weight_files, True
-    except Exception:
-        pass
-    # 未完整缓存时尝试统计已部分下载的 safetensors 体积
-    try:
         from huggingface_hub import constants as hf_constants
+    except ImportError:
+        return 0, 0, 3, False
 
-        repo_dir = Path(hf_constants.HF_HUB_CACHE) / f"models--{repo_id.replace('/', '--')}"
-        blobs_dir = repo_dir / "blobs"
-        if blobs_dir.is_dir():
+    repo_dir = Path(hf_constants.HF_HUB_CACHE) / f"models--{repo_id.replace('/', '--')}"
+    snaps_root = repo_dir / "snapshots"
+    # 直接扫描本地 snapshots 目录：Diffusers from_pretrained() 会跳过 README 等非权重文件，
+    # 只要 model_index.json 存在且已缓存权重体积达到预期 85%，即判定完整就绪。
+    if snaps_root.is_dir():
+        try:
+            snap_dirs = sorted(
+                (p for p in snaps_root.iterdir() if p.is_dir()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for snap_dir in snap_dirs:
+                seen_inodes: set[tuple[int, int]] = set()
+                total_sz = 0
+                weight_files = 0
+                has_index = (snap_dir / "model_index.json").is_file()
+                for p in snap_dir.rglob("*"):
+                    if not p.is_file():
+                        continue
+                    try:
+                        st = p.resolve().stat()
+                    except OSError:
+                        continue
+                    key = (st.st_dev, st.st_ino)
+                    if key in seen_inodes:
+                        continue
+                    seen_inodes.add(key)
+                    total_sz += st.st_size
+                    if p.suffix == ".safetensors":
+                        weight_files += 1
+                if has_index and weight_files > 0 and total_sz >= int(approx_bytes * 0.85):
+                    return max(total_sz, approx_bytes), weight_files, weight_files, True
+        except OSError:
+            pass
+    # 未完整缓存时统计 blobs 目录下已完成的权重体积
+    blobs_dir = repo_dir / "blobs"
+    if blobs_dir.is_dir():
+        try:
             part_bytes = 0
             part_files = 0
             for p in blobs_dir.iterdir():
@@ -928,8 +941,8 @@ def _inspect_hf_repo_cache(hub: Any, repo_id: str, approx_bytes: int) -> tuple[i
                         part_files += 1
             capped = min(part_bytes, max(0, approx_bytes - 1)) if approx_bytes > 0 else part_bytes
             return capped, part_files, max(part_files, 3), False
-    except Exception:
-        pass
+        except OSError:
+            pass
     return 0, 0, 3, False
 
 
