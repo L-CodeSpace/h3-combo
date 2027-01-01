@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import importlib.util
 import inspect
 import json
 import os
@@ -23,7 +24,7 @@ import sys
 import time
 import traceback
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,54 @@ _MODEL_LABELS: dict[str, str] = {
 
 _RAM_CACHEABLE_MODELS: frozenset[str] = frozenset({"qwen-image-2.1-turbo", "flux-3-klein"})
 _MAX_RAM_POOL_MODELS = 2
+_MAX_PROMPT_EMBED_CACHE = 16
+_MIN_FREE_RAM_FOR_PIN_GIB = 18.0
+_CUDA_PERF_CONFIGURED = False
+
+
+def _configure_cuda_perf() -> None:
+    """一次性开启 TF32、cuDNN Benchmark 与 Flash/cuDNN SDPA，降低 L4 推理与解码开销。"""
+    global _CUDA_PERF_CONFIGURED
+    if _CUDA_PERF_CONFIGURED:
+        return
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        with contextlib.suppress(AttributeError, RuntimeError):
+            torch.set_float32_matmul_precision("high")
+        with contextlib.suppress(AttributeError, RuntimeError):
+            torch.backends.cuda.enable_flash_sdp(True)
+            torch.backends.cuda.enable_mem_efficient_sdp(True)
+            torch.backends.cuda.enable_cudnn_sdp(True)
+        _CUDA_PERF_CONFIGURED = True
+    except Exception as exc:
+        sys.stderr.write(f"[diffusers-worker] CUDA perf config skipped: {exc}\n")
+        sys.stderr.flush()
+
+
+def _available_ram_gib() -> float | None:
+    """无第三方依赖读取 Linux MemAvailable（GiB），用于安全控制锁页内存上限。"""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    kib = int(line.split()[1])
+                    return kib / (1024.0 * 1024.0)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
 
 
 def _emit(payload: dict[str, Any]) -> None:
@@ -69,38 +118,161 @@ def _snap_dim(val: int, *, step: int = 16, lo: int = 512, hi: int = 2048) -> int
     return max(lo, min(hi, snapped))
 
 
-def _maybe_apply_sdnq_triton(pipe: Any) -> None:
-    """在支持 Triton 的 CUDA 显卡上启用 SDNQ 量化矩阵乘加速（失败时静默回退）。"""
+def _maybe_apply_sdnq_triton(pipe: Any) -> bool:
+    """仅对固定序列长度的 transformer 启用 SDNQ Triton 量化矩阵乘，不对变长 text_encoder 启用。
+
+    实机 L4 验证：对 text_encoder 启用 use_quantized_matmul 会因每次提示词长度变化反复触发
+    Triton 重编译（卡顿 40~70s）；仅对 transformer 启用可保持 DiT 满速且彻底消除文本编码重编译。
+    """
+    if not _env_flag("H3_DIFFUSERS_TRITON_MM", True):
+        return False
     try:
         import torch
         from sdnq.common import use_torch_compile as triton_is_available
         from sdnq.loader import apply_sdnq_options_to_model
 
         if not (triton_is_available and torch.cuda.is_available()):
-            return
+            return False
         if getattr(pipe, "transformer", None) is not None:
             pipe.transformer = apply_sdnq_options_to_model(
                 pipe.transformer, use_quantized_matmul=True
             )
-        if getattr(pipe, "text_encoder", None) is not None:
-            pipe.text_encoder = apply_sdnq_options_to_model(
-                pipe.text_encoder, use_quantized_matmul=True
-            )
+            return True
     except Exception as exc:
         sys.stderr.write(f"[diffusers-worker] SDNQ Triton matmul skipped: {exc}\n")
         sys.stderr.flush()
+    return False
 
 
-def _move_pipe_to_cpu(pipe: Any) -> None:
-    """将 Diffusers 普通或 ModularPipeline 权重安全搬回 CPU 内存以释放显存。"""
+def _maybe_enable_attention_backend(pipe: Any) -> str:
+    """若环境已安装 SageAttention 2 则自动启用（L4 SM89 注意力提速 25%~40%），否则走 Flash SDPA。"""
+    if not _env_flag("H3_DIFFUSERS_SAGEATTN", True):
+        return "sdpa"
+    transformer = getattr(pipe, "transformer", None)
+    if transformer is None or not hasattr(transformer, "set_attention_backend"):
+        return "sdpa"
+    if importlib.util.find_spec("sageattention") is None:
+        return "sdpa"
     try:
-        pipe.to("cpu")
+        transformer.set_attention_backend("sage")
+    except Exception as exc:
+        sys.stderr.write(f"[diffusers-worker] SageAttention backend skipped: {exc}\n")
+        sys.stderr.flush()
+        return "sdpa"
+    else:
+        return "sage"
+
+
+def _maybe_enable_fbcache(pipe: Any, model_key: str) -> float | None:
+    """为 16 步 FLUX 3 Klein 按需挂载 Diffusers First-Block Cache（跳过高相似去噪步，提速约 35%）。
+
+    8 步 Qwen-Image 2.1 Turbo 步数极少，为保证中英文文字锐度不启用 FBCache。
+    """
+    if model_key != "flux-3-klein" or not _env_flag("H3_DIFFUSERS_FBCACHE", True):
+        return None
+    transformer = getattr(pipe, "transformer", None)
+    if transformer is None:
+        return None
+    try:
+        raw_thr = os.environ.get("H3_DIFFUSERS_FBCACHE_THRESHOLD", "0.08").strip()
+        threshold = max(0.01, min(0.25, float(raw_thr or "0.08")))
+    except ValueError:
+        threshold = 0.08
+    try:
+        from diffusers.hooks import FirstBlockCacheConfig, apply_first_block_cache
+
+        apply_first_block_cache(transformer, FirstBlockCacheConfig(threshold=threshold))
+    except Exception as exc:
+        sys.stderr.write(f"[diffusers-worker] First-Block Cache skipped: {exc}\n")
+        sys.stderr.flush()
+        return None
+    else:
+        return threshold
+
+
+def _pin_plain_cpu_tensors(pipe: Any) -> int:
+    """在内存充裕时将热停泊模型中的标准 CPU 参数/缓冲区锁页，加速下次 H2D DMA 传输。"""
+    if not _env_flag("H3_DIFFUSERS_PIN_MEMORY", True):
+        return 0
+    avail = _available_ram_gib()
+    if avail is not None and avail < _MIN_FREE_RAM_FOR_PIN_GIB:
+        return 0
+    try:
+        import torch
+    except ImportError:
+        return 0
+    pinned = 0
+    visited: set[int] = set()
+    for attr in ("transformer", "text_encoder", "vae", "unet"):
+        comp = getattr(pipe, attr, None)
+        if comp is None or id(comp) in visited:
+            continue
+        visited.add(id(comp))
+        if not hasattr(comp, "parameters"):
+            continue
+        for param in comp.parameters():
+            data = param.data
+            if type(data) is torch.Tensor and data.device.type == "cpu" and not data.is_pinned():
+                try:
+                    param.data = data.pin_memory()
+                    pinned += 1
+                except (RuntimeError, NotImplementedError, TypeError):
+                    break
+        if hasattr(comp, "buffers"):
+            for buf in comp.buffers():
+                if type(buf) is torch.Tensor and buf.device.type == "cpu" and not buf.is_pinned():
+                    try:
+                        buf.data = buf.data.pin_memory()
+                        pinned += 1
+                    except (RuntimeError, NotImplementedError, TypeError):
+                        break
+    return pinned
+
+
+def _move_pipe_to_cpu(pipe: Any) -> int:
+    """异步 DMA 将 Diffusers 权重搬回 CPU 内存并在内存充裕时锁页，以压缩跨模热切耗时。"""
+    try:
+        import torch
+
+        has_cuda = torch.cuda.is_available()
+    except ImportError:
+        torch = None  # type: ignore[assignment]
+        has_cuda = False
+
+    try:
+        pipe.to("cpu", non_blocking=has_cuda)
+    except TypeError:
+        try:
+            pipe.to("cpu")
+        except Exception:
+            for attr in ("transformer", "text_encoder", "vae", "unet"):
+                comp = getattr(pipe, attr, None)
+                if comp is not None and hasattr(comp, "to"):
+                    with contextlib.suppress(Exception):
+                        comp.to("cpu")
     except Exception:
         for attr in ("transformer", "text_encoder", "vae", "unet"):
             comp = getattr(pipe, attr, None)
             if comp is not None and hasattr(comp, "to"):
                 with contextlib.suppress(Exception):
                     comp.to("cpu")
+
+    if has_cuda and torch is not None:
+        with contextlib.suppress(RuntimeError):
+            torch.cuda.synchronize()
+    return _pin_plain_cpu_tensors(pipe) if has_cuda else 0
+
+
+def _move_pipe_to_cuda(pipe: Any) -> None:
+    """使用 non_blocking=True 重叠 PCIe H2D DMA 拷贝并在末尾单次同步，显著加快热恢复速度。"""
+    import torch
+
+    try:
+        pipe.to("cuda", non_blocking=True)
+    except TypeError:
+        pipe.to("cuda")
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
 
 
 @dataclass
@@ -112,6 +284,11 @@ class _CachedPipe:
     on_cuda: bool
     ram_cacheable: bool
     session_run: int = 0
+    triton_mm: bool = False
+    attn_backend: str = "sdpa"
+    fbcache_threshold: float | None = None
+    pinned_tensors: int = 0
+    prompt_embed_cache: OrderedDict[str, tuple[Any, Any]] = field(default_factory=OrderedDict)
 
 
 class _WorkerState:
@@ -155,7 +332,7 @@ class _WorkerState:
         self.active_key = None
         if entry.ram_cacheable:
             if entry.on_cuda:
-                _move_pipe_to_cpu(entry.pipe)
+                entry.pinned_tensors = _move_pipe_to_cpu(entry.pipe)
                 entry.on_cuda = False
             self.pool.move_to_end(key)
         else:
@@ -180,9 +357,11 @@ class _WorkerState:
         *,
         total_steps: int,
         for_cpu_park: bool,
-    ) -> tuple[Any, bool]:
-        """加载指定模型权重，返回 (pipe, recommend_offload)。"""
+    ) -> tuple[Any, bool, dict[str, Any]]:
+        """加载指定模型权重并应用推理加速选项，返回 (pipe, recommend_offload, perf_meta)。"""
         import torch
+
+        _configure_cuda_perf()
 
         free_gib = 0.0
         total_gib = 0.0
@@ -215,9 +394,14 @@ class _WorkerState:
 
             _ = sdnq
             pipe = QwenImage21Pipeline.from_pretrained(repo_id, **load_kwargs)
-            _maybe_apply_sdnq_triton(pipe)
+            triton_mm = _maybe_apply_sdnq_triton(pipe)
+            attn_backend = _maybe_enable_attention_backend(pipe)
             use_offload = (not for_cpu_park) and (free_gib < 13.5)
-            return pipe, use_offload
+            return (
+                pipe,
+                use_offload,
+                {"triton_mm": triton_mm, "attn_backend": attn_backend, "fbcache": None},
+            )
 
         if model_key == "flux-3-klein":
             import sdnq
@@ -234,9 +418,15 @@ class _WorkerState:
                 sub_blocks.pop("prompt_upsampler", None)
             pipe = blocks.init_pipeline(repo_id)
             pipe.load_components(dtype=torch.bfloat16)
-            _maybe_apply_sdnq_triton(pipe)
+            triton_mm = _maybe_apply_sdnq_triton(pipe)
+            attn_backend = _maybe_enable_attention_backend(pipe)
+            fbcache_thr = _maybe_enable_fbcache(pipe, model_key)
             use_offload = (not for_cpu_park) and (free_gib < 10.5)
-            return pipe, use_offload
+            return (
+                pipe,
+                use_offload,
+                {"triton_mm": triton_mm, "attn_backend": attn_backend, "fbcache": fbcache_thr},
+            )
 
         raise ValueError(f"不支持的 Diffusers 模型: {model_key}")
 
@@ -257,7 +447,7 @@ class _WorkerState:
         if key in self.pool:
             entry = self.pool[key]
             if entry.on_cuda:
-                _move_pipe_to_cpu(entry.pipe)
+                entry.pinned_tensors = _move_pipe_to_cpu(entry.pipe)
                 entry.on_cuda = False
                 if self.active_key == key:
                     self.active_key = None
@@ -278,7 +468,10 @@ class _WorkerState:
                 break
             self._drop_entry(evict_candidate)
 
-        pipe, _ = self._build_pipeline(model_key, repo_id, total_steps=1, for_cpu_park=True)
+        pipe, _, perf_meta = self._build_pipeline(
+            model_key, repo_id, total_steps=1, for_cpu_park=True
+        )
+        pinned = _pin_plain_cpu_tensors(pipe)
         self.pool[key] = _CachedPipe(
             model_key=model_key,
             repo_id=repo_id,
@@ -286,6 +479,10 @@ class _WorkerState:
             offloaded=False,
             on_cuda=False,
             ram_cacheable=True,
+            triton_mm=bool(perf_meta.get("triton_mm")),
+            attn_backend=str(perf_meta.get("attn_backend") or "sdpa"),
+            fbcache_threshold=perf_meta.get("fbcache"),
+            pinned_tensors=pinned,
         )
         self.pool.move_to_end(key)
         _cuda_gc()
@@ -329,7 +526,7 @@ class _WorkerState:
                 continue
             if other_entry.ram_cacheable and target_cacheable:
                 if other_entry.on_cuda:
-                    _move_pipe_to_cpu(other_entry.pipe)
+                    other_entry.pinned_tensors = _move_pipe_to_cpu(other_entry.pipe)
                     other_entry.on_cuda = False
             else:
                 self._drop_entry(other_key)
@@ -358,7 +555,7 @@ class _WorkerState:
                 existing.offloaded = True
                 existing.on_cuda = False
             else:
-                existing.pipe.to("cuda")
+                _move_pipe_to_cuda(existing.pipe)
                 existing.offloaded = False
                 existing.on_cuda = True
             self.active_key = key
@@ -366,7 +563,7 @@ class _WorkerState:
             return existing, round(time.perf_counter() - t0, 3), True
 
         # 4. 未命中：冷加载权重并入池
-        pipe, use_offload = self._build_pipeline(
+        pipe, use_offload, perf_meta = self._build_pipeline(
             model_key, repo_id, total_steps=total_steps, for_cpu_park=False
         )
         if use_offload and hasattr(pipe, "enable_model_cpu_offload"):
@@ -391,7 +588,7 @@ class _WorkerState:
                     "message": f"正在将 {label} 移入 CUDA 显存…",
                 }
             )
-            pipe.to("cuda")
+            _move_pipe_to_cuda(pipe)
             use_offload = False
             on_cuda = True
 
@@ -402,6 +599,9 @@ class _WorkerState:
             offloaded=use_offload,
             on_cuda=on_cuda,
             ram_cacheable=target_cacheable,
+            triton_mm=bool(perf_meta.get("triton_mm")),
+            attn_backend=str(perf_meta.get("attn_backend") or "sdpa"),
+            fbcache_threshold=perf_meta.get("fbcache"),
         )
         self.pool[key] = entry
         self.pool.move_to_end(key)
@@ -501,6 +701,7 @@ class _WorkerState:
         if ref_images:
             call_kwargs["image"] = ref_images[0] if len(ref_images) == 1 else ref_images
 
+        prompt_cache_hit = False
         if model_key == "flux-3-klein":
             call_kwargs["num_inference_steps"] = steps
             call_kwargs["output"] = "images"
@@ -513,6 +714,50 @@ class _WorkerState:
             if model_key == "qwen-image-2.1-turbo":
                 if not call_params or "true_cfg_scale" in call_params:
                     call_kwargs["true_cfg_scale"] = 1.0
+                # 纯文生图启用 Prompt Embedding LRU 缓存：同提示词连抽/换种跳过 8B 文本编码
+                if (
+                    not ref_images
+                    and _env_flag("H3_DIFFUSERS_PROMPT_CACHE", True)
+                    and hasattr(pipe, "encode_prompt")
+                    and "prompt_embeds" in call_params
+                    and "prompt_embeds_mask" in call_params
+                ):
+                    try:
+                        cached_emb = entry.prompt_embed_cache.get(prompt)
+                        if cached_emb is not None:
+                            entry.prompt_embed_cache.move_to_end(prompt)
+                            emb_cpu, mask_cpu = cached_emb
+                            call_kwargs.pop("prompt", None)
+                            call_kwargs["prompt_embeds"] = emb_cpu.to("cuda", non_blocking=True)
+                            call_kwargs["prompt_embeds_mask"] = mask_cpu.to(
+                                "cuda", non_blocking=True
+                            )
+                            prompt_cache_hit = True
+                        else:
+                            with torch.inference_mode():
+                                encoded = pipe.encode_prompt(prompt=prompt, device="cuda")
+                            if (
+                                isinstance(encoded, tuple)
+                                and len(encoded) == 2
+                                and isinstance(encoded[0], torch.Tensor)
+                                and isinstance(encoded[1], torch.Tensor)
+                            ):
+                                emb_gpu, mask_gpu = encoded
+                                emb_cpu = emb_gpu.detach().cpu()
+                                mask_cpu = mask_gpu.detach().cpu()
+                                entry.prompt_embed_cache[prompt] = (emb_cpu, mask_cpu)
+                                entry.prompt_embed_cache.move_to_end(prompt)
+                                while len(entry.prompt_embed_cache) > _MAX_PROMPT_EMBED_CACHE:
+                                    entry.prompt_embed_cache.popitem(last=False)
+                                call_kwargs.pop("prompt", None)
+                                call_kwargs["prompt_embeds"] = emb_gpu
+                                call_kwargs["prompt_embeds_mask"] = mask_gpu
+                    except Exception as exc:
+                        sys.stderr.write(f"[diffusers-worker] prompt embed cache skipped: {exc}\n")
+                        sys.stderr.flush()
+                        call_kwargs["prompt"] = prompt
+                        call_kwargs.pop("prompt_embeds", None)
+                        call_kwargs.pop("prompt_embeds_mask", None)
             else:
                 if not call_params or "guidance_scale" in call_params:
                     call_kwargs["guidance_scale"] = 0.0
@@ -556,7 +801,14 @@ class _WorkerState:
             f"repo={repo_id}",
             f"offload={'on' if entry.offloaded else 'off'}",
             f"vram_peak={vram_peak_gb}GB",
+            f"attn={entry.attn_backend}",
         ]
+        if entry.triton_mm:
+            diagnostics.append("triton_mm=dit_only")
+        if entry.fbcache_threshold is not None:
+            diagnostics.append(f"fbcache={entry.fbcache_threshold:.2f}")
+        if prompt_cache_hit:
+            diagnostics.append("prompt_embed_cache=hit")
         if resumed_from_park:
             diagnostics.append(f"resumed_from_ram_park({load_s:.2f}s)")
         if ref_images:
@@ -566,6 +818,7 @@ class _WorkerState:
             "engine": "diffusers_subprocess",
             "model": model_key,
             "repo_id": repo_id,
+            "cache_hit": prompt_cache_hit,
             "load_s": load_s,
             "elapsed_s": elapsed_s,
             "total_s": round(load_s + elapsed_s, 3),

@@ -328,6 +328,13 @@ class DiffusersSubprocessSession:
         env["PYTHONPATH"] = f"{site}{os.pathsep}{existing_py}" if existing_py else site
         env["PYTHONUNBUFFERED"] = "1"
         env["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+        # 持久化 Triton 与 TorchInductor 编译缓存，避免重启或热更新后首图重编译卡顿 70~130s
+        triton_dir = self._cache_dir / "triton_cache"
+        inductor_dir = self._cache_dir / "torchinductor_cache"
+        triton_dir.mkdir(parents=True, exist_ok=True)
+        inductor_dir.mkdir(parents=True, exist_ok=True)
+        env.setdefault("TRITON_CACHE_DIR", str(triton_dir))
+        env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(inductor_dir))
         if self._hf_token and not env.get("HF_TOKEN"):
             env["HF_TOKEN"] = self._hf_token
         return env
