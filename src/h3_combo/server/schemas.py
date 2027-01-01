@@ -272,6 +272,13 @@ class TelaImageRequest(TelaNoise):
         default=False,
         description="出图后自动使用 ONNX Runtime CPU 抠图生成透明通道 RGBA PNG（同时保留原图）。",
     )
+    native_rgba: bool = Field(
+        default=False,
+        description=(
+            "仅 Qwen-Image 2.1 支持：开启原生 64ch RGBA 透明背景直出"
+            "（自动注入官方透明触发短语并直接输出真 RGBA PNG，保留半透明细节，免二次 ONNX 抠图）。"
+        ),
+    )
     matting_model: Literal["ben2", "birefnet"] = Field(
         default="ben2",
         description=(
@@ -296,6 +303,10 @@ class TelaImageRequest(TelaNoise):
         self.validate_seeds(self.count)
         recipe = self.resolved_recipe
         if recipe.model == "ideogram-4.6":
+            if self.native_rgba:
+                raise ValueError(
+                    "原生 RGBA 透明直出仅支持 Qwen-Image 2.1；其他模型请使用 remove_background"
+                )
             if len(self.reference_asset_ids) > 4:
                 raise ValueError("Ideogram 4.6 最多支持 4 张参考图片")
             if self.steps is not None and not (4 <= self.steps <= 24):
@@ -321,7 +332,12 @@ class TelaImageRequest(TelaNoise):
             return self
 
         if recipe.model in ("qwen-image-2.1-turbo", "flux-3-klein"):
-            label = "Qwen-Image 2.1" if recipe.model == "qwen-image-2.1-turbo" else "FLUX 3 Klein"
+            is_qwen21 = recipe.model == "qwen-image-2.1-turbo"
+            label = "Qwen-Image 2.1" if is_qwen21 else "FLUX 3 Klein"
+            if self.native_rgba and not is_qwen21:
+                raise ValueError(
+                    "原生 RGBA 透明直出仅支持 Qwen-Image 2.1；FLUX 3 Klein 请使用 remove_background"
+                )
             if 0 < self.variation_strength < 100:
                 raise ValueError(f"{label} 暂不支持中间 SLERP 随机度，请选择 0% 或 100%")
             if self.canvas_asset_id or self.mask_asset_id or self.facefix or self.denoise < 1.0:
@@ -336,11 +352,16 @@ class TelaImageRequest(TelaNoise):
             if not (self.match_ref_size and self.reference_asset_ids):
                 if not (512 <= self.width <= 2048 and 512 <= self.height <= 2048):
                     raise ValueError(f"{label} 单边尺寸范围 512～2048 px")
-                if self.width % 16 != 0 or self.height % 16 != 0:
-                    raise ValueError(f"{label} 宽高必须为 16 的倍数")
+                dim_step = 32 if is_qwen21 else 16
+                if self.width % dim_step != 0 or self.height % dim_step != 0:
+                    raise ValueError(f"{label} 宽高必须为 {dim_step} 的倍数")
             return self
 
         # MiniMax H3-Image (INT8 / INT4 W4A8)：支持 0~8 张 <Picture 1..8> 与 canvas/mask/facefix
+        if self.native_rgba:
+            raise ValueError(
+                "原生 RGBA 透明直出仅支持 Qwen-Image 2.1；H3-Image 请使用 remove_background"
+            )
         if self.match_ref_size:
             raise ValueError("跟随首图尺寸仅适用于 Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein")
         if (self.mask_asset_id or self.denoise < 1.0) and not self.canvas_asset_id:
@@ -754,6 +775,13 @@ class PromptEnhanceRequest(BaseModel):
     ref_video_count: int = Field(default=0, ge=0, le=4, description="已上传的参考视频数量。")
     ref_audio_count: int = Field(default=0, ge=0, le=4, description="已上传的参考音频数量。")
     remove_background: bool = Field(default=False, description="是否开启透明通道自动抠图。")
+    native_rgba: bool = Field(
+        default=False, description="是否开启 Qwen-Image 2.1 原生 RGBA 透明直出。"
+    )
+    has_canvas: bool = Field(default=False, description="是否已上传局部重绘/图生图底图 (Canvas)。")
+    has_mask: bool = Field(default=False, description="是否已涂抹遮罩进行局部重绘 (Inpainting)。")
+    denoise: float | None = Field(default=None, gt=0.0, le=1.0, description="局部重绘去噪强度。")
+    facefix: bool = Field(default=False, description="是否开启 FaceFix 局部高清精修。")
     recipe: dict[str, Any] | None = Field(
         default=None,
         description="当前选中的 Tela 模型配方字典。",

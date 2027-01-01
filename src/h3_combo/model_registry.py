@@ -122,7 +122,7 @@ MODEL_REGISTRY: tuple[ModelRegistryEntry, ...] = (
         bundle_id="flux3_klein",
         description=(
             "SDNQ 4-bit 轻量常驻内存模型（免 HF_TOKEN · 6.19 GiB · 峰值显存 8.5 GiB），"
-            "16 步摄影质感文生图 + 1–8 张参考图无遮罩编辑"
+            "16 步 FBCache 加速摄影生图 + 1–8 张参考图无遮罩编辑（image 1..8）+ 实时草图预览"
         ),
         hf_repo_id=DEFAULT_FLUX3_KLEIN_REPO,
         pipeline_class="ModularPipeline",
@@ -141,8 +141,8 @@ MODEL_REGISTRY: tuple[ModelRegistryEntry, ...] = (
         recipe=QWEN_IMAGE_21_TURBO_DEFAULT,
         bundle_id="qwen_image_21_turbo",
         description=(
-            "SDNQ 4-bit 8 步 Turbo 模型（免 HF_TOKEN · 10.74 GiB · 含 Texture-Fix VAE），"
-            "强中英文海报排版 + 1–8 张参考图无遮罩精准编辑"
+            "SDNQ 4-bit 8 步 Turbo 模型（免 HF_TOKEN · 10.74 GiB · 64ch RGBA VAE），"
+            "原生 RGBA 透明直出 + 强中英文排版 + 1–8 图编辑（多图 <image1..8>）+ 实时草图预览"
         ),
         hf_repo_id=DEFAULT_QWEN_IMAGE_21_REPO,
         pipeline_class="QwenImage21Pipeline",

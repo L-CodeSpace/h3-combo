@@ -95,7 +95,7 @@ export function ConsoleHeader({
                 H3-Combo · Tela 创作台
               </h1>
               <p className="hidden text-[11px] text-muted-foreground sm:block">
-                π-H3 1.5 视频 · H3-Image · Ideogram 4.6
+                π-H3 1.5 视频 · H3-Image · FLUX 3 · Qwen 2.1 · Ideogram 4.6
               </p>
             </div>
           </div>

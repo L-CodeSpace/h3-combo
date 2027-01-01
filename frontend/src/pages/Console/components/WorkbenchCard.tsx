@@ -159,6 +159,7 @@ export function WorkbenchCard({
     snapback: true,
     matchRefSize: false,
     removeBackground: false,
+    nativeRgba: false,
     mattingModel: "ben2",
     refFiles: [],
     canvasFile: null,
@@ -288,12 +289,17 @@ export function WorkbenchCard({
     () =>
       telaImage.refFiles.map((file, idx) => ({
         id: `ideogram-ref-${idx}-${file.name}-${file.size}`,
-        tag: `<Picture ${idx + 1}>`,
+        tag:
+          telaImage.modelFamily === "qwen-image-2.1-turbo"
+            ? `<image${idx + 1}>`
+            : telaImage.modelFamily === "flux-3-klein"
+              ? `image ${idx + 1}`
+              : `<Picture ${idx + 1}>`,
         filename: file.name,
         kind: "image" as const,
         file,
       })),
-    [telaImage.refFiles]
+    [telaImage.refFiles, telaImage.modelFamily]
   );
 
   const resolveCachedArtifactZeroUpload = useCallback(
@@ -495,7 +501,9 @@ export function WorkbenchCard({
       }));
       return curFam === "tela-image" || curFam === "ideogram-4.6"
         ? `<Picture ${nextIdx}>`
-        : `第 ${nextIdx} 张参考图`;
+        : curFam === "qwen-image-2.1-turbo"
+          ? `<image${nextIdx}>`
+          : `image ${nextIdx}`;
     },
     [resolveCachedArtifactZeroUpload]
   );
@@ -838,6 +846,16 @@ export function WorkbenchCard({
                 : 6,
           ref_image_count: telaImage.refFiles.length,
           remove_background: telaImage.removeBackground,
+          native_rgba:
+            telaImage.modelFamily === "qwen-image-2.1-turbo" &&
+            telaImage.nativeRgba,
+          has_canvas: telaImage.canvasFile !== null,
+          has_mask:
+            telaImage.canvasFile !== null && telaImage.maskFile !== null,
+          denoise: telaImage.canvasFile !== null ? telaImage.denoise : null,
+          facefix: Boolean(
+            telaImage.canvasFile && telaImage.maskFile && telaImage.facefix
+          ),
           recipe: effectiveImageRecipe ? { ...effectiveImageRecipe } : null,
           visual_inputs: visualInputs,
         },
@@ -868,31 +886,50 @@ export function WorkbenchCard({
         const isImgInt4 = model.model_id === "tela-image-w4a8";
         const parsedImg = readImageRecipe(model.recipe);
         setActiveTab("image_tela");
-        setTelaImage((prev) => ({
-          ...prev,
-          modelFamily: isIdeogram
-            ? "ideogram-4.6"
-            : isQwen21
-              ? "qwen-image-2.1-turbo"
-              : isFlux3
-                ? "flux-3-klein"
-                : "tela-image",
-          imageQuant:
-            isIdeogram || isDiffusers
-              ? prev.imageQuant
-              : isImgInt4
-                ? "int4"
-                : "int8",
-          steps:
-            isIdeogram || isDiffusers ? (parsedImg?.steps ?? prev.steps) : null,
-          snapback: isIdeogram
-            ? parsedImg?.snapback !== "off"
-            : prev.snapback,
-          mode:
-            !isIdeogram && !isDiffusers && parsedImg ? "custom" : prev.mode,
-          custom:
-            !isIdeogram && !isDiffusers && parsedImg ? parsedImg : prev.custom,
-        }));
+        setTelaImage((prev) => {
+          const nextStep = isIdeogram || isFlux3 ? 16 : 32;
+          const nextMin = isDiffusers ? 512 : 256;
+          const nextMax = isIdeogram ? 4096 : isDiffusers ? 2048 : 3552;
+          const snap = (v: number) =>
+            Math.min(
+              nextMax,
+              Math.max(nextMin, Math.round(v / nextStep) * nextStep)
+            );
+          return {
+            ...prev,
+            modelFamily: isIdeogram
+              ? "ideogram-4.6"
+              : isQwen21
+                ? "qwen-image-2.1-turbo"
+                : isFlux3
+                  ? "flux-3-klein"
+                  : "tela-image",
+            width: snap(prev.width),
+            height: snap(prev.height),
+            nativeRgba: isQwen21 ? prev.nativeRgba : false,
+            removeBackground:
+              !isQwen21 && prev.nativeRgba ? true : prev.removeBackground,
+            imageQuant:
+              isIdeogram || isDiffusers
+                ? prev.imageQuant
+                : isImgInt4
+                  ? "int4"
+                  : "int8",
+            steps:
+              isIdeogram || isDiffusers
+                ? (parsedImg?.steps ?? prev.steps)
+                : null,
+            snapback: isIdeogram
+              ? parsedImg?.snapback !== "off"
+              : prev.snapback,
+            mode:
+              !isIdeogram && !isDiffusers && parsedImg ? "custom" : prev.mode,
+            custom:
+              !isIdeogram && !isDiffusers && parsedImg
+                ? parsedImg
+                : prev.custom,
+          };
+        });
       } else {
         const parsedVid = readTelaRecipe(model.recipe);
         const isRemake =

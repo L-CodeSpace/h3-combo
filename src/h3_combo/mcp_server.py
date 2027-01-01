@@ -152,6 +152,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
                         "Run inline ONNX cutout after generation to also produce transparent PNG."
                     ),
                 },
+                "native_rgba": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Qwen-Image 2.1 only: enable native 64ch RGBA transparent PNG output "
+                        "(preserves translucent edges without post-hoc ONNX matting)."
+                    ),
+                },
                 "matting_model": {
                     "type": "string",
                     "enum": ["ben2", "birefnet"],
@@ -609,6 +617,7 @@ _IMAGE_FORWARD_KEYS = (
     "dynamic_prompts",
     "dynamic_prompt_mode",
     "remove_background",
+    "native_rgba",
     "matting_model",
     "reference_asset_ids",
     "match_ref_size",

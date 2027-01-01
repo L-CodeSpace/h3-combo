@@ -135,7 +135,7 @@ interface ReferencedTagInfo {
   totalAvailableOfKind: number;
 }
 
-const TAG_REGEX = /<(Picture|Video|Audio)\s+(\d+)>/g;
+const TAG_REGEX = /<(Picture|Video|Audio)\s+(\d+)>|<(image)(\d+)>/g;
 
 function prefixToKind(prefix: TagPrefix): MentionMediaKind {
   if (prefix === "Picture") return "image";
@@ -161,15 +161,26 @@ function parsePromptSegments(text: string): ParsedSegment[] {
         raw: text.slice(lastIndex, match.index),
       });
     }
-    const prefix = match[1] as TagPrefix;
-    const num = Number.parseInt(match[2] ?? "0", 10);
-    segments.push({
-      type: "tag",
-      raw: match[0],
-      tagKey: `<${prefix} ${num}>`,
-      prefix,
-      index: num,
-    });
+    if (match[1]) {
+      const prefix = match[1] as TagPrefix;
+      const num = Number.parseInt(match[2] ?? "0", 10);
+      segments.push({
+        type: "tag",
+        raw: match[0],
+        tagKey: `<${prefix} ${num}>`,
+        prefix,
+        index: num,
+      });
+    } else {
+      const num = Number.parseInt(match[4] ?? "0", 10);
+      segments.push({
+        type: "tag",
+        raw: match[0],
+        tagKey: `<image${num}>`,
+        prefix: "Picture",
+        index: num,
+      });
+    }
     lastIndex = match.index + match[0].length;
     match = TAG_REGEX.exec(text);
   }

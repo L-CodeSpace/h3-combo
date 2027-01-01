@@ -922,6 +922,10 @@ export type PromptEnhanceRequest = {
    */
   "audio_mode"?: ((("auto" | "generate" | "forced" | "none") & string) | null);
   /**
+   * 局部重绘去噪强度。
+   */
+  "denoise"?: (number | null);
+  /**
    * 目标视频时长（秒）。
    */
   "duration_sec"?: (number | null);
@@ -929,6 +933,10 @@ export type PromptEnhanceRequest = {
    * @maxLength 2000
    */
   "existing_negative_prompt"?: string;
+  /**
+   * 是否开启 FaceFix 局部高清精修。
+   */
+  "facefix"?: boolean;
   /**
    * 当前工作台选中的功能 ID。
    */
@@ -938,6 +946,10 @@ export type PromptEnhanceRequest = {
    */
   "generate_audio"?: (boolean | null);
   /**
+   * 是否已上传局部重绘/图生图底图 (Canvas)。
+   */
+  "has_canvas"?: boolean;
+  /**
    * 是否已上传首帧参考图。
    */
   "has_first_frame"?: boolean;
@@ -945,6 +957,10 @@ export type PromptEnhanceRequest = {
    * 是否已上传尾帧参考图。
    */
   "has_last_frame"?: boolean;
+  /**
+   * 是否已涂抹遮罩进行局部重绘 (Inpainting)。
+   */
+  "has_mask"?: boolean;
   /**
    * 目标画幅高度（像素）。
    */
@@ -957,6 +973,10 @@ export type PromptEnhanceRequest = {
    * 目标创作大类。
    */
   "mode"?: (("image_t2i" | "image_edit" | "video_gen" | "video_edit") & string);
+  /**
+   * 是否开启 Qwen-Image 2.1 原生 RGBA 透明直出。
+   */
+  "native_rgba"?: boolean;
   /**
    * 待润色的原始提示词。
    * @minLength 1
@@ -1499,6 +1519,10 @@ export type TelaImageRequest = {
    * 透明通道抠图引擎：ben2（默认极速 213MB）或 birefnet（发丝/半透明精细 897MB）。
    */
   "matting_model"?: (("ben2" | "birefnet") & string);
+  /**
+   * 仅 Qwen-Image 2.1 支持：开启原生 64ch RGBA 透明背景直出（自动注入官方透明触发短语并直接输出真 RGBA PNG，保留半透明细节，免二次 ONNX 抠图）。
+   */
+  "native_rgba"?: boolean;
   /**
    * 正向提示词（支持 Dynamic Prompts 动态模板，模板最长 16000 字符，单条展开后须在 1～4000 字符内）。语法支持：{A|B|C} 随机/顺序选项、{|空分支}、权重 {3::A|1::B}、多选与范围 {2$$A|B|C} / {1-3$$、$$A|B|C}、任意嵌套与转义（\{ \} \| \\）；不含 | 与 $$ 的 {text} 原样保留。
    * @minLength 1

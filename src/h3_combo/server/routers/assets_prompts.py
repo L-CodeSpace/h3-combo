@@ -282,6 +282,11 @@ def enhance_prompt(
         ref_video_count=body.ref_video_count,
         ref_audio_count=body.ref_audio_count,
         remove_background=body.remove_background,
+        native_rgba=body.native_rgba,
+        has_canvas=body.has_canvas,
+        has_mask=body.has_mask,
+        denoise=body.denoise,
+        facefix=body.facefix,
         recipe=body.recipe,
         visual_labels=tuple(item.label for item in body.visual_inputs),
     )

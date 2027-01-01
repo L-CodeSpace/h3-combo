@@ -201,6 +201,9 @@ def submit_tela_images(
                         "mask_invert": body.mask_invert,
                         "facefix": body.facefix,
                         "remove_background": body.remove_background,
+                        "native_rgba": bool(
+                            body.native_rgba and recipe.model == "qwen-image-2.1-turbo"
+                        ),
                         "matting_model": body.matting_model,
                     },
                 )

@@ -1006,9 +1006,19 @@ class _WorkerState:
 
         model_key = str(req["model"])
         repo_id = str(req["repo_id"])
-        prompt = str(req["prompt"])
+        raw_prompt = str(req["prompt"]).strip()
+        native_rgba = bool(req.get("native_rgba")) and model_key == "qwen-image-2.1-turbo"
+        prompt = raw_prompt
+        if native_rgba:
+            low = raw_prompt.lower()
+            if "rgba" not in low and "alpha channel" not in low:
+                prompt = (
+                    f"This is an RGBA image with transparency. {raw_prompt}. "
+                    "The image has alpha channel and the background is transparent."
+                )
         width = int(req.get("width", 1024))
         height = int(req.get("height", 1024))
+        dim_step = 32 if model_key == "qwen-image-2.1-turbo" else 16
         default_steps = {
             "qwen-image-2.1-turbo": 8,
             "flux-3-klein": 16,
@@ -1022,15 +1032,20 @@ class _WorkerState:
             p = Path(str(raw_p))
             if p.is_file():
                 with Image.open(p) as im:
-                    ref_images.append(im.convert("RGB"))
+                    # Qwen-Image 2.1 原生支持 64ch RGBA 透明图层编辑，保留参考图 Alpha 通道
+                    has_alpha = im.mode in ("RGBA", "LA") or "transparency" in im.info
+                    if model_key == "qwen-image-2.1-turbo" and has_alpha:
+                        ref_images.append(im.convert("RGBA"))
+                    else:
+                        ref_images.append(im.convert("RGB"))
 
         if (width <= 0 or height <= 0) and ref_images:
             rw, rh = ref_images[0].size
-            width = _snap_dim(rw)
-            height = _snap_dim(rh)
+            width = _snap_dim(rw, step=dim_step)
+            height = _snap_dim(rh, step=dim_step)
         else:
-            width = _snap_dim(width or 1024)
-            height = _snap_dim(height or 1024)
+            width = _snap_dim(width or 1024, step=dim_step)
+            height = _snap_dim(height or 1024, step=dim_step)
 
         entry, load_s, resumed_from_park = self.ensure_loaded(model_key, repo_id, total_steps=steps)
         pipe = entry.pipe
@@ -1046,13 +1061,14 @@ class _WorkerState:
 
         label = _MODEL_LABELS.get(model_key, model_key)
         ref_tag = f" · {len(ref_images)} 张参考图编辑" if ref_images else ""
+        rgba_tag = " · 原生 RGBA 透明" if native_rgba else ""
         _emit(
             {
                 "event": "progress",
                 "step": 0,
                 "total_steps": steps,
                 "fraction": 0.2,
-                "message": f"{label} 开始去噪（{width}×{height} · {steps} 步{ref_tag}）…",
+                "message": f"{label} 开始去噪（{width}×{height} · {steps} 步{ref_tag}{rgba_tag}）…",
             }
         )
 
@@ -1211,8 +1227,10 @@ class _WorkerState:
                 "message": "正在编码并保存 PNG 图像…",
             }
         )
+        out_img = images[0]
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        images[0].save(output_path, format="PNG")
+        out_img.save(output_path, format="PNG")
+        out_mode = str(getattr(out_img, "mode", "RGB"))
         elapsed_s = round(time.perf_counter() - t_infer, 3)
 
         vram_peak_gb = 0.0
@@ -1230,6 +1248,8 @@ class _WorkerState:
             diagnostics.append("triton_mm=dit_only")
         if entry.fbcache_threshold is not None:
             diagnostics.append(f"fbcache={entry.fbcache_threshold:.2f}")
+        if native_rgba:
+            diagnostics.append(f"native_rgba={out_mode}")
         if prompt_cache_hit:
             diagnostics.append("prompt_embed_cache=hit")
         if hook_state["preview_frames"] > 0:
@@ -1245,6 +1265,8 @@ class _WorkerState:
             "model": model_key,
             "repo_id": repo_id,
             "cache_hit": prompt_cache_hit,
+            "native_rgba": native_rgba,
+            "image_mode": out_mode,
             "load_s": load_s,
             "elapsed_s": elapsed_s,
             "total_s": round(load_s + elapsed_s, 3),

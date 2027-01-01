@@ -52,6 +52,11 @@ class PromptCallContext:
     ref_video_count: int = 0
     ref_audio_count: int = 0
     remove_background: bool = False
+    native_rgba: bool = False
+    has_canvas: bool = False
+    has_mask: bool = False
+    denoise: float | None = None
+    facefix: bool = False
     recipe: dict[str, Any] | None = None
     visual_labels: tuple[str, ...] = ()
 
@@ -70,15 +75,28 @@ def _derive_target_model(ctx: PromptCallContext) -> str:
         return explicit
     recipe_model = str((ctx.recipe or {}).get("model") or "")
     if recipe_model == "qwen-image-2.1-turbo":
+        ref_rule = (
+            "use exact tags <image1>, <image2>, ... to refer to multiple reference images"
+            if ctx.ref_image_count >= 2
+            else (
+                "refer to the single reference image naturally without <image1> tags"
+                if ctx.ref_image_count == 1
+                else "supports native 64ch RGBA transparent output when native_rgba=true"
+            )
+        )
         return (
-            "Qwen-Image-2.1-Turbo (bilingual Chinese/English typography & mask-free "
-            "multi-reference image editing)"
+            f"Qwen-Image-2.1-Turbo (bilingual Chinese/English typography, native RGBA & "
+            f"mask-free editing; {ref_rule})"
         )
     if recipe_model == "flux-3-klein":
-        return (
-            "FLUX 3 Image Klein (write a rich, detailed full-scene photographic caption "
-            "describing subject, lighting, camera, and edits directly)"
+        ref_rule = (
+            "refer to reference images as image 1, image 2, ... and explicitly state both "
+            "what changes and what stays preserved"
+            if ctx.ref_image_count > 0
+            else "write a rich, detailed photographic scene caption describing subject, "
+            "lighting, composition, and camera"
         )
+        return f"FLUX 3 Image Klein ({ref_rule})"
     if ctx.feature_id == FeatureId.IMAGE_IDEOGRAM or ctx.mode == "image_edit":
         return "Ideogram 4.6 dev"
     if ctx.feature_id == FeatureId.IMAGE_T2I or ctx.mode == "image_t2i":
@@ -232,6 +250,26 @@ def _build_enhance_messages(
         params["generate_audio"] = ctx.generate_audio
     if ctx.remove_background:
         params["remove_background"] = True
+    if ctx.native_rgba:
+        params["native_rgba"] = True
+        params["native_rgba_hint"] = (
+            "Target model outputs native RGBA transparency; describe an isolated subject "
+            "with clean alpha edges and transparent background."
+        )
+    if ctx.has_canvas:
+        params["inpainting"] = {
+            "has_canvas": True,
+            "has_mask": ctx.has_mask,
+            **({"denoise": ctx.denoise} if ctx.denoise is not None else {}),
+            **({"facefix": True} if ctx.facefix else {}),
+            "hint": (
+                "Describe ONLY the desired content inside the masked region while matching "
+                "the untouched canvas lighting, grain, and seamless boundary."
+                if ctx.has_mask
+                else "Describe the targeted img2img edits while preserving the base canvas "
+                "layout and identity."
+            ),
+        }
 
     references: dict[str, Any] = {}
     if ctx.has_first_frame:

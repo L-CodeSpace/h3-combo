@@ -778,6 +778,7 @@ class DiffusersSubprocessSession:
         variation_seed: int | None = None,
         variation_strength: int = 0,
         reference_paths: tuple[Path, ...] = (),
+        native_rgba: bool = False,
     ) -> dict[str, Any]:
         """调用隔离 Diffusers 子进程生成/编辑单张 PNG，支持小模型内存热切换与随时强杀取消。"""
         if cancel.is_set():
@@ -862,6 +863,8 @@ class DiffusersSubprocessSession:
         }
         if reference_paths:
             req["reference_paths"] = [str(p) for p in reference_paths]
+        if native_rgba:
+            req["native_rgba"] = True
         try:
             proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
             proc.stdin.flush()

@@ -55,13 +55,29 @@ def render_mock_tela(
         raise InterruptedError("Mock Tela 任务已取消")
 
     if isinstance(recipe, ImageRecipe):
-        canvas = Image.new("RGB", (min(width, 1024), min(height, 1024)), color=(28, 36, 56))
-        draw = ImageDraw.Draw(canvas)
-        draw.rectangle(
-            [12, 12, canvas.width - 12, canvas.height - 12], outline=(110, 175, 255), width=3
-        )
-        draw.text((28, 28), f"Mock Tela: {recipe.model}", fill=(240, 248, 255))
-        draw.text((28, 56), prompt_preview[:80], fill=(195, 220, 255))
+        use_native_rgba = bool(payload.get("native_rgba"))
+        if use_native_rgba:
+            canvas = Image.new("RGBA", (min(width, 1024), min(height, 1024)), color=(0, 0, 0, 0))
+            draw = ImageDraw.Draw(canvas)
+            draw.rounded_rectangle(
+                [24, 24, canvas.width - 24, canvas.height - 24],
+                radius=28,
+                fill=(38, 62, 104, 235),
+                outline=(110, 210, 255, 255),
+                width=4,
+            )
+            draw.text((40, 44), f"Mock Native RGBA: {recipe.model}", fill=(240, 248, 255, 255))
+            draw.text((40, 72), prompt_preview[:80], fill=(195, 225, 255, 255))
+        else:
+            canvas = Image.new("RGB", (min(width, 1024), min(height, 1024)), color=(28, 36, 56))
+            draw = ImageDraw.Draw(canvas)
+            draw.rectangle(
+                [12, 12, canvas.width - 12, canvas.height - 12],
+                outline=(110, 175, 255),
+                width=3,
+            )
+            draw.text((28, 28), f"Mock Tela: {recipe.model}", fill=(240, 248, 255))
+            draw.text((28, 56), prompt_preview[:80], fill=(195, 220, 255))
         meta = build_artifact_metadata(
             job_id=job_id,
             feature_id=feature_id.value,
@@ -73,6 +89,7 @@ def render_mock_tela(
             "width": canvas.width,
             "height": canvas.height,
             "format": "png",
+            "mode": canvas.mode,
         }
     else:
         frame = Image.new("RGB", (min(width, 640), min(height, 384)), color=(24, 42, 68))

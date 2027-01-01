@@ -106,6 +106,7 @@ export interface TelaImageDraft extends NoiseDraft {
   snapback: boolean;
   matchRefSize: boolean;
   removeBackground: boolean;
+  nativeRgba: boolean;
   mattingModel: MattingModelId;
   refFiles: File[];
   canvasFile: File | null;
@@ -182,6 +183,7 @@ export function TelaImageTab({
     snapback,
     matchRefSize,
     removeBackground,
+    nativeRgba,
     mattingModel,
     refFiles,
     canvasFile,
@@ -243,6 +245,18 @@ export function TelaImageTab({
   const supportsInpaint = isH3Image || isIdeogram;
   const usesPictureTags = isH3Image || isIdeogram;
   const maxRefCount = isIdeogram ? 4 : 8;
+  const formatRefTag = (idx: number): string => {
+    if (usesPictureTags) return `<Picture ${idx + 1}>`;
+    if (isQwen21) return `<image${idx + 1}>`;
+    return `image ${idx + 1}`;
+  };
+  const refTagSyntaxHint = usesPictureTags
+    ? `<Picture 1..${maxRefCount}>`
+    : isQwen21
+      ? "多图 <image1..8>"
+      : "image 1..8";
+  const effectiveNativeRgba = isQwen21 && nativeRgba;
+  const transparentEnabled = removeBackground || effectiveNativeRgba;
   const queue = system?.queue;
   const pixels = width * height;
   const canSpark = Boolean(
@@ -325,11 +339,12 @@ export function TelaImageTab({
     }
   } else if (isDiffusers) {
     const label = isQwen21 ? "Qwen-Image 2.1" : "FLUX 3 Klein";
+    const dimStep = isQwen21 ? DIMENSION_STEP : IDEOGRAM_DIMENSION_STEP;
     if (!(supportsRefEditing && matchRefSize && hasRefs)) {
       if (width < 512 || height < 512 || width > 2048 || height > 2048) {
         problem = `${label} 单边尺寸范围 512～2048 px`;
-      } else if (width % 16 !== 0 || height % 16 !== 0) {
-        problem = `${label} 宽高必须为 16 的倍数`;
+      } else if (width % dimStep !== 0 || height % dimStep !== 0) {
+        problem = `${label} 宽高必须为 ${dimStep} 的倍数`;
       }
     }
     if (!problem) {
@@ -349,10 +364,11 @@ export function TelaImageTab({
 
   function switchFamily(nextFamily: ImageModelFamily) {
     if (nextFamily === modelFamily) return;
-    const nextIsDiffusers =
-      nextFamily === "qwen-image-2.1-turbo" || nextFamily === "flux-3-klein";
+    const nextIsQwen = nextFamily === "qwen-image-2.1-turbo";
+    const nextIsFlux = nextFamily === "flux-3-klein";
+    const nextIsDiffusers = nextIsQwen || nextIsFlux;
     const nextStep =
-      nextFamily === "ideogram-4.6" || nextIsDiffusers
+      nextFamily === "ideogram-4.6" || nextIsFlux
         ? IDEOGRAM_DIMENSION_STEP
         : DIMENSION_STEP;
     const nextMin = nextIsDiffusers ? 512 : 256;
@@ -369,6 +385,9 @@ export function TelaImageTab({
         ? 0
         : draft.strength;
     const nextMaxRefs = nextFamily === "ideogram-4.6" ? 4 : 8;
+    const nextNativeRgba = nextIsQwen ? draft.nativeRgba : false;
+    const nextRemoveBg =
+      !nextIsQwen && draft.nativeRgba ? true : draft.removeBackground;
     onChange({
       ...draft,
       modelFamily: nextFamily,
@@ -376,6 +395,8 @@ export function TelaImageTab({
       height: nextH,
       steps: null,
       strength: nextStrength,
+      nativeRgba: nextNativeRgba,
+      removeBackground: nextRemoveBg,
       refFiles:
         nextFamily === "ideogram-4.6"
           ? draft.refFiles.slice(0, nextMaxRefs)
@@ -519,7 +540,8 @@ export function TelaImageTab({
           mask_feather: maskAssetId ? maskFeather : 8,
           mask_invert: maskAssetId ? maskInvert : false,
           facefix: Boolean(canvasAssetId && maskAssetId && facefix),
-          remove_background: removeBackground,
+          remove_background: effectiveNativeRgba ? false : removeBackground,
+          native_rgba: effectiveNativeRgba,
           matting_model: mattingModel,
           dynamic_prompts: draft.dynamicPrompts,
           dynamic_prompt_mode: draft.dynamicPromptMode,
@@ -534,8 +556,9 @@ export function TelaImageTab({
           height: useMatchRef ? 0 : height,
           steps: effectiveSteps,
           match_ref_size: useMatchRef,
-          remove_background: removeBackground,
-          matting_model: removeBackground ? mattingModel : undefined,
+          remove_background: effectiveNativeRgba ? false : removeBackground,
+          matting_model:
+            !effectiveNativeRgba && removeBackground ? mattingModel : undefined,
           ref_count: refAssetIds.length,
           has_canvas: canvasAssetId !== null,
           has_mask: maskAssetId !== null,
@@ -693,7 +716,7 @@ export function TelaImageTab({
                 </span>
               </div>
               <span className="text-[11px] text-muted-foreground">
-                轻量常驻内存 · 16 步写实摄影 + 1–8 图无遮罩精准编辑（~2s 秒切）
+                轻量常驻内存 · 16 步 FBCache 写实摄影 · 1–8 图编辑 + 实时草图预览
               </span>
             </button>
 
@@ -711,11 +734,11 @@ export function TelaImageTab({
               <div className="flex w-full items-center justify-between gap-2">
                 <span className="text-sm font-semibold">Qwen-Image 2.1</span>
                 <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
-                  免 Token · 4-bit · 10.7G
+                  免 Token · 原生 RGBA · 10.7G
                 </span>
               </div>
               <span className="text-[11px] text-muted-foreground">
-                8 步 Turbo + Texture-Fix VAE · 强中英文排版 + 1–8 图编辑（~2.5s 秒切）
+                8 步 64ch 原生透明直出 · 强中英文排版 · 1–8 图编辑 + 实时草图预览
               </span>
             </button>
 
@@ -747,12 +770,12 @@ export function TelaImageTab({
               <Info className="mt-0.5 size-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
               <div className="space-y-0.5">
                 <p className="font-medium">
-                  轻量 4-bit 内存热停泊池（可与轻量 Tela INT4 视频共存，约 2–3 秒切回）
+                  轻量 4-bit 内存热停泊池（已开启 FBCache / 提示词缓存与实时去噪草图预览）
                 </p>
                 <p className="text-[10px] opacity-85">
                   {isFlux3
-                    ? "默认拉取 OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit（免 HF_TOKEN，仅 6.19 GiB）；支持文生图与 1–8 张参考图无遮罩编辑，Ctrl+V 可直接粘贴截图作为参考图。"
-                    : "默认拉取 SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256（免 HF_TOKEN，10.74 GiB，含 Texture-Fix VAE）；8 步直出，原生支持文生图、中英文排版与 1–8 张参考图编辑。"}
+                    ? "OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit（免 HF_TOKEN · 6.19 GiB）；多图修图请用 image 1 / image 2 并说明「修改项 + 保留项」，Ctrl+V 可直接粘贴截图。"
+                    : "SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit（免 HF_TOKEN · 10.74 GiB · 64ch RGBA VAE）；支持原生透明 PNG 直出与透明参考图编辑，多图请用 <image1> / <image2>（单图直接自然语言描述）。"}
                 </p>
               </div>
             </div>
@@ -886,7 +909,7 @@ export function TelaImageTab({
                     {`参考图片（可选 · 最多 ${maxRefCount} 张，上传后自动进入多图无遮罩编辑/融合）`}
                   </label>
                   <span className="shrink-0 text-[11px] text-muted-foreground/80">
-                    {`最多 ${maxRefCount} 张${usesPictureTags ? ` · <Picture 1..${maxRefCount}>` : ""} · 支持 Ctrl+V 粘贴`}
+                    {`最多 ${maxRefCount} 张 · ${refTagSyntaxHint} · 支持 Ctrl+V 粘贴`}
                   </span>
                 </div>
 
@@ -956,7 +979,7 @@ export function TelaImageTab({
                   {refPreviews.length > 0 && (
                     <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
                       {refPreviews.map((item, idx) => {
-                        const tag = `<Picture ${idx + 1}>`;
+                        const tag = formatRefTag(idx);
                         const isBeingDragged = draggedRefIdx === idx;
                         const isDropTarget =
                           dragOverRefIdx === idx &&
@@ -1062,7 +1085,7 @@ export function TelaImageTab({
                                       disabled={idx === 0}
                                       onClick={() => reorderRefFiles(idx, idx - 1)}
                                       aria-label={`将 ${tag} 前移`}
-                                      title={`前移为 <Picture ${idx}>`}
+                                      title={`前移为 ${formatRefTag(idx - 1)}`}
                                       className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-30"
                                     >
                                       <ArrowLeft className="size-3" />
@@ -1072,7 +1095,7 @@ export function TelaImageTab({
                                       disabled={idx === refPreviews.length - 1}
                                       onClick={() => reorderRefFiles(idx, idx + 1)}
                                       aria-label={`将 ${tag} 后移`}
-                                      title={`后移为 <Picture ${idx + 2}>`}
+                                      title={`后移为 ${formatRefTag(idx + 1)}`}
                                       className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-30"
                                     >
                                       <ArrowRight className="size-3" />
@@ -1089,11 +1112,7 @@ export function TelaImageTab({
                 </div>
 
                 <RecentReferencesBar
-                  hint={
-                    usesPictureTags
-                      ? "点击追加为下一张 <Picture N>"
-                      : "点击追加为下一张参考图"
-                  }
+                  hint={`点击追加为下一张参考图（${refTagSyntaxHint}）`}
                   onPick={async (item, rawFile) => {
                     if (refFiles.length >= maxRefCount) {
                       toast.warning(`当前模型最多支持 ${maxRefCount} 张参考图`);
@@ -1104,9 +1123,7 @@ export function TelaImageTab({
                       : rawFile;
                     updateRefFiles([...refFiles, file].slice(0, maxRefCount));
                     toast.success(
-                      usesPictureTags
-                        ? `已填入最近参考图作为 <Picture ${refFiles.length + 1}>`
-                        : `已加入第 ${refFiles.length + 1} 张参考图`
+                      `已加入最近参考图作为 ${formatRefTag(refFiles.length)}`
                     );
                   }}
                 />
@@ -1335,16 +1352,44 @@ export function TelaImageTab({
             </details>
           )}
 
-          {isIdeogram && (
-            <IdeogramQuickTemplates
-              currentPrompt={draft.prompt}
-              refCount={refFiles.length}
-              onApplyPrompt={(nextPrompt, label) => {
-                onChange({ ...draft, prompt: nextPrompt });
-                toast.success(`已插入「${label}」修图模板`);
-              }}
-            />
+          {isDiffusers && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/15 px-3 py-2 text-[11px] text-muted-foreground">
+              <span className="flex items-center gap-1.5">
+                <Paintbrush className="size-3.5 text-primary/80" />
+                <span>
+                  当前模型采用无遮罩自然语言局部编辑；如需画笔涂抹遮罩与 FaceFix 精修，可切换 H3-Image。
+                </span>
+              </span>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => switchFamily("tela-image")}
+              >
+                切换 H3-Image 涂抹重绘
+              </Button>
+            </div>
           )}
+
+          <IdeogramQuickTemplates
+            modelFamily={modelFamily}
+            currentPrompt={draft.prompt}
+            refCount={refFiles.length}
+            onApplyPrompt={(nextPrompt, label, options) => {
+              onChange({
+                ...draft,
+                prompt: nextPrompt,
+                ...(options?.enableNativeRgba && isQwen21
+                  ? { nativeRgba: true, removeBackground: false }
+                  : {}),
+              });
+              toast.success(
+                options?.enableNativeRgba && isQwen21
+                  ? `已插入「${label}」并开启原生 RGBA 透明直出`
+                  : `已插入「${label}」快捷模板`
+              );
+            }}
+          />
 
           <PromptMentionTextarea
             id="tela-image-prompt-ideogram"
@@ -1356,7 +1401,9 @@ export function TelaImageTab({
                 : hasRefs
                   ? usesPictureTags
                     ? `参考融合 / 编辑指令（输入 @ 引用历史图片，支持 <Picture 1..${maxRefCount}>）`
-                    : "无遮罩编辑指令（输入 @ 引用历史生成图，直接描述需要修改或融合的内容）"
+                    : isQwen21
+                      ? "无遮罩编辑指令（单图直接自然描述；多图请用 <image1>、<image2>，支持保留透明参考图 Alpha）"
+                      : "无遮罩编辑指令（输入 @ 引用历史图，多图用 image 1、image 2 并写明修改项与保留项）"
                   : isIdeogram
                     ? "画面与文字排版描述（输入 @ 可引用历史图片进入修图，文字请用双引号括起）"
                     : "画面描述或修图指令（输入 @ 引用历史图片，Ctrl+V 可直接粘贴参考截图）"
@@ -1368,8 +1415,12 @@ export function TelaImageTab({
                 ? "例如：将涂抹区域改为戴着复古金丝眼镜的自然微笑面孔，与原图光线和皮肤质感完全一致…"
                 : hasRefs
                   ? usesPictureTags
-                    ? '例如：将 <Picture 1> 中人物的外套改为焦糖色羊绒大衣，背景保持不变…'
-                    : "例如：把第一张参考图中的人物换上深海军蓝羊毛大衣，置于黄昏雨后的东京街头，保持人物五官与自然光影一致…"
+                    ? "例如：将 <Picture 1> 中人物的外套改为焦糖色羊绒大衣，背景保持不变…"
+                    : isQwen21
+                      ? refFiles.length >= 2
+                        ? "例如：将 <image1> 中的主体人物放入 <image2> 的雨夜东京街头，保持人物五官与光线一致…"
+                        : "例如：将图片中人物的外套换成深海军蓝羊毛大衣，背景与光线保持不变…"
+                      : "例如：保留 image 1 中人物五官、姿态与背景不变，将外套替换为深焦糖色羊毛大衣…"
                   : isFlux3
                     ? "例如：电影级自然光摄影，透明棱纹玻璃杯里的冰抹茶拿铁放在阳光洒满的洞石桌面上，浅景深，85mm 镜头…（Ctrl+V 可直接粘贴参考图）"
                     : '例如：极简咖啡馆复古海报，居中粗体无衬线文字 "MORNING ROAST"，暖木质感与自然窗光…（输入 @ 可引用历史图片）'
@@ -1380,7 +1431,7 @@ export function TelaImageTab({
             uploadedItems={ideogramUploadedMentions}
             cachedItems={cachedImageMentions}
             onSelectCached={onSelectCachedForIdeogram}
-            enableTagHighlight={usesPictureTags}
+            enableTagHighlight={usesPictureTags || isQwen21}
           />
 
           <DynamicPromptBar
@@ -1405,7 +1456,7 @@ export function TelaImageTab({
             width={width}
             height={height}
             step={
-              isIdeogram || isDiffusers
+              isIdeogram || isFlux3
                 ? IDEOGRAM_DIMENSION_STEP
                 : DIMENSION_STEP
             }
@@ -1441,26 +1492,76 @@ export function TelaImageTab({
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
                 <Eraser className="size-3.5 text-primary" />
-                <span>输出透明背景（RGBA PNG）</span>
+                <span>
+                  {isQwen21
+                    ? "输出透明背景（原生 RGBA / 抠图）"
+                    : "输出透明背景（RGBA PNG）"}
+                </span>
               </span>
               <Switch
                 size="sm"
                 aria-label="输出透明背景"
-                checked={removeBackground}
-                onCheckedChange={(checked) =>
-                  onChange({ ...draft, removeBackground: checked })
-                }
+                checked={transparentEnabled}
+                onCheckedChange={(checked) => {
+                  if (!checked) {
+                    onChange({
+                      ...draft,
+                      removeBackground: false,
+                      nativeRgba: false,
+                    });
+                  } else if (isQwen21) {
+                    onChange({
+                      ...draft,
+                      nativeRgba: true,
+                      removeBackground: false,
+                    });
+                  } else {
+                    onChange({
+                      ...draft,
+                      removeBackground: true,
+                      nativeRgba: false,
+                    });
+                  }
+                }}
               />
             </div>
-            {removeBackground && (
+            {transparentEnabled && (
               <div className="space-y-1.5 pt-0.5">
-                <div className="grid grid-cols-2 gap-1.5">
+                <div
+                  className={`grid gap-1.5 ${isQwen21 ? "grid-cols-3" : "grid-cols-2"}`}
+                >
+                  {isQwen21 && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={effectiveNativeRgba ? "default" : "outline"}
+                      onClick={() =>
+                        onChange({
+                          ...draft,
+                          nativeRgba: true,
+                          removeBackground: false,
+                        })
+                      }
+                      className="h-7 text-[11px]"
+                    >
+                      原生 RGBA · 推荐
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     size="xs"
-                    variant={mattingModel === "ben2" ? "default" : "outline"}
+                    variant={
+                      !effectiveNativeRgba && mattingModel === "ben2"
+                        ? "default"
+                        : "outline"
+                    }
                     onClick={() =>
-                      onChange({ ...draft, mattingModel: "ben2" })
+                      onChange({
+                        ...draft,
+                        nativeRgba: false,
+                        removeBackground: true,
+                        mattingModel: "ben2",
+                      })
                     }
                     className="h-7 text-[11px]"
                   >
@@ -1470,10 +1571,17 @@ export function TelaImageTab({
                     type="button"
                     size="xs"
                     variant={
-                      mattingModel === "birefnet" ? "default" : "outline"
+                      !effectiveNativeRgba && mattingModel === "birefnet"
+                        ? "default"
+                        : "outline"
                     }
                     onClick={() =>
-                      onChange({ ...draft, mattingModel: "birefnet" })
+                      onChange({
+                        ...draft,
+                        nativeRgba: false,
+                        removeBackground: true,
+                        mattingModel: "birefnet",
+                      })
                     }
                     className="h-7 text-[11px]"
                   >
@@ -1481,7 +1589,9 @@ export function TelaImageTab({
                   </Button>
                 </div>
                 <p className="text-[10px] text-muted-foreground">
-                  ONNX CPU 独立抠图，不抢占 Tela 显存，出图同时保留原图与透明 PNG。
+                  {effectiveNativeRgba
+                    ? "Qwen-Image 2.1 64 通道 RGBA VAE 原生直出透明通道（保留半透明玻璃/光晕/发丝，无需二次抠图）。"
+                    : "ONNX CPU 独立抠图，不抢占显存，出图同时保留原图与透明 PNG。"}
                 </p>
               </div>
             )}

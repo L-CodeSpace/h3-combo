@@ -366,6 +366,7 @@ class VramPriorityJobQueue:
             "has_canvas",
             "has_mask",
             "remove_background",
+            "native_rgba",
             "matting_model",
             "remake_pins",
             "denoise",
@@ -1800,10 +1801,32 @@ class VramPriorityJobQueue:
         matting_model_raw = str(rec.payload.get("matting_model") or "ben2")
         matting_model: MattingModelId = "birefnet" if matting_model_raw == "birefnet" else "ben2"
 
+        def _png_has_transparency(png_path: Path) -> bool:
+            try:
+                with Image.open(png_path) as im:
+                    if im.mode not in ("RGBA", "LA"):
+                        return False
+                    alpha = im.getchannel("A")
+                    extrema = alpha.getextrema()
+                    return (
+                        isinstance(extrema, tuple)
+                        and len(extrema) == 2
+                        and isinstance(extrema[0], (int, float))
+                        and extrema[0] < 250
+                    )
+            except Exception:
+                return False
+
         def _maybe_run_matting(
             base_metrics: dict[str, Any], base_outputs: list[Path]
         ) -> list[Path]:
             if not want_matting or not output.is_file():
+                return base_outputs
+            if _png_has_transparency(output):
+                base_metrics["matting_skipped"] = "already_transparent"
+                notify(
+                    "产物已包含原生透明通道（RGBA），跳过重复 ONNX 抠图。", 0.98, rec.total_steps
+                )
                 return base_outputs
             notify(f"正在 ONNX 透明抠图（{matting_model.upper()} · CPU）…", 0.96, rec.total_steps)
             transparent_path = rec.output_dir / "output_transparent.png"
@@ -1850,6 +1873,7 @@ class VramPriorityJobQueue:
                 want_matting
                 and output.is_file()
                 and not rec.cancel_event.is_set()
+                and not _png_has_transparency(output)
                 and self._handoff_async_matting(rec, outputs, output, matting_model)
             ):
                 return
@@ -1937,6 +1961,7 @@ class VramPriorityJobQueue:
                     variation_seed=rec.payload.get("variation_seed"),
                     variation_strength=int(rec.payload.get("variation_strength", 0)),
                     reference_paths=ref_paths,
+                    native_rgba=bool(rec.payload.get("native_rgba")),
                 )
             else:
                 # 切回纯 Tela：轻量 W4A8/Ideogram 优先将小模型热停泊到 CPU RAM（2~3s 切回），
@@ -2033,6 +2058,7 @@ class VramPriorityJobQueue:
             want_matting
             and output.is_file()
             and not rec.cancel_event.is_set()
+            and not _png_has_transparency(output)
             and self._handoff_async_matting(rec, base_outputs, output, matting_model)
         ):
             return
