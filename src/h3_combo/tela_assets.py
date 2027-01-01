@@ -904,7 +904,10 @@ def _inspect_hf_repo_cache(
                 seen_inodes: set[tuple[int, int]] = set()
                 total_sz = 0
                 weight_files = 0
-                has_index = (snap_dir / "model_index.json").is_file()
+                has_index = (
+                    (snap_dir / "model_index.json").is_file()
+                    or (snap_dir / "modular_model_index.json").is_file()
+                )
                 for p in snap_dir.rglob("*"):
                     if not p.is_file():
                         continue
