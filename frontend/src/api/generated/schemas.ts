@@ -437,9 +437,9 @@ export type ImageRecipe = {
   "attention"?: (("dense" | "spark") & string);
   "canvas"?: (("native" | "min-4mp") & string);
   "cleanup"?: (("raw" | "flat") & string);
-  "decoder"?: (("h3-image-fp16" | "flux2-vae" | "z-image-vae" | "krea2-vae" | "qwen21-vae" | "flux3-vae") & string);
-  "encoder"?: (("text-w4a8" | "qwen3vl-8b-int8" | "qwen3-4b" | "qwen3vl-4b-fp8" | "qwen3vl-8b-sdnq4" | "qwen3vl-4b-sdnq4") & string);
-  "model"?: (("tela-image" | "tela-image-w4a8" | "ideogram-4.6" | "z-image-turbo" | "krea-2-turbo" | "qwen-image-2.1-turbo" | "flux-3-klein") & string);
+  "decoder"?: (("h3-image-fp16" | "ostris-vae" | "flux2-vae" | "qwen21-vae" | "flux3-vae") & string);
+  "encoder"?: (("text-w4a8" | "qwen3vl-8b-int8" | "qwen3vl-8b-sdnq4" | "qwen3vl-4b-sdnq4") & string);
+  "model"?: (("tela-image" | "tela-image-w4a8" | "ideogram-4.6" | "qwen-image-2.1-turbo" | "flux-3-klein") & string);
   "snapback"?: (("on" | "off") & string);
   "spectral"?: (("off" | "on") & string);
   /**
@@ -875,7 +875,7 @@ export type ModelResidencyItem = {
    */
   "total_gib": number;
   "transition": (("reuse" | "park_resume" | "lora_switch" | "backbone_switch" | "cold_ideogram" | "cold_h3" | "cold_diffusers") & string);
-  "video_mode"?: ((("t2v" | "fl2va" | "ref2va" | "remake") & string) | null);
+  "video_mode"?: ((("t2v" | "fl2va" | "ref2va" | "remake" | "extend" | "dub") & string) | null);
 };
 
 /**
@@ -1001,9 +1001,9 @@ export type PromptEnhanceRequest = {
    */
   "target_model"?: string;
   /**
-   * 视频创作子模式（t2v / fl2va / ref2va / remake）。
+   * 视频创作子模式（t2v / fl2va / ref2va / remake / extend / dub）。
    */
-  "video_mode"?: ((("t2v" | "fl2va" | "ref2va" | "remake") & string) | null);
+  "video_mode"?: ((("t2v" | "fl2va" | "ref2va" | "remake" | "extend" | "dub") & string) | null);
   /**
    * @maxItems 4
    */
@@ -1183,7 +1183,7 @@ export type QueueEstimateRequest = {
   "remove_background"?: boolean;
   "steps"?: (number | null);
   "tab": (("image_tela" | "tela") & string);
-  "video_mode"?: ((("t2v" | "fl2va" | "ref2va" | "remake") & string) | null);
+  "video_mode"?: ((("t2v" | "fl2va" | "ref2va" | "remake" | "extend" | "dub") & string) | null);
   /**
    * @minimum 0.0
    * @maximum 8192.0
@@ -1268,11 +1268,9 @@ export type RecipeCatalog = {
   "image_ideogram"?: ImageRecipe;
   "image_int4_balanced"?: ImageRecipe;
   "image_int4_quality"?: ImageRecipe;
-  "image_krea2_turbo"?: ImageRecipe;
   "image_quality"?: ImageRecipe;
   "image_qwen_image_21_turbo"?: ImageRecipe;
   "image_spark_min_pixels"?: number;
-  "image_z_image_turbo"?: ImageRecipe;
   "labels"?: {
   [key: string]: string;
 };
@@ -1368,7 +1366,7 @@ export type ResidentModelInfo = {
   /**
    * 视频模型对应的创作模式。
    */
-  "video_mode"?: ((("t2v" | "fl2va" | "ref2va" | "remake") & string) | null);
+  "video_mode"?: ((("t2v" | "fl2va" | "ref2va" | "remake" | "extend" | "dub") & string) | null);
 };
 
 export type ResourceSnapshot = {
@@ -1448,10 +1446,20 @@ export type SystemStatusResponse = {
  */
 export type TelaImageRequest = {
   /**
+   * 可选（H3-Image / Ideogram 4.6）：局部重绘或图生图底图 asset_id（--canvas）。
+   */
+  "canvas_asset_id"?: (string | null);
+  /**
    * @minimum 1.0
    * @maximum 10.0
    */
   "count"?: number;
+  /**
+   * 可选（配合 canvas_asset_id）：去噪重绘强度（0 < d <= 1.0，推荐 0.55～0.85）。
+   * @maximum 1.0
+   * @exclusiveMinimum 0.0
+   */
+  "denoise"?: number;
   /**
    * 动态提示词展开策略：random（默认，按种子独立随机抽取并在批内最多重试 16 次去重）或 combinatorial（按出现顺序惰性遍历笛卡尔积组合）。
    */
@@ -1461,10 +1469,28 @@ export type TelaImageRequest = {
    */
   "dynamic_prompts"?: boolean;
   /**
+   * 是否开启 Tela FaceFix 局部高精裁切修复（需同时提供 canvas 与 mask）。
+   */
+  "facefix"?: boolean;
+  /**
    * @minimum 256.0
    * @maximum 4736.0
    */
   "height"?: number;
+  /**
+   * 可选（H3-Image / Ideogram 4.6）：黑白/灰度重绘遮罩 asset_id（白=重绘，黑=保留，需配合 canvas_asset_id）。
+   */
+  "mask_asset_id"?: (string | null);
+  /**
+   * 遮罩边缘羽化像素半径（0～64，默认 8）。
+   * @minimum 0.0
+   * @maximum 64.0
+   */
+  "mask_feather"?: number;
+  /**
+   * 是否反选遮罩区域（:invert）。
+   */
+  "mask_invert"?: boolean;
   /**
    * 附带参考图时生效（Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein）：输出尺寸自动对齐第一张参考图。
    */
@@ -1481,7 +1507,7 @@ export type TelaImageRequest = {
   "prompt": string;
   "recipe"?: (ImageRecipe | null);
   /**
-   * 参考图片 asset_id：Ideogram 4.6 支持 1～4 张（--snapback）；Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张无遮罩参考编辑。
+   * 参考图片 asset_id：MiniMax H3-Image / Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张（H3-Image 用 <Picture 1..8>）；Ideogram 4.6 支持 1～4 张（--snapback）。
    * @maxItems 8
    */
   "reference_asset_ids"?: Array<string>;
@@ -1554,11 +1580,25 @@ export type TelaVideoRequest = {
    */
   "audio_mode"?: (("auto" | "generate" | "forced" | "none") & string);
   /**
+   * 可选（t2v / ref2va）：视频局部重绘或 FaceFix 底视频 asset_id（--canvas）。
+   */
+  "canvas_video_asset_id"?: (string | null);
+  /**
    * 单次批量生成条数（1～4）。
    * @minimum 1.0
    * @maximum 4.0
    */
   "count"?: number;
+  /**
+   * 可选（配合 canvas_video_asset_id）：视频重绘去噪强度（0 < d <= 1.0）。
+   * @maximum 1.0
+   * @exclusiveMinimum 0.0
+   */
+  "denoise"?: number;
+  /**
+   * 仅 dub 模式：必填待配音的源视频 asset_id（--dub，无损保留原视频流）。
+   */
+  "dub_video_asset_id"?: (string | null);
   /**
    * 视频时长（3～15 秒）。
    * @minimum 3.0
@@ -1574,6 +1614,22 @@ export type TelaVideoRequest = {
    */
   "dynamic_prompts"?: boolean;
   /**
+   * 仅 extend 模式：衔接位置 tail（从结尾往后续写）或 head（向前补写）。
+   */
+  "extend_anchor"?: (("tail" | "head") & string);
+  /**
+   * 仅 extend 模式：是否启用平滑衔接边界（:soft）。
+   */
+  "extend_soft"?: boolean;
+  /**
+   * 仅 extend 模式：必填待续写的源视频 asset_id（--extend）。
+   */
+  "extend_video_asset_id"?: (string | null);
+  /**
+   * 是否开启视频 FaceFix 高精局部裁切修复（需同时提供 canvas_video 与 mask）。
+   */
+  "facefix"?: boolean;
+  /**
    * 仅 fl2va 模式：必填首帧图片 asset_id。
    */
   "first_frame_asset_id"?: (string | null);
@@ -1587,9 +1643,23 @@ export type TelaVideoRequest = {
    */
   "last_frame_asset_id"?: (string | null);
   /**
-   * 视频创作模式：t2v（文生视频）、fl2va（首尾帧图生）、ref2va（多图与视频参考）、remake（Viggle 角色换人/编辑）。
+   * 可选（配合 canvas_video_asset_id）：视频重绘遮罩 PNG/MP4 asset_id（--mask）。
    */
-  "mode"?: (("t2v" | "fl2va" | "ref2va" | "remake") & string);
+  "mask_asset_id"?: (string | null);
+  /**
+   * 遮罩边缘羽化像素半径（0～64，默认 8）。
+   * @minimum 0.0
+   * @maximum 64.0
+   */
+  "mask_feather"?: number;
+  /**
+   * 是否反选遮罩区域（:invert）。
+   */
+  "mask_invert"?: boolean;
+  /**
+   * 视频创作模式：t2v（文生视频）、fl2va（首尾帧图生）、ref2va（多图与视频参考）、remake（Viggle 角色换人/编辑）、extend（视音频无缝续写）、dub（无损视频 AI 配音）。
+   */
+  "mode"?: (("t2v" | "fl2va" | "ref2va" | "remake" | "extend" | "dub") & string);
   /**
    * 正向提示词（支持 Dynamic Prompts 动态模板，模板最长 16000 字符，单条展开后须在 1～4000 字符内）。语法支持：{A|B|C} 随机/顺序选项、{|空分支}、权重 {3::A|1::B}、多选与范围 {2$$A|B|C} / {1-3$$、$$A|B|C}、任意嵌套与转义（\{ \} \| \\）；不含 | 与 $$ 的 {text} 原样保留。 Ref2VA 模式可用 <Picture 1..8>、<Video 1..4>、<Audio 1..4> 指向对应参考素材。
    * @minLength 1

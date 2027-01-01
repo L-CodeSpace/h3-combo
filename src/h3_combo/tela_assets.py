@@ -390,6 +390,12 @@ IMAGE = Weight(
 IMAGE_VAE = Weight(
     IMAGE.repo, IMAGE.revision, "vae/minimax_h3_image_vae_fp16.safetensors", 1168505312
 )
+OSTRIS_IMAGE_VAE = Weight(
+    "ostris/ostris_h3_image_vae",
+    "98d01c458011fb20f48c27a81ec260729daf4a3f",
+    "ostris_h3_image_vae_fp16.safetensors",
+    1168505512,
+)
 
 # Ideogram 4.6 dev (9.3B INT8-ConvRot + Qwen3-VL-8B INT8 + Flux.2 32-ch VAE，门控仓库需 HF_TOKEN)
 IDEOGRAM_REPO = "ideogram-ai/Ideogram-4.6-dev-Comfy"

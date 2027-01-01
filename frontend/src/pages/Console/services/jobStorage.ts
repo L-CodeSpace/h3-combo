@@ -60,32 +60,6 @@ export function readImageRecipe(value: unknown): ImageRecipe | undefined {
       snapback: raw.snapback === "off" ? "off" : "on",
     };
   }
-  if (model === "z-image-turbo") {
-    return {
-      model: "z-image-turbo",
-      encoder: "qwen3-4b",
-      attention: "dense",
-      spectral: "off",
-      decoder: "z-image-vae",
-      canvas: "native",
-      cleanup: "raw",
-      steps: typeof raw.steps === "number" ? raw.steps : 9,
-      snapback: "off",
-    };
-  }
-  if (model === "krea-2-turbo") {
-    return {
-      model: "krea-2-turbo",
-      encoder: "qwen3vl-4b-fp8",
-      attention: "dense",
-      spectral: "off",
-      decoder: "krea2-vae",
-      canvas: "native",
-      cleanup: "raw",
-      steps: typeof raw.steps === "number" ? raw.steps : 8,
-      snapback: "off",
-    };
-  }
   if (model === "qwen-image-2.1-turbo") {
     return {
       model: "qwen-image-2.1-turbo",
@@ -112,9 +86,24 @@ export function readImageRecipe(value: unknown): ImageRecipe | undefined {
       snapback: "off",
     };
   }
+  // 历史缓存中已移除的旧 Diffusers 模型自动回退到 MiniMax H3-Image
+  if (model === "z-image-turbo" || model === "krea-2-turbo") {
+    return {
+      model: "tela-image",
+      encoder: "text-w4a8",
+      attention: "dense",
+      spectral: "off",
+      decoder: "h3-image-fp16",
+      canvas: "native",
+      cleanup: "raw",
+      steps: 6,
+      snapback: "on",
+    };
+  }
   const {
     attention,
     spectral,
+    decoder = "h3-image-fp16",
     canvas = "native",
     cleanup = "raw",
   } = raw;
@@ -130,7 +119,7 @@ export function readImageRecipe(value: unknown): ImageRecipe | undefined {
       encoder: "text-w4a8",
       attention,
       spectral,
-      decoder: "h3-image-fp16",
+      decoder: decoder === "ostris-vae" ? "ostris-vae" : "h3-image-fp16",
       canvas,
       cleanup,
       steps: 6,
@@ -230,9 +219,20 @@ function parseParams(value: unknown): StoredJobParams | undefined {
     r.video_mode === "t2v" ||
     r.video_mode === "fl2va" ||
     r.video_mode === "ref2va" ||
-    r.video_mode === "remake"
+    r.video_mode === "remake" ||
+    r.video_mode === "extend" ||
+    r.video_mode === "dub"
   ) {
     params.video_mode = r.video_mode;
+  }
+  if (typeof r.has_canvas === "boolean") params.has_canvas = r.has_canvas;
+  if (typeof r.has_mask === "boolean") params.has_mask = r.has_mask;
+  if (typeof r.denoise === "number" && Number.isFinite(r.denoise)) {
+    params.denoise = r.denoise;
+  }
+  if (typeof r.facefix === "boolean") params.facefix = r.facefix;
+  if (r.extend_anchor === "tail" || r.extend_anchor === "head") {
+    params.extend_anchor = r.extend_anchor;
   }
   if (typeof r.remake_pins === "string" && r.remake_pins.trim()) {
     params.remake_pins = r.remake_pins.trim();

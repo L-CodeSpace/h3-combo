@@ -219,8 +219,8 @@ class TelaImageRequest(TelaNoise):
         default=(),
         max_length=8,
         description=(
-            "参考图片 asset_id：Ideogram 4.6 支持 1～4 张（--snapback）；"
-            "Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张无遮罩参考编辑。"
+            "参考图片 asset_id：MiniMax H3-Image / Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张"
+            "（H3-Image 用 <Picture 1..8>）；Ideogram 4.6 支持 1～4 张（--snapback）。"
         ),
     )
     match_ref_size: bool = Field(
@@ -229,6 +229,38 @@ class TelaImageRequest(TelaNoise):
             "附带参考图时生效（Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein）："
             "输出尺寸自动对齐第一张参考图。"
         ),
+    )
+    canvas_asset_id: str | None = Field(
+        default=None,
+        description="可选（H3-Image / Ideogram 4.6）：局部重绘或图生图底图 asset_id（--canvas）。",
+    )
+    mask_asset_id: str | None = Field(
+        default=None,
+        description=(
+            "可选（H3-Image / Ideogram 4.6）：黑白/灰度重绘遮罩 asset_id（白=重绘，黑=保留，"
+            "需配合 canvas_asset_id）。"
+        ),
+    )
+    denoise: float = Field(
+        default=1.0,
+        gt=0.0,
+        le=1.0,
+        description="可选（配合 canvas_asset_id）：去噪重绘强度（0 < d <= 1.0，推荐 0.55～0.85）。",
+    )
+    mask_feather: int = Field(
+        default=8,
+        ge=0,
+        le=64,
+        strict=True,
+        description="遮罩边缘羽化像素半径（0～64，默认 8）。",
+    )
+    mask_invert: bool = Field(
+        default=False,
+        description="是否反选遮罩区域（:invert）。",
+    )
+    facefix: bool = Field(
+        default=False,
+        description="是否开启 Tela FaceFix 局部高精裁切修复（需同时提供 canvas 与 mask）。",
     )
     remove_background: bool = Field(
         default=False,
@@ -264,10 +296,16 @@ class TelaImageRequest(TelaNoise):
                 raise ValueError("Ideogram 4.6 步数范围 4～24")
             if 0 < self.variation_strength < 100:
                 raise ValueError("Ideogram 4.6 暂不支持中间 SLERP 随机度，请选择 0% 或 100%")
+            if (self.mask_asset_id or self.denoise < 1.0) and not self.canvas_asset_id:
+                raise ValueError("使用遮罩或去噪强度 < 1.0 时必须提供底图 canvas_asset_id")
+            if self.facefix and not (self.canvas_asset_id and self.mask_asset_id):
+                raise ValueError(
+                    "开启 FaceFix 必须同时提供底图 canvas_asset_id 与遮罩 mask_asset_id"
+                )
             if self.match_ref_size:
                 if not self.reference_asset_ids:
                     raise ValueError("跟随首图尺寸需要先上传至少 1 张参考图")
-            else:
+            elif not self.canvas_asset_id:
                 if self.width > 4096 or self.height > 4096:
                     raise ValueError("Ideogram 4.6 单边尺寸范围 256～4096 px")
                 if self.width % 16 != 0 or self.height % 16 != 0:
@@ -276,35 +314,19 @@ class TelaImageRequest(TelaNoise):
                     raise ValueError("Ideogram 4.6 长宽比不能超过 6:1")
             return self
 
-        if recipe.model in (
-            "z-image-turbo",
-            "krea-2-turbo",
-            "qwen-image-2.1-turbo",
-            "flux-3-klein",
-        ):
-            labels = {
-                "z-image-turbo": "Z-Image Turbo",
-                "krea-2-turbo": "Krea-2 Turbo",
-                "qwen-image-2.1-turbo": "Qwen-Image 2.1",
-                "flux-3-klein": "FLUX 3 Klein",
-            }
-            label = labels[recipe.model]
-            supports_refs = recipe.model in ("qwen-image-2.1-turbo", "flux-3-klein")
-            max_steps = 50 if supports_refs else 16
+        if recipe.model in ("qwen-image-2.1-turbo", "flux-3-klein"):
+            label = "Qwen-Image 2.1" if recipe.model == "qwen-image-2.1-turbo" else "FLUX 3 Klein"
             if 0 < self.variation_strength < 100:
                 raise ValueError(f"{label} 暂不支持中间 SLERP 随机度，请选择 0% 或 100%")
-            if not supports_refs:
-                if self.reference_asset_ids:
-                    raise ValueError(f"{label} 为纯文生图模型，不支持参考图输入")
-                if self.match_ref_size:
-                    raise ValueError(
-                        "跟随首图尺寸仅适用于支持参考图的模型"
-                        "（Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein）"
-                    )
-            elif self.match_ref_size and not self.reference_asset_ids:
+            if self.canvas_asset_id or self.mask_asset_id or self.facefix or self.denoise < 1.0:
+                raise ValueError(
+                    f"{label} 采用无遮罩指令编辑，请直接上传参考图（reference_asset_ids），"
+                    "勿传 canvas/mask/facefix"
+                )
+            if self.match_ref_size and not self.reference_asset_ids:
                 raise ValueError("跟随首图尺寸需要先上传至少 1 张参考图")
-            if self.steps is not None and not (4 <= self.steps <= max_steps):
-                raise ValueError(f"{label} 步数范围 4～{max_steps}")
+            if self.steps is not None and not (4 <= self.steps <= 50):
+                raise ValueError(f"{label} 步数范围 4～50")
             if not (self.match_ref_size and self.reference_asset_ids):
                 if not (512 <= self.width <= 2048 and 512 <= self.height <= 2048):
                     raise ValueError(f"{label} 单边尺寸范围 512～2048 px")
@@ -312,21 +334,23 @@ class TelaImageRequest(TelaNoise):
                     raise ValueError(f"{label} 宽高必须为 16 的倍数")
             return self
 
-        if self.reference_asset_ids:
-            raise ValueError(
-                "多图参考编辑仅适用于 Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein，请切换图像模型"
-            )
+        # MiniMax H3-Image (INT8 / INT4 W4A8)：支持 0~8 张 <Picture 1..8> 与 canvas/mask/facefix
         if self.match_ref_size:
             raise ValueError("跟随首图尺寸仅适用于 Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein")
+        if (self.mask_asset_id or self.denoise < 1.0) and not self.canvas_asset_id:
+            raise ValueError("使用遮罩或去噪强度 < 1.0 时必须提供底图 canvas_asset_id")
+        if self.facefix and not (self.canvas_asset_id and self.mask_asset_id):
+            raise ValueError("开启 FaceFix 必须同时提供底图 canvas_asset_id 与遮罩 mask_asset_id")
         if self.steps is not None and self.steps != 6:
             raise ValueError("MiniMax H3-Image 固定使用 6 步 PDD 调度")
-        if self.width % 32 != 0 or self.height % 32 != 0:
-            raise ValueError("MiniMax H3-Image 宽高必须为 32 的倍数")
-        pixels = self.width * self.height
-        if pixels > 3552 * 4736:
-            raise ValueError("Tela H3-Image 最大支持 16.82 MP")
-        if pixels < IMAGE_SPARK_MIN_PIXELS and recipe.attention == "spark":
-            raise ValueError("图像不足 17 个稀疏块，请使用 Dense 或增大尺寸")
+        if not self.canvas_asset_id:
+            if self.width % 32 != 0 or self.height % 32 != 0:
+                raise ValueError("MiniMax H3-Image 宽高必须为 32 的倍数")
+            pixels = self.width * self.height
+            if pixels > 3552 * 4736:
+                raise ValueError("Tela H3-Image 最大支持 16.82 MP")
+            if pixels < IMAGE_SPARK_MIN_PIXELS and recipe.attention == "spark":
+                raise ValueError("图像不足 17 个稀疏块，请使用 Dense 或增大尺寸")
         return self
 
 
@@ -355,11 +379,11 @@ class TelaVideoRequest(TelaNoise):
         default="random",
         description=_DYNAMIC_PROMPT_MODE_DOC,
     )
-    mode: Literal["t2v", "fl2va", "ref2va", "remake"] = Field(
+    mode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] = Field(
         default="t2v",
         description=(
-            "视频创作模式：t2v（文生视频）、fl2va（首尾帧图生）、"
-            "ref2va（多图与视频参考）、remake（Viggle 角色换人/编辑）。"
+            "视频创作模式：t2v（文生视频）、fl2va（首尾帧图生）、ref2va（多图与视频参考）、"
+            "remake（Viggle 角色换人/编辑）、extend（视音频无缝续写）、dub（无损视频 AI 配音）。"
         ),
     )
     recipe: VideoRecipe | None = Field(
@@ -415,6 +439,51 @@ class TelaVideoRequest(TelaNoise):
         max_length=4,
         description="仅 ref2va 模式：最多 4 段参考音频 asset_id（提示词用 <Audio 1..4> 引用）。",
     )
+    extend_video_asset_id: str | None = Field(
+        default=None,
+        description="仅 extend 模式：必填待续写的源视频 asset_id（--extend）。",
+    )
+    extend_anchor: Literal["tail", "head"] = Field(
+        default="tail",
+        description="仅 extend 模式：衔接位置 tail（从结尾往后续写）或 head（向前补写）。",
+    )
+    extend_soft: bool = Field(
+        default=True,
+        description="仅 extend 模式：是否启用平滑衔接边界（:soft）。",
+    )
+    dub_video_asset_id: str | None = Field(
+        default=None,
+        description="仅 dub 模式：必填待配音的源视频 asset_id（--dub，无损保留原视频流）。",
+    )
+    canvas_video_asset_id: str | None = Field(
+        default=None,
+        description="可选（t2v / ref2va）：视频局部重绘或 FaceFix 底视频 asset_id（--canvas）。",
+    )
+    mask_asset_id: str | None = Field(
+        default=None,
+        description="可选（配合 canvas_video_asset_id）：视频重绘遮罩 PNG/MP4 asset_id（--mask）。",
+    )
+    denoise: float = Field(
+        default=1.0,
+        gt=0.0,
+        le=1.0,
+        description="可选（配合 canvas_video_asset_id）：视频重绘去噪强度（0 < d <= 1.0）。",
+    )
+    mask_feather: int = Field(
+        default=8,
+        ge=0,
+        le=64,
+        strict=True,
+        description="遮罩边缘羽化像素半径（0～64，默认 8）。",
+    )
+    mask_invert: bool = Field(
+        default=False,
+        description="是否反选遮罩区域（:invert）。",
+    )
+    facefix: bool = Field(
+        default=False,
+        description="是否开启视频 FaceFix 高精局部裁切修复（需同时提供 canvas_video 与 mask）。",
+    )
     steps: int | None = Field(
         default=None, ge=1, le=32, strict=True, description="可选步数覆盖（留空使用配方默认步数）。"
     )
@@ -448,7 +517,35 @@ class TelaVideoRequest(TelaNoise):
         if recipe not in ALL_VIDEO_SUPPORTED:
             raise ValueError("仅支持兼容的 Tela 组合")
 
-        if self.mode == "remake":
+        if self.mode == "extend":
+            if recipe not in (*SUPPORTED, *REF2VA_SUPPORTED):
+                raise ValueError("视频续写模式请使用标准 H3 视频或 Ref2VA 配方")
+            if recipe.decoder == "dwd":
+                raise ValueError("视频续写模式不支持 DWD 免解码，请切换为 Video VAE（高质量档）")
+            if not self.extend_video_asset_id:
+                raise ValueError("视频续写模式必须上传待续写的源视频（extend_video_asset_id）")
+            if (
+                self.canvas_video_asset_id
+                or self.mask_asset_id
+                or self.facefix
+                or self.dub_video_asset_id
+            ):
+                raise ValueError("视频续写模式不能与局部重绘或配音参数混用")
+        elif self.mode == "dub":
+            if recipe not in (*SUPPORTED, *REF2VA_SUPPORTED):
+                raise ValueError("无损配音模式请使用标准 H3 视频或 Ref2VA 配方")
+            if recipe.decoder == "dwd":
+                raise ValueError("无损配音模式不支持 DWD 免解码，请切换为 Video VAE")
+            if not self.dub_video_asset_id:
+                raise ValueError("无损配音模式必须上传待配音的源视频（dub_video_asset_id）")
+            if (
+                self.canvas_video_asset_id
+                or self.mask_asset_id
+                or self.facefix
+                or self.extend_video_asset_id
+            ):
+                raise ValueError("无损配音模式不能与局部重绘或续写参数混用")
+        elif self.mode == "remake":
             if recipe not in VIGGLE_SUPPORTED:
                 raise ValueError(
                     "Viggle 角色换人/编辑模式必须使用 Viggle Remake 配方（Swap 或 Edit）"
@@ -485,6 +582,12 @@ class TelaVideoRequest(TelaNoise):
                 raise ValueError("文生视频模式不支持附带参考素材，请切换至对应模式")
             if self.audio_mode == "forced":
                 raise ValueError("保留原声（forced）仅适用于含参考视频或参考音频的 Ref2VA 模式")
+            if (self.mask_asset_id or self.denoise < 1.0) and not self.canvas_video_asset_id:
+                raise ValueError("使用遮罩或去噪强度 < 1.0 时必须提供底视频 canvas_video_asset_id")
+            if self.facefix and not (self.canvas_video_asset_id and self.mask_asset_id):
+                raise ValueError("开启 FaceFix 必须同时提供底视频 canvas_video_asset_id 与遮罩")
+            if self.canvas_video_asset_id and recipe.decoder == "dwd":
+                raise ValueError("视频局部重绘不支持 DWD 免解码，请切换为 Video VAE")
         elif self.mode == "fl2va":
             if recipe not in SUPPORTED:
                 raise ValueError("首尾帧图生模式请使用标准 FL2VA 配方（π-H3 1.5 / AnyFlow 2.0）")
@@ -513,10 +616,15 @@ class TelaVideoRequest(TelaNoise):
                 not self.reference_image_asset_ids
                 and not self.reference_video_asset_ids
                 and not self.reference_audio_asset_ids
+                and not self.canvas_video_asset_id
             ):
                 raise ValueError(
-                    "多图与视频参考模式需要至少上传 1 张参考图片、1 段参考视频或 1 段参考音频"
+                    "多图与视频参考模式至少需要 1 张参考图、1 段参考视频、1 段参考音频或底视频"
                 )
+            if (self.mask_asset_id or self.denoise < 1.0) and not self.canvas_video_asset_id:
+                raise ValueError("使用遮罩或去噪强度 < 1.0 时必须提供底视频 canvas_video_asset_id")
+            if self.facefix and not (self.canvas_video_asset_id and self.mask_asset_id):
+                raise ValueError("开启 FaceFix 必须同时提供底视频 canvas_video_asset_id 与遮罩")
             can_force_audio = (
                 len(self.reference_video_asset_ids) == 1
                 and len(self.reference_audio_asset_ids) == 0
@@ -621,9 +729,9 @@ class PromptEnhanceRequest(BaseModel):
         max_length=120,
         description="目标生成模型名称（省略时按功能与创作模式自动推导）。",
     )
-    video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = Field(
+    video_mode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] | None = Field(
         default=None,
-        description="视频创作子模式（t2v / fl2va / ref2va / remake）。",
+        description="视频创作子模式（t2v / fl2va / ref2va / remake / extend / dub）。",
     )
     width: int | None = Field(default=None, ge=64, le=8192, description="目标画幅宽度（像素）。")
     height: int | None = Field(default=None, ge=64, le=8192, description="目标画幅高度（像素）。")

@@ -3,7 +3,7 @@
   "info": {
     "title": "H3-Combo：纯 Tela 原生视频与图像创作引擎",
     "description": "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务（项目仓库：https://github.com/L-CodeSpace/h3-combo/ ）。\n\n> **AI Agent 快速接入**：直接读取 [`GET /llms.txt`](/llms.txt) 获取精简 Markdown 调用指南，读取 [`GET /tips.md`](/tips.md) 获取实测使用技巧与底层原因，读取 [`/openapi.json`](/openapi.json) 获取完整 Schema，或直接通过零额外依赖标准 MCP 服务 `h3-combo-mcp`（stdio JSON-RPC 2.0）接入。\n\n### 核心能力\n- **Tela 视频生成**（`POST /jobs/video/tela`，1～4 条批量；批量图生 `POST /jobs/batch-fl2va`，1～10 条）：支持文生视频 `t2v`（π-H3 1.5 / AnyFlow 2.0，支持 INT8 与 10.97 GiB W4A8 轻量秒切、DWD 与 Spark-Full）、首尾帧图生 `fl2va`（支持首尾同图循环）、多模态参考 `ref2va`（最多 8 张参考图 `<Picture 1..8>` + 4 段参考视频 `<Video 1..4>` + 4 段参考音频 `<Audio 1..4>`，支持 AnyFlow 2.0 / Singularity V3 电影动感 / Singularity W4A8 INT4 轻量 / Pika Flex / 32kHz 立体声）与 `remake`（Viggle Remake INT4 6 步角色换人与视频编辑，无损保留源视频原声）；支持去噪步实时低清草图预览（`preview_data_url`）与 `tela_cancel` 步边界热取消止损（保留驻留显存权重），以及零 PyTorch ONNX GPU RIFE 4.25 Lite 一键 48fps 插帧（`POST /jobs/{job_id}/artifacts/{filename}/interpolate`）与独立原生超分 SeedVR2 3B/7B ×2 / RelayVSR ×2/×4（`POST /jobs/{job_id}/artifacts/{filename}/upscale`）。\n- **Tela 图像生成**（`POST /jobs/image/tela`，1～10 张批量）：支持 MiniMax-H3-Image（INT8 / 10.97 GiB W4A8 轻量，最高 16.82 MP、6 步 PDD、SLERP 随机度）与 Ideogram 4.6 dev（精准文字排版与 1～4 张参考图 `--snapback` 编辑）。\n- **Dynamic Prompts（动态提示词）**：默认开启（`dynamic_prompts=true`），支持多行 `{A|B|C}`、空分支 `{|发光}`、权重 `{3::A|1::B}`、多选与范围 `{2$$A|B|C}` / `{1-3$$、$$A|B|C}`、任意嵌套与转义（`\\{` `\\}` `\\|` `\\\\`）。模板最长 `16000` 字符，单条展开后校验 `1..4000` 字符；批量生成逐条独立展开（`random` 批内去重 / `combinatorial` 顺序组合），`prompt_preview` 记录实际展开文本，`params_summary.dynamic_prompt_template` 保留原模板。\n- **零 PyTorch 透明通道 PNG 抠图与批量产物操作**：ONNX Runtime CPU/GPU 推理，支持 `ben2`（极速 213MB）与 `birefnet`（发丝精细 897MB）；生图可设 `remove_background=true` 自动附带透明 PNG（保留原图），支持单条去背景 `POST /jobs/{job_id}/artifacts/{filename}/remove-background`、批量去背景 `POST /jobs/batch-remove-background` 与批量 ZIP 打包下载 `POST /jobs/batch-zip`。\n- **结构化参数透传提示词润色（无硬编码 Skills）**：`POST /prompts/enhance` 直接将目标模型、模式、分辨率、步数、参考素材与配方以结构化 JSON 透传给润色模型，原生适配多模态参考图。\n- **参考素材归档、时间戳筛选与零上传复用**：`GET /artifacts` 与 `GET /jobs` 支持按 `job_id`、`started_after`/`started_before`（Unix 秒/毫秒或 ISO-8601）、`media_type`（`image`/`video`）与 `q` 组合检索；`POST /assets/from-artifact` 支持复用产物或归档参考素材。\n- **多槽热停泊显存池、120s 亲和排队与持久化 EMA 预估**：`GET /system/status` 返回 `queue.resident_model`（同家族直出免重载）与 `queue.estimated_queue_remaining_seconds`；`GET /system/models` 展示 10 个模型槽位的显存/内存热停泊/页缓存分布并支持空闲时一键 `warm_park` 预载至内存（约 3.5 秒秒切）；`GET /system/queue` 返回真实亲和执行顺位并自动脱敏其他用户隐私；`POST /system/queue/estimate` 提供提交前无副作用换模与排队预估；配合 `mincore(2)` 页缓存热度二阶亲和与 `timing_ema.json` 持久化耗时学习；`POST /system/tela/release` 支持热停泊归还显存（`mode=vram`）或彻底释放（`mode=full`）。\n\n### 身份隔离与请求头\n- **普通调用免登录**：不传 `X-H3-User-Id` 提交的任务归为公开产物（`owner_id=null`，所有访客可见且可删）；传入 `X-H3-User-Id` 则仅本人可见/可删。\n- **管理员密钥**：传入 `X-H3-Admin-Secret` 可查看/管理全部任务、采集资源并调用热更新接口（`POST /system/update`）。",
-    "version": "0.14.0"
+    "version": "0.15.0"
   },
   "paths": {
     "/system/queue": {
@@ -3938,8 +3938,6 @@
               "tela-image",
               "tela-image-w4a8",
               "ideogram-4.6",
-              "z-image-turbo",
-              "krea-2-turbo",
               "qwen-image-2.1-turbo",
               "flux-3-klein"
             ],
@@ -3951,8 +3949,6 @@
             "enum": [
               "text-w4a8",
               "qwen3vl-8b-int8",
-              "qwen3-4b",
-              "qwen3vl-4b-fp8",
               "qwen3vl-8b-sdnq4",
               "qwen3vl-4b-sdnq4"
             ],
@@ -3981,9 +3977,8 @@
             "type": "string",
             "enum": [
               "h3-image-fp16",
+              "ostris-vae",
               "flux2-vae",
-              "z-image-vae",
-              "krea2-vae",
               "qwen21-vae",
               "flux3-vae"
             ],
@@ -4901,7 +4896,9 @@
                   "t2v",
                   "fl2va",
                   "ref2va",
-                  "remake"
+                  "remake",
+                  "extend",
+                  "dub"
                 ]
               },
               {
@@ -5192,7 +5189,9 @@
                   "t2v",
                   "fl2va",
                   "ref2va",
-                  "remake"
+                  "remake",
+                  "extend",
+                  "dub"
                 ]
               },
               {
@@ -5200,7 +5199,7 @@
               }
             ],
             "title": "Video Mode",
-            "description": "视频创作子模式（t2v / fl2va / ref2va / remake）。"
+            "description": "视频创作子模式（t2v / fl2va / ref2va / remake / extend / dub）。"
           },
           "width": {
             "anyOf": [
@@ -5740,7 +5739,9 @@
                   "t2v",
                   "fl2va",
                   "ref2va",
-                  "remake"
+                  "remake",
+                  "extend",
+                  "dub"
                 ]
               },
               {
@@ -6187,34 +6188,6 @@
               "snapback": "on"
             }
           },
-          "image_z_image_turbo": {
-            "$ref": "#/components/schemas/ImageRecipe",
-            "default": {
-              "model": "z-image-turbo",
-              "encoder": "qwen3-4b",
-              "attention": "dense",
-              "spectral": "off",
-              "decoder": "z-image-vae",
-              "canvas": "native",
-              "cleanup": "raw",
-              "steps": 9,
-              "snapback": "off"
-            }
-          },
-          "image_krea2_turbo": {
-            "$ref": "#/components/schemas/ImageRecipe",
-            "default": {
-              "model": "krea-2-turbo",
-              "encoder": "qwen3vl-4b-fp8",
-              "attention": "dense",
-              "spectral": "off",
-              "decoder": "krea2-vae",
-              "canvas": "native",
-              "cleanup": "raw",
-              "steps": 8,
-              "snapback": "off"
-            }
-          },
           "image_qwen_image_21_turbo": {
             "$ref": "#/components/schemas/ImageRecipe",
             "default": {
@@ -6428,8 +6401,6 @@
               "tela-image": "Tela H3-Image INT8",
               "tela-image-w4a8": "Tela H3-Image W4A8 (轻量)",
               "ideogram-4.6": "Ideogram 4.6 INT8",
-              "z-image-turbo": "Z-Image Turbo (Diffusers · 6B)",
-              "krea-2-turbo": "Krea-2 Turbo FP8 (Diffusers · 12B)",
               "qwen-image-2.1-turbo": "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 10.7G)",
               "flux-3-klein": "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G)",
               "tela-int8": "Tela INT8",
@@ -6441,8 +6412,6 @@
               "tela-viggle-edit-w4a8": "Viggle 视频编辑 INT4",
               "text-w4a8": "32B W4A8",
               "qwen3vl-8b-int8": "Qwen3-VL 8B INT8",
-              "qwen3-4b": "Qwen3-4B",
-              "qwen3vl-4b-fp8": "Qwen3-VL 4B FP8",
               "qwen3vl-8b-sdnq4": "Qwen3-VL 8B SDNQ 4-bit",
               "qwen3vl-4b-sdnq4": "Qwen3-VL 4B SDNQ 4-bit",
               "piflow2": "π-H3 1.5 · 2 步",
@@ -6452,9 +6421,8 @@
               "pika6": "Pika Flex · 6 步",
               "viggle6": "Viggle Remake · 6 步",
               "h3-image-fp16": "H3 原版 FP16",
+              "ostris-vae": "Ostris 2D VAE (推荐)",
               "flux2-vae": "Flux.2 32ch VAE",
-              "z-image-vae": "Z-Image VAE",
-              "krea2-vae": "Krea-2 VAE",
               "qwen21-vae": "Qwen-Image 2.1 Texture-Fix VAE",
               "flux3-vae": "FLUX.3 32ch VAE",
               "native": "按输出尺寸生成",
@@ -6482,8 +6450,7 @@
             "default": {
               "Tela 0.6.3 · 量化/采样/稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#benchmarks",
               "Ideogram 4.6 dev (9.3B INT8)": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
-              "Z-Image Turbo (6B · Apache 2.0)": "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo",
-              "Krea-2 Turbo FP8 (12B · TorchAO 免 Token)": "https://huggingface.co/kavi-labs/Krea-2-Turbo-Diffusers-FP8",
+              "Ostris 2D Image VAE (免 Token)": "https://huggingface.co/ostris/ostris_h3_image_vae",
               "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 文生+多图编辑)": "https://huggingface.co/SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256",
               "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G 文生+多图编辑)": "https://huggingface.co/OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit",
               "MiniMax-H3 INT4 (W4A8 全家桶)": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",
@@ -6626,7 +6593,9 @@
                   "t2v",
                   "fl2va",
                   "ref2va",
-                  "remake"
+                  "remake",
+                  "extend",
+                  "dub"
                 ]
               },
               {
@@ -6911,13 +6880,65 @@
             "type": "array",
             "maxItems": 8,
             "title": "Reference Asset Ids",
-            "description": "参考图片 asset_id：Ideogram 4.6 支持 1～4 张（--snapback）；Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张无遮罩参考编辑。",
+            "description": "参考图片 asset_id：MiniMax H3-Image / Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张（H3-Image 用 <Picture 1..8>）；Ideogram 4.6 支持 1～4 张（--snapback）。",
             "default": []
           },
           "match_ref_size": {
             "type": "boolean",
             "title": "Match Ref Size",
             "description": "附带参考图时生效（Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein）：输出尺寸自动对齐第一张参考图。",
+            "default": false
+          },
+          "canvas_asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Canvas Asset Id",
+            "description": "可选（H3-Image / Ideogram 4.6）：局部重绘或图生图底图 asset_id（--canvas）。"
+          },
+          "mask_asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mask Asset Id",
+            "description": "可选（H3-Image / Ideogram 4.6）：黑白/灰度重绘遮罩 asset_id（白=重绘，黑=保留，需配合 canvas_asset_id）。"
+          },
+          "denoise": {
+            "type": "number",
+            "maximum": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Denoise",
+            "description": "可选（配合 canvas_asset_id）：去噪重绘强度（0 < d <= 1.0，推荐 0.55～0.85）。",
+            "default": 1.0
+          },
+          "mask_feather": {
+            "type": "integer",
+            "maximum": 64.0,
+            "minimum": 0.0,
+            "title": "Mask Feather",
+            "description": "遮罩边缘羽化像素半径（0～64，默认 8）。",
+            "default": 8
+          },
+          "mask_invert": {
+            "type": "boolean",
+            "title": "Mask Invert",
+            "description": "是否反选遮罩区域（:invert）。",
+            "default": false
+          },
+          "facefix": {
+            "type": "boolean",
+            "title": "Facefix",
+            "description": "是否开启 Tela FaceFix 局部高精裁切修复（需同时提供 canvas 与 mask）。",
             "default": false
           },
           "remove_background": {
@@ -7080,10 +7101,12 @@
               "t2v",
               "fl2va",
               "ref2va",
-              "remake"
+              "remake",
+              "extend",
+              "dub"
             ],
             "title": "Mode",
-            "description": "视频创作模式：t2v（文生视频）、fl2va（首尾帧图生）、ref2va（多图与视频参考）、remake（Viggle 角色换人/编辑）。",
+            "description": "视频创作模式：t2v（文生视频）、fl2va（首尾帧图生）、ref2va（多图与视频参考）、remake（Viggle 角色换人/编辑）、extend（视音频无缝续写）、dub（无损视频 AI 配音）。",
             "default": "t2v"
           },
           "recipe": {
@@ -7233,6 +7256,98 @@
             "title": "Reference Audio Asset Ids",
             "description": "仅 ref2va 模式：最多 4 段参考音频 asset_id（提示词用 <Audio 1..4> 引用）。",
             "default": []
+          },
+          "extend_video_asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extend Video Asset Id",
+            "description": "仅 extend 模式：必填待续写的源视频 asset_id（--extend）。"
+          },
+          "extend_anchor": {
+            "type": "string",
+            "enum": [
+              "tail",
+              "head"
+            ],
+            "title": "Extend Anchor",
+            "description": "仅 extend 模式：衔接位置 tail（从结尾往后续写）或 head（向前补写）。",
+            "default": "tail"
+          },
+          "extend_soft": {
+            "type": "boolean",
+            "title": "Extend Soft",
+            "description": "仅 extend 模式：是否启用平滑衔接边界（:soft）。",
+            "default": true
+          },
+          "dub_video_asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dub Video Asset Id",
+            "description": "仅 dub 模式：必填待配音的源视频 asset_id（--dub，无损保留原视频流）。"
+          },
+          "canvas_video_asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Canvas Video Asset Id",
+            "description": "可选（t2v / ref2va）：视频局部重绘或 FaceFix 底视频 asset_id（--canvas）。"
+          },
+          "mask_asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mask Asset Id",
+            "description": "可选（配合 canvas_video_asset_id）：视频重绘遮罩 PNG/MP4 asset_id（--mask）。"
+          },
+          "denoise": {
+            "type": "number",
+            "maximum": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Denoise",
+            "description": "可选（配合 canvas_video_asset_id）：视频重绘去噪强度（0 < d <= 1.0）。",
+            "default": 1.0
+          },
+          "mask_feather": {
+            "type": "integer",
+            "maximum": 64.0,
+            "minimum": 0.0,
+            "title": "Mask Feather",
+            "description": "遮罩边缘羽化像素半径（0～64，默认 8）。",
+            "default": 8
+          },
+          "mask_invert": {
+            "type": "boolean",
+            "title": "Mask Invert",
+            "description": "是否反选遮罩区域（:invert）。",
+            "default": false
+          },
+          "facefix": {
+            "type": "boolean",
+            "title": "Facefix",
+            "description": "是否开启视频 FaceFix 高精局部裁切修复（需同时提供 canvas_video 与 mask）。",
+            "default": false
           },
           "steps": {
             "anyOf": [

@@ -19,16 +19,11 @@ interface SwitchAnalysis {
 }
 
 function isDiffusersModelId(modelId: string): boolean {
-  return (
-    modelId === "z-image-turbo" ||
-    modelId === "krea-2-turbo" ||
-    modelId === "qwen-image-2.1-turbo" ||
-    modelId === "flux-3-klein"
-  );
+  return modelId === "qwen-image-2.1-turbo" || modelId === "flux-3-klein";
 }
 
 function isSmallDiffusersModelId(modelId: string): boolean {
-  return modelId === "qwen-image-2.1-turbo" || modelId === "flux-3-klein";
+  return isDiffusersModelId(modelId);
 }
 
 function estimateBackboneEta(modelId: string, sampler?: string): string {
@@ -232,10 +227,6 @@ export function imageRecipeToSwitchTarget(
     shortLabel = "Ideogram 4.6";
   } else if (recipe.model === "tela-image-w4a8") {
     shortLabel = "H3-Image INT4";
-  } else if (recipe.model === "z-image-turbo") {
-    shortLabel = "Z-Image Turbo";
-  } else if (recipe.model === "krea-2-turbo") {
-    shortLabel = "Krea-2 Turbo FP8";
   } else if (recipe.model === "qwen-image-2.1-turbo") {
     shortLabel = "Qwen-Image 2.1";
   } else if (recipe.model === "flux-3-klein") {

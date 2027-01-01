@@ -465,6 +465,76 @@ def mux_video_and_audio_mp4(
     raise RuntimeError("视频编码失败，请检查 PyAV、FFmpeg 与磁盘空间。")
 
 
+def mux_source_video_with_audio_mp4(
+    source_video: Path,
+    audio_waveform: Any,
+    sampling_rate: int,
+    output_path: Path,
+) -> tuple[int, int]:
+    """无损封装原视频流（-c:v copy）与新生成的 32kHz 立体声 PCM 音轨（专供 Tela --dub）。"""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    audio_np = _normalize_stereo_audio_f32(audio_waveform)
+    if audio_np is None or audio_np.shape[0] <= 0:
+        raise ValueError("无损配音缺少有效 32kHz 音频采样。")
+
+    width, height = 0, 0
+    with contextlib.suppress(Exception):
+        av_mod = importlib.import_module("av")
+        with av_mod.open(str(source_video)) as src:
+            if src.streams.video:
+                vs = src.streams.video[0]
+                width = int(vs.codec_context.width or 0)
+                height = int(vs.codec_context.height or 0)
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is not None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "dub_audio.wav"
+            _write_stereo_float_wav(wav_path, audio_np, sampling_rate)
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(source_video),
+                "-i",
+                str(wav_path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-shortest",
+                str(output_path),
+            ]
+            proc = subprocess.run(cmd, check=False, capture_output=True)
+            if proc.returncode == 0 and output_path.is_file() and output_path.stat().st_size > 0:
+                return width, height
+
+    # PyAV 回退：解码原视频帧与新音轨重新封装
+    av_mod = importlib.import_module("av")
+    frames: list[Image.Image] = []
+    src_fps = 24
+    with av_mod.open(str(source_video)) as src:
+        if src.streams.video:
+            rate_val = src.streams.video[0].average_rate
+            if rate_val:
+                src_fps = max(1, round(float(rate_val)))
+        for frame in src.decode(video=0):
+            pil = frame.to_image().convert("RGB")
+            frames.append(pil)
+    if not frames:
+        raise RuntimeError(f"无法读取配音源视频帧：{source_video.name}")
+    mux_video_and_audio_mp4(frames, audio_np, sampling_rate, output_path, fps=src_fps)
+    return frames[0].size
+
+
 def save_thumbnail_webp(
     frame: Image.Image,
     output_path: Path,

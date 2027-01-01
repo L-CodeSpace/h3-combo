@@ -1,7 +1,7 @@
 from h3_combo.pipelines.assets import AssetRecord, AssetStore
 from h3_combo.pipelines.diffusers_bridge import (
-    DEFAULT_KREA2_REPO,
-    DEFAULT_Z_IMAGE_REPO,
+    DEFAULT_FLUX3_KLEIN_REPO,
+    DEFAULT_QWEN_IMAGE_21_REPO,
     DIFFUSERS_MODEL_SPECS,
     DiffusersSubprocessSession,
 )
@@ -46,8 +46,8 @@ from h3_combo.pipelines.tela_upscaler import (
 )
 
 __all__ = [
-    "DEFAULT_KREA2_REPO",
-    "DEFAULT_Z_IMAGE_REPO",
+    "DEFAULT_FLUX3_KLEIN_REPO",
+    "DEFAULT_QWEN_IMAGE_21_REPO",
     "DIFFUSERS_MODEL_SPECS",
     "AssetRecord",
     "AssetStore",

@@ -147,8 +147,16 @@ def submit_tela_images(
         if body.reference_asset_ids
         else []
     )
-    eff_width = 0 if body.match_ref_size else body.width
-    eff_height = 0 if body.match_ref_size else body.height
+    canvas_path = (
+        resolve_assets_or_404(container, (body.canvas_asset_id,))[0]
+        if body.canvas_asset_id
+        else None
+    )
+    mask_path = (
+        resolve_assets_or_404(container, (body.mask_asset_id,))[0] if body.mask_asset_id else None
+    )
+    eff_width = 0 if (body.match_ref_size or canvas_path) else body.width
+    eff_height = 0 if (body.match_ref_size or canvas_path) else body.height
 
     pixels, longest = body.width * body.height, max(body.width, body.height)
     preset = QualityPreset.IMG_1K
@@ -184,6 +192,14 @@ def submit_tela_images(
                         "match_ref_size": body.match_ref_size,
                         "ref_count": len(ref_paths),
                         "reference_image_paths": ref_paths,
+                        "canvas_path": canvas_path,
+                        "mask_path": mask_path,
+                        "has_canvas": canvas_path is not None,
+                        "has_mask": mask_path is not None,
+                        "denoise": body.denoise,
+                        "mask_feather": body.mask_feather,
+                        "mask_invert": body.mask_invert,
+                        "facefix": body.facefix,
                         "remove_background": body.remove_background,
                         "matting_model": body.matting_model,
                     },
@@ -229,6 +245,19 @@ def submit_tela_video(
     if body.last_frame_asset_id:
         last_frame_path = resolve_assets_or_404(container, (body.last_frame_asset_id,))[0]
 
+    extend_video_path: str | None = None
+    if body.extend_video_asset_id:
+        extend_video_path = resolve_assets_or_404(container, (body.extend_video_asset_id,))[0]
+    dub_video_path: str | None = None
+    if body.dub_video_asset_id:
+        dub_video_path = resolve_assets_or_404(container, (body.dub_video_asset_id,))[0]
+    canvas_path: str | None = None
+    if body.canvas_video_asset_id:
+        canvas_path = resolve_assets_or_404(container, (body.canvas_video_asset_id,))[0]
+    mask_path: str | None = None
+    if body.mask_asset_id:
+        mask_path = resolve_assets_or_404(container, (body.mask_asset_id,))[0]
+
     ref_image_paths = (
         resolve_assets_or_404(container, body.reference_image_asset_ids)
         if body.reference_image_asset_ids
@@ -265,8 +294,8 @@ def submit_tela_video(
                         "height": height,
                         "duration_sec": body.duration_sec,
                         "steps": body.resolved_steps,
-                        "generate_audio": body.generate_audio,
-                        "audio_mode": body.audio_mode,
+                        "generate_audio": True if body.mode == "dub" else body.generate_audio,
+                        "audio_mode": "generate" if body.mode == "dub" else body.audio_mode,
                         "first_frame_path": first_frame_path,
                         "last_frame_path": last_frame_path,
                         "has_first_frame": first_frame_path is not None,
@@ -280,6 +309,18 @@ def submit_tela_video(
                         "remake_pins": body.remake_pins.strip()
                         if body.remake_pins and body.remake_pins.strip()
                         else None,
+                        "extend_video_path": extend_video_path,
+                        "extend_anchor": body.extend_anchor,
+                        "extend_soft": body.extend_soft,
+                        "dub_video_path": dub_video_path,
+                        "canvas_path": canvas_path,
+                        "mask_path": mask_path,
+                        "has_canvas": canvas_path is not None,
+                        "has_mask": mask_path is not None,
+                        "denoise": body.denoise,
+                        "mask_feather": body.mask_feather,
+                        "mask_invert": body.mask_invert,
+                        "facefix": body.facefix,
                     },
                 )
                 for idx, noise in enumerate(noise_list)

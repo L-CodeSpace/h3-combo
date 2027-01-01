@@ -1,15 +1,23 @@
 import {
   Clapperboard,
   Clock,
+  FastForward,
   Film,
   Image as ImageIcon,
+  Info,
+  Paintbrush,
   Repeat2,
   Sparkles,
   UserRoundCheck,
   Volume2,
   Zap,
 } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import {
+  useRef,
+  useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type ReactNode,
+} from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -20,6 +28,7 @@ import {
   submitTelaVideo,
 } from "@/api/generated/operations";
 import type { VideoRecipe as SdkVideoRecipe } from "@/api/generated/schemas";
+import { extractClipboardFiles } from "../services/clipboard";
 import { readDynamicPrompt, readNoise } from "../services/jobStorage";
 import {
   recordRecentReferenceFiles,
@@ -88,6 +97,16 @@ export interface TelaDraft extends NoiseDraft {
   refImageFiles: File[];
   refVideoFiles: File[];
   refAudioFiles: File[];
+  extendVideoFiles: File[];
+  extendAnchor: "tail" | "head";
+  extendSoft: boolean;
+  dubVideoFiles: File[];
+  canvasVideoFiles: File[];
+  maskFiles: File[];
+  denoise: number;
+  maskFeather: number;
+  maskInvert: boolean;
+  facefix: boolean;
   batch: boolean;
 }
 
@@ -161,6 +180,20 @@ const VIDEO_MODES: ReadonlyArray<{
     desc: "1 段源视频 + 1–4 角色图，动作与原声直迁",
     icon: UserRoundCheck,
   },
+  {
+    id: "extend",
+    label: "视音频续写",
+    badge: "Extend",
+    desc: "从已有视频尾部/开头无缝续写画面与立体声",
+    icon: FastForward,
+  },
+  {
+    id: "dub",
+    label: "无损 AI 配音",
+    badge: "Dub",
+    desc: "100% 锁定原视频画质，原生合成 32kHz 立体声",
+    icon: Volume2,
+  },
 ];
 
 const AUDIO_MODE_OPTIONS: ReadonlyArray<{
@@ -213,12 +246,27 @@ export function TelaTab({
     refImageFiles,
     refVideoFiles,
     refAudioFiles,
+    extendVideoFiles,
+    extendAnchor,
+    extendSoft,
+    dubVideoFiles,
+    canvasVideoFiles,
+    maskFiles,
+    denoise,
+    maskFeather,
+    maskInvert,
+    facefix,
     batch,
   } = draft;
 
   const isRef2va = videoMode === "ref2va";
   const isFl2va = videoMode === "fl2va";
   const isRemake = videoMode === "remake";
+  const isExtend = videoMode === "extend";
+  const isDub = videoMode === "dub";
+  const supportsVideoInpaint = videoMode === "t2v" || isRef2va;
+  const hasCanvasVideo = supportsVideoInpaint && canvasVideoFiles.length > 0;
+  const hasVideoMask = hasCanvasVideo && maskFiles.length > 0;
   const isSingleRefVideo =
     isRef2va && refVideoFiles.length === 1 && refAudioFiles.length === 0;
   const isSingleStandaloneAudio =
@@ -235,7 +283,7 @@ export function TelaTab({
       ? viggleChoices
       : isRef2va
         ? catalog.ref2va_choices
-        : isFl2va
+        : isFl2va || isExtend || isDub || hasCanvasVideo
           ? fl2vaChoices
           : catalog.choices;
 
@@ -244,10 +292,15 @@ export function TelaTab({
     : isRef2va
       ? (draft.ref2vaRecipe ?? catalog?.ref2va_default)
       : (draft.recipe ?? catalog?.default_tela);
-  const recipe =
-    rawRecipe && isFl2va && rawRecipe.decoder === "dwd"
+  let recipe =
+    rawRecipe &&
+    (isFl2va || isExtend || isDub || hasCanvasVideo) &&
+    rawRecipe.decoder === "dwd"
       ? (catalog?.quality_tela ?? rawRecipe)
       : rawRecipe;
+  if (recipe && hasCanvasVideo && recipe.spectral === "on") {
+    recipe = { ...recipe, spectral: "off" };
+  }
 
   const presets = !catalog
     ? []
@@ -303,7 +356,7 @@ export function TelaTab({
               value: catalog.ref2va_pika,
             },
           ]
-      : isFl2va
+      : isFl2va || isExtend || isDub
         ? [
             {
               name: "高质量",
@@ -375,7 +428,8 @@ export function TelaTab({
       ? recipe
       : savedCustom;
 
-  const effectiveBatch = !isRef2va && !isFl2va && !isRemake && batch;
+  const effectiveBatch =
+    !isRef2va && !isFl2va && !isRemake && !isExtend && !isDub && batch;
   const prompts = (effectiveBatch ? prompt.split("\n") : [prompt])
     .map((s) => s.trim())
     .filter(Boolean);
@@ -390,19 +444,29 @@ export function TelaTab({
         : 4;
   const totalJobs = effectiveBatch ? prompts.length * count : count;
 
-  const effectiveAudioMode: VideoAudioMode = isRemake
-    ? "auto"
-    : showAudioStrategy
-      ? audioMode
-      : generateAudio
-        ? "generate"
-        : "none";
+  const effectiveAudioMode: VideoAudioMode = isDub
+    ? "generate"
+    : isRemake
+      ? "auto"
+      : showAudioStrategy
+        ? audioMode
+        : generateAudio
+          ? "generate"
+          : "none";
 
   let problem = "";
   if (!catalog || !recipe) {
     problem = error || "正在获取 Tela 配方目录…";
   } else if (!activeChoices.some((r) => matches(r, recipe))) {
     problem = "当前技术组合不可用，请恢复默认组合";
+  } else if (isExtend && extendVideoFiles.length !== 1) {
+    problem = "视频续写模式请上传 1 段源视频";
+  } else if (isDub && dubVideoFiles.length !== 1) {
+    problem = "无损 AI 配音模式请上传 1 段需要配音的源视频";
+  } else if (supportsVideoInpaint && maskFiles.length > 0 && !hasCanvasVideo) {
+    problem = "视频局部重绘遮罩需要先上传底图视频";
+  } else if (supportsVideoInpaint && facefix && (!hasCanvasVideo || !hasVideoMask)) {
+    problem = "视频 FaceFix 精修需要同时提供底图视频与遮罩图";
   } else if (isRemake && refVideoFiles.length !== 1) {
     problem = "Viggle 角色换人/编辑模式请上传且仅上传 1 段驱动源视频";
   } else if (
@@ -416,7 +480,8 @@ export function TelaTab({
     isRef2va &&
     refImageFiles.length === 0 &&
     refVideoFiles.length === 0 &&
-    refAudioFiles.length === 0
+    refAudioFiles.length === 0 &&
+    !hasCanvasVideo
   ) {
     problem =
       "多图与视频参考模式请至少上传 1 张参考图片、1 段参考视频或 1 段参考音频";
@@ -457,7 +522,7 @@ export function TelaTab({
     if (nextMode === videoMode) return;
     let nextRecipe = draft.recipe;
     if (
-      nextMode === "fl2va" &&
+      (nextMode === "fl2va" || nextMode === "extend" || nextMode === "dub") &&
       nextRecipe?.decoder === "dwd" &&
       catalog?.quality_tela
     ) {
@@ -470,6 +535,54 @@ export function TelaTab({
       steps: null,
       batch: nextMode === "t2v" ? draft.batch : false,
     });
+  }
+
+  function handleTabPaste(e: ReactClipboardEvent<HTMLElement>) {
+    const pasted = extractClipboardFiles(e.clipboardData, "image/*");
+    if (pasted.length === 0) return;
+    e.preventDefault();
+    void recordRecentReferenceFiles(pasted);
+    if (isFl2va) {
+      const first = pasted[0];
+      if (!first) return;
+      if (firstFrameFiles.length === 0) {
+        onChange({ ...draft, firstFrameFiles: [first] });
+        toast.success("已从剪贴板粘贴首帧图片");
+      } else {
+        onChange({ ...draft, lastFrameFiles: [first] });
+        toast.success("已从剪贴板粘贴尾帧图片");
+      }
+      return;
+    }
+    if (isRef2va || isRemake) {
+      const limit = isRemake ? 4 : 8;
+      if (refImageFiles.length >= limit) {
+        toast.warning(`当前模式最多支持 ${limit} 张参考图`);
+        return;
+      }
+      onChange({
+        ...draft,
+        refImageFiles: [...refImageFiles, ...pasted].slice(0, limit),
+      });
+      toast.success(`已从剪贴板粘贴 ${pasted.length} 张参考图`);
+      return;
+    }
+    if (videoMode === "t2v") {
+      const first = pasted[0];
+      if (!first) return;
+      const nextRecipe =
+        draft.recipe?.decoder === "dwd" && catalog?.quality_tela
+          ? catalog.quality_tela
+          : draft.recipe;
+      onChange({
+        ...draft,
+        videoMode: "fl2va",
+        recipe: nextRecipe,
+        firstFrameFiles: [first],
+        batch: false,
+      });
+      toast.success("已从剪贴板粘贴首帧图片并切换至首尾帧图生模式");
+    }
   }
 
   function insertPromptTag(tag: string) {
@@ -505,8 +618,22 @@ export function TelaTab({
       const refImageAssetIds: string[] = [];
       const refVideoAssetIds: string[] = [];
       const refAudioAssetIds: string[] = [];
+      let extendVideoAssetId: string | null = null;
+      let dubVideoAssetId: string | null = null;
+      let canvasVideoAssetId: string | null = null;
+      let maskAssetId: string | null = null;
 
-      if (isFl2va) {
+      if (isExtend) {
+        const srcVid = extendVideoFiles[0];
+        if (srcVid) {
+          extendVideoAssetId = await resolveAssetId(srcVid);
+        }
+      } else if (isDub) {
+        const srcVid = dubVideoFiles[0];
+        if (srcVid) {
+          dubVideoAssetId = await resolveAssetId(srcVid);
+        }
+      } else if (isFl2va) {
         const first = firstFrameFiles[0];
         if (first) {
           firstFrameAssetId = await resolveAssetId(first);
@@ -538,6 +665,13 @@ export function TelaTab({
         }
       }
 
+      if (supportsVideoInpaint && canvasVideoFiles[0]) {
+        canvasVideoAssetId = await resolveAssetId(canvasVideoFiles[0]);
+        if (maskFiles[0]) {
+          maskAssetId = await resolveAssetId(maskFiles[0]);
+        }
+      }
+
       for (const text of prompts) {
         const noise = noiseParams(draft, count);
         const jobs = await submitTelaVideo({
@@ -555,6 +689,16 @@ export function TelaTab({
             reference_image_asset_ids: refImageAssetIds,
             reference_video_asset_ids: refVideoAssetIds,
             reference_audio_asset_ids: refAudioAssetIds,
+            extend_video_asset_id: extendVideoAssetId,
+            extend_anchor: extendAnchor,
+            extend_soft: extendSoft,
+            dub_video_asset_id: dubVideoAssetId,
+            canvas_video_asset_id: canvasVideoAssetId,
+            mask_asset_id: maskAssetId,
+            denoise: canvasVideoAssetId ? denoise : 1.0,
+            mask_feather: maskAssetId ? maskFeather : 8,
+            mask_invert: maskAssetId ? maskInvert : false,
+            facefix: Boolean(canvasVideoAssetId && maskAssetId && facefix),
             remake_pins:
               isRemake && draft.remakePins.trim()
                 ? draft.remakePins.trim()
@@ -583,6 +727,11 @@ export function TelaTab({
             ref_audio_count: refAudioAssetIds.length,
             has_first_frame: firstFrameAssetId !== null,
             has_last_frame: lastFrameAssetId !== null,
+            has_canvas: canvasVideoAssetId !== null,
+            has_mask: maskAssetId !== null,
+            denoise: canvasVideoAssetId ? denoise : undefined,
+            facefix: Boolean(canvasVideoAssetId && maskAssetId && facefix),
+            extend_anchor: isExtend ? extendAnchor : undefined,
             remake_pins:
               isRemake && draft.remakePins.trim()
                 ? draft.remakePins.trim()
@@ -628,16 +777,16 @@ export function TelaTab({
   }
 
   return (
-    <TabsContent value="tela">
+    <TabsContent value="tela" onPaste={handleTabPaste}>
       <fieldset
         disabled={busy}
         className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1.22fr)_minmax(320px,0.78fr)]"
       >
-        {/* 左侧：三模式切换、参考素材、配方档位与提示词 */}
+        {/* 左侧：6 模式切换、参考素材、配方档位与提示词 */}
         <div className="min-w-0 space-y-4">
-          {/* 4-way 视频创作模式切换 */}
+          {/* 6-way 视频创作模式切换 */}
           <div
-            className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4"
+            className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3"
             role="radiogroup"
             aria-label="视频创作模式"
           >
@@ -704,6 +853,91 @@ export function TelaTab({
               </label>
             )}
           </div>
+
+          {/* 视频无缝续写上传区 (Extend) */}
+          {isExtend && (
+            <div className="space-y-2.5 rounded-xl border bg-muted/20 p-3">
+              <FileDropZone
+                label="待续写源视频（必填 · 1 段）"
+                hint="原生 --extend，承接画面运动与立体声音轨"
+                accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm"
+                required
+                files={extendVideoFiles.slice(0, 1)}
+                onChange={(files) =>
+                  onChange({ ...draft, extendVideoFiles: files.slice(0, 1) })
+                }
+              />
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-2.5 py-2">
+                  <span className="text-xs font-medium">续写衔接方向</span>
+                  <div className="flex items-center gap-1">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={extendAnchor === "tail" ? "default" : "outline"}
+                      onClick={() =>
+                        onChange({ ...draft, extendAnchor: "tail" })
+                      }
+                    >
+                      尾部向后 (tail)
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={extendAnchor === "head" ? "default" : "outline"}
+                      onClick={() =>
+                        onChange({ ...draft, extendAnchor: "head" })
+                      }
+                    >
+                      开头向前 (head)
+                    </Button>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-2.5 py-2">
+                  <div className="min-w-0">
+                    <span className="text-xs font-medium">柔和边界过渡 (:soft)</span>
+                    <p className="text-[10px] text-muted-foreground">
+                      减少接缝硬切感，衔接更丝滑
+                    </p>
+                  </div>
+                  <Switch
+                    size="sm"
+                    aria-label="柔和边界过渡"
+                    checked={extendSoft}
+                    onCheckedChange={(checked) =>
+                      onChange({ ...draft, extendSoft: checked })
+                    }
+                  />
+                </div>
+              </div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                原生 Tela <code className="font-mono">--extend</code>：自动继承源视频纵横比，在隐空间锚定源视频尾部/开头潜变量无缝续写新镜头与连贯音效。
+              </p>
+            </div>
+          )}
+
+          {/* 无损视频 AI 配音上传区 (Dub) */}
+          {isDub && (
+            <div className="space-y-2.5 rounded-xl border bg-muted/20 p-3">
+              <FileDropZone
+                label="待配音源视频（必填 · 1 段）"
+                hint="原生 --dub，100% 锁定原视频画质"
+                accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm"
+                required
+                files={dubVideoFiles.slice(0, 1)}
+                onChange={(files) =>
+                  onChange({ ...draft, dubVideoFiles: files.slice(0, 1) })
+                }
+              />
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-900 dark:text-amber-200">
+                <Info className="mt-0.5 size-3.5 shrink-0" />
+                <span>
+                  原生 Tela <code className="font-mono">--dub</code> 会跳过视频 VAE 解码并通过{" "}
+                  <code className="font-mono">-c:v copy</code> 无损保留原视频每一帧画质，仅依据下方提示词生成同步 32kHz 立体声环境音、音效、配乐或对白。
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* 首尾帧图生上传区 */}
           {isFl2va && (
@@ -1087,6 +1321,116 @@ export function TelaTab({
             }
           />
 
+          {/* 视频局部重绘 / FaceFix（可选 · 开放给 t2v / ref2va） */}
+          {supportsVideoInpaint && (
+            <details className="rounded-xl border bg-muted/20 p-3 text-xs">
+              <summary className="flex cursor-pointer items-center justify-between gap-2 font-medium select-none">
+                <span className="flex items-center gap-1.5">
+                  <Paintbrush className="size-3.5 text-primary" />
+                  <span>高级：视频局部重绘 / FaceFix（可选）</span>
+                </span>
+                {hasCanvasVideo && (
+                  <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:text-rose-300">
+                    {hasVideoMask
+                      ? facefix
+                        ? "遮罩重绘 + FaceFix"
+                        : "遮罩局部重绘"
+                      : `视频重绘 · 去噪 ${denoise.toFixed(2)}`}
+                  </span>
+                )}
+              </summary>
+              <div className="mt-3 space-y-2.5">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <FileDropZone
+                    label="底图视频 Canvas（可选 · 1 段）"
+                    hint="原视频像素锁定"
+                    accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm"
+                    files={canvasVideoFiles.slice(0, 1)}
+                    onChange={(files) =>
+                      onChange({
+                        ...draft,
+                        canvasVideoFiles: files.slice(0, 1),
+                        maskFiles: files.length > 0 ? draft.maskFiles : [],
+                        facefix: files.length > 0 ? draft.facefix : false,
+                      })
+                    }
+                  />
+                  <FileDropZone
+                    label="黑白遮罩图 Mask（可选 · 白重绘/黑保留）"
+                    hint="支持 Ctrl+V 粘贴"
+                    accept="image/*"
+                    files={maskFiles.slice(0, 1)}
+                    onChange={(files) =>
+                      onChange({
+                        ...draft,
+                        maskFiles: files.slice(0, 1),
+                        facefix: files.length > 0 ? draft.facefix : false,
+                      })
+                    }
+                  />
+                </div>
+                {hasCanvasVideo && (
+                  <div className="space-y-2 rounded-lg border border-border/80 bg-background/80 p-2.5">
+                    <ParameterSlider
+                      label="去噪重绘强度 (denoise)"
+                      value={denoise}
+                      min={0.1}
+                      max={1.0}
+                      step={0.05}
+                      onChange={(v) =>
+                        onChange({ ...draft, denoise: Number(v.toFixed(2)) })
+                      }
+                    />
+                    {hasVideoMask && (
+                      <>
+                        <ParameterSlider
+                          label="遮罩羽化半径 (feather)"
+                          value={maskFeather}
+                          min={0}
+                          max={64}
+                          step={2}
+                          snapStep
+                          unit="px"
+                          onChange={(v) =>
+                            onChange({ ...draft, maskFeather: Math.round(v) })
+                          }
+                        />
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-1.5">
+                            <span className="text-[11px] font-medium">
+                              反转遮罩 (:invert)
+                            </span>
+                            <Switch
+                              size="sm"
+                              aria-label="反转视频遮罩"
+                              checked={maskInvert}
+                              onCheckedChange={(checked) =>
+                                onChange({ ...draft, maskInvert: checked })
+                              }
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-1.5">
+                            <span className="text-[11px] font-medium">
+                              FaceFix 人脸精修
+                            </span>
+                            <Switch
+                              size="sm"
+                              aria-label="开启视频 FaceFix"
+                              checked={facefix}
+                              onCheckedChange={(checked) =>
+                                onChange({ ...draft, facefix: checked })
+                              }
+                            />
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </details>
+          )}
+
           {catalog && recipe && (
             <details className="rounded-xl border bg-muted/20 p-3 text-xs">
               <summary className="cursor-pointer font-medium">
@@ -1128,24 +1472,38 @@ export function TelaTab({
             mode="video"
             width={width}
             height={height}
+            disabled={isDub || isExtend || isRemake}
+            disabledHint={
+              isDub
+                ? "无损配音模式自动保留源视频原始分辨率与画质。"
+                : isExtend
+                  ? "视频续写模式自动继承源视频的纵横比与分辨率。"
+                  : "Viggle Remake 自动跟随源视频比例（0.38 MP 去噪）。"
+            }
             onChange={(w, h) => onChange({ ...draft, width: w, height: h })}
           />
 
-          <ParameterSlider
-            label="视频时长"
-            value={durationSec}
-            min={3}
-            max={15}
-            step={1}
-            snapStep
-            unit="秒"
-            hint="24 帧/秒 · 单段原生直出"
-            onChange={(nextDur) =>
-              onChange({ ...draft, durationSec: Math.round(nextDur) })
-            }
-          />
+          {!isDub && (
+            <ParameterSlider
+              label={isExtend ? "续写新增时长" : "视频时长"}
+              value={durationSec}
+              min={3}
+              max={15}
+              step={1}
+              snapStep
+              unit="秒"
+              hint="24 帧/秒 · 单段原生直出"
+              onChange={(nextDur) =>
+                onChange({ ...draft, durationSec: Math.round(nextDur) })
+              }
+            />
+          )}
 
-          {showAudioStrategy ? (
+          {isDub ? (
+            <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200">
+              音轨策略：强制生成 32kHz 立体声并与原视频无损封装（-c:v copy）。
+            </div>
+          ) : showAudioStrategy ? (
             <div className="space-y-1.5 rounded-lg border border-border/80 bg-background px-3 py-2">
               <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
                 <Volume2 className="size-3.5 text-primary" />
@@ -1263,13 +1621,17 @@ export function TelaTab({
             <span>
               {totalJobs > 1
                 ? `开始生成 ${totalJobs} 条视频`
-                : isRemake
-                  ? "开始 Viggle 角色换人/编辑"
-                  : isRef2va
-                    ? "开始生成参考视频"
-                    : isFl2va
-                      ? "开始图生视频"
-                      : "开始生成视频"}
+                : isDub
+                  ? "开始无损 AI 配音"
+                  : isExtend
+                    ? "开始视音频无缝续写"
+                    : isRemake
+                      ? "开始 Viggle 角色换人/编辑"
+                      : isRef2va
+                        ? "开始生成参考视频"
+                        : isFl2va
+                          ? "开始图生视频"
+                          : "开始生成视频"}
             </span>
           </Button>
 

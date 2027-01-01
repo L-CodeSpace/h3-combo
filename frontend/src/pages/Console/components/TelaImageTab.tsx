@@ -1,11 +1,13 @@
 import {
   ArrowLeft,
   ArrowRight,
+  ClipboardPaste,
   Clock,
   Eraser,
   GripVertical,
   ImagePlus,
   Info,
+  Paintbrush,
   Plus,
   Sparkles,
   Wand2,
@@ -18,13 +20,13 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent as ReactClipboardEvent,
   type ReactNode,
 } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { TabsContent } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
 import {
   DIMENSION_STEP,
   formatBytes,
@@ -39,6 +41,10 @@ import {
   releaseTelaSession,
   submitTelaImages,
 } from "@/api/generated/operations";
+import {
+  extractClipboardFiles,
+  readClipboardMediaFiles,
+} from "../services/clipboard";
 import { readDynamicPrompt, readNoise } from "../services/jobStorage";
 import {
   recordRecentReferenceFiles,
@@ -56,7 +62,9 @@ import {
   imageRecipeToSwitchTarget,
 } from "./BackboneSwitchNotice";
 import { DynamicPromptBar } from "./DynamicPromptBar";
+import { FileDropZone } from "./FileDropZone";
 import { IdeogramQuickTemplates } from "./IdeogramQuickTemplates";
+import { MaskEditorModal } from "./MaskEditorModal";
 import { ParameterSlider } from "./ParameterSlider";
 import {
   PromptMentionTextarea,
@@ -81,8 +89,6 @@ import {
 export type ImageModelFamily =
   | "tela-image"
   | "ideogram-4.6"
-  | "z-image-turbo"
-  | "krea-2-turbo"
   | "qwen-image-2.1-turbo"
   | "flux-3-klein";
 
@@ -103,6 +109,12 @@ export interface TelaImageDraft extends NoiseDraft {
   removeBackground: boolean;
   mattingModel: MattingModelId;
   refFiles: File[];
+  canvasFile: File | null;
+  maskFile: File | null;
+  denoise: number;
+  maskFeather: number;
+  maskInvert: boolean;
+  facefix: boolean;
 }
 
 interface Props extends TelaControls {
@@ -121,6 +133,7 @@ interface Props extends TelaControls {
     artifact: CachedArtifactSummary,
     kind: MentionMediaKind
   ) => Promise<string | null>;
+  openMaskEditorSeq?: number;
 }
 
 const H3_MODES = [
@@ -146,9 +159,12 @@ export function TelaImageTab({
   ideogramUploadedMentions,
   cachedImageMentions,
   onSelectCachedForIdeogram,
+  openMaskEditorSeq = 0,
 }: Props) {
   const [busy, setBusy] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [inpaintOpen, setInpaintOpen] = useState(false);
+  const [maskEditorOpen, setMaskEditorOpen] = useState(false);
   const [isDroppingRefFiles, setIsDroppingRefFiles] = useState(false);
   const [draggedRefIdx, setDraggedRefIdx] = useState<number | null>(null);
   const [dragOverRefIdx, setDragOverRefIdx] = useState<number | null>(null);
@@ -168,7 +184,39 @@ export function TelaImageTab({
     removeBackground,
     mattingModel,
     refFiles,
+    canvasFile,
+    maskFile,
+    denoise,
+    maskFeather,
+    maskInvert,
+    facefix,
   } = draft;
+
+  const maskPreviewUrl = useMemo(
+    () => (maskFile ? URL.createObjectURL(maskFile) : null),
+    [maskFile]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (maskPreviewUrl) URL.revokeObjectURL(maskPreviewUrl);
+    };
+  }, [maskPreviewUrl]);
+
+  useEffect(() => {
+    if (canvasFile) {
+      setInpaintOpen(true);
+    }
+  }, [canvasFile]);
+
+  const lastMaskSeqRef = useRef(openMaskEditorSeq);
+  useEffect(() => {
+    if (openMaskEditorSeq > lastMaskSeqRef.current) {
+      lastMaskSeqRef.current = openMaskEditorSeq;
+      setInpaintOpen(true);
+      setMaskEditorOpen(true);
+    }
+  }, [openMaskEditorSeq]);
 
   const refPreviews = useMemo(
     () =>
@@ -186,13 +234,14 @@ export function TelaImageTab({
       }
     };
   }, [refPreviews]);
+  const isH3Image = modelFamily === "tela-image";
   const isIdeogram = modelFamily === "ideogram-4.6";
-  const isZImage = modelFamily === "z-image-turbo";
-  const isKrea2 = modelFamily === "krea-2-turbo";
   const isQwen21 = modelFamily === "qwen-image-2.1-turbo";
   const isFlux3 = modelFamily === "flux-3-klein";
-  const isDiffusers = isZImage || isKrea2 || isQwen21 || isFlux3;
-  const supportsRefEditing = isIdeogram || isQwen21 || isFlux3;
+  const isDiffusers = isQwen21 || isFlux3;
+  const supportsRefEditing = true;
+  const supportsInpaint = isH3Image || isIdeogram;
+  const usesPictureTags = isH3Image || isIdeogram;
   const maxRefCount = isIdeogram ? 4 : 8;
   const queue = system?.queue;
   const pixels = width * height;
@@ -210,10 +259,6 @@ export function TelaImageTab({
           snapback: snapback ? "on" : "off",
         }
       : undefined;
-  } else if (isZImage) {
-    recipe = catalog?.image_z_image_turbo;
-  } else if (isKrea2) {
-    recipe = catalog?.image_krea2_turbo;
   } else if (isQwen21) {
     recipe = catalog?.image_qwen_image_21_turbo;
   } else if (isFlux3) {
@@ -237,11 +282,17 @@ export function TelaImageTab({
     } else {
       recipe = baseFast ? { ...baseFast, model: targetModel } : undefined;
     }
+    // 局部重绘/图生图模式下自动关闭 spectral 与 min-4mp 缩放，确保像素严格对齐底图
+    if (recipe && canvasFile) {
+      recipe = { ...recipe, spectral: "off", canvas: "native" };
+    }
   }
 
   const prompt = draft.prompt.trim();
   const hasRefs = supportsRefEditing && refFiles.length > 0;
-  const defaultDiffusersSteps = isZImage ? 9 : isFlux3 ? 16 : 8;
+  const hasCanvas = supportsInpaint && canvasFile !== null;
+  const hasMask = hasCanvas && maskFile !== null;
+  const defaultDiffusersSteps = isFlux3 ? 16 : 8;
   const effectiveSteps = isIdeogram
     ? (steps ?? 12)
     : isDiffusers
@@ -253,8 +304,12 @@ export function TelaImageTab({
     problem = error || "正在获取生图配方…";
   } else if (prompt.length > 16000 || prompt.includes("\0")) {
     problem = "提示词最多 16000 字，不支持空字符";
+  } else if (supportsInpaint && maskFile && !canvasFile) {
+    problem = "使用遮罩局部重绘时请先上传底图 (Canvas)";
+  } else if (supportsInpaint && facefix && (!canvasFile || !maskFile)) {
+    problem = "开启 FaceFix 精修需要同时提供底图与遮罩";
   } else if (isIdeogram) {
-    if (!(matchRefSize && hasRefs)) {
+    if (!(matchRefSize && hasRefs) && !hasCanvas) {
       if (width > IDEOGRAM_DIM_MAX || height > IDEOGRAM_DIM_MAX) {
         problem = "Ideogram 4.6 单边尺寸上限为 4096 px";
       } else if (width % 16 !== 0 || height % 16 !== 0) {
@@ -267,13 +322,7 @@ export function TelaImageTab({
       problem = noiseProblem(draft, system?.hardware, count, false);
     }
   } else if (isDiffusers) {
-    const label = isZImage
-      ? "Z-Image Turbo"
-      : isKrea2
-        ? "Krea-2 Turbo"
-        : isQwen21
-          ? "Qwen-Image 2.1"
-          : "FLUX 3 Klein";
+    const label = isQwen21 ? "Qwen-Image 2.1" : "FLUX 3 Klein";
     if (!(supportsRefEditing && matchRefSize && hasRefs)) {
       if (width < 512 || height < 512 || width > 2048 || height > 2048) {
         problem = `${label} 单边尺寸范围 512～2048 px`;
@@ -299,10 +348,7 @@ export function TelaImageTab({
   function switchFamily(nextFamily: ImageModelFamily) {
     if (nextFamily === modelFamily) return;
     const nextIsDiffusers =
-      nextFamily === "z-image-turbo" ||
-      nextFamily === "krea-2-turbo" ||
-      nextFamily === "qwen-image-2.1-turbo" ||
-      nextFamily === "flux-3-klein";
+      nextFamily === "qwen-image-2.1-turbo" || nextFamily === "flux-3-klein";
     const nextStep =
       nextFamily === "ideogram-4.6" || nextIsDiffusers
         ? IDEOGRAM_DIMENSION_STEP
@@ -366,16 +412,49 @@ export function TelaImageTab({
     });
   }
 
+  function addRefFileArray(picked: File[]): boolean {
+    const imgs = picked.filter((f) => !f.type || f.type.startsWith("image/"));
+    if (imgs.length === 0) return false;
+    if (refFiles.length >= maxRefCount) {
+      toast.warning(`当前模型最多支持 ${maxRefCount} 张参考图`);
+      return false;
+    }
+    void recordRecentReferenceFiles(imgs);
+    updateRefFiles([...refFiles, ...imgs].slice(0, maxRefCount));
+    return true;
+  }
+
   function addIdeogramRefFiles(incoming: FileList | null) {
     if (!incoming || incoming.length === 0) return;
-    const picked = Array.from(incoming).filter(
-      (f) => !f.type || f.type.startsWith("image/")
-    );
-    if (picked.length === 0) return;
-    void recordRecentReferenceFiles(picked);
-    updateRefFiles([...refFiles, ...picked].slice(0, maxRefCount));
+    addRefFileArray(Array.from(incoming));
     if (ideogramInputRef.current) {
       ideogramInputRef.current.value = "";
+    }
+  }
+
+  async function handlePasteRefButton() {
+    try {
+      const pasted = await readClipboardMediaFiles("image/*");
+      if (pasted.length === 0) {
+        toast.info("剪贴板中未检测到图片（截图后也可直接 Ctrl+V）");
+        return;
+      }
+      if (addRefFileArray(pasted)) {
+        toast.success(`已从剪贴板粘贴 ${pasted.length} 张参考图`);
+      }
+    } catch (err) {
+      toast.info(
+        err instanceof Error ? err.message : "请直接按 Ctrl+V 粘贴截图"
+      );
+    }
+  }
+
+  function handleTabPaste(e: ReactClipboardEvent<HTMLElement>) {
+    const pasted = extractClipboardFiles(e.clipboardData, "image/*");
+    if (pasted.length === 0) return;
+    e.preventDefault();
+    if (addRefFileArray(pasted)) {
+      toast.success(`已从剪贴板粘贴 ${pasted.length} 张参考图`);
     }
   }
 
@@ -410,9 +489,17 @@ export function TelaImageTab({
           refAssetIds.push(await resolveAssetId(f));
         }
       }
+      let canvasAssetId: string | null = null;
+      let maskAssetId: string | null = null;
+      if (supportsInpaint && canvasFile) {
+        canvasAssetId = await resolveAssetId(canvasFile);
+        if (maskFile) {
+          maskAssetId = await resolveAssetId(maskFile);
+        }
+      }
       const noise = noiseParams(draft, count);
       const useMatchRef = Boolean(
-        supportsRefEditing && matchRefSize && refAssetIds.length > 0
+        supportsRefEditing && matchRefSize && refAssetIds.length > 0 && !canvasAssetId
       );
       const jobs = await submitTelaImages({
         body: {
@@ -424,6 +511,12 @@ export function TelaImageTab({
           steps: isIdeogram || isDiffusers ? steps : null,
           reference_asset_ids: refAssetIds,
           match_ref_size: useMatchRef,
+          canvas_asset_id: canvasAssetId,
+          mask_asset_id: maskAssetId,
+          denoise: canvasAssetId ? denoise : 1.0,
+          mask_feather: maskAssetId ? maskFeather : 8,
+          mask_invert: maskAssetId ? maskInvert : false,
+          facefix: Boolean(canvasAssetId && maskAssetId && facefix),
           remove_background: removeBackground,
           matting_model: mattingModel,
           dynamic_prompts: draft.dynamicPrompts,
@@ -442,6 +535,10 @@ export function TelaImageTab({
           remove_background: removeBackground,
           matting_model: removeBackground ? mattingModel : undefined,
           ref_count: refAssetIds.length,
+          has_canvas: canvasAssetId !== null,
+          has_mask: maskAssetId !== null,
+          denoise: canvasAssetId ? denoise : undefined,
+          facefix: Boolean(canvasAssetId && maskAssetId && facefix),
           ...readNoise(job.params_summary),
           ...readDynamicPrompt(job.params_summary),
           quality_preset: inferImageQualityPreset(width, height),
@@ -503,14 +600,12 @@ export function TelaImageTab({
   }
 
   function h3OptionRow<
-    K extends "attention" | "spectral" | "canvas" | "cleanup",
+    K extends "attention" | "spectral" | "decoder" | "canvas" | "cleanup",
   >(key: K, title: string, values: ReadonlyArray<ImageRecipe[K]>) {
     if (
       !recipe ||
       !catalog ||
       recipe.model === "ideogram-4.6" ||
-      recipe.model === "z-image-turbo" ||
-      recipe.model === "krea-2-turbo" ||
       recipe.model === "qwen-image-2.1-turbo" ||
       recipe.model === "flux-3-klein"
     )
@@ -546,15 +641,15 @@ export function TelaImageTab({
   }
 
   return (
-    <TabsContent value="image_tela">
+    <TabsContent value="image_tela" onPaste={handleTabPaste}>
       <fieldset
         disabled={busy}
         className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1.22fr)_minmax(320px,0.78fr)]"
       >
-        {/* 左侧：模型切换 + 配方 / 多图参考区 + 提示词 */}
+        {/* 左侧：4 大全能生图+编辑模型切换 + 配方 / 多图参考 / 遮罩重绘 + 提示词 */}
         <div className="min-w-0 space-y-4">
           <div
-            className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3"
+            className="grid gap-2 sm:grid-cols-2"
             role="radiogroup"
             aria-label="图像模型选择"
           >
@@ -572,11 +667,11 @@ export function TelaImageTab({
               <div className="flex w-full items-center justify-between gap-2">
                 <span className="text-sm font-semibold">MiniMax H3-Image</span>
                 <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                  6 步 · 4K
+                  免 Token · 6 步 · 全能
                 </span>
               </div>
               <span className="text-[11px] text-muted-foreground">
-                Tela PDD 6 步极速 · 最高 16.82 MP · 支持 SLERP 变体
+                16.82 MP 极速直出 · 1–8 图融合 · 涂抹遮罩重绘 &amp; FaceFix · INT4 11G 秒切
               </span>
             </button>
 
@@ -594,11 +689,11 @@ export function TelaImageTab({
               <div className="flex w-full items-center justify-between gap-2">
                 <span className="text-sm font-semibold">FLUX 3 Klein</span>
                 <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                  4-bit · 6.2G · 修图
+                  免 Token · 4-bit · 6.2G
                 </span>
               </div>
               <span className="text-[11px] text-muted-foreground">
-                SDNQ 4-bit 轻量常驻内存 · 16 步摄影质感 + 1–8 图无遮罩编辑
+                轻量常驻内存 · 16 步写实摄影 + 1–8 图无遮罩精准编辑（~2s 秒切）
               </span>
             </button>
 
@@ -616,11 +711,11 @@ export function TelaImageTab({
               <div className="flex w-full items-center justify-between gap-2">
                 <span className="text-sm font-semibold">Qwen-Image 2.1</span>
                 <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
-                  4-bit · 10.7G · 编辑
+                  免 Token · 4-bit · 10.7G
                 </span>
               </div>
               <span className="text-[11px] text-muted-foreground">
-                SDNQ 4-bit 8 步 Turbo · 强中英文排版 + 1–8 图编辑 · 内存秒切
+                8 步 Turbo + Texture-Fix VAE · 强中英文排版 + 1–8 图编辑（~2.5s 秒切）
               </span>
             </button>
 
@@ -637,56 +732,12 @@ export function TelaImageTab({
             >
               <div className="flex w-full items-center justify-between gap-2">
                 <span className="text-sm font-semibold">Ideogram 4.6 dev</span>
-                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                  Tela · 排版+修图
-                </span>
-              </div>
-              <span className="text-[11px] text-muted-foreground">
-                Tela 9.3B INT8 · 精准海报文字 + 1–4 张参考图 --snapback 编辑
-              </span>
-            </button>
-
-            <button
-              type="button"
-              role="radio"
-              aria-checked={isZImage}
-              onClick={() => switchFamily("z-image-turbo")}
-              className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
-                isZImage
-                  ? "border-primary bg-primary/8 ring-1 ring-primary/30"
-                  : "border-border bg-muted/20 hover:bg-muted/40"
-              }`}
-            >
-              <div className="flex w-full items-center justify-between gap-2">
-                <span className="text-sm font-semibold">Z-Image Turbo</span>
                 <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
-                  6B · 免 Token
+                  需 HF_TOKEN · 排版+重绘
                 </span>
               </div>
               <span className="text-[11px] text-muted-foreground">
-                通义 S3-DiT + Qwen3-4B · 9 步极速 + 强中英文排版 · Apache 2.0
-              </span>
-            </button>
-
-            <button
-              type="button"
-              role="radio"
-              aria-checked={isKrea2}
-              onClick={() => switchFamily("krea-2-turbo")}
-              className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
-                isKrea2
-                  ? "border-primary bg-primary/8 ring-1 ring-primary/30"
-                  : "border-border bg-muted/20 hover:bg-muted/40"
-              }`}
-            >
-              <div className="flex w-full items-center justify-between gap-2">
-                <span className="text-sm font-semibold">Krea-2 Turbo FP8</span>
-                <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
-                  12B FP8 · 免 Token
-                </span>
-              </div>
-              <span className="text-[11px] text-muted-foreground">
-                TorchAO FP8 W8A8 · 8 步高商业设计审美 · L4 原生 FP8 加速
+                Tela 9.3B INT8 · 顶级海报文字 · 1–4 图 --snapback + 涂抹遮罩重绘
               </span>
             </button>
           </div>
@@ -696,18 +747,12 @@ export function TelaImageTab({
               <Info className="mt-0.5 size-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
               <div className="space-y-0.5">
                 <p className="font-medium">
-                  {isQwen21 || isFlux3
-                    ? "轻量 4-bit 内存热停泊池（可与轻量 Tela INT4 视频共存，约 2–3 秒切回）"
-                    : "隔离 PyTorch/Diffusers 子进程运行（主服务保持零 PyTorch）"}
+                  轻量 4-bit 内存热停泊池（可与轻量 Tela INT4 视频共存，约 2–3 秒切回）
                 </p>
                 <p className="text-[10px] opacity-85">
                   {isFlux3
-                    ? "默认拉取 OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit（免 HF_TOKEN，仅 6.19 GiB）；支持文生图与 1–8 张参考图无遮罩编辑，建议配合右上角「AI 润色」生成完整场景描述。"
-                    : isQwen21
-                      ? "默认拉取 SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256（免 HF_TOKEN，10.74 GiB，含 Texture-Fix VAE）；8 步直出，原生支持文生图、中英文排版与 1–8 张参考图编辑。"
-                      : isZImage
-                        ? "默认拉取 Tongyi-MAI/Z-Image-Turbo（免 HF_TOKEN，~16 GB BF16）；运行前自动热停泊 Tela 显存，切回 Tela 或空闲 180s 后自动结束子进程 100% 归还显存。"
-                        : "默认拉取 kavi-labs/Krea-2-Turbo-Diffusers-FP8（免 HF_TOKEN，~16.7 GiB TorchAO FP8 W8A8）；首次自动在隔离目录引导 diffusers/torchao>=0.15，退出即 100% 归还显存。"}
+                    ? "默认拉取 OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit（免 HF_TOKEN，仅 6.19 GiB）；支持文生图与 1–8 张参考图无遮罩编辑，Ctrl+V 可直接粘贴截图作为参考图。"
+                    : "默认拉取 SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256（免 HF_TOKEN，10.74 GiB，含 Texture-Fix VAE）；8 步直出，原生支持文生图、中英文排版与 1–8 张参考图编辑。"}
                 </p>
               </div>
             </div>
@@ -798,6 +843,10 @@ export function TelaImageTab({
                 <div className="space-y-2">
                   {h3OptionRow("attention", "注意力", ["dense", "spark"])}
                   {h3OptionRow("spectral", "空间调度", ["off", "on"])}
+                  {h3OptionRow("decoder", "图像解码", [
+                    "h3-image-fp16",
+                    "ostris-vae",
+                  ])}
                   {h3OptionRow("canvas", "生成尺寸", ["native", "min-4mp"])}
                   {h3OptionRow("cleanup", "图像降噪", ["raw", "flat"])}
                   {!canSpark && (
@@ -834,7 +883,7 @@ export function TelaImageTab({
                     {`参考图片（可选 · 最多 ${maxRefCount} 张，上传后自动进入多图无遮罩编辑/融合）`}
                   </label>
                   <span className="shrink-0 text-[11px] text-muted-foreground/80">
-                    {`最多 ${maxRefCount} 张${isIdeogram ? " · <Picture 1..4>" : ""}`}
+                    {`最多 ${maxRefCount} 张${usesPictureTags ? ` · <Picture 1..${maxRefCount}>` : ""} · 支持 Ctrl+V 粘贴`}
                   </span>
                 </div>
 
@@ -868,17 +917,29 @@ export function TelaImageTab({
                   />
 
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => ideogramInputRef.current?.click()}
-                      disabled={refFiles.length >= maxRefCount}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-background px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-foreground shadow-2xs ring-1 ring-border transition-colors hover:bg-muted disabled:opacity-50"
-                    >
-                      <ImagePlus className="size-3.5 text-primary" />
-                      <span>
-                        {refFiles.length > 0 ? "继续添加参考图" : "选择或拖拽参考图"}
-                      </span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => ideogramInputRef.current?.click()}
+                        disabled={refFiles.length >= maxRefCount}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-background px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-foreground shadow-2xs ring-1 ring-border transition-colors hover:bg-muted disabled:opacity-50"
+                      >
+                        <ImagePlus className="size-3.5 text-primary" />
+                        <span>
+                          {refFiles.length > 0 ? "继续添加参考图" : "选择或拖拽参考图"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handlePasteRefButton()}
+                        disabled={refFiles.length >= maxRefCount}
+                        title="从剪贴板粘贴截图或图片（页面内也可直接 Ctrl+V）"
+                        className="inline-flex items-center gap-1 rounded-md bg-background px-2 py-1.5 text-xs font-medium whitespace-nowrap text-muted-foreground shadow-2xs ring-1 ring-border transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+                      >
+                        <ClipboardPaste className="size-3.5 text-primary" />
+                        <span>粘贴</span>
+                      </button>
+                    </div>
 
                     <span className="text-[11px] whitespace-nowrap text-muted-foreground tabular-nums">
                       {refFiles.length > 0
@@ -1026,7 +1087,7 @@ export function TelaImageTab({
 
                 <RecentReferencesBar
                   hint={
-                    isIdeogram
+                    usesPictureTags
                       ? "点击追加为下一张 <Picture N>"
                       : "点击追加为下一张参考图"
                   }
@@ -1040,7 +1101,7 @@ export function TelaImageTab({
                       : rawFile;
                     updateRefFiles([...refFiles, file].slice(0, maxRefCount));
                     toast.success(
-                      isIdeogram
+                      usesPictureTags
                         ? `已填入最近参考图作为 <Picture ${refFiles.length + 1}>`
                         : `已加入第 ${refFiles.length + 1} 张参考图`
                     );
@@ -1048,7 +1109,7 @@ export function TelaImageTab({
                 />
               </div>
 
-              {hasRefs && (
+              {hasRefs && (isIdeogram || isDiffusers) && (
                 <div className={`grid gap-2 ${isIdeogram ? "sm:grid-cols-2" : ""}`}>
                   {isIdeogram && (
                     <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-2.5 py-2">
@@ -1103,6 +1164,174 @@ export function TelaImageTab({
             </div>
           )}
 
+          {/* H3-Image & Ideogram 4.6 原生图生图 / 遮罩局部重绘 & FaceFix */}
+          {supportsInpaint && (
+            <details
+              open={inpaintOpen}
+              onToggle={(e) => setInpaintOpen(e.currentTarget.open)}
+              className="rounded-xl border bg-muted/20 p-3"
+            >
+              <summary className="flex cursor-pointer items-center justify-between gap-2 text-xs font-medium select-none">
+                <span className="flex items-center gap-1.5">
+                  <Paintbrush className="size-3.5 text-primary" />
+                  <span>图生图 / 遮罩局部重绘 &amp; FaceFix（可选）</span>
+                </span>
+                {hasCanvas && (
+                  <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:text-rose-300">
+                    {hasMask
+                      ? facefix
+                        ? "遮罩重绘 + FaceFix"
+                        : "遮罩局部重绘"
+                      : `图生图 · 去噪 ${denoise.toFixed(2)}`}
+                  </span>
+                )}
+              </summary>
+
+              <div className="mt-3 space-y-3">
+                <FileDropZone
+                  label="底图 Canvas（上传或粘贴后进入图生图 / 局部重绘）"
+                  hint="支持 Ctrl+V 粘贴"
+                  accept="image/*"
+                  files={canvasFile ? [canvasFile] : []}
+                  onChange={(files) => {
+                    const nextCanvas = files[0] ?? null;
+                    if (nextCanvas) {
+                      void recordRecentReferenceFiles([nextCanvas]);
+                    }
+                    onChange({
+                      ...draft,
+                      canvasFile: nextCanvas,
+                      maskFile: nextCanvas ? draft.maskFile : null,
+                      facefix: nextCanvas ? draft.facefix : false,
+                      denoise:
+                        nextCanvas && !draft.maskFile && draft.denoise >= 0.99
+                          ? 0.65
+                          : nextCanvas
+                            ? draft.denoise
+                            : 1.0,
+                    });
+                  }}
+                />
+
+                {canvasFile && (
+                  <div className="space-y-3 rounded-lg border border-border/80 bg-background/80 p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="default"
+                          onClick={() => setMaskEditorOpen(true)}
+                          className="gap-1.5"
+                        >
+                          <Paintbrush className="size-3" />
+                          <span>{maskFile ? "重新涂抹遮罩" : "涂抹遮罩区域"}</span>
+                        </Button>
+                        {maskFile && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            onClick={() =>
+                              onChange({
+                                ...draft,
+                                maskFile: null,
+                                facefix: false,
+                              })
+                            }
+                            className="gap-1 text-muted-foreground hover:text-destructive"
+                          >
+                            <X className="size-3" />
+                            清除遮罩
+                          </Button>
+                        )}
+                      </div>
+                      {maskPreviewUrl && (
+                        <div className="flex items-center gap-1.5">
+                          <img
+                            src={maskPreviewUrl}
+                            alt="遮罩预览"
+                            className="size-8 rounded border border-border object-cover"
+                          />
+                          <span className="text-[10px] text-emerald-700 dark:text-emerald-300">
+                            遮罩已就绪
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    <ParameterSlider
+                      label="去噪重绘强度 (denoise)"
+                      value={denoise}
+                      min={0.1}
+                      max={1.0}
+                      step={0.05}
+                      hint={
+                        hasMask
+                          ? "遮罩区重绘幅度（1.0 全重绘，0.5–0.8 微调）"
+                          : "图生图重绘幅度（0.4 轻度润色 · 0.7 大幅重塑）"
+                      }
+                      onChange={(v) =>
+                        onChange({ ...draft, denoise: Number(v.toFixed(2)) })
+                      }
+                    />
+
+                    {hasMask && (
+                      <div className="space-y-2 border-t border-border/60 pt-2">
+                        <ParameterSlider
+                          label="遮罩羽化半径 (feather)"
+                          value={maskFeather}
+                          min={0}
+                          max={64}
+                          step={2}
+                          snapStep
+                          unit="px"
+                          hint="过渡像素羽化，避免接缝生硬"
+                          onChange={(v) =>
+                            onChange({ ...draft, maskFeather: Math.round(v) })
+                          }
+                        />
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-1.5">
+                            <span className="text-[11px] font-medium">
+                              反转遮罩 (:invert)
+                            </span>
+                            <Switch
+                              size="sm"
+                              aria-label="反转遮罩"
+                              checked={maskInvert}
+                              onCheckedChange={(checked) =>
+                                onChange({ ...draft, maskInvert: checked })
+                              }
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-1.5">
+                            <div className="min-w-0">
+                              <span className="text-[11px] font-medium">
+                                FaceFix 高清精修
+                              </span>
+                              <p className="text-[10px] text-muted-foreground">
+                                自动裁切放大局部精绘后无痕回贴
+                              </p>
+                            </div>
+                            <Switch
+                              size="sm"
+                              aria-label="开启 FaceFix"
+                              checked={facefix}
+                              onCheckedChange={(checked) =>
+                                onChange({ ...draft, facefix: checked })
+                              }
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </details>
+          )}
+
           {isIdeogram && (
             <IdeogramQuickTemplates
               currentPrompt={draft.prompt}
@@ -1114,55 +1343,42 @@ export function TelaImageTab({
             />
           )}
 
-          {supportsRefEditing ? (
-            <PromptMentionTextarea
-              id="tela-image-prompt-ideogram"
-              label={
-                hasRefs
-                  ? isIdeogram
-                    ? "编辑指令（输入 @ 引用素材或历史图片，支持 <Picture 1..4>，文字请用双引号括起）"
+          <PromptMentionTextarea
+            id="tela-image-prompt-ideogram"
+            label={
+              hasCanvas
+                ? hasMask
+                  ? "局部重绘指令（描述涂抹区域内应生成的新内容，未涂区保持原图像素）"
+                  : "图生图重绘指令（描述基于底图的风格转换或细节修改）"
+                : hasRefs
+                  ? usesPictureTags
+                    ? `参考融合 / 编辑指令（输入 @ 引用历史图片，支持 <Picture 1..${maxRefCount}>）`
                     : "无遮罩编辑指令（输入 @ 引用历史生成图，直接描述需要修改或融合的内容）"
                   : isIdeogram
                     ? "画面与文字排版描述（输入 @ 可引用历史图片进入修图，文字请用双引号括起）"
-                    : "画面描述或修图指令（输入 @ 可直接引用历史图片进入多图编辑）"
-              }
-              value={draft.prompt}
-              onChange={(next) => onChange({ ...draft, prompt: next })}
-              placeholder={
-                hasRefs
-                  ? isIdeogram
-                    ? '例如：将 <Picture 1> 中人物的外套改为焦糖色羊绒大衣，背景保持不变，右下角加上白色衬线字 "AUTUMN 2026"…'
+                    : "画面描述或修图指令（输入 @ 引用历史图片，Ctrl+V 可直接粘贴参考截图）"
+            }
+            value={draft.prompt}
+            onChange={(next) => onChange({ ...draft, prompt: next })}
+            placeholder={
+              hasCanvas
+                ? "例如：将涂抹区域改为戴着复古金丝眼镜的自然微笑面孔，与原图光线和皮肤质感完全一致…"
+                : hasRefs
+                  ? usesPictureTags
+                    ? '例如：将 <Picture 1> 中人物的外套改为焦糖色羊绒大衣，背景保持不变…'
                     : "例如：把第一张参考图中的人物换上深海军蓝羊毛大衣，置于黄昏雨后的东京街头，保持人物五官与自然光影一致…"
                   : isFlux3
-                    ? "例如：电影级自然光摄影，透明棱纹玻璃杯里的冰抹茶拿铁放在阳光洒满的洞石桌面上，浅景深，85mm 镜头…（输入 @ 引用历史图片进入修图）"
+                    ? "例如：电影级自然光摄影，透明棱纹玻璃杯里的冰抹茶拿铁放在阳光洒满的洞石桌面上，浅景深，85mm 镜头…（Ctrl+V 可直接粘贴参考图）"
                     : '例如：极简咖啡馆复古海报，居中粗体无衬线文字 "MORNING ROAST"，暖木质感与自然窗光…（输入 @ 可引用历史图片）'
-              }
-              rows={6}
-              headerAction={enhanceAction}
-              textareaRef={promptRef}
-              uploadedItems={ideogramUploadedMentions}
-              cachedItems={cachedImageMentions}
-              onSelectCached={onSelectCachedForIdeogram}
-              enableTagHighlight={isIdeogram}
-            />
-          ) : (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-muted-foreground">
-                  画面描述提示词
-                </span>
-                {enhanceAction}
-              </div>
-              <Textarea
-                ref={promptRef}
-                aria-label="Tela 生图提示词"
-                className="min-h-40 bg-background text-sm leading-6"
-                placeholder="描述画面主体、构图比例、材质细节、光线氛围与摄影风格…"
-                value={draft.prompt}
-                onChange={(e) => onChange({ ...draft, prompt: e.target.value })}
-              />
-            </div>
-          )}
+            }
+            rows={6}
+            headerAction={enhanceAction}
+            textareaRef={promptRef}
+            uploadedItems={ideogramUploadedMentions}
+            cachedItems={cachedImageMentions}
+            onSelectCached={onSelectCachedForIdeogram}
+            enableTagHighlight={usesPictureTags}
+          />
 
           <DynamicPromptBar
             prompt={draft.prompt}
@@ -1202,8 +1418,12 @@ export function TelaImageTab({
                 ? IDEOGRAM_RESOLUTION_OPTIONS
                 : undefined
             }
-            disabled={supportsRefEditing && matchRefSize && hasRefs}
-            disabledHint="已开启「跟随首图尺寸」，将自动匹配第 1 张参考图的分辨率输出。"
+            disabled={(supportsRefEditing && matchRefSize && hasRefs) || hasCanvas}
+            disabledHint={
+              hasCanvas
+                ? "已提供底图 (Canvas)，输出尺寸将自动对齐底图分辨率。"
+                : "已开启「跟随首图尺寸」，将自动匹配第 1 张参考图的分辨率输出。"
+            }
             onChange={(w, h) => onChange({ ...draft, width: w, height: h })}
           />
 
@@ -1323,9 +1543,13 @@ export function TelaImageTab({
           >
             <Sparkles className="size-4" />
             <span>
-              {isIdeogram && hasRefs
-                ? `生成 ${count} 张编辑图`
-                : `生成 ${count} 张图片`}
+              {hasCanvas
+                ? hasMask
+                  ? `生成 ${count} 张局部重绘图`
+                  : `生成 ${count} 张图生图`
+                : hasRefs
+                  ? `生成 ${count} 张编辑图`
+                  : `生成 ${count} 张图片`}
             </span>
           </Button>
 
@@ -1379,6 +1603,21 @@ export function TelaImageTab({
           )}
         </div>
       </fieldset>
+
+      <MaskEditorModal
+        open={maskEditorOpen}
+        onOpenChange={setMaskEditorOpen}
+        canvasFile={canvasFile}
+        initialMaskFile={maskFile}
+        onConfirm={(nextMask) => {
+          onChange({
+            ...draft,
+            maskFile: nextMask,
+            denoise: draft.denoise < 0.85 ? 1.0 : draft.denoise,
+          });
+          toast.success("已应用局部重绘遮罩");
+        }}
+      />
     </TabsContent>
   );
 }

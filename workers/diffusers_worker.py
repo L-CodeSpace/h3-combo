@@ -2,9 +2,7 @@
 """独立隔离的 PyTorch / Diffusers 生图与修图子进程 Worker（NDJSON over stdio）。
 
 本脚本位于 src/h3_combo/ 之外，由主服务按需拉起（默认复用 Colab 系统预装 CUDA PyTorch），
-与零 PyTorch 主进程完全隔离。支持：
-- Z-Image Turbo (6B, 文生图)
-- Krea-2 Turbo FP8 (12B TorchAO FP8, 文生图)
+与零 PyTorch 主进程完全隔离。支持两个免 HF_TOKEN 的 SDNQ 动态 4-bit 轻量图像/编辑模型：
 - Qwen-Image-2.1-Turbo (SDNQ 4-bit, ~10.7 GiB, 文生图 + 1~8 张参考图无遮罩编辑)
 - FLUX 3 Image Klein (SDNQ 4-bit, ~6.2 GiB, 文生图 + 1~8 张参考图无遮罩编辑)
 
@@ -40,8 +38,6 @@ except OSError:
 sys.stdout = sys.stderr
 
 _MODEL_LABELS: dict[str, str] = {
-    "z-image-turbo": "Z-Image Turbo",
-    "krea-2-turbo": "Krea-2 Turbo (FP8)",
     "qwen-image-2.1-turbo": "Qwen-Image 2.1 (4-bit)",
     "flux-3-klein": "FLUX 3 Klein (4-bit)",
 }
@@ -190,13 +186,10 @@ class _WorkerState:
 
         free_gib = 0.0
         total_gib = 0.0
-        sm_version = 0
         if torch.cuda.is_available():
             free_bytes, total_bytes = torch.cuda.mem_get_info()
             free_gib = free_bytes / (1024**3)
             total_gib = total_bytes / (1024**3)
-            major, minor = torch.cuda.get_device_capability()
-            sm_version = major * 10 + minor
 
         label = _MODEL_LABELS.get(model_key, model_key)
         _emit(
@@ -215,23 +208,6 @@ class _WorkerState:
         load_kwargs: dict[str, Any] = {"torch_dtype": torch.bfloat16}
         if token:
             load_kwargs["token"] = token
-
-        if model_key == "z-image-turbo":
-            from diffusers import ZImagePipeline
-
-            pipe = ZImagePipeline.from_pretrained(repo_id, **load_kwargs)
-            use_offload = (not for_cpu_park) and (free_gib < 17.5)
-            return pipe, use_offload
-
-        if model_key == "krea-2-turbo":
-            from diffusers import Krea2Pipeline
-
-            pipe = Krea2Pipeline.from_pretrained(repo_id, **load_kwargs)
-            is_fp8_repo = "fp8" in repo_id.lower()
-            use_offload = (not for_cpu_park) and (
-                (not is_fp8_repo) or (free_gib < 19.2) or (sm_version < 89)
-            )
-            return pipe, use_offload
 
         if model_key == "qwen-image-2.1-turbo":
             import sdnq
@@ -443,8 +419,6 @@ class _WorkerState:
         width = int(req.get("width", 1024))
         height = int(req.get("height", 1024))
         default_steps = {
-            "z-image-turbo": 9,
-            "krea-2-turbo": 8,
             "qwen-image-2.1-turbo": 8,
             "flux-3-klein": 16,
         }.get(model_key, 8)

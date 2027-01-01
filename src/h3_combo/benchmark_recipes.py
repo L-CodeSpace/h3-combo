@@ -16,8 +16,6 @@ IMAGE_FAST_LARGE_PIXELS = 12_288 * 32 * 32
 
 
 DIFFUSERS_IMAGE_MODELS: tuple[str, ...] = (
-    "z-image-turbo",
-    "krea-2-turbo",
     "qwen-image-2.1-turbo",
     "flux-3-klein",
 )
@@ -42,16 +40,12 @@ class ImageRecipe(BaseModel):
         "tela-image",
         "tela-image-w4a8",
         "ideogram-4.6",
-        "z-image-turbo",
-        "krea-2-turbo",
         "qwen-image-2.1-turbo",
         "flux-3-klein",
     ] = "tela-image"
     encoder: Literal[
         "text-w4a8",
         "qwen3vl-8b-int8",
-        "qwen3-4b",
-        "qwen3vl-4b-fp8",
         "qwen3vl-8b-sdnq4",
         "qwen3vl-4b-sdnq4",
     ] = "text-w4a8"
@@ -59,9 +53,8 @@ class ImageRecipe(BaseModel):
     spectral: Literal["off", "on"] = "off"
     decoder: Literal[
         "h3-image-fp16",
+        "ostris-vae",
         "flux2-vae",
-        "z-image-vae",
-        "krea2-vae",
         "qwen21-vae",
         "flux3-vae",
     ] = "h3-image-fp16"
@@ -81,28 +74,6 @@ class ImageRecipe(BaseModel):
                 raise ValueError("Ideogram 4.6 使用内置 WHT256 FP8 注意力，不支持 Spark/Spectral。")
             if self.canvas != "native" or self.cleanup != "raw":
                 raise ValueError("Ideogram 4.6 仅支持按输出尺寸原生生成且无需平坦区降噪。")
-        elif self.model == "z-image-turbo":
-            if self.encoder != "qwen3-4b":
-                raise ValueError("Z-Image Turbo 必须使用 Qwen3-4B 文本编码器。")
-            if self.decoder != "z-image-vae":
-                raise ValueError("Z-Image Turbo 必须使用 Z-Image 原生 VAE。")
-            if self.attention != "dense" or self.spectral != "off":
-                raise ValueError("Z-Image Turbo 不支持 Tela Spark/Spectral 选项。")
-            if self.canvas != "native" or self.cleanup != "raw":
-                raise ValueError("Z-Image Turbo 仅支持按输出尺寸原生生成。")
-            if not (4 <= self.steps <= 16):
-                raise ValueError("Z-Image Turbo 推荐步数范围 4～16（默认 9 步）。")
-        elif self.model == "krea-2-turbo":
-            if self.encoder != "qwen3vl-4b-fp8":
-                raise ValueError("Krea-2 Turbo 必须使用 Qwen3-VL 4B FP8 文本编码器。")
-            if self.decoder != "krea2-vae":
-                raise ValueError("Krea-2 Turbo 必须使用 Krea-2 原生 VAE。")
-            if self.attention != "dense" or self.spectral != "off":
-                raise ValueError("Krea-2 Turbo 不支持 Tela Spark/Spectral 选项。")
-            if self.canvas != "native" or self.cleanup != "raw":
-                raise ValueError("Krea-2 Turbo 仅支持按输出尺寸原生生成。")
-            if not (4 <= self.steps <= 16):
-                raise ValueError("Krea-2 Turbo 推荐步数范围 4～16（默认 8 步）。")
         elif self.model == "qwen-image-2.1-turbo":
             if self.encoder != "qwen3vl-8b-sdnq4":
                 raise ValueError("Qwen-Image 2.1 Turbo 必须使用 Qwen3-VL 8B SDNQ 4-bit 编码器。")
@@ -128,8 +99,8 @@ class ImageRecipe(BaseModel):
         else:
             if self.encoder != "text-w4a8":
                 raise ValueError("H3-Image 仅支持 32B W4A8 文本编码器。")
-            if self.decoder != "h3-image-fp16":
-                raise ValueError("H3-Image 仅支持 H3 原版 FP16 解码器。")
+            if self.decoder not in ("h3-image-fp16", "ostris-vae"):
+                raise ValueError("H3-Image 仅支持 H3 原版 FP16 或 Ostris 2D Image VAE 解码器。")
             if self.steps != 6:
                 raise ValueError("H3-Image 固定使用 6 步 PDD 调度。")
         return self
@@ -138,10 +109,6 @@ class ImageRecipe(BaseModel):
     def label(self) -> str:
         if self.model == "ideogram-4.6":
             return f"Ideogram 4.6 INT8 · {self.steps} 步"
-        if self.model == "z-image-turbo":
-            return f"Z-Image Turbo 6B (Diffusers) · {self.steps} 步"
-        if self.model == "krea-2-turbo":
-            return f"Krea-2 Turbo 12B FP8 (Diffusers) · {self.steps} 步"
         if self.model == "qwen-image-2.1-turbo":
             return f"Qwen-Image 2.1 Turbo 4-bit (Diffusers) · {self.steps} 步"
         if self.model == "flux-3-klein":
@@ -172,28 +139,6 @@ IDEOGRAM_DEFAULT = ImageRecipe(
     cleanup="raw",
     steps=12,
     snapback="on",
-)
-Z_IMAGE_TURBO_DEFAULT = ImageRecipe(
-    model="z-image-turbo",
-    encoder="qwen3-4b",
-    attention="dense",
-    spectral="off",
-    decoder="z-image-vae",
-    canvas="native",
-    cleanup="raw",
-    steps=9,
-    snapback="off",
-)
-KREA2_TURBO_DEFAULT = ImageRecipe(
-    model="krea-2-turbo",
-    encoder="qwen3vl-4b-fp8",
-    attention="dense",
-    spectral="off",
-    decoder="krea2-vae",
-    canvas="native",
-    cleanup="raw",
-    steps=8,
-    snapback="off",
 )
 QWEN_IMAGE_21_TURBO_DEFAULT = ImageRecipe(
     model="qwen-image-2.1-turbo",
@@ -258,8 +203,6 @@ LABELS: dict[str, str] = {
     "tela-image": "Tela H3-Image INT8",
     "tela-image-w4a8": "Tela H3-Image W4A8 (轻量)",
     "ideogram-4.6": "Ideogram 4.6 INT8",
-    "z-image-turbo": "Z-Image Turbo (Diffusers · 6B)",
-    "krea-2-turbo": "Krea-2 Turbo FP8 (Diffusers · 12B)",
     "qwen-image-2.1-turbo": "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 10.7G)",
     "flux-3-klein": "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G)",
     "tela-int8": "Tela INT8",
@@ -271,8 +214,6 @@ LABELS: dict[str, str] = {
     "tela-viggle-edit-w4a8": "Viggle 视频编辑 INT4",
     "text-w4a8": "32B W4A8",
     "qwen3vl-8b-int8": "Qwen3-VL 8B INT8",
-    "qwen3-4b": "Qwen3-4B",
-    "qwen3vl-4b-fp8": "Qwen3-VL 4B FP8",
     "qwen3vl-8b-sdnq4": "Qwen3-VL 8B SDNQ 4-bit",
     "qwen3vl-4b-sdnq4": "Qwen3-VL 4B SDNQ 4-bit",
     "piflow2": "π-H3 1.5 · 2 步",
@@ -282,9 +223,8 @@ LABELS: dict[str, str] = {
     "pika6": "Pika Flex · 6 步",
     "viggle6": "Viggle Remake · 6 步",
     "h3-image-fp16": "H3 原版 FP16",
+    "ostris-vae": "Ostris 2D VAE (推荐)",
     "flux2-vae": "Flux.2 32ch VAE",
-    "z-image-vae": "Z-Image VAE",
-    "krea2-vae": "Krea-2 VAE",
     "qwen21-vae": "Qwen-Image 2.1 Texture-Fix VAE",
     "flux3-vae": "FLUX.3 32ch VAE",
     "native": "按输出尺寸生成",
@@ -518,8 +458,6 @@ class RecipeCatalog(BaseModel):
     image_int4_quality: ImageRecipe = IMAGE_INT4_QUALITY
     image_int4_balanced: ImageRecipe = IMAGE_INT4_BALANCED
     image_ideogram: ImageRecipe = IDEOGRAM_DEFAULT
-    image_z_image_turbo: ImageRecipe = Z_IMAGE_TURBO_DEFAULT
-    image_krea2_turbo: ImageRecipe = KREA2_TURBO_DEFAULT
     image_qwen_image_21_turbo: ImageRecipe = QWEN_IMAGE_21_TURBO_DEFAULT
     image_flux3_klein: ImageRecipe = FLUX3_KLEIN_DEFAULT
     image_spark_min_pixels: int = IMAGE_SPARK_MIN_PIXELS
@@ -543,8 +481,7 @@ class RecipeCatalog(BaseModel):
     sources: dict[str, str] = {
         "Tela 0.6.3 · 量化/采样/稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#benchmarks",
         "Ideogram 4.6 dev (9.3B INT8)": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
-        "Z-Image Turbo (6B · Apache 2.0)": "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo",
-        "Krea-2 Turbo FP8 (12B · TorchAO 免 Token)": "https://huggingface.co/kavi-labs/Krea-2-Turbo-Diffusers-FP8",
+        "Ostris 2D Image VAE (免 Token)": "https://huggingface.co/ostris/ostris_h3_image_vae",
         "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 文生+多图编辑)": "https://huggingface.co/SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256",
         "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G 文生+多图编辑)": "https://huggingface.co/OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit",
         "MiniMax-H3 INT4 (W4A8 全家桶)": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",

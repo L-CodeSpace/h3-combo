@@ -26,6 +26,7 @@ from h3_combo.pipelines.media_io import (
     decode_reference_audio_for_tela,
     decode_reference_video_for_tela,
     inspect_media,
+    mux_source_video_with_audio_mp4,
     mux_video_and_audio_mp4,
 )
 from h3_combo.tela_native import (
@@ -81,6 +82,16 @@ class NativeCase:
     remake_pins: str | None = None
     snapback: bool = True
     preview: bool = False
+    canvas_path: str | None = None
+    mask_path: str | None = None
+    denoise: float = 1.0
+    mask_feather: int = 8
+    mask_invert: bool = False
+    facefix: bool = False
+    extend_video_path: str | None = None
+    extend_anchor: Literal["tail", "head"] = "tail"
+    extend_soft: bool = True
+    dub_video_path: str | None = None
 
     @property
     def is_ideogram(self) -> bool:
@@ -109,8 +120,34 @@ class NativeCase:
     @property
     def needs_video_encoder(self) -> bool:
         return (
-            self.is_ref2va or self.first_frame_path is not None or self.last_frame_path is not None
+            self.is_ref2va
+            or self.first_frame_path is not None
+            or self.last_frame_path is not None
+            or self.canvas_path is not None
+            or self.extend_video_path is not None
+            or self.dub_video_path is not None
         )
+
+    def _inpaint_options(self) -> list[str]:
+        """构造 Tela 0.6.3 局部重绘/图生图/FaceFix 原生选项，未启用时显式重置防止热切残留。"""
+        opts: list[str] = []
+        if self.canvas_path:
+            opts.append(f"canvas={self.canvas_path}")
+        else:
+            opts.append("canvas=off")
+        if self.mask_path:
+            spec = self.mask_path
+            if self.mask_invert:
+                spec += ":invert"
+            if self.mask_feather > 0:
+                spec += f":feather={self.mask_feather}"
+            opts.append(f"mask={spec}")
+            opts.append("diff-diffusion=auto")
+        else:
+            opts.append("mask=off")
+        opts.append(f"denoise={self.denoise:.3f}".rstrip("0").rstrip("."))
+        opts.append("facefix=on" if self.facefix else "facefix=off")
+        return opts
 
     @property
     def effective_audio_mode(self) -> AudioModeOption:
@@ -138,7 +175,14 @@ class NativeCase:
         *,
         steps: int | None = None,
         preview: bool = False,
+        canvas_path: str | None = None,
+        mask_path: str | None = None,
+        denoise: float = 1.0,
+        mask_feather: int = 8,
+        mask_invert: bool = False,
+        facefix: bool = False,
     ) -> NativeCase:
+        has_canvas = bool(canvas_path)
         if recipe.model == "ideogram-4.6":
             eff_steps = steps if steps is not None else recipe.steps
             return cls(
@@ -156,7 +200,14 @@ class NativeCase:
                 generate_audio=False,
                 snapback=recipe.snapback == "on",
                 preview=preview,
+                canvas_path=canvas_path,
+                mask_path=mask_path,
+                denoise=denoise,
+                mask_feather=mask_feather,
+                mask_invert=mask_invert,
+                facefix=facefix,
             )
+        img_vae = assets.OSTRIS_IMAGE_VAE if recipe.decoder == "ostris-vae" else assets.IMAGE_VAE
         return cls(
             width=width,
             height=height,
@@ -164,13 +215,19 @@ class NativeCase:
             checkpoint=assets.IMAGE_INT4 if recipe.model == "tela-image-w4a8" else assets.IMAGE,
             adapter=None,
             attention=recipe.attention,
-            image_decoder=assets.IMAGE_VAE,
-            large_canvas=recipe.canvas == "min-4mp",
+            image_decoder=img_vae,
+            large_canvas=(not has_canvas) and recipe.canvas == "min-4mp",
             clean_flat=recipe.cleanup == "flat",
-            spectral=recipe.spectral == "on",
+            spectral=(not has_canvas) and recipe.spectral == "on",
             text_encoder=assets.TEXT_INT4,
             generate_audio=False,
             preview=preview,
+            canvas_path=canvas_path,
+            mask_path=mask_path,
+            denoise=denoise,
+            mask_feather=mask_feather,
+            mask_invert=mask_invert,
+            facefix=facefix,
         )
 
     @classmethod
@@ -185,6 +242,16 @@ class NativeCase:
         first_frame_path: str | None = None,
         last_frame_path: str | None = None,
         remake_pins: str | None = None,
+        canvas_path: str | None = None,
+        mask_path: str | None = None,
+        denoise: float = 1.0,
+        mask_feather: int = 8,
+        mask_invert: bool = False,
+        facefix: bool = False,
+        extend_video_path: str | None = None,
+        extend_anchor: Literal["tail", "head"] = "tail",
+        extend_soft: bool = True,
+        dub_video_path: str | None = None,
         steps: int | None = None,
         preview: bool = False,
     ) -> NativeCase:
@@ -239,10 +306,15 @@ class NativeCase:
         eff_steps = 6 if is_viggle else (steps if steps is not None else recipe.steps)
         use_pika_knots = recipe.sampler == "pika6" and eff_steps == 6
         resolved_audio: AudioModeOption = (
-            audio_mode
-            if audio_mode is not None
-            else ("forced" if is_viggle else ("generate" if generate_audio else "none"))
+            "generate"
+            if dub_video_path
+            else (
+                audio_mode
+                if audio_mode is not None
+                else ("forced" if is_viggle else ("generate" if generate_audio else "none"))
+            )
         )
+        disable_spectral = is_viggle or bool(canvas_path) or bool(dub_video_path)
         return cls(
             width=width,
             height=height,
@@ -250,7 +322,7 @@ class NativeCase:
             checkpoint=checkpoint,
             adapter=adapter,
             attention=recipe.attention,
-            spectral=False if is_viggle else recipe.spectral == "on",
+            spectral=False if disable_spectral else recipe.spectral == "on",
             text_encoder=assets.TEXT_INT4,
             video_decoder=assets.VIDEO_FP16 if recipe.decoder == "vae-fp16" else assets.VIDEO,
             host_refiner=recipe.refiner == "host",
@@ -265,6 +337,16 @@ class NativeCase:
             is_viggle_remake=is_viggle,
             remake_pins=(remake_pins.strip() or None) if remake_pins else None,
             preview=preview,
+            canvas_path=canvas_path,
+            mask_path=mask_path,
+            denoise=denoise,
+            mask_feather=mask_feather,
+            mask_invert=mask_invert,
+            facefix=facefix,
+            extend_video_path=extend_video_path,
+            extend_anchor=extend_anchor,
+            extend_soft=extend_soft,
+            dub_video_path=dub_video_path,
         )
 
     def weights(self) -> list[tuple[str, assets.Weight]]:
@@ -291,7 +373,7 @@ class NativeCase:
     def options(self) -> list[str]:
         preview_opt = "preview=on" if self.preview else "preview=off"
         if self.is_ideogram:
-            return [
+            ideo_opts = [
                 f"checkpoint={self.checkpoint.name}",
                 "quant=dit=int8",
                 "quant=text=int8",
@@ -303,6 +385,9 @@ class NativeCase:
                 "one-shot=off",
                 f"snapback={'on' if self.snapback else 'off'}",
             ]
+            if self.canvas_path or self.mask_path or self.facefix or self.denoise < 1.0:
+                ideo_opts.extend(self._inpaint_options())
+            return ideo_opts
 
         int4 = self.checkpoint in (
             assets.INT4,
@@ -325,13 +410,16 @@ class NativeCase:
             # Tela 仅在未指定 steps/knots 时采用权重内的六步 PDD 时间表。
             if self.attention == "spark":
                 opts.append("spark-min-rows=0")
-            return [
+            img_opts = [
                 *opts,
                 "audio=none",
                 "lora=none",
                 "sampler=euler",
                 f"image-vae={self.image_decoder.name}",
             ]
+            if self.canvas_path or self.mask_path or self.facefix or self.denoise < 1.0:
+                img_opts.extend(self._inpaint_options())
+            return img_opts
 
         if self.is_viggle_remake:
             knots = (
@@ -367,6 +455,15 @@ class NativeCase:
             opts.append(f"first-frame={self.first_frame_path}")
         if self.last_frame_path:
             opts.append(f"last-frame={self.last_frame_path}")
+        if self.extend_video_path:
+            ext_spec = f"{self.extend_video_path}:{self.extend_anchor}"
+            if self.extend_soft:
+                ext_spec += ":soft"
+            opts.append(f"extend={ext_spec}")
+        if self.dub_video_path:
+            opts.append(f"dub={self.dub_video_path}")
+        if self.canvas_path or self.mask_path or self.facefix or self.denoise < 1.0:
+            opts.extend(self._inpaint_options())
         if self.attention == "spark-full":
             opts.extend(["spark-warmup=0", "spark-topk=0.2"])
         if self.is_dwd:
@@ -770,9 +867,20 @@ class NativeEngine:
             audio_refs_ptr = ct.cast(aud_array, ct.c_void_p)
             audio_ref_count = len(eff_decoded_audios)
 
-        eff_width = 0 if (case.is_viggle_remake and guide_count > 0) else width
-        eff_height = 0 if (case.is_viggle_remake and guide_count > 0) else height
-        eff_frames = 0 if (case.is_viggle_remake and guide_count > 0) else self.frames
+        inherit_geom = (
+            (case.is_viggle_remake and guide_count > 0)
+            or bool(case.dub_video_path)
+            or (bool(case.canvas_path) and width <= 0)
+        )
+        eff_width = 0 if (inherit_geom or (bool(case.extend_video_path) and width <= 0)) else width
+        eff_height = (
+            0 if (inherit_geom or (bool(case.extend_video_path) and height <= 0)) else height
+        )
+        eff_frames = (
+            0
+            if (case.is_viggle_remake and guide_count > 0) or bool(case.dub_video_path)
+            else self.frames
+        )
         inputs = Inputs(
             prompt=prompt.encode("utf-8"),
             width=eff_width,
@@ -861,16 +969,37 @@ class NativeEngine:
         progress("正在封装成片", None)
         image_size = (case.width, case.height) if self.frames == 1 and case.width > 0 else None
         expect_audio = case.effective_audio_mode != "none"
-        final_w, final_h = _write_media(
-            out,
-            inputs,
-            path,
-            scale=1,
-            image_size=image_size,
-            clean_flat=case.clean_flat,
-            expect_audio=expect_audio,
-            forced_audio=case.effective_audio_mode == "forced",
-        )
+        if case.dub_video_path:
+            if not out.audio or out.samples <= 0 or out.rate <= 0:
+                raise ValueError(f"Tela 无损配音音频采样异常 {out.samples} / {out.rate} Hz")
+            raw_audio = ct.string_at(out.audio, out.samples * 8)
+            try:
+                np = importlib.import_module("numpy")
+                dub_pcm: Any = np.frombuffer(raw_audio, dtype=np.float32).reshape(-1, 2)
+                if not np.isfinite(dub_pcm).all():
+                    raise ValueError("Tela 无损配音音频存在无效采样")
+            except ModuleNotFoundError:
+                from array import array
+
+                floats = array("f")
+                floats.frombytes(raw_audio)
+                if not all(math.isfinite(v) for v in floats):
+                    raise ValueError("Tela 无损配音音频存在无效采样") from None
+                dub_pcm = floats
+            final_w, final_h = mux_source_video_with_audio_mp4(
+                Path(case.dub_video_path), dub_pcm, out.rate, path
+            )
+        else:
+            final_w, final_h = _write_media(
+                out,
+                inputs,
+                path,
+                scale=1,
+                image_size=image_size,
+                clean_flat=case.clean_flat,
+                expect_audio=expect_audio,
+                forced_audio=case.effective_audio_mode == "forced",
+            )
         end = time.monotonic()
         metrics.update(elapsed_s=round(end - start, 4), render_s=round(rendered - start, 4))
         image = self.frames == 1
@@ -888,7 +1017,9 @@ class NativeEngine:
             final_h,
             0 if image else 24,
             expected_frames=(
-                None if image else (out.frames if case.is_viggle_remake else self.frames)
+                None
+                if (image or case.dub_video_path or case.canvas_path)
+                else (out.frames if case.is_viggle_remake else self.frames)
             ),
             expect_audio=expect_audio,
         )

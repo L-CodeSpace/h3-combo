@@ -2,7 +2,7 @@
 
 仅使用 Python 标准库（subprocess / json / threading），绝不导入 torch 或 diffusers。
 在 Colab 环境下自动复用系统预装 CUDA PyTorch（/usr/bin/python3），并仅在首次调用时
-按需将轻量 diffusers / torchao / sdnq 安装至隔离目录 <cache_dir>/diffusers_site（不污染主 .venv）。
+按需将轻量 diffusers / sdnq 安装至隔离目录 <cache_dir>/diffusers_site（不污染主 .venv）。
 
 支持轻量 4-bit 小模型（Qwen-Image-2.1-Turbo / FLUX 3 Image Klein）的 CPU 内存热停泊池：
 - 两个小模型可在同一子进程的 CPU 内存中共存，切换仅需约 1.5~3.5 秒；
@@ -29,23 +29,15 @@ from typing import Any
 
 from h3_combo.benchmark_recipes import (
     FLUX3_KLEIN_DEFAULT,
-    KREA2_TURBO_DEFAULT,
     QWEN_IMAGE_21_TURBO_DEFAULT,
-    Z_IMAGE_TURBO_DEFAULT,
     ImageRecipe,
 )
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_Z_IMAGE_REPO = "Tongyi-MAI/Z-Image-Turbo"
-DEFAULT_KREA2_REPO = "kavi-labs/Krea-2-Turbo-Diffusers-FP8"
 DEFAULT_QWEN_IMAGE_21_REPO = "SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256"
 DEFAULT_FLUX3_KLEIN_REPO = "OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit"
 
-_TORCHAO_V2_PROBE = (
-    "from torchao.quantization import Float8WeightOnlyConfig; "
-    "assert getattr(Float8WeightOnlyConfig(), 'version', 1) >= 2"
-)
 _SDNQ_PROBE = (
     "import importlib.metadata, sdnq; "
     "parts = importlib.metadata.version('sdnq').split('.')[:3]; "
@@ -65,42 +57,13 @@ class DiffusersModelSpec:
     estimated_vram_gib: float
     estimated_ram_gib: float
     default_recipe: ImageRecipe
-    requires_torchao: bool = False
-    requires_sdnq: bool = False
-    supports_references: bool = False
-    max_references: int = 0
-    ram_cacheable: bool = False
+    requires_sdnq: bool = True
+    supports_references: bool = True
+    max_references: int = 8
+    ram_cacheable: bool = True
 
 
 DIFFUSERS_MODEL_SPECS: dict[str, DiffusersModelSpec] = {
-    "z-image-turbo": DiffusersModelSpec(
-        model_id="z-image-turbo",
-        display_name="Z-Image Turbo",
-        default_repo_id=DEFAULT_Z_IMAGE_REPO,
-        pipeline_class="ZImagePipeline",
-        estimated_vram_gib=16.5,
-        estimated_ram_gib=18.0,
-        default_recipe=Z_IMAGE_TURBO_DEFAULT,
-        requires_torchao=False,
-        requires_sdnq=False,
-        supports_references=False,
-        max_references=0,
-        ram_cacheable=False,
-    ),
-    "krea-2-turbo": DiffusersModelSpec(
-        model_id="krea-2-turbo",
-        display_name="Krea-2 Turbo (FP8)",
-        default_repo_id=DEFAULT_KREA2_REPO,
-        pipeline_class="Krea2Pipeline",
-        estimated_vram_gib=18.5,
-        estimated_ram_gib=20.0,
-        default_recipe=KREA2_TURBO_DEFAULT,
-        requires_torchao=True,
-        requires_sdnq=False,
-        supports_references=False,
-        max_references=0,
-        ram_cacheable=False,
-    ),
     "qwen-image-2.1-turbo": DiffusersModelSpec(
         model_id="qwen-image-2.1-turbo",
         display_name="Qwen-Image 2.1 (4-bit)",
@@ -109,7 +72,6 @@ DIFFUSERS_MODEL_SPECS: dict[str, DiffusersModelSpec] = {
         estimated_vram_gib=11.5,
         estimated_ram_gib=11.0,
         default_recipe=QWEN_IMAGE_21_TURBO_DEFAULT,
-        requires_torchao=False,
         requires_sdnq=True,
         supports_references=True,
         max_references=8,
@@ -123,7 +85,6 @@ DIFFUSERS_MODEL_SPECS: dict[str, DiffusersModelSpec] = {
         estimated_vram_gib=7.5,
         estimated_ram_gib=6.5,
         default_recipe=FLUX3_KLEIN_DEFAULT,
-        requires_torchao=False,
         requires_sdnq=True,
         supports_references=True,
         max_references=8,
@@ -213,8 +174,6 @@ class DiffusersSubprocessSession:
         python_executable: str = "",
         idle_s: int = 180,
         auto_install: bool = True,
-        z_image_repo: str = "",
-        krea2_repo: str = "",
         qwen_image_21_repo: str = "",
         flux3_klein_repo: str = "",
         worker_script: Path | None = None,
@@ -225,10 +184,6 @@ class DiffusersSubprocessSession:
         self._idle_s = max(0, int(idle_s))
         self._auto_install = bool(auto_install)
         self._repo_overrides: dict[str, str] = {}
-        if z_image_repo.strip():
-            self._repo_overrides["z-image-turbo"] = z_image_repo.strip()
-        if krea2_repo.strip():
-            self._repo_overrides["krea-2-turbo"] = krea2_repo.strip()
         if qwen_image_21_repo.strip():
             self._repo_overrides["qwen-image-2.1-turbo"] = qwen_image_21_repo.strip()
         if flux3_klein_repo.strip():
@@ -398,8 +353,6 @@ class DiffusersSubprocessSession:
         env = self._build_env()
 
         check_parts = [f"from diffusers import {spec.pipeline_class}"]
-        if spec.requires_torchao:
-            check_parts.append(_TORCHAO_V2_PROBE)
         if spec.requires_sdnq:
             check_parts.append(_SDNQ_PROBE)
         check_parts.append("import accelerate, transformers, safetensors")
@@ -442,20 +395,6 @@ class DiffusersSubprocessSession:
         )
         if not diffusers_ok:
             pkgs_to_install.append("git+https://github.com/huggingface/diffusers.git")
-
-        if spec.requires_torchao:
-            ao_ok = (
-                subprocess.run(
-                    [python_exe, "-c", _TORCHAO_V2_PROBE],
-                    env=env,
-                    capture_output=True,
-                    timeout=20,
-                    check=False,
-                ).returncode
-                == 0
-            )
-            if not ao_ok:
-                pkgs_to_install.append("torchao>=0.15.0")
 
         if spec.requires_sdnq:
             sdnq_ok = (

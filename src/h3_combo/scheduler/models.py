@@ -142,7 +142,7 @@ class ResidentModelInfo(BaseModel):
     model_id: str = Field(description="底层模型标识（如 ideogram-4.6 / tela-image / tela-int8）。")
     short_label: str = Field(description="顶部状态栏展示的精简模型名。")
     detail_label: str = Field(description="完整配方说明（用于悬停提示）。")
-    video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = Field(
+    video_mode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] | None = Field(
         default=None, description="视频模型对应的创作模式。"
     )
     recipe: dict[str, Any] = Field(
@@ -160,10 +160,6 @@ def build_resident_model_info(
             short = "Ideogram 4.6"
         elif recipe.model == "tela-image-w4a8":
             short = "H3-Image INT4"
-        elif recipe.model == "z-image-turbo":
-            short = "Z-Image Turbo"
-        elif recipe.model == "krea-2-turbo":
-            short = "Krea-2 Turbo FP8"
         elif recipe.model == "qwen-image-2.1-turbo":
             short = "Qwen-Image 2.1"
         elif recipe.model == "flux-3-klein":
@@ -179,7 +175,7 @@ def build_resident_model_info(
             recipe=recipe.model_dump(),
         )
 
-    eff_mode: Literal["t2v", "fl2va", "ref2va", "remake"]
+    eff_mode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"]
     if recipe.model in ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8"):
         eff_mode = "remake"
         short = "Viggle 换人" if recipe.model == "tela-viggle-swap-w4a8" else "Viggle 编辑"
@@ -195,7 +191,14 @@ def build_resident_model_info(
             prefix = "Ref2VA INT4" if recipe.model == "tela-ref2va-w4a8" else "Ref2VA"
             short = f"{prefix} · Pika Flex" if recipe.sampler == "pika6" else f"{prefix} · AnyFlow"
     else:
-        eff_mode = "fl2va" if video_mode == "fl2va" else "t2v"
+        if video_mode == "fl2va":
+            eff_mode = "fl2va"
+        elif video_mode == "extend":
+            eff_mode = "extend"
+        elif video_mode == "dub":
+            eff_mode = "dub"
+        else:
+            eff_mode = "t2v"
         if recipe.model == "tela-w4a8":
             short = "AnyFlow INT4"
         elif recipe.decoder == "dwd":

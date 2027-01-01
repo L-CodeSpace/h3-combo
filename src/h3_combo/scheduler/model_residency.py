@@ -80,7 +80,7 @@ class ModelResidencyItem(BaseModel):
     detail_label: str
     category: Literal["image", "video"]
     tab: Literal["image_tela", "tela"]
-    video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = None
+    video_mode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] | None = None
     model_id: str
     tier: ResidencyTier = Field(
         description=(
@@ -165,7 +165,7 @@ class _ModelSlotSpec:
     short_label: str
     category: Literal["image", "video"]
     tab: Literal["image_tela", "tela"]
-    video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None
+    video_mode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] | None
     recipe: Recipe
 
 
@@ -381,7 +381,7 @@ def _default_lookup_diffusers_repo_cached(repo_id: str) -> bool:
 def build_model_residency_snapshot(
     *,
     resident_recipe: Recipe | None,
-    resident_video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None,
+    resident_video_mode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] | None,
     resident_short_label: str | None,
     tela_resident: bool,
     tela_parked: bool,

@@ -110,19 +110,6 @@ class AppSettings(BaseSettings):
         default=True,
         description="首次使用 Diffusers 模型时自动向独立 cache_dir/diffusers_site 引导轻量依赖。",
     )
-    z_image_repo: str = Field(
-        default="",
-        description=(
-            "可选覆盖 Z-Image Turbo 的 HuggingFace 仓库 ID（默认 Tongyi-MAI/Z-Image-Turbo）。"
-        ),
-    )
-    krea2_repo: str = Field(
-        default="",
-        description=(
-            "可选覆盖 Krea-2 Turbo 的 HuggingFace 仓库 ID"
-            "（默认 kavi-labs/Krea-2-Turbo-Diffusers-FP8，免 HF_TOKEN）。"
-        ),
-    )
     qwen_image_21_repo: str = Field(
         default="",
         description=(

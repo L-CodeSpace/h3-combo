@@ -180,7 +180,7 @@ class VramPriorityJobQueue:
                 str,
                 str,
                 VideoRecipe | ImageRecipe,
-                Literal["t2v", "fl2va", "ref2va", "remake"] | None,
+                Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] | None,
             ]
             | None
         ) = None
@@ -363,9 +363,17 @@ class VramPriorityJobQueue:
             "ref_audio_count",
             "has_first_frame",
             "has_last_frame",
+            "has_canvas",
+            "has_mask",
             "remove_background",
             "matting_model",
             "remake_pins",
+            "denoise",
+            "mask_feather",
+            "mask_invert",
+            "facefix",
+            "extend_anchor",
+            "extend_soft",
             "dynamic_prompt_mode",
         ):
             val = payload.get(key)
@@ -1001,13 +1009,15 @@ class VramPriorityJobQueue:
                 and self._tela.parked
             )
             active_recipe: VideoRecipe | ImageRecipe | None = None
-            active_vmode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = None
+            active_vmode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] | None = None
             short_label: str | None = None
             if running_tela and running_rec is not None and running_rec.tela_recipe is not None:
                 active_recipe = running_rec.tela_recipe
                 raw_mode = running_rec.payload.get("mode")
                 active_vmode = (
-                    raw_mode if raw_mode in ("t2v", "fl2va", "ref2va", "remake") else None
+                    raw_mode
+                    if raw_mode in ("t2v", "fl2va", "ref2va", "remake", "extend", "dub")
+                    else None
                 )
                 short_label = _build_resident_model_info(active_recipe, active_vmode).short_label
             elif diffusers_vram and self._diffusers.active_recipe is not None:
@@ -1852,10 +1862,27 @@ class VramPriorityJobQueue:
         last_frame_raw = rec.payload.get("last_frame_path")
         audio_mode_raw = rec.payload.get("audio_mode", "auto")
         raw_vmode = rec.payload.get("mode")
-        eff_vmode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = (
-            raw_vmode if raw_vmode in ("t2v", "fl2va", "ref2va", "remake") else None
+        eff_vmode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] | None = (
+            raw_vmode
+            if raw_vmode in ("t2v", "fl2va", "ref2va", "remake", "extend", "dub")
+            else None
         )
         remake_pins_raw = rec.payload.get("remake_pins")
+        edit_opts: dict[str, Any] = {}
+        for k in (
+            "canvas_path",
+            "mask_path",
+            "denoise",
+            "mask_feather",
+            "mask_invert",
+            "facefix",
+            "extend_video_path",
+            "extend_anchor",
+            "extend_soft",
+            "dub_video_path",
+        ):
+            if k in rec.payload and rec.payload[k] is not None:
+                edit_opts[k] = rec.payload[k]
         try:
             if is_diffusers:
                 assert isinstance(recipe, ImageRecipe)
@@ -1947,6 +1974,7 @@ class VramPriorityJobQueue:
                     audio_mode=audio_mode_raw,
                     video_mode=eff_vmode,
                     remake_pins=str(remake_pins_raw) if remake_pins_raw else None,
+                    edit_opts=edit_opts or None,
                 )
         except InterruptedError:
             if not rec.cancel_event.is_set():
@@ -2007,7 +2035,7 @@ class VramPriorityJobQueue:
         slot_id: str,
         label: str,
         recipe: VideoRecipe | ImageRecipe,
-        video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None,
+        video_mode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] | None,
     ) -> None:
         def _notify(
             msg: str,
@@ -2116,7 +2144,7 @@ class VramPriorityJobQueue:
                     str,
                     str,
                     VideoRecipe | ImageRecipe,
-                    Literal["t2v", "fl2va", "ref2va", "remake"] | None,
+                    Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] | None,
                 ]
                 | None
             ) = None

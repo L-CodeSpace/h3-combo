@@ -102,7 +102,7 @@ class QueueEstimateRequest(BaseModel):
 
     tab: Literal["image_tela", "tela"]
     recipe: dict[str, Any] | None = None
-    video_mode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = None
+    video_mode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] | None = None
     width: int = Field(default=1024, ge=0, le=8192)
     height: int = Field(default=1024, ge=0, le=8192)
     duration_sec: float = Field(default=5.0, ge=0.5, le=60.0)

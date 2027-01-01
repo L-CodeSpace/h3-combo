@@ -79,10 +79,6 @@ def _derive_target_model(ctx: PromptCallContext) -> str:
             "FLUX 3 Image Klein (write a rich, detailed full-scene photographic caption "
             "describing subject, lighting, camera, and edits directly)"
         )
-    if recipe_model == "z-image-turbo":
-        return "Z-Image Turbo (6B distilled text-to-image)"
-    if recipe_model == "krea-2-turbo":
-        return "Krea-2 Turbo FP8 (12B distilled photorealistic text-to-image)"
     if ctx.feature_id == FeatureId.IMAGE_IDEOGRAM or ctx.mode == "image_edit":
         return "Ideogram 4.6 dev"
     if ctx.feature_id == FeatureId.IMAGE_T2I or ctx.mode == "image_t2i":
@@ -110,14 +106,8 @@ def _derive_scene_meta(ctx: PromptCallContext) -> tuple[str, str]:
     audio_tag = "无声" if audio_off else "含立体声"
 
     recipe_model = str((ctx.recipe or {}).get("model") or "")
-    if recipe_model in ("qwen-image-2.1-turbo", "flux-3-klein", "z-image-turbo", "krea-2-turbo"):
-        short_map = {
-            "qwen-image-2.1-turbo": "Qwen-Image 2.1",
-            "flux-3-klein": "FLUX 3 Klein",
-            "z-image-turbo": "Z-Image Turbo",
-            "krea-2-turbo": "Krea-2 Turbo",
-        }
-        name = short_map[recipe_model]
+    if recipe_model in ("qwen-image-2.1-turbo", "flux-3-klein"):
+        name = "Qwen-Image 2.1" if recipe_model == "qwen-image-2.1-turbo" else "FLUX 3 Klein"
         if ctx.ref_image_count > 0:
             return ("diffusers_edit", f"{name} 修图 · {ctx.ref_image_count}张参考图")
         suffix = (
@@ -147,6 +137,12 @@ def _derive_scene_meta(ctx: PromptCallContext) -> tuple[str, str]:
 
     if ctx.video_mode == "remake":
         return ("video_remake", f"Viggle 角色换人/编辑 · {dur_short} · 保留原声")
+
+    if ctx.video_mode == "extend":
+        return ("video_extend", f"Tela 视音频续写 · {dur_short} · {audio_tag}")
+
+    if ctx.video_mode == "dub":
+        return ("video_dub", "Tela 无损视频配音 · 32kHz 立体声")
 
     if ctx.video_mode == "fl2va" or ctx.has_first_frame:
         return ("video_fl2va", f"Tela FL2VA 首尾帧 · {dur_short} · {audio_tag}")

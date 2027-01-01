@@ -1,6 +1,7 @@
 import {
   ArrowLeft,
   ArrowRight,
+  ClipboardPaste,
   FileAudio,
   FileVideo,
   ImagePlus,
@@ -10,8 +11,14 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { formatBytes } from "../constants";
+import {
+  extractClipboardFiles,
+  matchesAccept,
+  readClipboardMediaFiles,
+} from "../services/clipboard";
 
 interface FileDropZoneProps {
   label: string;
@@ -62,19 +69,46 @@ export function FileDropZone({
     };
   }, [previews]);
 
-  const addFiles = (incoming: FileList | null) => {
-    if (!incoming || incoming.length === 0) return;
-    const picked = Array.from(incoming);
+  const addFileArray = (picked: File[]) => {
+    const filtered = picked.filter((f) => matchesAccept(f, accept));
+    if (filtered.length === 0) return false;
     if (!multiple) {
-      onChange(picked.slice(0, 1));
+      onChange(filtered.slice(0, 1));
     } else {
-      const merged = [...files, ...picked].slice(0, maxFiles);
+      const merged = [...files, ...filtered].slice(0, maxFiles);
       onChange(merged);
     }
+    return true;
+  };
+
+  const addFiles = (incoming: FileList | null) => {
+    if (!incoming || incoming.length === 0) return;
+    addFileArray(Array.from(incoming));
     if (inputRef.current) {
       inputRef.current.value = "";
     }
   };
+
+  const handlePasteButton = async () => {
+    try {
+      const pasted = await readClipboardMediaFiles(accept);
+      if (pasted.length === 0) {
+        toast.info("剪贴板中未找到匹配格式的素材（支持截图后直接 Ctrl+V）");
+        return;
+      }
+      if (addFileArray(pasted)) {
+        toast.success(`已从剪贴板粘贴 ${pasted.length} 个素材`);
+      }
+    } catch (err) {
+      toast.info(
+        err instanceof Error
+          ? err.message
+          : "请点击输入框或页面空白处按 Ctrl+V 直接粘贴"
+      );
+    }
+  };
+
+  const allowImagePaste = accept.includes("image");
 
   const removeAt = (index: number) => {
     onChange(files.filter((_, i) => i !== index));
@@ -110,6 +144,17 @@ export function FileDropZone({
       </div>
 
       <div
+        tabIndex={0}
+        onPaste={(e) => {
+          const pasted = extractClipboardFiles(e.clipboardData, accept);
+          if (pasted.length > 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (addFileArray(pasted)) {
+              toast.success(`已从剪贴板粘贴 ${pasted.length} 个素材`);
+            }
+          }
+        }}
         onDragOver={(e) => {
           e.preventDefault();
           setIsDragging(true);
@@ -121,7 +166,7 @@ export function FileDropZone({
           addFiles(e.dataTransfer.files);
         }}
         className={cn(
-          "min-w-0 rounded-lg border border-dashed p-2.5 transition-colors",
+          "min-w-0 rounded-lg border border-dashed p-2.5 transition-colors focus:border-primary/60 focus:outline-none",
           isDragging
             ? "border-primary bg-primary/5"
             : "border-input bg-[var(--surface-subtle)] hover:border-primary/50"
@@ -138,20 +183,33 @@ export function FileDropZone({
         />
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => inputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-md bg-background px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-foreground shadow-2xs ring-1 ring-border transition-colors hover:bg-muted"
-          >
-            {accept.startsWith("image/") ? (
-              <ImagePlus className="size-3.5 text-primary" />
-            ) : (
-              <Upload className="size-3.5 text-primary" />
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => inputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-md bg-background px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-foreground shadow-2xs ring-1 ring-border transition-colors hover:bg-muted"
+            >
+              {accept.startsWith("image/") ? (
+                <ImagePlus className="size-3.5 text-primary" />
+              ) : (
+                <Upload className="size-3.5 text-primary" />
+              )}
+              <span>
+                {files.length > 0 && multiple ? "继续添加" : "选择或拖拽文件"}
+              </span>
+            </button>
+            {allowImagePaste && (
+              <button
+                type="button"
+                onClick={() => void handlePasteButton()}
+                title="从剪贴板粘贴截图或图片（也可直接 Ctrl+V）"
+                className="inline-flex items-center gap-1 rounded-md bg-background px-2 py-1.5 text-xs font-medium whitespace-nowrap text-muted-foreground shadow-2xs ring-1 ring-border transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <ClipboardPaste className="size-3.5 text-primary" />
+                <span>粘贴</span>
+              </button>
             )}
-            <span>
-              {files.length > 0 && multiple ? "继续添加" : "选择或拖拽文件"}
-            </span>
-          </button>
+          </div>
 
           <span className="text-[11px] whitespace-nowrap text-muted-foreground tabular-nums">
             {files.length > 0

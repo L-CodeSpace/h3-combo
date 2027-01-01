@@ -29,7 +29,7 @@ from h3_combo.pipelines.media_io import (
 from h3_combo.tela_native import TelaCancelledError
 
 Recipe = ImageRecipe | VideoRecipe
-VideoMode = Literal["t2v", "fl2va", "ref2va", "remake"]
+VideoMode = Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"]
 RequestedAudioMode = Literal["auto", "generate", "forced", "none"]
 ResolvedAudioMode = Literal["generate", "forced", "none"]
 SessionNotify = Callable[[str, float | None, int | None, str | None], None]
@@ -126,12 +126,26 @@ def _build_case(
     first_frame_path: str | None = None,
     last_frame_path: str | None = None,
     remake_pins: str | None = None,
+    edit_opts: dict[str, Any] | None = None,
 ) -> Any:
     from h3_combo.tela_benchmark import NativeCase
 
+    eo = edit_opts or {}
     # 创作会话默认启用 preview=on，每步去噪实时流式推送低清草图（Benchmark 仍保持 preview=off）
     if isinstance(recipe, ImageRecipe):
-        return NativeCase.from_image(recipe, width, height, steps=steps, preview=True)
+        return NativeCase.from_image(
+            recipe,
+            width,
+            height,
+            steps=steps,
+            preview=True,
+            canvas_path=eo.get("canvas_path"),
+            mask_path=eo.get("mask_path"),
+            denoise=float(eo.get("denoise", 1.0)),
+            mask_feather=int(eo.get("mask_feather", 8)),
+            mask_invert=bool(eo.get("mask_invert", False)),
+            facefix=bool(eo.get("facefix", False)),
+        )
     return NativeCase.from_recipe(
         recipe,
         (width, height),
@@ -141,6 +155,16 @@ def _build_case(
         first_frame_path=first_frame_path,
         last_frame_path=last_frame_path,
         remake_pins=remake_pins,
+        canvas_path=eo.get("canvas_path"),
+        mask_path=eo.get("mask_path"),
+        denoise=float(eo.get("denoise", 1.0)),
+        mask_feather=int(eo.get("mask_feather", 8)),
+        mask_invert=bool(eo.get("mask_invert", False)),
+        facefix=bool(eo.get("facefix", False)),
+        extend_video_path=eo.get("extend_video_path"),
+        extend_anchor=eo.get("extend_anchor", "tail"),
+        extend_soft=bool(eo.get("extend_soft", True)),
+        dub_video_path=eo.get("dub_video_path"),
         steps=steps,
         preview=True,
     )
@@ -280,6 +304,9 @@ def _worker(
                         *rest_req,
                     ) = req
                     req_remake_pins: str | None = rest_req[0] if rest_req else None
+                    req_edit_opts: dict[str, Any] | None = (
+                        rest_req[1] if len(rest_req) > 1 and isinstance(rest_req[1], dict) else None
+                    )
                     req_w, req_h = size
                     ref_video_paths = tuple(Path(p) for p in ref_video_paths_raw)
                     ref_audio_paths = tuple(Path(p) for p in ref_audio_paths_raw)
@@ -312,6 +339,7 @@ def _worker(
                         first_frame_path=first_frame_raw,
                         last_frame_path=last_frame_raw,
                         remake_pins=req_remake_pins,
+                        edit_opts=req_edit_opts,
                     )
                     return (
                         case,
@@ -830,6 +858,7 @@ class TelaSession:
         audio_mode: RequestedAudioMode = "auto",
         video_mode: VideoMode | None = None,
         remake_pins: str | None = None,
+        edit_opts: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         start = time.monotonic()
         image = isinstance(recipe, ImageRecipe)
@@ -895,6 +924,7 @@ class TelaSession:
                     str(last_frame_path) if last_frame_path else None,
                     audio_mode,
                     remake_pins,
+                    edit_opts,
                 )
             )
             result = _receive(
@@ -1432,6 +1462,7 @@ class TelaSessionPool:
         audio_mode: RequestedAudioMode = "auto",
         video_mode: VideoMode | None = None,
         remake_pins: str | None = None,
+        edit_opts: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._prune_dead_parked()
         target_key = pool_slot_key(recipe)
@@ -1477,6 +1508,7 @@ class TelaSessionPool:
                 audio_mode=audio_mode,
                 video_mode=video_mode,
                 remake_pins=remake_pins,
+                edit_opts=edit_opts,
             )
 
         try:

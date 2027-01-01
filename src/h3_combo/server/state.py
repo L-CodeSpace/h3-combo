@@ -108,8 +108,6 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         python_executable=cfg.diffusers_python,
         idle_s=cfg.diffusers_idle_s,
         auto_install=cfg.diffusers_auto_install,
-        z_image_repo=cfg.z_image_repo,
-        krea2_repo=cfg.krea2_repo,
         qwen_image_21_repo=cfg.qwen_image_21_repo,
         flux3_klein_repo=cfg.flux3_klein_repo,
     )

@@ -50,8 +50,6 @@ _DEFAULT_INFER_S: dict[str, float] = {
     "h3_image_1mp": 4.8,
     "h3_image_4mp": 18.0,
     "ideogram_1mp_12": 10.5,
-    "diffusers_z_image_1mp": 14.5,
-    "diffusers_krea2_1mp": 16.0,
     "diffusers_qwen21_1mp": 14.0,
     "diffusers_flux3_klein_1mp": 12.0,
     "video_dwd_480_3s": 25.0,
@@ -294,10 +292,6 @@ class QueueTimingEstimator:
         if isinstance(recipe, ImageRecipe):
             if recipe.model == "ideogram-4.6":
                 return "ideogram_1mp_12"
-            if recipe.model == "z-image-turbo":
-                return "diffusers_z_image_1mp"
-            if recipe.model == "krea-2-turbo":
-                return "diffusers_krea2_1mp"
             if recipe.model == "qwen-image-2.1-turbo":
                 return "diffusers_qwen21_1mp"
             if recipe.model == "flux-3-klein":
@@ -343,12 +337,7 @@ class QueueTimingEstimator:
                     est += 18.0
             elif is_diffusers_image_model(recipe.model):
                 steps = int(payload.get("steps") or recipe.steps)
-                ref_steps = {
-                    "z-image-turbo": 9.0,
-                    "krea-2-turbo": 8.0,
-                    "qwen-image-2.1-turbo": 8.0,
-                    "flux-3-klein": 16.0,
-                }.get(recipe.model, 8.0)
+                ref_steps = 16.0 if recipe.model == "flux-3-klein" else 8.0
                 scale = (pixels / (1024 * 1024)) ** 0.75 * (steps / ref_steps)
                 est = max(3.0, base * max(0.45, scale))
             else:

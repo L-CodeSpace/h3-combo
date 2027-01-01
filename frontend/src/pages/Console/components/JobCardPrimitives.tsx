@@ -12,9 +12,11 @@ import {
   Image as ImageIcon,
   Loader2,
   Maximize2,
+  Paintbrush,
   Play,
   Sparkles,
   User,
+  Volume2,
   Wand2,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -134,6 +136,19 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
     chips.push("Ref2VA 参考");
   } else if (params.video_mode === "remake") {
     chips.push("Viggle 换人/编辑");
+  } else if (params.video_mode === "extend") {
+    chips.push(params.extend_anchor === "head" ? "开头续写" : "视频续写");
+  } else if (params.video_mode === "dub") {
+    chips.push("无损配音");
+  }
+  if (params.has_canvas) {
+    chips.push(params.has_mask ? "遮罩重绘" : "图生图");
+  }
+  if (params.facefix) {
+    chips.push("FaceFix");
+  }
+  if (typeof params.denoise === "number" && params.denoise < 0.999) {
+    chips.push(`去噪 ${params.denoise.toFixed(2)}`);
   }
   if (params.remake_pins) {
     chips.push(`Pins ${params.remake_pins}`);
@@ -198,6 +213,10 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
 function shortRefBadgeLabel(ref: ReferenceInputMeta): string {
   if (ref.role === "first_frame") return "首帧";
   if (ref.role === "last_frame") return "尾帧";
+  if (ref.role === "canvas") return "底图";
+  if (ref.role === "mask") return "遮罩";
+  if (ref.role === "extend_video") return "续写源";
+  if (ref.role === "dub_video") return "配音源";
   const m = /^<(Picture|Video|Audio)\s+(\d+)>$/.exec(ref.label);
   if (m) {
     const idx = m[2];
@@ -793,11 +812,24 @@ export function JobReuseActions({
             size="xs"
             variant="outline"
             onClick={() => void onAddArtifactRef(jobId, summary, "ideogram-ref")}
-            title="零上传加入 Ideogram 4.6 参考图进行二创或编辑"
+            title="零上传加入当前生图模型的参考图槽位（H3-Image / FLUX 3 / Qwen 2.1 / Ideogram）"
             className="h-6 gap-1 px-1.5 text-[11px]"
           >
             <Wand2 className="size-3 text-primary" />
-            {compact ? "Ideogram 修图" : "Ideogram 4.6 修图"}
+            {compact ? "参考修图" : "用作参考图编辑"}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() =>
+              void onAddArtifactRef(jobId, summary, "image-canvas-inpaint")
+            }
+            title="零上传作为底图并直接打开画笔遮罩局部重绘 / FaceFix"
+            className="h-6 gap-1 border-rose-500/35 bg-rose-500/8 px-1.5 text-[11px] text-rose-700 hover:bg-rose-500/15 dark:text-rose-300"
+          >
+            <Paintbrush className="size-3" />
+            {compact ? "涂抹重绘" : "局部涂抹重绘"}
           </Button>
         </>
       )}
@@ -821,6 +853,30 @@ export function JobReuseActions({
       )}
       {isVideo && onAddArtifactRef && (
         <>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() =>
+              void onAddArtifactRef(jobId, summary, "video-extend")
+            }
+            title="零上传作为 Tela 原生视音频无缝续写源（--extend）"
+            className="h-6 gap-1 border-emerald-500/35 bg-emerald-500/8 px-1.5 text-[11px] text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+          >
+            <FastForward className="size-3" />
+            {compact ? "原生续写" : "视音频无缝续写"}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => void onAddArtifactRef(jobId, summary, "video-dub")}
+            title="零上传进行 Tela 无损视频 AI 配音（--dub，保留原画质仅生成 32kHz 立体声）"
+            className="h-6 gap-1 border-amber-500/35 bg-amber-500/8 px-1.5 text-[11px] text-amber-800 hover:bg-amber-500/15 dark:text-amber-300"
+          >
+            <Volume2 className="size-3" />
+            {compact ? "无损配音" : "无损 AI 配音"}
+          </Button>
           <Button
             type="button"
             size="xs"

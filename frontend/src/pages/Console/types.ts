@@ -216,7 +216,11 @@ type ReferenceRole =
   | "last_frame"
   | "image"
   | "video"
-  | "audio";
+  | "audio"
+  | "canvas"
+  | "mask"
+  | "extend_video"
+  | "dub_video";
 
 export interface ReferenceInputMeta {
   role: ReferenceRole;
@@ -255,24 +259,19 @@ export interface ImageRecipe {
     | "tela-image"
     | "tela-image-w4a8"
     | "ideogram-4.6"
-    | "z-image-turbo"
-    | "krea-2-turbo"
     | "qwen-image-2.1-turbo"
     | "flux-3-klein";
   encoder:
     | "text-w4a8"
     | "qwen3vl-8b-int8"
-    | "qwen3-4b"
-    | "qwen3vl-4b-fp8"
     | "qwen3vl-8b-sdnq4"
     | "qwen3vl-4b-sdnq4";
   attention: "dense" | "spark";
   spectral: "off" | "on";
   decoder:
     | "h3-image-fp16"
+    | "ostris-vae"
     | "flux2-vae"
-    | "z-image-vae"
-    | "krea2-vae"
     | "qwen21-vae"
     | "flux3-vae";
   canvas: "native" | "min-4mp";
@@ -281,7 +280,13 @@ export interface ImageRecipe {
   snapback: "on" | "off";
 }
 
-export type VideoCreationMode = "t2v" | "fl2va" | "ref2va" | "remake";
+export type VideoCreationMode =
+  | "t2v"
+  | "fl2va"
+  | "ref2va"
+  | "remake"
+  | "extend"
+  | "dub";
 
 export type VideoAudioMode = "auto" | "generate" | "forced" | "none";
 
@@ -299,8 +304,6 @@ export interface RecipeCatalog {
   image_int4_quality?: ImageRecipe;
   image_int4_balanced?: ImageRecipe;
   image_ideogram: ImageRecipe;
-  image_z_image_turbo?: ImageRecipe;
-  image_krea2_turbo?: ImageRecipe;
   image_qwen_image_21_turbo?: ImageRecipe;
   image_flux3_klein?: ImageRecipe;
   image_spark_min_pixels: number;
@@ -389,10 +392,13 @@ export type WorkbenchTab = "tela" | "image_tela";
 export type ArtifactReuseTarget =
   | "ideogram-ref"
   | "ideogram-ref-frame"
+  | "image-canvas-inpaint"
   | "video-first-frame"
   | "video-last-frame"
   | "video-ref-image"
-  | "video-ref-video";
+  | "video-ref-video"
+  | "video-extend"
+  | "video-dub";
 
 export type HdRefineTier = "2k" | "4k" | "720p_vae";
 
@@ -417,6 +423,11 @@ export interface StoredJobParams {
   ref_audio_count?: number;
   has_first_frame?: boolean;
   has_last_frame?: boolean;
+  has_canvas?: boolean;
+  has_mask?: boolean;
+  denoise?: number;
+  facefix?: boolean;
+  extend_anchor?: "tail" | "head";
   remake_pins?: string | null;
   seed?: number;
   variation_strength?: number;
