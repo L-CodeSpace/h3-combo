@@ -15,7 +15,8 @@ export const RECENT_FETCH_LIMIT = 5;
 export function readTelaRecipe(value: unknown): VideoRecipe | undefined {
   if (!value || typeof value !== "object") return;
   const r: Record<string, unknown> = Object.fromEntries(Object.entries(value));
-  const { model, encoder, sampler, attention, spectral, decoder, refiner } = r;
+  const { model, sampler, attention, spectral, decoder, refiner } = r;
+  const normSampler = sampler === "turbo4" ? "anyflow4" : sampler;
   if (
     (model === "tela-int8" ||
       model === "tela-w4a8" ||
@@ -24,21 +25,27 @@ export function readTelaRecipe(value: unknown): VideoRecipe | undefined {
       model === "tela-ref2va-singularity-v3" ||
       model === "tela-viggle-swap-w4a8" ||
       model === "tela-viggle-edit-w4a8") &&
-    typeof encoder === "string" &&
-    typeof sampler === "string" &&
-    typeof attention === "string" &&
-    typeof spectral === "string" &&
-    typeof decoder === "string" &&
-    typeof refiner === "string"
+    (normSampler === "piflow2" ||
+      normSampler === "piflow4" ||
+      normSampler === "anyflow4" ||
+      normSampler === "anyflow6" ||
+      normSampler === "pika6" ||
+      normSampler === "viggle6") &&
+    (attention === "dense" ||
+      attention === "spark" ||
+      attention === "spark-full") &&
+    (spectral === "off" || spectral === "on") &&
+    (decoder === "vae-fp16" || decoder === "vae-int8" || decoder === "dwd") &&
+    (refiner === undefined || refiner === "auto" || refiner === "host")
   ) {
     return {
       model,
       encoder: "text-w4a8",
-      sampler: sampler === "turbo4" ? "anyflow4" : sampler,
+      sampler: normSampler,
       attention,
       spectral,
       decoder,
-      refiner,
+      refiner: refiner ?? "auto",
     };
   }
 }

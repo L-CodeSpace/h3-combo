@@ -197,7 +197,8 @@ def probe_free_vram_gb() -> float | None:
         first = out.splitlines()[0].strip() if out else ""
         free_mib = float(first)
         return max(0.0, free_mib / 1024.0)
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.debug("探测 GPU 空闲显存失败：%s", exc)
         return None
 
 
@@ -295,7 +296,8 @@ class OnnxMattingService:
         try:
             ort = importlib.import_module("onnxruntime")
             providers = list(ort.get_available_providers())
-        except Exception:
+        except (ImportError, OSError, RuntimeError) as exc:
+            logger.debug("探测 ONNX Runtime Providers 失败：%s", exc)
             return False
         return (
             "CUDAExecutionProvider" in providers
@@ -306,7 +308,8 @@ class OnnxMattingService:
     def _can_use_cuda(self, ort: Any, model: MattingModelId) -> bool:
         try:
             providers = list(ort.get_available_providers())
-        except Exception:
+        except (ImportError, OSError, RuntimeError) as exc:
+            logger.debug("探测 ONNX Runtime Providers 失败：%s", exc)
             return False
         if "CUDAExecutionProvider" not in providers:
             return False

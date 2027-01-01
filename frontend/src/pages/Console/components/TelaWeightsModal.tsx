@@ -47,7 +47,7 @@ export function TelaWeightsModal({
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const next = await getTelaWeightsStatus().json<TelaWeightsStatusResponse>();
+      const next = await getTelaWeightsStatus().json();
       setStatus(next);
     } catch (err) {
       if (!silent) {
@@ -76,7 +76,7 @@ export function TelaWeightsModal({
     try {
       const next = await prefetchTelaWeights({
         body: { bundle_id: bundleId },
-      }).json<TelaWeightsStatusResponse>();
+      }).json();
       setStatus(next);
       toast.success("已开始后台预下载权重（不占用显存）");
     } catch (err) {
@@ -121,7 +121,7 @@ export function TelaWeightsModal({
                 <Loader2 className="size-3.5 shrink-0 animate-spin text-primary" />
                 {status.message || "正在后台预下载权重..."}
               </span>
-              {status.progress !== null && (
+              {status.progress != null && (
                 <span className="shrink-0 tabular-nums text-primary">
                   {Math.round(status.progress * 100)}%
                 </span>

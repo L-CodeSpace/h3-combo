@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from h3_combo import APP_VERSION
 from h3_combo.config import AppSettings
 from h3_combo.server.routers import (
     assets_prompts_router,
@@ -94,8 +95,10 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             level="INFO",
             logger_name="h3_combo.server",
             message=(
-                f"H3-Combo v0.15.0 服务已启动（引擎={container.hardware.effective_engine.value}，"
-                f"设备={container.hardware.device_name}，日志={container.log_store.log_file}）"
+                f"H3-Combo v{APP_VERSION} 服务已启动（"
+                f"引擎={container.hardware.effective_engine.value}，"
+                f"设备={container.hardware.device_name}，"
+                f"日志={container.log_store.log_file}）"
             ),
         )
         app.state.container = container
@@ -110,7 +113,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="H3-Combo：纯 Tela 原生视频与图像创作引擎",
-        version="0.15.0",
+        version=APP_VERSION,
         description=(
             "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务（项目仓库："
             "https://github.com/L-CodeSpace/h3-combo/ ）。\n\n"

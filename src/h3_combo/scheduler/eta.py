@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe, is_diffusers_image_model
+from h3_combo.model_registry import bundle_id_for_recipe
 
 logger = logging.getLogger(__name__)
 
@@ -146,35 +147,14 @@ def classify_transition(
 
 
 def recipe_bundle_ids(recipe: Recipe, payload: dict[str, Any]) -> tuple[str, ...]:
-    """返回该配方运行时依赖的本地权重包 ID（用于标注缺失权重体积）。"""
-    bundles: list[str] = []
+    """返回该配方运行时依赖的本地权重包 ID（由 ModelRegistry 派生，含 Diffusers/Ostris）。"""
+    bundles: list[str] = [bundle_id_for_recipe(recipe)]
     if isinstance(recipe, ImageRecipe):
-        if is_diffusers_image_model(recipe.model):
-            pass
-        elif recipe.model == "ideogram-4.6":
-            bundles.append("ideogram_46")
-        elif recipe.model == "tela-image-w4a8":
-            bundles.append("h3_image_int4")
-        else:
-            bundles.append("h3_image")
+        if recipe.decoder == "ostris-vae":
+            bundles.append("ostris_image_vae")
         if payload.get("remove_background"):
             m = str(payload.get("matting_model") or "ben2")
             bundles.append("matting_birefnet" if m == "birefnet" else "matting_ben2")
-    else:
-        if recipe.model in ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8"):
-            bundles.append("viggle_remake_int4")
-        elif recipe.model == "tela-ref2va-singularity-v3":
-            bundles.append("ref2va_singularity_v3")
-        elif recipe.model == "tela-ref2va-w4a8":
-            bundles.append("ref2va_int4")
-        elif recipe.model == "tela-ref2va-int8":
-            bundles.append("ref2va")
-        elif recipe.model == "tela-w4a8":
-            bundles.append("pih3_int4")
-        elif recipe.decoder == "dwd":
-            bundles.append("pih3_dwd")
-        else:
-            bundles.append("pih3_vae")
     return tuple(bundles)
 
 

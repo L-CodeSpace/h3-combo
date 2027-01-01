@@ -191,7 +191,7 @@ export function WorkbenchCard({
     let live = true;
     setCatalogError("");
     listBenchmarkOptions()
-      .json<RecipeCatalog>()
+      .json()
       .then((data) => {
         if (live) setCatalog(data);
       })
@@ -575,7 +575,7 @@ export function WorkbenchCard({
       telaImage.imageQuant === "int4" ? "tela-image-w4a8" : "tela-image";
     const pixels = telaImage.width * telaImage.height;
     const fast =
-      catalog && pixels >= catalog.image_fast_large_pixels
+      catalog && pixels >= (catalog.image_fast_large_pixels ?? 0)
         ? catalog.image_fast_large
         : catalog?.image_fast;
     if (telaImage.mode === "quality") {
@@ -652,7 +652,7 @@ export function WorkbenchCard({
               count: tela.count,
             };
       void estimateSubmission({ body: payload })
-        .json<QueueEstimateResponse>()
+        .json()
         .then((res) => {
           if (!cancelled && seq === estimateSeqRef.current) {
             setSubmitEstimate(res);
@@ -1645,6 +1645,8 @@ export function WorkbenchCard({
     error: catalogError,
     system,
     refresh,
+    submitEstimate,
+    submitEstimateHint,
     onUseResidentModel: (model: ResidentModelInfo) =>
       applyResidentModel(model, Boolean(system?.queue.tela_parked)),
     onSubmit: onJobSubmitted,

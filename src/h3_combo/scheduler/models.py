@@ -49,7 +49,17 @@ class ArtifactMeta(BaseModel):
     )
 
 
-ReferenceRole = Literal["first_frame", "last_frame", "image", "video", "audio"]
+ReferenceRole = Literal[
+    "first_frame",
+    "last_frame",
+    "image",
+    "video",
+    "audio",
+    "canvas",
+    "mask",
+    "extend_video",
+    "dub_video",
+]
 
 
 class ReferenceInputMeta(BaseModel):

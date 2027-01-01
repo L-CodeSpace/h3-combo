@@ -20,6 +20,10 @@ from urllib.parse import quote
 
 import httpx
 
+from h3_combo import APP_VERSION
+from h3_combo.benchmark_recipes import ImageRecipe
+from h3_combo.model_registry import MODEL_REGISTRY_BY_MODEL_ID
+
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "h3-combo-mcp"
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
@@ -30,24 +34,12 @@ _JSONRPC_METHOD_NOT_FOUND = -32601
 _JSONRPC_INVALID_PARAMS = -32602
 _JSONRPC_INTERNAL_ERROR = -32603
 
-_IDEOGRAM_DEFAULT_RECIPE: dict[str, Any] = {
-    "model": "ideogram-4.6",
-    "encoder": "qwen3vl-8b-int8",
-    "attention": "dense",
-    "spectral": "off",
-    "decoder": "flux2-vae",
-    "canvas": "native",
-    "cleanup": "raw",
-    "steps": 12,
-    "snapback": "on",
-}
-
 
 def _server_version() -> str:
     try:
         return importlib.metadata.version("h3-combo")
     except importlib.metadata.PackageNotFoundError:
-        return "0.6.0"
+        return APP_VERSION
 
 
 MCP_TOOLS: list[dict[str, Any]] = [
@@ -66,9 +58,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "h3_generate_image",
         "description": (
-            "Submit 1..10 Tela image generation jobs (MiniMax-H3-Image or Ideogram 4.6 dev). "
-            "Supports Dynamic Prompts ({A|B|C}, weights {3::A|1::B}, multi-select {2$$A|B|C}, "
-            "nesting) and optional zero-PyTorch ONNX CPU transparent PNG cutout."
+            "Submit 1..10 image generation/editing jobs across MiniMax H3-Image (INT8/INT4, "
+            "1..8 <Picture 1..8> refs, mask inpainting & FaceFix, optional Ostris 2D VAE), "
+            "FLUX 3 Klein (ungated 4-bit 6.2G, 1..8 ref edit), Qwen-Image 2.1 Turbo (ungated "
+            "4-bit 10.7G, 1..8 ref edit), and Ideogram 4.6 dev (gated, 1..4 refs + inpainting). "
+            "Supports Dynamic Prompts and optional ONNX RGBA transparent PNG cutout."
         ),
         "inputSchema": {
             "type": "object",
@@ -84,12 +78,21 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "model": {
                     "type": "string",
-                    "enum": ["tela-image", "ideogram-4.6"],
+                    "enum": [
+                        "tela-image",
+                        "tela-image-w4a8",
+                        "flux-3-klein",
+                        "qwen-image-2.1-turbo",
+                        "ideogram-4.6",
+                    ],
                     "description": (
-                        "Shorthand image model family: 'tela-image' (MiniMax H3-Image, default) "
-                        "or 'ideogram-4.6' (typography & 1..4 ref image editing). "
-                        "Ignored if explicit 'recipe' is provided."
+                        "Shorthand image model family (ignored if explicit 'recipe' is provided)."
                     ),
+                },
+                "decoder": {
+                    "type": "string",
+                    "enum": ["h3-image-fp16", "ostris-vae"],
+                    "description": "Optional H3-Image 2D VAE selector ('ostris-vae' recommended).",
                 },
                 "width": {
                     "type": "integer",
@@ -97,7 +100,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "maximum": 4736,
                     "default": 1024,
                     "description": (
-                        "Output width in px (multiple of 32 for H3-Image, 16 for Ideogram 4.6)."
+                        "Output width in px (multiple of 32 for H3-Image, "
+                        "16 for Ideogram/Diffusers)."
                     ),
                 },
                 "height": {
@@ -106,7 +110,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "maximum": 4736,
                     "default": 1024,
                     "description": (
-                        "Output height in px (multiple of 32 for H3-Image, 16 for Ideogram 4.6)."
+                        "Output height in px (multiple of 32 for H3-Image, "
+                        "16 for Ideogram/Diffusers)."
                     ),
                 },
                 "count": {
@@ -124,9 +129,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "steps": {
                     "type": "integer",
                     "minimum": 4,
-                    "maximum": 24,
+                    "maximum": 50,
                     "description": (
-                        "Denoising steps (H3-Image fixed at 6; Ideogram 4.6 supports 4..24)."
+                        "Denoising steps (H3-Image fixed 6; Ideogram 4..24; FLUX 3/Qwen 2.1 4..50)."
                     ),
                 },
                 "dynamic_prompts": {
@@ -144,8 +149,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": (
-                        "Run inline ONNX CPU cutout after generation to also produce "
-                        "transparent PNG."
+                        "Run inline ONNX cutout after generation to also produce transparent PNG."
                     ),
                 },
                 "matting_model": {
@@ -159,30 +163,68 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "reference_asset_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "maxItems": 4,
-                    "description": "Ideogram 4.6 only: up to 4 uploaded reference image asset IDs.",
+                    "maxItems": 8,
+                    "description": "Up to 8 reference image asset IDs (up to 4 for Ideogram 4.6).",
                 },
                 "match_ref_size": {
                     "type": "boolean",
                     "default": False,
                     "description": (
-                        "Ideogram 4.6 only: match output dimensions to the first reference image."
+                        "Match output dimensions to the first reference image (Ideogram/Diffusers)."
+                    ),
+                },
+                "canvas_asset_id": {
+                    "type": "string",
+                    "description": (
+                        "H3-Image / Ideogram 4.6 base canvas image asset ID for img2img/inpaint."
+                    ),
+                },
+                "mask_asset_id": {
+                    "type": "string",
+                    "description": "Optional B&W mask image asset ID (white=repaint, black=keep).",
+                },
+                "denoise": {
+                    "type": "number",
+                    "minimum": 0.01,
+                    "maximum": 1.0,
+                    "default": 1.0,
+                    "description": "Denoising strength (0..1] when canvas_asset_id is provided.",
+                },
+                "mask_feather": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 64,
+                    "default": 8,
+                    "description": "Mask edge feather radius in px (0..64).",
+                },
+                "mask_invert": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Invert mask region (:invert).",
+                },
+                "facefix": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Enable FaceFix high-res crop refinement (requires canvas + mask)."
                     ),
                 },
                 "variation_strength": {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 100,
-                    "description": "SLERP variation strength (0..100).",
+                    "description": (
+                        "Variation strength (0=lock seed, 100=random creative, 1..99=H3 SLERP)."
+                    ),
                 },
                 "variation_seed": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Optional variation seed for SLERP interpolation.",
+                    "description": "Optional variation seed.",
                 },
                 "recipe": {
                     "type": "object",
-                    "description": "Optional explicit Tela ImageRecipe override object.",
+                    "description": "Optional explicit ImageRecipe override object.",
                 },
             },
             "required": ["prompt"],
@@ -192,9 +234,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "h3_generate_video",
         "description": (
-            "Submit 1..4 Tela video generation jobs supporting 't2v' (text-to-video), "
-            "'fl2va' (first/last-frame I2V), and 'ref2va' (multi-image/video/audio reference "
-            "using <Picture 1..8>, <Video 1..4>, <Audio 1..4>), with Dynamic Prompts."
+            "Submit 1..4 Tela video generation jobs supporting 't2v', 'fl2va', 'ref2va' "
+            "(<Picture 1..8>, <Video 1..4>, <Audio 1..4>), 'remake' (Viggle Swap/Edit INT4), "
+            "'extend' (seamless video+audio continuation), and 'dub' (lossless AI audio dubbing)."
         ),
         "inputSchema": {
             "type": "object",
@@ -204,15 +246,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "minLength": 1,
                     "maxLength": 16000,
                     "description": (
-                        "Positive prompt or Dynamic Prompts template. In ref2va mode, reference "
-                        "assets via <Picture 1..8>, <Video 1..4>, <Audio 1..4>."
+                        "Positive prompt or Dynamic Prompts template. In ref2va/remake mode, "
+                        "reference assets via <Picture 1..8>, <Video 1..4>, <Audio 1..4>."
                     ),
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["t2v", "fl2va", "ref2va"],
+                    "enum": ["t2v", "fl2va", "ref2va", "remake", "extend", "dub"],
                     "default": "t2v",
-                    "description": "Video mode: 't2v', 'fl2va', or 'ref2va'.",
+                    "description": (
+                        "Video mode: 't2v', 'fl2va', 'ref2va', 'remake', 'extend', or 'dub'."
+                    ),
                 },
                 "resolution": {
                     "type": "string",
@@ -309,6 +353,67 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "maxItems": 4,
                     "description": "ref2va mode: up to 4 reference audio asset IDs.",
+                },
+                "remake_pins": {
+                    "type": "string",
+                    "description": (
+                        "remake mode: optional comma-separated anchor frame indices or 'none'."
+                    ),
+                },
+                "extend_video_asset_id": {
+                    "type": "string",
+                    "description": "extend mode: source video asset ID to continue.",
+                },
+                "extend_anchor": {
+                    "type": "string",
+                    "enum": ["tail", "head"],
+                    "default": "tail",
+                    "description": "extend mode: continue from 'tail' or prepend before 'head'.",
+                },
+                "extend_soft": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "extend mode: enable soft seam blending (:soft).",
+                },
+                "dub_video_asset_id": {
+                    "type": "string",
+                    "description": (
+                        "dub mode: source video asset ID for lossless 32kHz AI audio dubbing."
+                    ),
+                },
+                "canvas_video_asset_id": {
+                    "type": "string",
+                    "description": "Optional base video asset ID for localized video inpainting.",
+                },
+                "mask_asset_id": {
+                    "type": "string",
+                    "description": (
+                        "Optional B&W mask image asset ID for localized video inpainting."
+                    ),
+                },
+                "denoise": {
+                    "type": "number",
+                    "minimum": 0.01,
+                    "maximum": 1.0,
+                    "default": 1.0,
+                    "description": "Denoising strength (0..1] when canvas_video_asset_id is set.",
+                },
+                "mask_feather": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 64,
+                    "default": 8,
+                    "description": "Mask feather radius in px.",
+                },
+                "mask_invert": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Invert mask region (:invert).",
+                },
+                "facefix": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable video FaceFix refinement (requires canvas + mask).",
                 },
                 "variation_strength": {
                     "type": "integer",
@@ -436,6 +541,60 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "h3_models",
+        "description": (
+            "List all 12 switchable image & video models sorted by VRAM -> RAM hot-park -> "
+            "hybrid -> disk -> not_downloaded, with exact switch ETA."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "h3_upscale_artifact",
+        "description": (
+            "Run standalone native Tela upscaling (SeedVR2 3B/7B x2 or RelayVSR x2/x4) "
+            "on an existing image or video artifact."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "minLength": 1},
+                "filename": {"type": "string", "minLength": 1, "default": "output.png"},
+                "engine": {
+                    "type": "string",
+                    "enum": ["seedvr2_3b", "seedvr2_7b", "relayvsr_x2", "relayvsr_x4"],
+                    "default": "seedvr2_3b",
+                },
+                "color_fix": {
+                    "type": "string",
+                    "enum": ["lab", "wavelet", "adain", "none"],
+                    "default": "lab",
+                },
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "h3_interpolate_video",
+        "description": (
+            "Run post-hoc zero-PyTorch ONNX GPU RIFE 4.25 Lite 2x interpolation (24fps -> 48fps) "
+            "on an existing video artifact while preserving 32kHz stereo audio."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "minLength": 1},
+                "filename": {"type": "string", "minLength": 1, "default": "output.mp4"},
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 _TOOL_NAMES = frozenset(tool["name"] for tool in MCP_TOOLS)
@@ -453,6 +612,12 @@ _IMAGE_FORWARD_KEYS = (
     "matting_model",
     "reference_asset_ids",
     "match_ref_size",
+    "canvas_asset_id",
+    "mask_asset_id",
+    "denoise",
+    "mask_feather",
+    "mask_invert",
+    "facefix",
     "variation_strength",
     "variation_seed",
     "recipe",
@@ -477,6 +642,17 @@ _VIDEO_FORWARD_KEYS = (
     "reference_image_asset_ids",
     "reference_video_asset_ids",
     "reference_audio_asset_ids",
+    "remake_pins",
+    "extend_video_asset_id",
+    "extend_anchor",
+    "extend_soft",
+    "dub_video_asset_id",
+    "canvas_video_asset_id",
+    "mask_asset_id",
+    "denoise",
+    "mask_feather",
+    "mask_invert",
+    "facefix",
     "variation_strength",
     "variation_seed",
     "recipe",
@@ -617,8 +793,24 @@ class H3ComboMcpServer:
         payload: dict[str, Any] = {
             key: args[key] for key in _IMAGE_FORWARD_KEYS if key in args and args[key] is not None
         }
-        if "recipe" not in payload and args.get("model") == "ideogram-4.6":
-            payload["recipe"] = dict(_IDEOGRAM_DEFAULT_RECIPE)
+        if "recipe" not in payload:
+            model_name = args.get("model")
+            entry = (
+                MODEL_REGISTRY_BY_MODEL_ID.get(str(model_name))
+                if isinstance(model_name, str)
+                else None
+            )
+            if entry is not None and isinstance(entry.recipe, ImageRecipe):
+                recipe_dict = entry.recipe.model_dump()
+                if entry.recipe.model in ("tela-image", "tela-image-w4a8") and args.get(
+                    "decoder"
+                ) in ("h3-image-fp16", "ostris-vae"):
+                    recipe_dict["decoder"] = args["decoder"]
+                payload["recipe"] = recipe_dict
+            elif args.get("decoder") == "ostris-vae":
+                base = MODEL_REGISTRY_BY_MODEL_ID["tela-image"].recipe.model_dump()
+                base["decoder"] = "ostris-vae"
+                payload["recipe"] = base
         return self._request_json("POST", "/jobs/image/tela", json_body=payload)
 
     def _tool_generate_video(self, args: dict[str, Any]) -> Any:
@@ -671,10 +863,48 @@ class H3ComboMcpServer:
             json_body={"model": model},
         )
 
+    def _tool_models(self) -> Any:
+        return self._request_json("GET", "/system/models")
+
+    def _tool_upscale_artifact(self, args: dict[str, Any]) -> Any:
+        job_id = args.get("job_id")
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ValueError("'job_id' must be a non-empty string.")
+        raw_filename = args.get("filename", "output.png")
+        if not isinstance(raw_filename, str) or not raw_filename.strip():
+            raise ValueError("'filename' must be a non-empty string.")
+        encoded_id = quote(job_id.strip(), safe="")
+        encoded_file = quote(raw_filename.strip(), safe="")
+        return self._request_json(
+            "POST",
+            f"/jobs/{encoded_id}/artifacts/{encoded_file}/upscale",
+            json_body={
+                "engine": args.get("engine", "seedvr2_3b"),
+                "color_fix": args.get("color_fix", "lab"),
+            },
+        )
+
+    def _tool_interpolate_video(self, args: dict[str, Any]) -> Any:
+        job_id = args.get("job_id")
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ValueError("'job_id' must be a non-empty string.")
+        raw_filename = args.get("filename", "output.mp4")
+        if not isinstance(raw_filename, str) or not raw_filename.strip():
+            raise ValueError("'filename' must be a non-empty string.")
+        encoded_id = quote(job_id.strip(), safe="")
+        encoded_file = quote(raw_filename.strip(), safe="")
+        return self._request_json(
+            "POST",
+            f"/jobs/{encoded_id}/artifacts/{encoded_file}/interpolate",
+            json_body={"factor": 2},
+        )
+
     def _dispatch_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         try:
             if name == "h3_status":
                 data: Any = self._tool_status()
+            elif name == "h3_models":
+                data = self._tool_models()
             elif name == "h3_generate_image":
                 data = self._tool_generate_image(arguments)
             elif name == "h3_generate_video":
@@ -685,6 +915,10 @@ class H3ComboMcpServer:
                 data = self._tool_search_artifacts(arguments)
             elif name == "h3_remove_background":
                 data = self._tool_remove_background(arguments)
+            elif name == "h3_upscale_artifact":
+                data = self._tool_upscale_artifact(arguments)
+            elif name == "h3_interpolate_video":
+                data = self._tool_interpolate_video(arguments)
             else:
                 return _tool_text_result(f"Unknown tool: {name}", is_error=True)
         except (ValueError, RuntimeError, httpx.HTTPError) as exc:

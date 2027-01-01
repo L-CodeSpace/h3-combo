@@ -603,17 +603,39 @@ def prepare_weights(
 
 @dataclass(frozen=True)
 class WeightBundle:
-    """可供用户提前预下载到 HuggingFace 本地缓存的 Tela 权重组合。"""
+    """可供用户提前预下载到 HF 本地缓存的权重组合（支持 Tela/ONNX 与 Diffusers 整仓）。"""
 
     bundle_id: str
     name: str
     description: str
     category: str
-    weights: tuple[tuple[str, Weight], ...]
+    weights: tuple[tuple[str, Weight], ...] = ()
+    hf_repo: str | None = None
+    approx_bytes: int = 0
+    repo_gated: bool = False
 
     @property
     def gated(self) -> bool:
-        return any(w.gated for _, w in self.weights)
+        return self.repo_gated or any(w.gated for _, w in self.weights)
+
+
+def _diffusers_snapshot_bundles() -> tuple[WeightBundle, ...]:
+    from h3_combo.model_registry import DIFFUSERS_REGISTRY_ENTRIES
+
+    return tuple(
+        WeightBundle(
+            bundle_id=entry.bundle_id,
+            name=f"{entry.name}（免 Token）",
+            description=entry.description,
+            category=entry.category,
+            weights=(),
+            hf_repo=entry.hf_repo_id,
+            approx_bytes=round(entry.approx_disk_gib * (2**30)),
+            repo_gated=entry.gated,
+        )
+        for entry in DIFFUSERS_REGISTRY_ENTRIES
+        if entry.hf_repo_id
+    )
 
 
 WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
@@ -766,6 +788,16 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
         ),
     ),
     WeightBundle(
+        bundle_id="ostris_image_vae",
+        name="Ostris 2D VAE（H3-Image 高清细节解码器 · 1.11 GiB）",
+        description=(
+            "Tela 0.6.3 推荐的 H3-Image 替代 2D VAE（免 HF_TOKEN），细节锐度优于原版解码器"
+        ),
+        category="image",
+        weights=(("vae", OSTRIS_IMAGE_VAE),),
+    ),
+    *_diffusers_snapshot_bundles(),
+    WeightBundle(
         bundle_id="ideogram_46",
         name="Ideogram 4.6 dev 排版与多图编辑",
         description=(
@@ -848,8 +880,61 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
 WEIGHT_BUNDLE_MAP: dict[str, WeightBundle] = {b.bundle_id: b for b in WEIGHT_BUNDLES}
 
 
+def _inspect_hf_repo_cache(hub: Any, repo_id: str, approx_bytes: int) -> tuple[int, int, int, bool]:
+    """零网络探测 HF Diffusers 整仓本地缓存状态，返回 (bytes, cached, total, ready)。"""
+    try:
+        snap_dir_str = hub.snapshot_download(repo_id=repo_id, local_files_only=True)
+        snap_dir = Path(snap_dir_str)
+        if snap_dir.is_dir():
+            seen_inodes: set[tuple[int, int]] = set()
+            total_sz = 0
+            weight_files = 0
+            for p in snap_dir.rglob("*"):
+                if not p.is_file():
+                    continue
+                try:
+                    st = p.resolve().stat()
+                except OSError:
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in seen_inodes:
+                    continue
+                seen_inodes.add(key)
+                total_sz += st.st_size
+                if p.suffix == ".safetensors":
+                    weight_files += 1
+            if weight_files > 0 and total_sz >= int(approx_bytes * 0.7):
+                return max(total_sz, approx_bytes), weight_files, weight_files, True
+    except Exception:
+        pass
+    # 未完整缓存时尝试统计已部分下载的 safetensors 体积
+    try:
+        from huggingface_hub import constants as hf_constants
+
+        repo_dir = Path(hf_constants.HF_HUB_CACHE) / f"models--{repo_id.replace('/', '--')}"
+        blobs_dir = repo_dir / "blobs"
+        if blobs_dir.is_dir():
+            part_bytes = 0
+            part_files = 0
+            for p in blobs_dir.iterdir():
+                if (
+                    p.is_file()
+                    and not p.name.endswith(".incomplete")
+                    and not p.name.endswith(".lock")
+                ):
+                    sz = p.stat().st_size
+                    part_bytes += sz
+                    if sz >= 10 * 1024 * 1024:
+                        part_files += 1
+            capped = min(part_bytes, max(0, approx_bytes - 1)) if approx_bytes > 0 else part_bytes
+            return capped, part_files, max(part_files, 3), False
+    except Exception:
+        pass
+    return 0, 0, 3, False
+
+
 def inspect_weight_bundles(hf_token: str | None = None) -> tuple[bool, list[dict[str, Any]]]:
-    """查询各 Tela 权重包的本地 HF 缓存命中状态（不触发网络请求，无 GPU 消耗）。"""
+    """查询各 Tela / Diffusers 权重包的本地 HF 缓存命中状态（不触发网络请求，无 GPU 消耗）。"""
     token_ok = bool(_resolve_hf_token(hf_token))
     hub: Any | None
     try:
@@ -859,6 +944,32 @@ def inspect_weight_bundles(hf_token: str | None = None) -> tuple[bool, list[dict
 
     items: list[dict[str, Any]] = []
     for bundle in WEIGHT_BUNDLES:
+        if bundle.hf_repo:
+            total_bytes = bundle.approx_bytes
+            if hub is not None:
+                cached_bytes, cached_files, total_files, ready = _inspect_hf_repo_cache(
+                    hub, bundle.hf_repo, total_bytes
+                )
+            else:
+                cached_bytes, cached_files, total_files, ready = 0, 0, 3, False
+            missing_bytes = 0 if ready else max(0, total_bytes - cached_bytes)
+            items.append(
+                {
+                    "bundle_id": bundle.bundle_id,
+                    "name": bundle.name,
+                    "description": bundle.description,
+                    "category": bundle.category,
+                    "gated": bundle.gated,
+                    "total_files": total_files,
+                    "cached_files": cached_files,
+                    "total_gib": round(total_bytes / 2**30, 2),
+                    "cached_gib": round(min(cached_bytes, total_bytes) / 2**30, 2),
+                    "missing_gib": round(missing_bytes / 2**30, 2),
+                    "ready": ready,
+                }
+            )
+            continue
+
         total_bytes = 0
         cached_bytes = 0
         cached_files = 0
@@ -948,14 +1059,20 @@ class TelaWeightPrefetcher:
                     self._progress = round(frac, 4)
 
         try:
-            with tempfile.TemporaryDirectory(prefix="h3-prefetch-") as tmp:
-                prepare_weights(
-                    Path(tmp),
-                    list(bundle.weights),
-                    [],
-                    on_progress,
-                    hf_token=self._hf_token,
-                )
+            if bundle.hf_repo:
+                hub = importlib.import_module("huggingface_hub")
+                on_progress(f"正在拉取 Diffusers 整仓 {bundle.hf_repo}…", 0.1)
+                token = _resolve_hf_token(self._hf_token)
+                hub.snapshot_download(repo_id=bundle.hf_repo, token=token)
+            else:
+                with tempfile.TemporaryDirectory(prefix="h3-prefetch-") as tmp:
+                    prepare_weights(
+                        Path(tmp),
+                        list(bundle.weights),
+                        [],
+                        on_progress,
+                        hf_token=self._hf_token,
+                    )
             with self._lock:
                 self._message = f"{bundle.name} 已全部缓存就绪"
                 self._progress = 1.0

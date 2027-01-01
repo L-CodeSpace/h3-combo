@@ -36,7 +36,6 @@ import { generateImageThumbnail } from "../services/thumbnailCache";
 import type {
   CachedArtifactSummary,
   JobCacheEntry,
-  JobListResponse,
   JobOwnerSummary,
   JobProgressSnapshot,
   QualityPreset,
@@ -330,7 +329,7 @@ export function useJobMonitor(onJobTerminal: () => void) {
     async (jobId: string): Promise<JobProgressSnapshot> => {
       const snap = await getJobProgress({
         path: { job_id: jobId },
-      }).json<JobProgressSnapshot>();
+      }).json();
       setJobCache((prev) => ({
         ...prev,
         [jobId]: { kind: "snapshot", snapshot: snap },
@@ -363,11 +362,11 @@ export function useJobMonitor(onJobTerminal: () => void) {
         setIsCustomUserId(isUsingCustomUserId());
         const resp = await listJobs({
           query: buildListJobsQuery(0, activeFilter, activeQuery),
-        }).json<JobListResponse>();
+        }).json();
         setViewerRole(resp.viewer_role);
         setViewerUserId(resp.viewer_user_id ?? uid);
         setServerTotal(resp.total);
-        setServerOwners(resp.owners);
+        setServerOwners(resp.owners ?? []);
 
         if (resp.admin_secret_invalid) {
           const curSecret = getAdminSecret() ?? "";
@@ -382,18 +381,19 @@ export function useJobMonitor(onJobTerminal: () => void) {
           warnedInvalidSecretRef.current = null;
         }
 
-        const mapped = resp.jobs.map(snapshotToStoredEntry);
+        const respJobs = resp.jobs ?? [];
+        const mapped = respJobs.map(snapshotToStoredEntry);
         setServerJobs(mapped);
 
         setJobCache((prev) => {
           const next = { ...prev };
-          for (const snap of resp.jobs) {
+          for (const snap of respJobs) {
             next[snap.job_id] = { kind: "snapshot", snapshot: snap };
           }
           return next;
         });
 
-        for (const snap of resp.jobs) {
+        for (const snap of respJobs) {
           if (snap.status === "queued" || snap.status === "running") {
             watchJobStream(snap.job_id);
           } else if (
@@ -650,7 +650,7 @@ export function useJobMonitor(onJobTerminal: () => void) {
     try {
       const snap = await cancelJob({
         path: { job_id: jobId },
-      }).json<JobProgressSnapshot>();
+      }).json();
       setJobCache((prev) => ({
         ...prev,
         [jobId]: { kind: "snapshot", snapshot: snap },
@@ -789,9 +789,10 @@ export function useJobMonitor(onJobTerminal: () => void) {
             activeFilter,
             activeQuery
           ),
-        }).json<JobListResponse>();
+        }).json();
+        const respJobs = resp.jobs ?? [];
         setServerTotal(resp.total);
-        const mapped = resp.jobs.map(snapshotToStoredEntry);
+        const mapped = respJobs.map(snapshotToStoredEntry);
         setServerJobs((prev) => {
           const seen = new Set(prev.map((item) => item.job_id));
           const extra = mapped.filter((item) => !seen.has(item.job_id));
@@ -799,12 +800,12 @@ export function useJobMonitor(onJobTerminal: () => void) {
         });
         setJobCache((prev) => {
           const next = { ...prev };
-          for (const snap of resp.jobs) {
+          for (const snap of respJobs) {
             next[snap.job_id] = { kind: "snapshot", snapshot: snap };
           }
           return next;
         });
-        for (const snap of resp.jobs) {
+        for (const snap of respJobs) {
           if (snap.status === "queued" || snap.status === "running") {
             watchJobStream(snap.job_id);
           }

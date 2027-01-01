@@ -60,7 +60,7 @@ export function QueueDrawerModal({
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const next = await getLiveQueue().json<LiveQueueResponse>();
+      const next = await getLiveQueue().json();
       setData(next);
       setError(null);
     } catch (err) {

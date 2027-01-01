@@ -537,11 +537,20 @@ class VramPriorityJobQueue:
             rec.artifacts.append(meta)
         rec.artifact_paths[fname] = resolved
 
-    def cancel_job(self, job_id: str) -> JobProgressSnapshot:
+    def cancel_job(
+        self,
+        job_id: str,
+        *,
+        owner_id: str | None = None,
+        is_admin: bool = True,
+    ) -> JobProgressSnapshot:
+        clean_owner = owner_id.strip() if owner_id else None
         with self._lock:
             rec = self._jobs.get(job_id)
             if rec is None:
                 raise JobNotFoundError(job_id)
+            if not is_admin and rec.owner_id is not None and rec.owner_id != clean_owner:
+                raise PermissionError("无权取消其他用户的任务。")
 
             if rec.status == JobStatus.QUEUED:
                 if job_id in self._pending_ids:

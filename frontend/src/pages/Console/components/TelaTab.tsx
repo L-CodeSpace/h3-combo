@@ -27,7 +27,6 @@ import {
   releaseTelaSession,
   submitTelaVideo,
 } from "@/api/generated/operations";
-import type { VideoRecipe as SdkVideoRecipe } from "@/api/generated/schemas";
 import { extractClipboardFiles } from "../services/clipboard";
 import { readDynamicPrompt, readNoise } from "../services/jobStorage";
 import {
@@ -38,6 +37,7 @@ import type {
   CachedArtifactSummary,
   DynamicPromptMode,
   JobProgressSnapshot,
+  QueueEstimateResponse,
   RecipeCatalog,
   ResidentModelInfo,
   StoredJobParams,
@@ -116,6 +116,7 @@ export interface TelaControls {
   system: SystemStatusResponse | null;
   refresh: () => void;
   onUseResidentModel?: (model: ResidentModelInfo) => void;
+  submitEstimate?: QueueEstimateResponse | null;
   submitEstimateHint?: string | null;
   onSubmit: (
     job: JobProgressSnapshot,
@@ -212,6 +213,7 @@ export function TelaTab({
   system,
   refresh,
   onUseResidentModel,
+  submitEstimate,
   submitEstimateHint,
   onSubmit,
   catalog,
@@ -273,19 +275,19 @@ export function TelaTab({
     isRef2va && refVideoFiles.length === 0 && refAudioFiles.length === 1;
   const showAudioStrategy = isSingleRefVideo || isSingleStandaloneAudio;
 
-  const fl2vaChoices = catalog
-    ? catalog.choices.filter((r) => r.decoder !== "dwd")
-    : [];
+  const fl2vaChoices = (catalog?.choices ?? []).filter(
+    (r) => r.decoder !== "dwd"
+  );
   const viggleChoices = catalog?.viggle_choices ?? [];
-  const activeChoices = !catalog
+  const activeChoices: VideoRecipe[] = !catalog
     ? []
     : isRemake
       ? viggleChoices
       : isRef2va
-        ? catalog.ref2va_choices
+        ? (catalog.ref2va_choices ?? [])
         : isFl2va || isExtend || isDub || hasCanvasVideo
           ? fl2vaChoices
-          : catalog.choices;
+          : (catalog.choices ?? []);
 
   const rawRecipe = isRemake
     ? (draft.remakeRecipe ?? catalog?.viggle_swap_default)
@@ -302,121 +304,147 @@ export function TelaTab({
     recipe = { ...recipe, spectral: "off" };
   }
 
-  const presets = !catalog
-    ? []
-    : isRemake
-      ? [
-          ...(catalog.viggle_swap_default
-            ? [
-                {
-                  name: "角色换人 (Swap)",
-                  sub: "6 步 INT4 · 替换视频主角",
-                  value: catalog.viggle_swap_default,
-                },
-              ]
-            : []),
-          ...(catalog.viggle_edit_default
-            ? [
-                {
-                  name: "局部编辑 (Edit)",
-                  sub: "6 步 INT4 · 换装/改景",
-                  value: catalog.viggle_edit_default,
-                },
-              ]
-            : []),
-        ]
-      : isRef2va
+  const presets: Array<{ name: string; sub: string; value: VideoRecipe }> = (
+    !catalog
+      ? []
+      : isRemake
         ? [
-            {
-              name: "AnyFlow 2.0",
-              sub: "4 步 · INT8 推荐",
-              value: catalog.ref2va_default,
-            },
-            ...(catalog.ref2va_singularity_v3
+            ...(catalog.viggle_swap_default
               ? [
                   {
-                    name: "Singularity V3",
-                    sub: "4 步 · 电影动感 INT8",
-                    value: catalog.ref2va_singularity_v3,
+                    name: "角色换人 (Swap)",
+                    sub: "6 步 INT4 · 替换视频主角",
+                    value: catalog.viggle_swap_default,
                   },
                 ]
               : []),
-            ...(catalog.ref2va_fast
+            ...(catalog.viggle_edit_default
               ? [
                   {
-                    name: "轻量极速",
-                    sub: "Singularity INT4 · 省44%",
-                    value: catalog.ref2va_fast,
-                  },
-                ]
-              : []),
-            {
-              name: "Pika Flex",
-              sub: "6 步 · 强参考",
-              value: catalog.ref2va_pika,
-            },
-          ]
-      : isFl2va || isExtend || isDub
-        ? [
-            {
-              name: "高质量",
-              sub: "π-H3 1.5 · 4步 VAE",
-              value: catalog.quality_tela,
-            },
-            ...(catalog.quality_int4_tela
-              ? [
-                  {
-                    name: "INT4 轻量",
-                    sub: "AnyFlow 2.0 · 4步 · 11G",
-                    value: catalog.quality_int4_tela,
-                  },
-                ]
-              : []),
-            ...(catalog.anyflow_tela
-              ? [
-                  {
-                    name: "电影对照",
-                    sub: "AnyFlow 2.0 · 4步",
-                    value: catalog.anyflow_tela,
+                    name: "局部编辑 (Edit)",
+                    sub: "6 步 INT4 · 换装/改景",
+                    value: catalog.viggle_edit_default,
                   },
                 ]
               : []),
           ]
-        : [
-            {
-              name: "高质量",
-              sub: "π-H3 1.5 · 4步 VAE",
-              value: catalog.quality_tela,
-            },
-            {
-              name: "均衡",
-              sub: "π-H3 1.5 · 4步 DWD",
-              value: catalog.balanced_tela,
-            },
-            {
-              name: "极速",
-              sub: "π-H3 1.5 · 2步",
-              value: catalog.fast_tela,
-            },
-            ...(catalog.quality_int4_tela
-              ? [
-                  {
-                    name: "INT4 轻量",
-                    sub: "AnyFlow 2.0 · 4步 · 11G",
-                    value: catalog.quality_int4_tela,
-                  },
-                ]
-              : []),
-            ...(catalog.anyflow_tela
-              ? [
-                  {
-                    name: "电影对照",
-                    sub: "AnyFlow 2.0 · 4步",
-                    value: catalog.anyflow_tela,
-                  },
-                ]
-              : []),
-          ];
+        : isRef2va
+          ? [
+              ...(catalog.ref2va_default
+                ? [
+                    {
+                      name: "AnyFlow 2.0",
+                      sub: "4 步 · INT8 推荐",
+                      value: catalog.ref2va_default,
+                    },
+                  ]
+                : []),
+              ...(catalog.ref2va_singularity_v3
+                ? [
+                    {
+                      name: "Singularity V3",
+                      sub: "4 步 · 电影动感 INT8",
+                      value: catalog.ref2va_singularity_v3,
+                    },
+                  ]
+                : []),
+              ...(catalog.ref2va_fast
+                ? [
+                    {
+                      name: "轻量极速",
+                      sub: "Singularity INT4 · 省44%",
+                      value: catalog.ref2va_fast,
+                    },
+                  ]
+                : []),
+              ...(catalog.ref2va_pika
+                ? [
+                    {
+                      name: "Pika Flex",
+                      sub: "6 步 · 强参考",
+                      value: catalog.ref2va_pika,
+                    },
+                  ]
+                : []),
+            ]
+          : isFl2va || isExtend || isDub
+            ? [
+                ...(catalog.quality_tela
+                  ? [
+                      {
+                        name: "高质量",
+                        sub: "π-H3 1.5 · 4步 VAE",
+                        value: catalog.quality_tela,
+                      },
+                    ]
+                  : []),
+                ...(catalog.quality_int4_tela
+                  ? [
+                      {
+                        name: "INT4 轻量",
+                        sub: "AnyFlow 2.0 · 4步 · 11G",
+                        value: catalog.quality_int4_tela,
+                      },
+                    ]
+                  : []),
+                ...(catalog.anyflow_tela
+                  ? [
+                      {
+                        name: "电影对照",
+                        sub: "AnyFlow 2.0 · 4步",
+                        value: catalog.anyflow_tela,
+                      },
+                    ]
+                  : []),
+              ]
+            : [
+                ...(catalog.quality_tela
+                  ? [
+                      {
+                        name: "高质量",
+                        sub: "π-H3 1.5 · 4步 VAE",
+                        value: catalog.quality_tela,
+                      },
+                    ]
+                  : []),
+                ...(catalog.balanced_tela
+                  ? [
+                      {
+                        name: "均衡",
+                        sub: "π-H3 1.5 · 4步 DWD",
+                        value: catalog.balanced_tela,
+                      },
+                    ]
+                  : []),
+                ...(catalog.fast_tela
+                  ? [
+                      {
+                        name: "极速",
+                        sub: "π-H3 1.5 · 2步",
+                        value: catalog.fast_tela,
+                      },
+                    ]
+                  : []),
+                ...(catalog.quality_int4_tela
+                  ? [
+                      {
+                        name: "INT4 轻量",
+                        sub: "AnyFlow 2.0 · 4步 · 11G",
+                        value: catalog.quality_int4_tela,
+                      },
+                    ]
+                  : []),
+                ...(catalog.anyflow_tela
+                  ? [
+                      {
+                        name: "电影对照",
+                        sub: "AnyFlow 2.0 · 4步",
+                        value: catalog.anyflow_tela,
+                      },
+                    ]
+                  : []),
+              ]
+  );
 
   const savedCustom = isRemake
     ? undefined
@@ -678,7 +706,7 @@ export function TelaTab({
           body: {
             prompt: text,
             mode: videoMode,
-            recipe: recipe as SdkVideoRecipe,
+            recipe,
             width,
             height,
             duration_sec: durationSec,
@@ -709,7 +737,7 @@ export function TelaTab({
             dynamic_prompt_mode: draft.dynamicPromptMode,
             ...noise,
           },
-        }).json<JobProgressSnapshot[]>();
+        }).json();
         for (const job of jobs) {
           submitted++;
           onSubmit(job, job.prompt_preview || text, {
@@ -764,9 +792,7 @@ export function TelaTab({
   async function unload(mode: "vram" | "full" = "vram") {
     setBusy(true);
     try {
-      const result = await releaseTelaSession({ body: { mode } }).json<{
-        message: string;
-      }>();
+      const result = await releaseTelaSession({ body: { mode } }).json();
       toast.success(result.message);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "释放失败");
@@ -826,7 +852,7 @@ export function TelaTab({
             <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-muted-foreground">
               <span className="rounded-md bg-primary/10 px-2 py-0.5 font-medium text-primary">
                 {recipe && catalog
-                  ? `${catalog.labels[recipe.sampler]} · ${catalog.labels[recipe.decoder]}`
+                  ? `${catalog.labels?.[recipe.sampler] ?? recipe.sampler} · ${catalog.labels?.[recipe.decoder] ?? recipe.decoder}`
                   : "π-H3 1.5"}
               </span>
               <span>
@@ -1434,10 +1460,10 @@ export function TelaTab({
           {catalog && recipe && (
             <details className="rounded-xl border bg-muted/20 p-3 text-xs">
               <summary className="cursor-pointer font-medium">
-                自定义技术组合 · {catalog.labels[recipe.model]} ·{" "}
-                {catalog.labels[recipe.sampler]} ·{" "}
-                {catalog.labels[recipe.attention]} ·{" "}
-                {catalog.labels[recipe.decoder]}
+                自定义技术组合 · {catalog.labels?.[recipe.model] ?? recipe.model} ·{" "}
+                {catalog.labels?.[recipe.sampler] ?? recipe.sampler} ·{" "}
+                {catalog.labels?.[recipe.attention] ?? recipe.attention} ·{" "}
+                {catalog.labels?.[recipe.decoder] ?? recipe.decoder}
               </summary>
               <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
                 <StageSelectors
@@ -1452,11 +1478,12 @@ export function TelaTab({
                 className="mt-2.5"
                 variant="outline"
                 size="xs"
-                onClick={() =>
-                  updateActiveRecipe(
-                    isRef2va ? catalog.ref2va_default : catalog.default_tela
-                  )
-                }
+                onClick={() => {
+                  const fallback = isRef2va
+                    ? catalog.ref2va_default
+                    : catalog.default_tela;
+                  if (fallback) updateActiveRecipe(fallback);
+                }}
               >
                 {isRef2va
                   ? "恢复 Ref2VA 默认（AnyFlow 2.0 · 4步）"
@@ -1599,6 +1626,7 @@ export function TelaTab({
             resident={queue?.resident_model}
             parked={Boolean(queue?.tela_parked)}
             target={videoRecipeToSwitchTarget(recipe)}
+            estimate={submitEstimate}
             onUseResidentModel={onUseResidentModel}
           />
 
@@ -1678,7 +1706,7 @@ export function TelaTab({
                 </>
               )}
               <span>
-                {queue.tela_idle_s > 0
+                {(queue.tela_idle_s ?? 0) > 0
                   ? `同家族热复用，空闲 ${queue.tela_idle_s}s 后自动停泊显存。`
                   : "队列空闲时自动释放显存。"}
               </span>

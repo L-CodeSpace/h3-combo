@@ -174,7 +174,7 @@ def submit_tela_images(
         feature_id = FeatureId.IMAGE_IDEOGRAM
     else:
         feature_id = FeatureId.IMAGE_T2I
-    with model_admission(container, tela=True):
+    with model_admission(container):
         try:
             return [
                 container.queue.submit_job(
@@ -277,7 +277,7 @@ def submit_tela_video(
     noise_list = body.noise_batch(body.count)
     expanded_prompts, dynamic_meta = _resolve_batch_prompts(body, noise_list)
 
-    with model_admission(container, tela=True):
+    with model_admission(container):
         try:
             return [
                 container.queue.submit_job(
@@ -561,11 +561,21 @@ async def stream_job_progress_events(
     summary="取消排队中或运行中的任务",
     tags=["进度监控"],
 )
-def cancel_job(job_id: str, container: ContainerDep) -> JobProgressSnapshot:
+def cancel_job(
+    job_id: str,
+    container: ContainerDep,
+    identity: ClientIdentityDep,
+) -> JobProgressSnapshot:
     try:
-        return container.queue.cancel_job(job_id)
+        return container.queue.cancel_job(
+            job_id,
+            owner_id=identity.user_id,
+            is_admin=identity.is_admin,
+        )
     except JobNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
 
 @router.delete(

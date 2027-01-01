@@ -1316,7 +1316,7 @@ export type ReferenceInputMeta = {
   /**
    * 参考角色：first_frame / last_frame / image / video / audio。
    */
-  "role": (("first_frame" | "last_frame" | "image" | "video" | "audio") & string);
+  "role": (("first_frame" | "last_frame" | "image" | "video" | "audio" | "canvas" | "mask" | "extend_video" | "dub_video") & string);
   /**
    * 文件字节大小。
    */
@@ -1716,7 +1716,7 @@ export type TelaVideoRequest = {
  * 单个 Tela 权重包的本地缓存状态。
  */
 export type TelaWeightBundleStatus = {
-  "bundle_id": string;
+  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ostris_image_vae" | "flux3_klein" | "qwen_image_21_turbo" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
   "cached_files": number;
   "cached_gib": number;
   "category": (("video" | "image") & string);
@@ -1733,7 +1733,7 @@ export type TelaWeightBundleStatus = {
  * 发起指定 Tela 权重包的后台预下载。
  */
 export type TelaWeightPrefetchRequest = {
-  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
+  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ostris_image_vae" | "flux3_klein" | "qwen_image_21_turbo" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
 };
 
 /**

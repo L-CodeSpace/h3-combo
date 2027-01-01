@@ -639,7 +639,7 @@ def batch_submit_fl2va(
     )
 
     submitted: list[JobProgressSnapshot] = []
-    with model_admission(container, tela=True):
+    with model_admission(container):
         try:
             for idx, (src_jid, input_path, w, h) in enumerate(eligible):
                 longest = max(w, h)

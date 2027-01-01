@@ -37,10 +37,10 @@ export function useConsoleData() {
     setIsRefreshing(true);
     try {
       const [sys, llmCfg, residency] = await Promise.all([
-        getSystemStatus().json<SystemStatusResponse>(),
-        getPromptLlmConfig().json<PromptLlmConfigPublic>(),
+        getSystemStatus().json(),
+        getPromptLlmConfig().json(),
         listModelResidency()
-          .json<ModelResidencyResponse>()
+          .json()
           .catch(() => null),
       ]);
       setSystemStatus(sys);
@@ -125,7 +125,7 @@ export function useConsoleData() {
       try {
         const updated = await prewarmModelToRam({
           path: { model_id: modelId },
-        }).json<ModelResidencyResponse>();
+        }).json();
         setModelResidency(updated);
         if (updated.prewarm?.active) {
           toast.info(`已开始将 ${shortLabel} 热停泊预载至主机内存池（完成后约 3.5～6s 秒切）`);
@@ -142,7 +142,7 @@ export function useConsoleData() {
 
   const handleCancelPrewarm = useCallback(async () => {
     try {
-      const updated = await cancelModelPrewarm().json<ModelResidencyResponse>();
+      const updated = await cancelModelPrewarm().json();
       setModelResidency(updated);
       toast.info("已取消后台内存预载");
     } catch (err) {
@@ -156,7 +156,7 @@ export function useConsoleData() {
       try {
         const updated = await evictParkedModel({
           path: { model_id: modelId },
-        }).json<ModelResidencyResponse>();
+        }).json();
         setModelResidency(updated);
         toast.success(`已释放 ${shortLabel} 的热停泊内存`);
         void refreshAll(true);
@@ -173,7 +173,7 @@ export function useConsoleData() {
       try {
         const updated = await updatePromptLlmConfig({
           body: payload,
-        }).json<PromptLlmConfigPublic>();
+        }).json();
         setPromptLlmConfig(updated);
         toast.success("外接润色配置已保存（全局生效）");
         return true;

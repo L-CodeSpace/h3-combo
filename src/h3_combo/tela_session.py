@@ -127,6 +127,7 @@ def _build_case(
     last_frame_path: str | None = None,
     remake_pins: str | None = None,
     edit_opts: dict[str, Any] | None = None,
+    has_reference_images: bool = False,
 ) -> Any:
     from h3_combo.tela_benchmark import NativeCase
 
@@ -145,6 +146,7 @@ def _build_case(
             mask_feather=int(eo.get("mask_feather", 8)),
             mask_invert=bool(eo.get("mask_invert", False)),
             facefix=bool(eo.get("facefix", False)),
+            has_reference_images=has_reference_images,
         )
     return NativeCase.from_recipe(
         recipe,
@@ -340,6 +342,7 @@ def _worker(
                         last_frame_path=last_frame_raw,
                         remake_pins=req_remake_pins,
                         edit_opts=req_edit_opts,
+                        has_reference_images=bool(ref_paths_raw),
                     )
                     return (
                         case,

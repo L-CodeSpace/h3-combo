@@ -29,10 +29,17 @@ export function StageSelectors({
   baseline?: VideoRecipe;
   choicesOverride?: VideoRecipe[];
 }) {
-  let choices = choicesOverride ?? catalog.choices;
+  let choices = choicesOverride ?? catalog.choices ?? [];
+  const labels = catalog.labels ?? {};
   return stages.map(([key, title], index) => {
     const candidates = choices;
-    const values = [...new Set(candidates.map((item) => item[key]))];
+    const values = [
+      ...new Set(
+        candidates
+          .map((item) => item[key])
+          .filter((v): v is NonNullable<typeof v> => v !== undefined)
+      ),
+    ];
     choices = candidates.filter((item) => item[key] === recipe[key]);
     function change(value: string) {
       let next = candidates.filter((item) => item[key] === value);
@@ -48,13 +55,13 @@ export function StageSelectors({
         <span className={changed ? "font-medium text-primary" : ""}>{title}</span>
         <select
           className={cn(selectClass, changed && "border-primary/40 bg-primary/5")}
-          value={recipe[key]}
+          value={recipe[key] ?? ""}
           disabled={values.length === 1}
           onChange={(e) => change(e.target.value)}
         >
           {values.map((value) => (
             <option key={value} value={value}>
-              {catalog.labels[value]}
+              {labels[value] ?? value}
             </option>
           ))}
         </select>

@@ -57,7 +57,10 @@ export function searchArtifacts(args?: SearchArtifactsArgs, options?: RequestOpt
 }
 
 export type CreateAssetFromArtifactArgs = ({
-
+  headers?: {
+    "X-H3-Admin-Secret"?: (string | null);
+    "X-H3-User-Id"?: (string | null);
+  };
 } & {
   contentType?: "application/json";
   body: S.ArtifactToAssetRequest;
@@ -69,7 +72,7 @@ export type CreateAssetFromArtifactResponses = {
   "422": S.HTTPValidationError;
 };
 
-const planCreateAssetFromArtifact = {"bodies":{"application/json":{"kind":"json"}},"bodyRequired":true,"method":"POST","parameters":[],"path":"/assets/from-artifact","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
+const planCreateAssetFromArtifact = {"bodies":{"application/json":{"kind":"json"}},"bodyRequired":true,"method":"POST","parameters":[{"explode":false,"in":"header","name":"X-H3-Admin-Secret","required":false,"shape":"scalar","style":"simple"},{"explode":false,"in":"header","name":"X-H3-User-Id","required":false,"shape":"scalar","style":"simple"}],"path":"/assets/from-artifact","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
 
 /**
  * 零上传将已有任务产物转为参考素材（支持视频首/尾帧抽取）
@@ -581,6 +584,10 @@ export type CancelJobArgs = {
   path: {
     "job_id": string;
   };
+  headers?: {
+    "X-H3-Admin-Secret"?: (string | null);
+    "X-H3-User-Id"?: (string | null);
+  };
 };
 export type CancelJobResponse = S.JobProgressSnapshot;
 export type CancelJobError = S.HTTPValidationError;
@@ -589,7 +596,7 @@ export type CancelJobResponses = {
   "422": S.HTTPValidationError;
 };
 
-const planCancelJob = {"bodies":{},"bodyRequired":false,"method":"POST","parameters":[{"explode":false,"in":"path","name":"job_id","required":true,"shape":"scalar","style":"simple"}],"path":"/jobs/{job_id}/cancel","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
+const planCancelJob = {"bodies":{},"bodyRequired":false,"method":"POST","parameters":[{"explode":false,"in":"header","name":"X-H3-Admin-Secret","required":false,"shape":"scalar","style":"simple"},{"explode":false,"in":"header","name":"X-H3-User-Id","required":false,"shape":"scalar","style":"simple"},{"explode":false,"in":"path","name":"job_id","required":true,"shape":"scalar","style":"simple"}],"path":"/jobs/{job_id}/cancel","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
 
 /**
  * 取消排队中或运行中的任务
@@ -715,7 +722,10 @@ export function getPromptLlmConfig(options?: RequestOptions): ResponsePromise<Ge
 }
 
 export type UpdatePromptLlmConfigArgs = ({
-
+  headers?: {
+    "X-H3-Admin-Secret"?: (string | null);
+    "X-H3-User-Id"?: (string | null);
+  };
 } & {
   contentType?: "application/json";
   body: S.PromptLlmConfigUpdateRequest;
@@ -727,7 +737,7 @@ export type UpdatePromptLlmConfigResponses = {
   "422": S.HTTPValidationError;
 };
 
-const planUpdatePromptLlmConfig = {"bodies":{"application/json":{"kind":"json"}},"bodyRequired":true,"method":"PUT","parameters":[],"path":"/prompts/llm-config","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
+const planUpdatePromptLlmConfig = {"bodies":{"application/json":{"kind":"json"}},"bodyRequired":true,"method":"PUT","parameters":[{"explode":false,"in":"header","name":"X-H3-Admin-Secret","required":false,"shape":"scalar","style":"simple"},{"explode":false,"in":"header","name":"X-H3-User-Id","required":false,"shape":"scalar","style":"simple"}],"path":"/prompts/llm-config","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
 
 /**
  * 保存全局共享的外接提示词润色模型配置
@@ -740,7 +750,10 @@ export function updatePromptLlmConfig(args: UpdatePromptLlmConfigArgs, options?:
 }
 
 export type ListPromptLlmModelsArgs = ({
-
+  headers?: {
+    "X-H3-Admin-Secret"?: (string | null);
+    "X-H3-User-Id"?: (string | null);
+  };
 } & {
   contentType?: "application/json";
   body?: (S.PromptLlmModelsRequest | null);
@@ -752,7 +765,7 @@ export type ListPromptLlmModelsResponses = {
   "422": S.HTTPValidationError;
 };
 
-const planListPromptLlmModels = {"bodies":{"application/json":{"kind":"json"}},"bodyRequired":false,"method":"POST","parameters":[],"path":"/prompts/llm-config/models","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
+const planListPromptLlmModels = {"bodies":{"application/json":{"kind":"json"}},"bodyRequired":false,"method":"POST","parameters":[{"explode":false,"in":"header","name":"X-H3-Admin-Secret","required":false,"shape":"scalar","style":"simple"},{"explode":false,"in":"header","name":"X-H3-User-Id","required":false,"shape":"scalar","style":"simple"}],"path":"/prompts/llm-config/models","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
 
 /**
  * 拉取外接模型服务的可用模型列表
@@ -765,7 +778,10 @@ export function listPromptLlmModels(args?: ListPromptLlmModelsArgs, options?: Re
 }
 
 export type TestPromptLlmConfigArgs = ({
-
+  headers?: {
+    "X-H3-Admin-Secret"?: (string | null);
+    "X-H3-User-Id"?: (string | null);
+  };
 } & {
   contentType?: "application/json";
   body?: (S.PromptLlmTestRequest | null);
@@ -777,7 +793,7 @@ export type TestPromptLlmConfigResponses = {
   "422": S.HTTPValidationError;
 };
 
-const planTestPromptLlmConfig = {"bodies":{"application/json":{"kind":"json"}},"bodyRequired":false,"method":"POST","parameters":[],"path":"/prompts/llm-config/test","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
+const planTestPromptLlmConfig = {"bodies":{"application/json":{"kind":"json"}},"bodyRequired":false,"method":"POST","parameters":[{"explode":false,"in":"header","name":"X-H3-Admin-Secret","required":false,"shape":"scalar","style":"simple"},{"explode":false,"in":"header","name":"X-H3-User-Id","required":false,"shape":"scalar","style":"simple"}],"path":"/prompts/llm-config/test","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
 
 /**
  * 测试外接提示词润色模型连通性
@@ -834,6 +850,10 @@ export type QuerySystemLogsArgs = {
     "start_line"?: (number | null);
     "tail"?: number;
   };
+  headers?: {
+    "X-H3-Admin-Secret"?: (string | null);
+    "X-H3-User-Id"?: (string | null);
+  };
 };
 export type QuerySystemLogsResponse = S.LogQueryResponse;
 export type QuerySystemLogsError = S.HTTPValidationError;
@@ -842,7 +862,7 @@ export type QuerySystemLogsResponses = {
   "422": S.HTTPValidationError;
 };
 
-const planQuerySystemLogs = {"bodies":{},"bodyRequired":false,"method":"GET","parameters":[{"explode":true,"in":"query","name":"after_line","required":false,"shape":"scalar","style":"form"},{"explode":true,"in":"query","name":"end_line","required":false,"shape":"scalar","style":"form"},{"explode":true,"in":"query","name":"level","required":false,"shape":"scalar","style":"form"},{"explode":true,"in":"query","name":"search","required":false,"shape":"scalar","style":"form"},{"explode":true,"in":"query","name":"start_line","required":false,"shape":"scalar","style":"form"},{"explode":true,"in":"query","name":"tail","required":false,"shape":"scalar","style":"form"}],"path":"/system/logs","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
+const planQuerySystemLogs = {"bodies":{},"bodyRequired":false,"method":"GET","parameters":[{"explode":false,"in":"header","name":"X-H3-Admin-Secret","required":false,"shape":"scalar","style":"simple"},{"explode":false,"in":"header","name":"X-H3-User-Id","required":false,"shape":"scalar","style":"simple"},{"explode":true,"in":"query","name":"after_line","required":false,"shape":"scalar","style":"form"},{"explode":true,"in":"query","name":"end_line","required":false,"shape":"scalar","style":"form"},{"explode":true,"in":"query","name":"level","required":false,"shape":"scalar","style":"form"},{"explode":true,"in":"query","name":"search","required":false,"shape":"scalar","style":"form"},{"explode":true,"in":"query","name":"start_line","required":false,"shape":"scalar","style":"form"},{"explode":true,"in":"query","name":"tail","required":false,"shape":"scalar","style":"form"}],"path":"/system/logs","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
 
 /**
  * 按起始/结束行号或尾部增量查询全量内存运行日志
@@ -854,13 +874,20 @@ export function querySystemLogs(args?: QuerySystemLogsArgs, options?: RequestOpt
   return __sendRequest<QuerySystemLogsResponse>(planQuerySystemLogs, args, options);
 }
 
+export type DownloadSystemLogFileArgs = {
+  headers?: {
+    "X-H3-Admin-Secret"?: (string | null);
+    "X-H3-User-Id"?: (string | null);
+  };
+};
 export type DownloadSystemLogFileResponse = unknown;
-export type DownloadSystemLogFileError = never;
+export type DownloadSystemLogFileError = S.HTTPValidationError;
 export type DownloadSystemLogFileResponses = {
   "200": unknown;
+  "422": S.HTTPValidationError;
 };
 
-const planDownloadSystemLogFile = {"bodies":{},"bodyRequired":false,"method":"GET","parameters":[],"path":"/system/logs/download","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
+const planDownloadSystemLogFile = {"bodies":{},"bodyRequired":false,"method":"GET","parameters":[{"explode":false,"in":"header","name":"X-H3-Admin-Secret","required":false,"shape":"scalar","style":"simple"},{"explode":false,"in":"header","name":"X-H3-User-Id","required":false,"shape":"scalar","style":"simple"}],"path":"/system/logs/download","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
 
 /**
  * 下载后端落盘的完整日志文件（h3_combo.log）
@@ -868,8 +895,8 @@ const planDownloadSystemLogFile = {"bodies":{},"bodyRequired":false,"method":"GE
  * 
  * @http GET /system/logs/download
  */
-export function downloadSystemLogFile(options?: RequestOptions): ResponsePromise<DownloadSystemLogFileResponse> {
-  return __sendRequest<DownloadSystemLogFileResponse>(planDownloadSystemLogFile, undefined, options);
+export function downloadSystemLogFile(args?: DownloadSystemLogFileArgs, options?: RequestOptions): ResponsePromise<DownloadSystemLogFileResponse> {
+  return __sendRequest<DownloadSystemLogFileResponse>(planDownloadSystemLogFile, args, options);
 }
 
 export type ListModelResidencyResponse = S.ModelResidencyResponse;
@@ -912,6 +939,10 @@ export type EvictParkedModelArgs = {
   path: {
     "model_id": string;
   };
+  headers?: {
+    "X-H3-Admin-Secret"?: (string | null);
+    "X-H3-User-Id"?: (string | null);
+  };
 };
 export type EvictParkedModelResponse = S.ModelResidencyResponse;
 export type EvictParkedModelError = S.HTTPValidationError;
@@ -920,7 +951,7 @@ export type EvictParkedModelResponses = {
   "422": S.HTTPValidationError;
 };
 
-const planEvictParkedModel = {"bodies":{},"bodyRequired":false,"method":"POST","parameters":[{"explode":false,"in":"path","name":"model_id","required":true,"shape":"scalar","style":"simple"}],"path":"/system/models/{model_id}/evict","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
+const planEvictParkedModel = {"bodies":{},"bodyRequired":false,"method":"POST","parameters":[{"explode":false,"in":"header","name":"X-H3-Admin-Secret","required":false,"shape":"scalar","style":"simple"},{"explode":false,"in":"header","name":"X-H3-User-Id","required":false,"shape":"scalar","style":"simple"},{"explode":false,"in":"path","name":"model_id","required":true,"shape":"scalar","style":"simple"}],"path":"/system/models/{model_id}/evict","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
 
 /**
  * 手动释放热停泊池中指定模型的主机内存与 CUDA 上下文
@@ -1128,7 +1159,10 @@ export function forceRestartService(args?: ForceRestartServiceArgs, options?: Re
 }
 
 export type ReleaseTelaSessionArgs = ({
-
+  headers?: {
+    "X-H3-Admin-Secret"?: (string | null);
+    "X-H3-User-Id"?: (string | null);
+  };
 } & {
   contentType?: "application/json";
   body?: (S.TelaReleaseRequest | null);
@@ -1140,7 +1174,7 @@ export type ReleaseTelaSessionResponses = {
   "422": S.HTTPValidationError;
 };
 
-const planReleaseTelaSession = {"bodies":{"application/json":{"kind":"json"}},"bodyRequired":false,"method":"POST","parameters":[],"path":"/system/tela/release","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
+const planReleaseTelaSession = {"bodies":{"application/json":{"kind":"json"}},"bodyRequired":false,"method":"POST","parameters":[{"explode":false,"in":"header","name":"X-H3-Admin-Secret","required":false,"shape":"scalar","style":"simple"},{"explode":false,"in":"header","name":"X-H3-User-Id","required":false,"shape":"scalar","style":"simple"}],"path":"/system/tela/release","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
 
 /**
  * 释放当前空闲驻留的 Tela 显存（默认热停泊到主机内存，支持 full 彻底释放）

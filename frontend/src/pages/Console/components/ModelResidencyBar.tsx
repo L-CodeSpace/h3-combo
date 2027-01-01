@@ -105,7 +105,8 @@ export function ModelResidencyBar({
   onCancelPrewarm,
   onEvictParkedModel,
 }: ModelResidencyBarProps) {
-  if (!residency || residency.models.length === 0) {
+  const models = residency?.models ?? [];
+  if (!residency || models.length === 0) {
     return null;
   }
 
@@ -279,10 +280,10 @@ export function ModelResidencyBar({
             <span className="font-medium">
               正在后台预载 {prewarm.model_label ?? prewarm.model_id ?? "模型"} 到内存
             </span>
-            {prewarm.bytes_total > 0 && (
+            {(prewarm.bytes_total ?? 0) > 0 && (
               <span className="font-mono text-[10.5px] tabular-nums">
-                {(prewarm.bytes_done / 2 ** 30).toFixed(2)} /{" "}
-                {(prewarm.bytes_total / 2 ** 30).toFixed(2)} GiB
+                {((prewarm.bytes_done ?? 0) / 2 ** 30).toFixed(2)} /{" "}
+                {((prewarm.bytes_total ?? 0) / 2 ** 30).toFixed(2)} GiB
                 {prewarm.progress != null
                   ? ` (${Math.round(prewarm.progress * 100)}%)`
                   : ""}
@@ -324,7 +325,7 @@ export function ModelResidencyBar({
 
       {/* 按显存 → 内存(热停泊/DiT页缓存) → 内存+硬盘 → 硬盘 → 未下载排序的模型列表（2×4 清晰布局） */}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        {residency.models.map((item) => {
+        {models.map((item) => {
           const isImage = item.category === "image";
           const isPrewarmingThis = Boolean(
             prewarm?.active && prewarm.model_id === item.id
@@ -424,9 +425,9 @@ export function ModelResidencyBar({
                         ? `完整权重热停泊在主机内存，恢复约 ${Math.round(item.estimated_switch_seconds)}s`
                         : `内存 ${item.ram_cached_gib.toFixed(1)} GiB (${item.ram_cached_pct.toFixed(0)}%) · 硬盘 ${item.disk_only_gib.toFixed(1)} GiB (${item.disk_only_pct.toFixed(0)}%)${item.missing_gib > 0.01 ? ` · 缺 ${item.missing_gib.toFixed(1)} GiB` : ""}`}
                   </div>
-                  {item.components.length > 0 && !item.is_resident_vram && (
+                  {(item.components?.length ?? 0) > 0 && !item.is_resident_vram && (
                     <div className="space-y-0.5 border-t border-border/40 pt-1 text-[10px] opacity-85 tabular-nums">
-                      {item.components.slice(0, 5).map((comp) => (
+                      {(item.components ?? []).slice(0, 5).map((comp) => (
                         <div
                           key={comp.name}
                           className="flex items-center justify-between gap-3"

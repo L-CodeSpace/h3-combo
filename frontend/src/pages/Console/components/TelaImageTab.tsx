@@ -54,7 +54,6 @@ import type {
   CachedArtifactSummary,
   DynamicPromptMode,
   ImageRecipe,
-  JobProgressSnapshot,
   MattingModelId,
 } from "../types";
 import {
@@ -152,6 +151,7 @@ export function TelaImageTab({
   onSubmit,
   refresh,
   onUseResidentModel,
+  submitEstimate,
   submitEstimateHint,
   resolveAssetId,
   onPrepareRecentRef,
@@ -245,9 +245,11 @@ export function TelaImageTab({
   const maxRefCount = isIdeogram ? 4 : 8;
   const queue = system?.queue;
   const pixels = width * height;
-  const canSpark = Boolean(catalog && pixels >= catalog.image_spark_min_pixels);
+  const canSpark = Boolean(
+    catalog && pixels >= (catalog.image_spark_min_pixels ?? 0)
+  );
   const fast =
-    catalog && pixels >= catalog.image_fast_large_pixels
+    catalog && pixels >= (catalog.image_fast_large_pixels ?? 0)
       ? catalog.image_fast_large
       : catalog?.image_fast;
 
@@ -523,7 +525,7 @@ export function TelaImageTab({
           dynamic_prompt_mode: draft.dynamicPromptMode,
           recipe,
         },
-      }).json<JobProgressSnapshot[]>();
+      }).json();
       jobs.forEach((job) =>
         onSubmit(job, job.prompt_preview || prompt, {
           tab: "image_tela",
@@ -557,9 +559,7 @@ export function TelaImageTab({
   async function unload(mode: "vram" | "full" = "vram") {
     setBusy(true);
     try {
-      const res = await releaseTelaSession({ body: { mode } }).json<{
-        message: string;
-      }>();
+      const res = await releaseTelaSession({ body: { mode } }).json();
       toast.success(res.message);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "释放失败");
@@ -632,7 +632,7 @@ export function TelaImageTab({
                 })
               }
             >
-              {catalog.labels[String(value)] ?? String(value)}
+              {catalog.labels?.[String(value)] ?? String(value)}
             </Button>
           ))}
         </div>
@@ -860,11 +860,14 @@ export function TelaImageTab({
                 catalog && (
                   <p className="text-xs text-muted-foreground">
                     {[recipe.encoder, recipe.attention, recipe.spectral]
-                      .map((k) => catalog.labels[k])
+                      .filter((k): k is NonNullable<typeof k> => Boolean(k))
+                      .map((k) => catalog.labels?.[k] ?? k)
                       .join(" · ")}
                     {mode === "fast"
                       ? " · 按尺寸选用加速组合"
-                      : " · " + catalog.labels[recipe.canvas]}
+                      : recipe.canvas
+                        ? " · " + (catalog.labels?.[recipe.canvas] ?? recipe.canvas)
+                        : ""}
                     {recipe.cleanup === "flat" && " · 平坦区降噪"}
                   </p>
                 )
@@ -1523,6 +1526,7 @@ export function TelaImageTab({
             resident={queue?.resident_model}
             parked={Boolean(queue?.tela_parked)}
             target={imageRecipeToSwitchTarget(recipe)}
+            estimate={submitEstimate}
             onUseResidentModel={onUseResidentModel}
           />
 

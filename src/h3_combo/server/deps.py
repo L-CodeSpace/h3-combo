@@ -24,17 +24,19 @@ ContainerDep = Annotated[AppContainer, Depends(get_container)]
 
 
 @contextmanager
-def model_admission(container: AppContainer, *, tela: bool = False) -> Iterator[None]:
+def model_admission(container: AppContainer) -> Iterator[None]:
     """串行化 Tela 准入检查与空闲释放，不在推理期间持锁。"""
     with container.admission_lock:
-        if not tela:
-            if container.queue.tela_active:
-                raise HTTPException(
-                    status.HTTP_409_CONFLICT,
-                    "Tela 任务正在生成或排队，请等待完成后再执行此操作。",
-                )
-            container.queue.release_idle_tela()
         yield
+
+
+def require_admin_when_configured(container: AppContainer, identity: ClientIdentity) -> None:
+    """当服务端配置了 ADMIN_SECRET 时强制要求管理员密钥，防止公网访客越权操作全局资源。"""
+    if container.settings.admin_secret.strip() and not identity.is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="此操作需要管理员密钥（X-H3-Admin-Secret）。",
+        )
 
 
 @dataclass(frozen=True)

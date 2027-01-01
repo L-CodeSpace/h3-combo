@@ -23,7 +23,6 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { batchSubmitFl2va } from "@/api/generated/operations";
 import type {
-  BatchFl2vaResponse,
   DynamicPromptMode,
   JobProgressSnapshot,
 } from "../types";
@@ -120,7 +119,7 @@ export function BatchFl2vaModal({
           seed: Math.max(0, Math.floor(seed)),
           use_original_when_transparent: true,
         },
-      }).json<BatchFl2vaResponse>();
+      }).json();
 
       if (res.submitted.length > 0) {
         onSubmitted(res.submitted, trimmed);

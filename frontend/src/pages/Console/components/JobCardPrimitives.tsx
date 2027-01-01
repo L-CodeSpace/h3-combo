@@ -44,7 +44,12 @@ import type {
   UpscaleEngineId,
 } from "../types";
 
-export function JobBackendDetails({ metrics }: { metrics?: InferenceMetrics }) {
+export function JobBackendDetails({
+  metrics: rawMetrics,
+}: {
+  metrics?: InferenceMetrics | Record<string, unknown>;
+}) {
+  const metrics = rawMetrics as InferenceMetrics | undefined;
   if (!metrics) return null;
   if (metrics.engine_reused != null) {
     const stages = metrics.stage_wall_s;

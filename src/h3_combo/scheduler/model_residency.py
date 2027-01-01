@@ -4,28 +4,21 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from h3_combo.benchmark_recipes import (
-    FAST_TELA,
-    FLUX3_KLEIN_DEFAULT,
-    IDEOGRAM_DEFAULT,
-    IMAGE_INT4_QUALITY,
-    IMAGE_QUALITY,
-    QUALITY_INT4_TELA,
-    QUALITY_TELA,
-    QWEN_IMAGE_21_TURBO_DEFAULT,
-    REF2VA_DEFAULT,
-    REF2VA_FAST,
-    REF2VA_SINGULARITY_V3,
-    VIGGLE_SWAP_DEFAULT,
     ImageRecipe,
     VideoRecipe,
     is_diffusers_image_model,
+)
+from h3_combo.model_registry import (
+    MODEL_REGISTRY,
+    MODEL_REGISTRY_BY_SLOT,
+    ModelRegistryEntry,
+    slot_id_for_recipe,
 )
 from h3_combo.pipelines.diffusers_bridge import (
     DIFFUSERS_MODEL_SPECS,
@@ -158,163 +151,18 @@ class ModelResidencyResponse(BaseModel):
     models: tuple[ModelResidencyItem, ...] = ()
 
 
-@dataclass(frozen=True)
-class _ModelSlotSpec:
-    slot_id: str
-    name: str
-    short_label: str
-    category: Literal["image", "video"]
-    tab: Literal["image_tela", "tela"]
-    video_mode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"] | None
-    recipe: Recipe
+_ModelSlotSpec = ModelRegistryEntry
+_DEFAULT_MODEL_SLOTS: tuple[ModelRegistryEntry, ...] = MODEL_REGISTRY
+_MODEL_SLOT_MAP: dict[str, ModelRegistryEntry] = MODEL_REGISTRY_BY_SLOT
 
 
-_DEFAULT_MODEL_SLOTS: tuple[_ModelSlotSpec, ...] = (
-    _ModelSlotSpec(
-        slot_id="h3_image",
-        name="MiniMax H3-Image",
-        short_label="H3-Image",
-        category="image",
-        tab="image_tela",
-        video_mode=None,
-        recipe=IMAGE_QUALITY,
-    ),
-    _ModelSlotSpec(
-        slot_id="h3_image_int4",
-        name="MiniMax H3-Image · INT4 轻量",
-        short_label="H3-Image INT4",
-        category="image",
-        tab="image_tela",
-        video_mode=None,
-        recipe=IMAGE_INT4_QUALITY,
-    ),
-    _ModelSlotSpec(
-        slot_id="ideogram_46",
-        name="Ideogram 4.6 dev",
-        short_label="Ideogram 4.6",
-        category="image",
-        tab="image_tela",
-        video_mode=None,
-        recipe=IDEOGRAM_DEFAULT,
-    ),
-    _ModelSlotSpec(
-        slot_id="flux3_klein",
-        name="FLUX 3 Klein · 4-bit 6.2G 修图",
-        short_label="FLUX 3 Klein",
-        category="image",
-        tab="image_tela",
-        video_mode=None,
-        recipe=FLUX3_KLEIN_DEFAULT,
-    ),
-    _ModelSlotSpec(
-        slot_id="qwen_image_21_turbo",
-        name="Qwen-Image 2.1 · 4-bit 10.7G 编辑",
-        short_label="Qwen-Image 2.1",
-        category="image",
-        tab="image_tela",
-        video_mode=None,
-        recipe=QWEN_IMAGE_21_TURBO_DEFAULT,
-    ),
-    _ModelSlotSpec(
-        slot_id="pih3_vae",
-        name="π-H3 1.5 · 4步 VAE",
-        short_label="π-H3 1.5 4步",
-        category="video",
-        tab="tela",
-        video_mode="t2v",
-        recipe=QUALITY_TELA,
-    ),
-    _ModelSlotSpec(
-        slot_id="pih3_int4",
-        name="AnyFlow 2.0 · INT4 轻量",
-        short_label="AnyFlow INT4",
-        category="video",
-        tab="tela",
-        video_mode="t2v",
-        recipe=QUALITY_INT4_TELA,
-    ),
-    _ModelSlotSpec(
-        slot_id="pih3_dwd",
-        name="π-H3 1.5 · 2步极速 DWD",
-        short_label="π-H3 DWD 2步",
-        category="video",
-        tab="tela",
-        video_mode="t2v",
-        recipe=FAST_TELA,
-    ),
-    _ModelSlotSpec(
-        slot_id="ref2va_int8",
-        name="Ref2VA · 多图视频参考",
-        short_label="Ref2VA INT8",
-        category="video",
-        tab="tela",
-        video_mode="ref2va",
-        recipe=REF2VA_DEFAULT,
-    ),
-    _ModelSlotSpec(
-        slot_id="ref2va_singularity_v3",
-        name="Ref2VA · Singularity V3 动感",
-        short_label="Singularity V3",
-        category="video",
-        tab="tela",
-        video_mode="ref2va",
-        recipe=REF2VA_SINGULARITY_V3,
-    ),
-    _ModelSlotSpec(
-        slot_id="ref2va_w4a8",
-        name="Ref2VA · INT4 轻量极速",
-        short_label="Ref2VA INT4",
-        category="video",
-        tab="tela",
-        video_mode="ref2va",
-        recipe=REF2VA_FAST,
-    ),
-    _ModelSlotSpec(
-        slot_id="viggle_swap_int4",
-        name="Viggle Remake · 角色换人 INT4",
-        short_label="Viggle 换人",
-        category="video",
-        tab="tela",
-        video_mode="remake",
-        recipe=VIGGLE_SWAP_DEFAULT,
-    ),
-)
-
-
-_MODEL_SLOT_MAP: dict[str, _ModelSlotSpec] = {s.slot_id: s for s in _DEFAULT_MODEL_SLOTS}
-
-
-def resolve_model_slot(slot_id: str) -> _ModelSlotSpec | None:
+def resolve_model_slot(slot_id: str) -> ModelRegistryEntry | None:
     """按模型槽位 ID 返回对应的标准配方定义。"""
     return _MODEL_SLOT_MAP.get(slot_id)
 
 
 def _match_resident_slot(recipe: Recipe) -> str:
-    if isinstance(recipe, ImageRecipe):
-        if recipe.model == "qwen-image-2.1-turbo":
-            return "qwen_image_21_turbo"
-        if recipe.model == "flux-3-klein":
-            return "flux3_klein"
-        if is_diffusers_image_model(recipe.model):
-            return recipe.model
-        if recipe.model == "ideogram-4.6":
-            return "ideogram_46"
-        if recipe.model == "tela-image-w4a8":
-            return "h3_image_int4"
-        return "h3_image"
-    if recipe.model in ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8"):
-        return "viggle_swap_int4"
-    if recipe.model == "tela-ref2va-singularity-v3":
-        return "ref2va_singularity_v3"
-    if recipe.model == "tela-ref2va-w4a8":
-        return "ref2va_w4a8"
-    if recipe.model == "tela-ref2va-int8":
-        return "ref2va_int8"
-    if recipe.model == "tela-w4a8":
-        return "pih3_int4"
-    if recipe.decoder == "dwd":
-        return "pih3_dwd"
-    return "pih3_vae"
+    return slot_id_for_recipe(recipe)
 
 
 def _weight_role(weight: Weight) -> str:

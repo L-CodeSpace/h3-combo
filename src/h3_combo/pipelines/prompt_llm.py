@@ -642,12 +642,22 @@ class PromptLlmService:
     ) -> tuple[str, str, str, float]:
         with self._lock:
             rec = self._record
+        override_url = base_url is not None and bool(base_url.strip())
         eff_url = (
             validate_base_url(base_url)
             if base_url is not None and base_url.strip()
             else rec.base_url
         )
-        eff_key = api_key.strip() if api_key is not None and api_key.strip() else rec.api_key
+        saved_norm = rec.base_url.strip().rstrip("/").lower()
+        eff_norm = eff_url.strip().rstrip("/").lower()
+        # 严格禁止在指向不同 base_url 时自动回填已保存的 API Key，杜绝 SSRF 窃密
+        same_target = (not override_url) or (bool(saved_norm) and eff_norm == saved_norm)
+        if api_key is not None and api_key.strip():
+            eff_key = api_key.strip()
+        elif same_target:
+            eff_key = rec.api_key
+        else:
+            eff_key = ""
         eff_model = model.strip() if model is not None and model.strip() else rec.model
         return eff_url, eff_key, eff_model, rec.timeout_s
 

@@ -69,12 +69,35 @@ class TelaReleaseResponse(BaseModel):
     message: str = Field(description="中文操作说明。")
 
 
+TelaWeightBundleId = Literal[
+    "pih3_vae",
+    "pih3_int4",
+    "ref2va",
+    "ref2va_int4",
+    "ref2va_singularity_v3",
+    "viggle_remake_int4",
+    "pih3_dwd",
+    "h3_image",
+    "h3_image_int4",
+    "ostris_image_vae",
+    "flux3_klein",
+    "qwen_image_21_turbo",
+    "ideogram_46",
+    "upscaler_seedvr2_3b",
+    "upscaler_seedvr2_7b",
+    "upscaler_relayvsr_x4",
+    "matting_ben2",
+    "matting_birefnet",
+    "rife_v425",
+]
+
+
 class TelaWeightBundleStatus(BaseModel):
     """单个 Tela 权重包的本地缓存状态。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    bundle_id: str
+    bundle_id: TelaWeightBundleId
     name: str
     description: str
     category: Literal["video", "image"]
@@ -106,24 +129,7 @@ class TelaWeightPrefetchRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    bundle_id: Literal[
-        "pih3_vae",
-        "pih3_int4",
-        "ref2va",
-        "ref2va_int4",
-        "ref2va_singularity_v3",
-        "viggle_remake_int4",
-        "pih3_dwd",
-        "h3_image",
-        "h3_image_int4",
-        "ideogram_46",
-        "upscaler_seedvr2_3b",
-        "upscaler_seedvr2_7b",
-        "upscaler_relayvsr_x4",
-        "matting_ben2",
-        "matting_birefnet",
-        "rife_v425",
-    ]
+    bundle_id: TelaWeightBundleId
 
 
 class TelaNoise(BaseModel):

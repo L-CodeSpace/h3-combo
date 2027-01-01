@@ -35,7 +35,6 @@ import type {
   CachedArtifactSummary,
   HdRefineTier,
   JobCacheEntry,
-  JobProgressSnapshot,
   LightboxMediaItem,
   MattingModelId,
   StoredJobEntry,
@@ -282,7 +281,7 @@ export function JobCard({
       const updated = await upscaleJobArtifact({
         path: { job_id: jobId, filename: primaryArtifact.filename },
         body: { engine, color_fix: "lab" },
-      }).json<JobProgressSnapshot>();
+      }).json();
       const newest = updated.artifacts[0]?.filename ?? null;
       if (newest) {
         setSelectedFilename(newest);
@@ -310,7 +309,7 @@ export function JobCard({
       const updated = await interpolateVideoArtifact({
         path: { job_id: jobId, filename: originalVideoArtifact.filename },
         body: { factor: 2 },
-      }).json<JobProgressSnapshot>();
+      }).json();
       const newest = updated.artifacts[0]?.filename ?? null;
       if (newest) {
         setSelectedFilename(newest);
@@ -337,7 +336,7 @@ export function JobCard({
       const updated = await removeArtifactBackground({
         path: { job_id: jobId, filename: originalImageArtifact.filename },
         body: { model },
-      }).json<JobProgressSnapshot>();
+      }).json();
       const newest = updated.artifacts[0]?.filename ?? null;
       if (newest) {
         setSelectedFilename(newest);

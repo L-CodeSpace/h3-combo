@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sse_starlette.sse import EventSourceResponse
 
+from h3_combo import APP_VERSION
 from h3_combo.benchmark_recipes import (
     DEFAULT_TELA,
     IMAGE_QUALITY,
@@ -26,7 +27,12 @@ from h3_combo.config import device_used_mib, sample_live_memory
 from h3_combo.deployment import current_commit
 from h3_combo.scheduler import JobStatus, ModelResidencyResponse
 from h3_combo.scheduler.eta import TransitionKind
-from h3_combo.server.deps import ClientIdentityDep, ContainerDep, model_admission
+from h3_combo.server.deps import (
+    ClientIdentityDep,
+    ContainerDep,
+    model_admission,
+    require_admin_when_configured,
+)
 from h3_combo.server.log_store import LogQueryResponse
 from h3_combo.server.schemas import (
     ServerActivitySnapshot,
@@ -300,11 +306,13 @@ def service_version(container: ContainerDep) -> Version:
 )
 def release_tela_session(
     container: ContainerDep,
+    identity: ClientIdentityDep,
     body: TelaReleaseRequest | None = None,
 ) -> TelaReleaseResponse:
     """mode=vram 时调用 tela_free_vram 归还显存并保留主机内存热停泊；mode=full 彻底退出子进程。"""
+    require_admin_when_configured(container, identity)
     req_mode = body.mode if body is not None else "vram"
-    with model_admission(container, tela=True):
+    with model_admission(container):
         if container.queue.tela_active:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
@@ -378,7 +386,9 @@ def prewarm_model_to_ram(
 def evict_parked_model(
     model_id: str,
     container: ContainerDep,
+    identity: ClientIdentityDep,
 ) -> ModelResidencyResponse:
+    require_admin_when_configured(container, identity)
     try:
         return container.queue.evict_parked_model(model_id)
     except KeyError as exc:
@@ -444,7 +454,7 @@ def web_console() -> FileResponse:
 )
 def get_llms_txt(request: Request, container: ContainerDep) -> PlainTextResponse:
     """返回符合 llms.txt 惯例的纯 Markdown 接入指南（含实时状态与 Dynamic Prompts 语法）。"""
-    app_version = str(getattr(request.app, "version", "0.5.10"))
+    app_version = str(getattr(request.app, "version", APP_VERSION))
     hw = container.hardware
     summary = container.queue.get_queue_summary()
     resident = summary.resident_model
@@ -562,6 +572,7 @@ async def stream_server_activity_events(
 )
 def query_system_logs(
     container: ContainerDep,
+    identity: ClientIdentityDep,
     start_line: Annotated[int | None, Query(ge=1)] = None,
     end_line: Annotated[int | None, Query(ge=1)] = None,
     after_line: Annotated[int | None, Query(ge=0)] = None,
@@ -569,6 +580,7 @@ def query_system_logs(
     level: Annotated[str | None, Query()] = None,
     search: Annotated[str | None, Query(max_length=200)] = None,
 ) -> LogQueryResponse:
+    require_admin_when_configured(container, identity)
     return container.log_store.query(
         start_line=start_line,
         end_line=end_line,
@@ -585,7 +597,11 @@ def query_system_logs(
     summary="下载后端落盘的完整日志文件（h3_combo.log）",
     tags=["系统状态"],
 )
-def download_system_log_file(container: ContainerDep) -> FileResponse:
+def download_system_log_file(
+    container: ContainerDep,
+    identity: ClientIdentityDep,
+) -> FileResponse:
+    require_admin_when_configured(container, identity)
     log_path = container.log_store.log_file
     if not log_path.is_file():
         raise HTTPException(

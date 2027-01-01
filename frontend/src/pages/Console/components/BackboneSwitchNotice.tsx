@@ -1,14 +1,16 @@
 import { ArrowRightLeft, Info, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import type { ImageRecipe, ResidentModelInfo, VideoRecipe } from "../types";
+import type {
+  ImageRecipe,
+  QueueEstimateResponse,
+  ResidentModelInfo,
+  VideoRecipe,
+} from "../types";
 
 export interface BackboneSwitchTarget {
   modelId: string;
   shortLabel: string;
-  isIdeogram?: boolean;
-  sampler?: string;
-  decoder?: string;
 }
 
 interface SwitchAnalysis {
@@ -18,162 +20,94 @@ interface SwitchAnalysis {
   showQuickUseResident: boolean;
 }
 
-function isDiffusersModelId(modelId: string): boolean {
-  return modelId === "qwen-image-2.1-turbo" || modelId === "flux-3-klein";
+function formatApproxSec(seconds: number): string {
+  const s = Math.max(1, Math.round(seconds));
+  if (s < 60) return `约 ${s} 秒`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return rem > 0 ? `约 ${m} 分 ${rem} 秒` : `约 ${m} 分钟`;
 }
 
-function isSmallDiffusersModelId(modelId: string): boolean {
-  return isDiffusersModelId(modelId);
-}
-
-function estimateBackboneEta(modelId: string, sampler?: string): string {
-  if (isSmallDiffusersModelId(modelId)) return "2–12 秒";
-  if (isDiffusersModelId(modelId)) return "15–25 秒";
-  if (modelId === "ideogram-4.6") return "30–35 秒";
-  if (modelId === "tela-image-w4a8") return "20–35 秒";
-  if (modelId === "tela-image") return "22–55 秒";
-  if (
-    modelId === "tela-ref2va-w4a8" ||
-    modelId === "tela-viggle-swap-w4a8" ||
-    modelId === "tela-viggle-edit-w4a8"
-  ) {
-    return "25–40 秒";
-  }
-  if (
-    modelId === "tela-ref2va-int8" ||
-    modelId === "tela-ref2va-singularity-v3"
-  ) {
-    return "50–65 秒";
-  }
-  if (modelId === "tela-w4a8") return "20–35 秒";
-  if (sampler === "piflow2" || sampler === "piflow4") return "60–75 秒";
-  return "40–65 秒";
-}
-
-function isBranchVideoRecipe(
-  modelId: string,
-  sampler?: string,
-  decoder?: string
-): boolean {
-  if (decoder === "dwd") return false;
-  if (modelId === "tela-w4a8" || modelId === "tela-ref2va-w4a8") return true;
-  return sampler !== "piflow2" && sampler !== "piflow4";
-}
-
+/**
+ * 统一消费后端 `/system/queue/estimate`（含实跑 EMA 与内存热停泊池感知）生成切模提示，
+ * 彻底消除前端硬编码静态耗时表与底部预估条自相矛盾的问题。
+ */
 function analyzeBackboneSwitch(
   resident: ResidentModelInfo | null | undefined,
   target: BackboneSwitchTarget | null,
-  parked: boolean
+  parked: boolean,
+  estimate: QueueEstimateResponse | null | undefined
 ): SwitchAnalysis | null {
   if (!resident || !target) return null;
 
-  const resIsDiffusers = isDiffusersModelId(resident.model_id);
-  const tgtIsDiffusers = isDiffusersModelId(target.modelId);
-  if (resIsDiffusers || tgtIsDiffusers) {
-    if (resident.model_id === target.modelId) return null;
-    const eta = estimateBackboneEta(target.modelId, target.sampler);
-    if (
-      isSmallDiffusersModelId(resident.model_id) &&
-      isSmallDiffusersModelId(target.modelId)
-    ) {
+  if (estimate) {
+    const loadLabel = formatApproxSec(estimate.estimated_load_seconds);
+    const missingHint =
+      estimate.missing_weights_gib !== null && estimate.missing_weights_gib > 0.01
+        ? `（另需首次下载约 ${estimate.missing_weights_gib.toFixed(1)} GiB 权重）`
+        : "";
+
+    if (estimate.transition === "reuse") {
+      return null;
+    }
+
+    if (estimate.transition === "park_resume") {
+      const sameModel = resident.model_id === target.modelId;
       return {
         severity: "info",
-        title: `同内存池切换轻量模型：${resident.short_label} → ${target.shortLabel}`,
-        detail: `两个 4-bit 小模型共享 Diffusers 内存池，已载入后约 2–3 秒热切（首次约 ${eta}）`,
-        showQuickUseResident: true,
+        title: sameModel
+          ? `当前 ${resident.short_label} 已热停泊在主机内存`
+          : `命中内存热停泊池：${resident.short_label} → ${target.shortLabel}`,
+        detail: `提交后 ${loadLabel} 从主机内存恢复至显存，无需读盘${missingHint}`,
+        showQuickUseResident: !sameModel && !parked,
       };
     }
-    const tgtIsLightTela =
-      target.modelId === "tela-w4a8" ||
-      target.modelId === "tela-ref2va-w4a8" ||
-      target.modelId === "tela-viggle-swap-w4a8" ||
-      target.modelId === "tela-viggle-edit-w4a8" ||
-      target.modelId === "tela-image-w4a8" ||
-      target.modelId === "ideogram-4.6";
-    return {
-      severity: isSmallDiffusersModelId(target.modelId) || (isSmallDiffusersModelId(resident.model_id) && tgtIsLightTela) ? "info" : "warning",
-      title: `将跨引擎切换：${resident.short_label} → ${target.shortLabel}`,
-      detail: tgtIsDiffusers
-        ? `自动热停泊 Tela 显存并切入隔离 PyTorch/Diffusers 进程（${isSmallDiffusersModelId(target.modelId) ? "内存热停泊后约 2–3s 秒切" : `预计约 ${eta}`}）`
-        : isSmallDiffusersModelId(resident.model_id) && tgtIsLightTela
-          ? `轻量小模型将热停泊在主机内存（切回约 2–3s），再恢复/载入 Tela（约 ${eta}）`
-          : `将先关闭 Diffusers 子进程以 100% 归还显存，再恢复/载入 Tela（约 ${eta}）`,
-      showQuickUseResident: true,
-    };
-  }
 
-  const resIsIdeogram = resident.model_id === "ideogram-4.6";
-  const tgtIsIdeogram =
-    Boolean(target.isIdeogram) || target.modelId === "ideogram-4.6";
-
-  // 1) 跨家族切换（H3 家族 <-> Ideogram 4.6）
-  if (resIsIdeogram !== tgtIsIdeogram) {
-    const eta = estimateBackboneEta(target.modelId, target.sampler);
-    return {
-      severity: "warning",
-      title: `将切换引擎家族：${resident.short_label} → ${target.shortLabel}`,
-      detail: `需卸载旧进程并重新载入新主干，预计约 ${eta}`,
-      showQuickUseResident: true,
-    };
-  }
-
-  // 2) 同 H3 家族内部切换 DiT 主干（如 H3-Image <-> π-H3 1.5 <-> Ref2VA / INT8 <-> W4A8）
-  if (resident.model_id !== target.modelId) {
-    const eta = estimateBackboneEta(target.modelId, target.sampler);
-    return {
-      severity: "warning",
-      title: `将切换 DiT 主干：${resident.short_label} → ${target.shortLabel}`,
-      detail: `需重新载入新主干权重（约 ${eta}），32B 文本编码器与提示词缓存将复用`,
-      showQuickUseResident: true,
-    };
-  }
-
-  // 3) 同视频主干切换 LoRA / DWD 适配器
-  if (resident.tab === "tela") {
-    const resSampler =
-      typeof resident.recipe?.sampler === "string"
-        ? resident.recipe.sampler
-        : undefined;
-    const resDecoder =
-      typeof resident.recipe?.decoder === "string"
-        ? resident.recipe.decoder
-        : undefined;
-    const adapterChanged =
-      (target.sampler !== undefined &&
-        resSampler !== undefined &&
-        target.sampler !== resSampler) ||
-      (target.decoder !== undefined &&
-        resDecoder !== undefined &&
-        (target.decoder === "dwd") !== (resDecoder === "dwd"));
-
-    if (adapterChanged) {
-      const bothBranch =
-        isBranchVideoRecipe(resident.model_id, resSampler, resDecoder) &&
-        isBranchVideoRecipe(target.modelId, target.sampler, target.decoder);
+    if (estimate.transition === "lora_switch") {
       return {
         severity: "info",
-        title: bothBranch
-          ? `同主干热切换 LoRA：${resident.short_label} → ${target.shortLabel}`
-          : `同主干切换加速适配器：${resident.short_label} → ${target.shortLabel}`,
-        detail: bothBranch
-          ? "分支热切不重载 DiT 主干，预计约 6 秒"
-          : "需在同主干上重新融合适配器，预计约 20–40 秒",
+        title: `同主干热切换适配器：${resident.short_label} → ${target.shortLabel}`,
+        detail: `免重载 DiT 主干，预计切参 ${loadLabel}${missingHint}`,
         showQuickUseResident: false,
       };
     }
-  }
 
-  // 4) 同主干同适配器，但当前处于主机内存热停泊状态
-  if (parked) {
+    if (estimate.transition === "cold_diffusers") {
+      return {
+        severity: "info",
+        title: `将切入轻量 Diffusers 进程：${resident.short_label} → ${target.shortLabel}`,
+        detail: `自动热停泊现有显存并载入 4-bit 轻量模型（预计 ${loadLabel}）${missingHint}`,
+        showQuickUseResident: !parked,
+      };
+    }
+
     return {
-      severity: "info",
-      title: `当前 ${resident.short_label} 已热停泊在主机内存`,
-      detail: "提交后约 4–5 秒即可从内存恢复显存，无需读盘",
-      showQuickUseResident: false,
+      severity: "warning",
+      title: `将切换模型主干：${resident.short_label} → ${target.shortLabel}`,
+      detail: `后端预估载入耗时 ${loadLabel}（已综合实跑 EMA 与内存页缓存热度）${missingHint}`,
+      showQuickUseResident: !parked,
     };
   }
 
-  return null;
+  // estimate 尚未返回时仅在热停泊同模型或异模型时给轻量中性提示（不硬编码静态秒数）
+  if (resident.model_id === target.modelId) {
+    if (parked) {
+      return {
+        severity: "info",
+        title: `当前 ${resident.short_label} 已热停泊在主机内存`,
+        detail: "提交后将直接从主机内存热恢复至显存，无需读盘",
+        showQuickUseResident: false,
+      };
+    }
+    return null;
+  }
+
+  return {
+    severity: "info",
+    title: `将切换模型：${resident.short_label} → ${target.shortLabel}`,
+    detail: "正在根据当前显存与内存热停泊池计算切换耗时…",
+    showQuickUseResident: !parked,
+  };
 }
 
 export function videoRecipeToSwitchTarget(
@@ -197,6 +131,8 @@ export function videoRecipeToSwitchTarget(
       recipe.sampler === "pika6"
         ? `${prefix} · Pika Flex`
         : `${prefix} · AnyFlow`;
+  } else if (recipe.model === "tela-w4a8") {
+    shortLabel = "AnyFlow INT4";
   } else if (recipe.decoder === "dwd") {
     shortLabel = `π-H3 1.5 DWD ${recipe.sampler === "piflow2" ? "2" : "4"}步`;
   } else if (recipe.sampler === "piflow2") {
@@ -209,11 +145,8 @@ export function videoRecipeToSwitchTarget(
     shortLabel = "AnyFlow 6步";
   }
   return {
-    modelId: recipe.model,
+    modelId: recipe.model ?? "tela-image",
     shortLabel,
-    isIdeogram: false,
-    sampler: recipe.sampler,
-    decoder: recipe.decoder,
   };
 }
 
@@ -221,9 +154,8 @@ export function imageRecipeToSwitchTarget(
   recipe: ImageRecipe | undefined
 ): BackboneSwitchTarget | null {
   if (!recipe) return null;
-  const isIdeogram = recipe.model === "ideogram-4.6";
   let shortLabel = "H3-Image";
-  if (isIdeogram) {
+  if (recipe.model === "ideogram-4.6") {
     shortLabel = "Ideogram 4.6";
   } else if (recipe.model === "tela-image-w4a8") {
     shortLabel = "H3-Image INT4";
@@ -233,9 +165,8 @@ export function imageRecipeToSwitchTarget(
     shortLabel = "FLUX 3 Klein";
   }
   return {
-    modelId: recipe.model,
+    modelId: recipe.model ?? "tela-image",
     shortLabel,
-    isIdeogram,
   };
 }
 
@@ -243,14 +174,16 @@ export function BackboneSwitchNotice({
   resident,
   parked = false,
   target,
+  estimate,
   onUseResidentModel,
 }: {
   resident: ResidentModelInfo | null | undefined;
   parked?: boolean;
   target: BackboneSwitchTarget | null;
+  estimate?: QueueEstimateResponse | null;
   onUseResidentModel?: (model: ResidentModelInfo) => void;
 }) {
-  const analysis = analyzeBackboneSwitch(resident, target, parked);
+  const analysis = analyzeBackboneSwitch(resident, target, parked, estimate);
   if (!analysis || !resident) return null;
 
   const isWarning = analysis.severity === "warning";

@@ -92,6 +92,7 @@ class NativeCase:
     extend_anchor: Literal["tail", "head"] = "tail"
     extend_soft: bool = True
     dub_video_path: str | None = None
+    has_reference_images: bool = False
 
     @property
     def is_ideogram(self) -> bool:
@@ -181,6 +182,7 @@ class NativeCase:
         mask_feather: int = 8,
         mask_invert: bool = False,
         facefix: bool = False,
+        has_reference_images: bool = False,
     ) -> NativeCase:
         has_canvas = bool(canvas_path)
         if recipe.model == "ideogram-4.6":
@@ -228,6 +230,7 @@ class NativeCase:
             mask_feather=mask_feather,
             mask_invert=mask_invert,
             facefix=facefix,
+            has_reference_images=has_reference_images,
         )
 
     @classmethod
@@ -358,6 +361,11 @@ class NativeCase:
             files.append(("loras", self.adapter))
         if self.is_image:
             files.append(("vae", self.image_decoder))
+            # MiniMax H3-Image 的 2D VAE（原版与 Ostris）均为纯解码器；
+            # 使用底图局部重绘（--canvas）或参考图融合（<Picture 1..8>）时，Tela 需挂载
+            # minimax_h3_video_vae_fp16.safetensors（含编码器）对输入图像编码入潜空间。
+            if not self.is_ideogram and (self.canvas_path is not None or self.has_reference_images):
+                files.append(("vae", assets.VIDEO_FP16))
         else:
             if self.effective_audio_mode != "none":
                 files.append(("vae", assets.AUDIO))

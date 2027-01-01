@@ -27,16 +27,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from h3_combo.benchmark_recipes import (
-    FLUX3_KLEIN_DEFAULT,
-    QWEN_IMAGE_21_TURBO_DEFAULT,
-    ImageRecipe,
+from h3_combo.benchmark_recipes import ImageRecipe
+from h3_combo.model_registry import (
+    DEFAULT_FLUX3_KLEIN_REPO as DEFAULT_FLUX3_KLEIN_REPO,
+)
+from h3_combo.model_registry import (
+    DEFAULT_QWEN_IMAGE_21_REPO as DEFAULT_QWEN_IMAGE_21_REPO,
+)
+from h3_combo.model_registry import (
+    DIFFUSERS_REGISTRY_ENTRIES,
 )
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_QWEN_IMAGE_21_REPO = "SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256"
-DEFAULT_FLUX3_KLEIN_REPO = "OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit"
 
 _SDNQ_PROBE = (
     "import importlib.metadata, sdnq; "
@@ -64,32 +66,21 @@ class DiffusersModelSpec:
 
 
 DIFFUSERS_MODEL_SPECS: dict[str, DiffusersModelSpec] = {
-    "qwen-image-2.1-turbo": DiffusersModelSpec(
-        model_id="qwen-image-2.1-turbo",
-        display_name="Qwen-Image 2.1 (4-bit)",
-        default_repo_id=DEFAULT_QWEN_IMAGE_21_REPO,
-        pipeline_class="QwenImage21Pipeline",
-        estimated_vram_gib=11.5,
-        estimated_ram_gib=11.0,
-        default_recipe=QWEN_IMAGE_21_TURBO_DEFAULT,
+    entry.recipe.model: DiffusersModelSpec(
+        model_id=entry.recipe.model,
+        display_name=f"{entry.short_label} (4-bit)",
+        default_repo_id=entry.hf_repo_id or "",
+        pipeline_class=entry.pipeline_class or "DiffusionPipeline",
+        estimated_vram_gib=entry.estimated_vram_gib,
+        estimated_ram_gib=entry.estimated_ram_gib,
+        default_recipe=entry.recipe,
         requires_sdnq=True,
-        supports_references=True,
-        max_references=8,
-        ram_cacheable=True,
-    ),
-    "flux-3-klein": DiffusersModelSpec(
-        model_id="flux-3-klein",
-        display_name="FLUX 3 Klein (4-bit)",
-        default_repo_id=DEFAULT_FLUX3_KLEIN_REPO,
-        pipeline_class="ModularPipeline",
-        estimated_vram_gib=7.5,
-        estimated_ram_gib=6.5,
-        default_recipe=FLUX3_KLEIN_DEFAULT,
-        requires_sdnq=True,
-        supports_references=True,
-        max_references=8,
-        ram_cacheable=True,
-    ),
+        supports_references=entry.supports_references,
+        max_references=entry.max_references,
+        ram_cacheable=entry.ram_cacheable,
+    )
+    for entry in DIFFUSERS_REGISTRY_ENTRIES
+    if isinstance(entry.recipe, ImageRecipe)
 }
 
 

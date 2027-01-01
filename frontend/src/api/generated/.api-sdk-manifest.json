@@ -1,18 +1,18 @@
 {
   "files": {
-    "contract.json": "6d0c4a2fa35b94c79b35707c532b19e8306b9abb2ce729fb26183faa3b714029",
+    "contract.json": "9b40772396020df7746b45079f82af8b5f331830a46b4450214978b89ce6738a",
     "contracts.ts": "86068e2dac29130d8ad0670642219080f37ad844a6a5f5cc431ca633de777b72",
-    "generation-report.json": "fa54970ede99b44dfb3a4ce8f1676a638aac64d2111e1b596f61714cfd3a814d",
+    "generation-report.json": "063b600014690d5d269539eceec5789e157b148abcc9ad60d7f1f8ad5ddeefc6",
     "incoming.ts": "92bbec12876cc14bb7a9250790ba5527848dd0fbb484cd8e7339345479256931",
     "index.ts": "e6eab4b46dbb5c36d65d74dfdfe6ccc5b1fe6b1273e934fc7ec9e3337eafe6e1",
-    "operations.ts": "6c5627f59c98f99e25fbf7f5106ce1099b1fdd00bed70f3a4c4db7c0248f96d1",
+    "operations.ts": "dbe000f0923bd1b845a05f1947f5c20257386a7fb0e722aa7bb6fac496db9c69",
     "runtime.ts": "7c52f432ddc87835f3e40aded9ba964140592c2cc2826eb824b2f5484fcd91d6",
-    "schemas.ts": "d0d87af2659fc548f6d0b2ae6d50c44be17a72d479554b1aa79bc132b6d77571"
+    "schemas.ts": "ce0a1c3fbdbe3091f1ca35de465feb5049938429d7488386488f6c4013f7dee4"
   },
   "format": 1,
   "generator": "api-contract",
   "importExtension": ".js",
   "pathPrefix": "",
-  "sourceSha256": "b6566fe28f4e229af19034d468faf29c029572c24add027f904cf8661dbd8600",
+  "sourceSha256": "e61d96c5ac93eaf4fe276e043bf47609d6826b8b3c4f965131c90793379ffe23",
   "version": "3.0.0"
 }

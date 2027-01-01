@@ -149,7 +149,8 @@ class OnnxRifeService:
         try:
             ort = importlib.import_module("onnxruntime")
             providers = list(ort.get_available_providers())
-        except Exception:
+        except (ImportError, OSError, RuntimeError) as exc:
+            logger.debug("探测 RIFE ONNX Runtime Providers 失败：%s", exc)
             return False
         import sys
 
@@ -164,7 +165,8 @@ class OnnxRifeService:
 
         try:
             providers = list(ort.get_available_providers())
-        except Exception:
+        except (ImportError, OSError, RuntimeError) as exc:
+            logger.debug("探测 RIFE ONNX Runtime Providers 失败：%s", exc)
             return False
         if "CUDAExecutionProvider" not in providers:
             return False

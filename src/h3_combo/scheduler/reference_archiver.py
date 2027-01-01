@@ -44,20 +44,16 @@ def archive_job_references(
             entries.append(("audio", f"<Audio {idx}>", f"audio_{idx}", Path(raw)))
     canvas_p = payload.get("canvas_path")
     if isinstance(canvas_p, (str, Path)) and str(canvas_p).strip():
-        cp = Path(canvas_p)
-        c_role: ReferenceRole = (
-            "video" if cp.suffix.lower() in (".mp4", ".mov", ".webm", ".mkv") else "image"
-        )
-        entries.append((c_role, "底图/底视频", "canvas", cp))
+        entries.append(("canvas", "底图/底视频", "canvas", Path(canvas_p)))
     mask_p = payload.get("mask_path")
     if isinstance(mask_p, (str, Path)) and str(mask_p).strip():
-        entries.append(("image", "重绘遮罩", "mask", Path(mask_p)))
+        entries.append(("mask", "重绘遮罩", "mask", Path(mask_p)))
     ext_p = payload.get("extend_video_path")
     if isinstance(ext_p, (str, Path)) and str(ext_p).strip():
-        entries.append(("video", "续写源视频", "extend_src", Path(ext_p)))
+        entries.append(("extend_video", "续写源视频", "extend_src", Path(ext_p)))
     dub_p = payload.get("dub_video_path")
     if isinstance(dub_p, (str, Path)) and str(dub_p).strip():
-        entries.append(("video", "配音源视频", "dub_src", Path(dub_p)))
+        entries.append(("dub_video", "配音源视频", "dub_src", Path(dub_p)))
 
     references: list[ReferenceInputMeta] = []
     reference_paths: dict[str, Path] = {}
@@ -86,7 +82,7 @@ def archive_job_references(
         resolved = dst_path.resolve()
         ctype = guess_mime(resolved.name)
         thumb_url: str | None = None
-        if role == "video":
+        if ctype.startswith("video/"):
             thumb_name = f"{prefix}.thumb.webp"
             thumb_path = refs_dir / thumb_name
             try:

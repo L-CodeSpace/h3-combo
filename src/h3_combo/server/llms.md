@@ -104,6 +104,6 @@ POST /jobs/image/tela
 - `GET /system/queue` — inspect live affinity-ordered running & queued tasks (with privacy redaction and `can_cancel`).
 - `POST /system/queue/estimate` — side-effect-free pre-submit model switch, wait, and ETA estimate.
 - `GET /benchmarks/options` — list all supported video/image presets (including `quality_int4_tela`) and valid `recipe` combinations.
-- `GET /system/weights` & `POST /system/weights/prefetch` — inspect or pre-download 16 weight bundles (`pih3_vae`, `pih3_int4`, `ref2va`, `ref2va_int4`, `ref2va_singularity_v3`, `viggle_remake_int4`, `pih3_dwd`, `h3_image`, `h3_image_int4`, `ideogram_46`, `upscaler_seedvr2_3b`, `upscaler_seedvr2_7b`, `upscaler_relayvsr_x4`, `matting_ben2`, `matting_birefnet`, `rife_v425`).
+- `GET /system/weights` & `POST /system/weights/prefetch` — inspect or pre-download 19 weight bundles (`pih3_vae`, `pih3_int4`, `ref2va`, `ref2va_int4`, `ref2va_singularity_v3`, `viggle_remake_int4`, `pih3_dwd`, `h3_image`, `h3_image_int4`, `ostris_image_vae`, `flux3_klein`, `qwen_image_21_turbo`, `ideogram_46`, `upscaler_seedvr2_3b`, `upscaler_seedvr2_7b`, `upscaler_relayvsr_x4`, `matting_ben2`, `matting_birefnet`, `rife_v425`).
 - `POST /system/tela/release` — free VRAM (`{"mode": "vram"}` hot-parks in RAM for fast resume; `{"mode": "full"}` exits worker).
 - `GET /system/logs` — query runtime logs.

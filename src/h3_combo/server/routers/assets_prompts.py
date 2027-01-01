@@ -11,7 +11,11 @@ from h3_combo.config import EngineMode
 from h3_combo.pipelines import PromptLlmError, extract_video_frame
 from h3_combo.pipelines.prompt_llm import PromptCallContext
 from h3_combo.scheduler import ArtifactNotFoundError, JobNotFoundError
-from h3_combo.server.deps import ContainerDep
+from h3_combo.server.deps import (
+    ClientIdentityDep,
+    ContainerDep,
+    require_admin_when_configured,
+)
 from h3_combo.server.schemas import (
     ArtifactToAssetRequest,
     AssetRecord,
@@ -110,8 +114,14 @@ def get_reference_asset(
 def create_asset_from_artifact(
     body: ArtifactToAssetRequest,
     container: ContainerDep,
+    identity: ClientIdentityDep,
 ) -> AssetRecord:
     try:
+        container.queue.assert_job_access(
+            body.job_id,
+            owner_id=identity.user_id,
+            is_admin=identity.is_admin,
+        )
         if body.source == "reference":
             src_path, content_type = container.queue.resolve_reference_path(
                 body.job_id,
@@ -124,6 +134,8 @@ def create_asset_from_artifact(
             )
     except (JobNotFoundError, ArtifactNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
     if body.extract_frame != "none":
         thumb_fallback = src_path.parent / "thumb.webp"
@@ -171,7 +183,9 @@ def get_prompt_llm_config(container: ContainerDep) -> PromptLlmConfigPublic:
 def update_prompt_llm_config(
     body: PromptLlmConfigUpdateRequest,
     container: ContainerDep,
+    identity: ClientIdentityDep,
 ) -> PromptLlmConfigPublic:
+    require_admin_when_configured(container, identity)
     try:
         return container.prompt_llm.update_config(
             enabled=body.enabled,
@@ -195,8 +209,10 @@ def update_prompt_llm_config(
 )
 def list_prompt_llm_models(
     container: ContainerDep,
+    identity: ClientIdentityDep,
     body: PromptLlmModelsRequest | None = None,
 ) -> PromptLlmModelsResponse:
+    require_admin_when_configured(container, identity)
     req = body or PromptLlmModelsRequest()
     try:
         models = container.prompt_llm.list_remote_models(
@@ -217,8 +233,10 @@ def list_prompt_llm_models(
 )
 def test_prompt_llm_config(
     container: ContainerDep,
+    identity: ClientIdentityDep,
     body: PromptLlmTestRequest | None = None,
 ) -> PromptLlmTestResponse:
+    require_admin_when_configured(container, identity)
     req = body or PromptLlmTestRequest()
     try:
         ok, model_name, latency_ms, message = container.prompt_llm.test_connection(
