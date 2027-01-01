@@ -1930,7 +1930,9 @@ class VramPriorityJobQueue:
                     int(rec.payload["seed"]),
                     output,
                     rec.cancel_event,
-                    lambda msg, frac, step_n: notify(msg, frac, step_n, None),
+                    lambda msg, frac, step_n, preview_url=None: notify(
+                        msg, frac, step_n, preview_url
+                    ),
                     steps=int(steps_override) if steps_override is not None else None,
                     variation_seed=rec.payload.get("variation_seed"),
                     variation_strength=int(rec.payload.get("variation_strength", 0)),

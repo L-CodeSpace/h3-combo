@@ -25,7 +25,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from h3_combo.benchmark_recipes import ImageRecipe
 from h3_combo.model_registry import (
@@ -47,7 +47,26 @@ _SDNQ_PROBE = (
     "assert ver >= (0, 2, 8), ver"
 )
 
-NotifyFn = Callable[[str, float | None, int | None], None]
+NotifyFn = (
+    Callable[[str, float | None, int | None], None]
+    | Callable[[str, float | None, int | None, str | None], None]
+)
+
+
+def _emit_notify(
+    notify: NotifyFn,
+    message: str,
+    fraction: float | None,
+    step: int | None,
+    preview_data_url: str | None = None,
+) -> None:
+    if preview_data_url is not None:
+        try:
+            cast(Any, notify)(message, fraction, step, preview_data_url)
+        except TypeError:
+            cast(Any, notify)(message, fraction, step)
+        return
+    cast(Any, notify)(message, fraction, step)
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,7 +448,8 @@ class DiffusersSubprocessSession:
                 pkgs_to_install.append(pkg_name)
 
         if pkgs_to_install:
-            notify(
+            _emit_notify(
+                notify,
                 f"首次启用 {spec.display_name}：正在隔离目录安装轻量依赖"
                 f"（{', '.join(pkgs_to_install)}）…",
                 0.04,
@@ -635,7 +655,7 @@ class DiffusersSubprocessSession:
             eq = self._event_queue if proc is not None else None
 
         if proc is None or eq is None:
-            notify(f"正在拉起隔离 PyTorch 内存池（{spec.display_name}）…", 0.06, 0)
+            _emit_notify(notify, f"正在拉起隔离 PyTorch 内存池（{spec.display_name}）…", 0.06, 0)
             new_proc, new_eq, reader_thread, stderr_thread = self._spawn_worker(python_exe)
             if cancel.is_set():
                 _terminate_proc(new_proc)
@@ -680,7 +700,8 @@ class DiffusersSubprocessSession:
                 raise RuntimeError("Diffusers 子进程连接断开。")
             ev = msg.get("event")
             if ev == "progress":
-                notify(
+                _emit_notify(
+                    notify,
                     str(msg.get("message") or "正在预载入内存…"),
                     float(msg["fraction"]) if msg.get("fraction") is not None else None,
                     0,
@@ -805,7 +826,8 @@ class DiffusersSubprocessSession:
             _terminate_proc(old_proc)
 
         if proc is None or eq is None:
-            notify(
+            _emit_notify(
+                notify,
                 f"正在拉起隔离 PyTorch 子进程（{spec.display_name}）…",
                 0.05,
                 0,
@@ -866,10 +888,18 @@ class DiffusersSubprocessSession:
 
             event = msg.get("event")
             if event == "progress":
-                notify(
+                raw_preview = msg.get("preview_data_url")
+                preview_url = (
+                    raw_preview
+                    if isinstance(raw_preview, str) and raw_preview.startswith("data:image/")
+                    else None
+                )
+                _emit_notify(
+                    notify,
                     str(msg.get("message") or "正在推理…"),
                     float(msg["fraction"]) if msg.get("fraction") is not None else None,
                     int(msg["step"]) if msg.get("step") is not None else None,
+                    preview_url,
                 )
             elif event == "done":
                 metrics = msg.get("metrics")
