@@ -2,7 +2,12 @@
 
 仅使用 Python 标准库（subprocess / json / threading），绝不导入 torch 或 diffusers。
 在 Colab 环境下自动复用系统预装 CUDA PyTorch（/usr/bin/python3），并仅在首次调用时
-按需将轻量 diffusers / torchao 安装至隔离目录 <cache_dir>/diffusers_site（不污染主 .venv）。
+按需将轻量 diffusers / torchao / sdnq 安装至隔离目录 <cache_dir>/diffusers_site（不污染主 .venv）。
+
+支持轻量 4-bit 小模型（Qwen-Image-2.1-Turbo / FLUX 3 Image Klein）的 CPU 内存热停泊池：
+- 两个小模型可在同一子进程的 CPU 内存中共存，切换仅需约 1.5~3.5 秒；
+- 切向轻量 Tela W4A8 视频时可通过 park() 释放显存并保留 CPU 内存热停泊；
+- 切向重型 Tela INT8 视频或空闲超时后直接 close()，由 OS 100% 回收 CUDA Context。
 """
 
 from __future__ import annotations
@@ -22,12 +27,31 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from h3_combo.benchmark_recipes import ImageRecipe
+from h3_combo.benchmark_recipes import (
+    FLUX3_KLEIN_DEFAULT,
+    KREA2_TURBO_DEFAULT,
+    QWEN_IMAGE_21_TURBO_DEFAULT,
+    Z_IMAGE_TURBO_DEFAULT,
+    ImageRecipe,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_Z_IMAGE_REPO = "Tongyi-MAI/Z-Image-Turbo"
 DEFAULT_KREA2_REPO = "kavi-labs/Krea-2-Turbo-Diffusers-FP8"
+DEFAULT_QWEN_IMAGE_21_REPO = "SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256"
+DEFAULT_FLUX3_KLEIN_REPO = "OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit"
+
+_TORCHAO_V2_PROBE = (
+    "from torchao.quantization import Float8WeightOnlyConfig; "
+    "assert getattr(Float8WeightOnlyConfig(), 'version', 1) >= 2"
+)
+_SDNQ_PROBE = (
+    "import importlib.metadata, sdnq; "
+    "parts = importlib.metadata.version('sdnq').split('.')[:3]; "
+    "ver = tuple(int(x) for x in parts if x.isdigit()); "
+    "assert ver >= (0, 2, 8), ver"
+)
 
 NotifyFn = Callable[[str, float | None, int | None], None]
 
@@ -40,7 +64,12 @@ class DiffusersModelSpec:
     pipeline_class: str
     estimated_vram_gib: float
     estimated_ram_gib: float
+    default_recipe: ImageRecipe
     requires_torchao: bool = False
+    requires_sdnq: bool = False
+    supports_references: bool = False
+    max_references: int = 0
+    ram_cacheable: bool = False
 
 
 DIFFUSERS_MODEL_SPECS: dict[str, DiffusersModelSpec] = {
@@ -51,7 +80,12 @@ DIFFUSERS_MODEL_SPECS: dict[str, DiffusersModelSpec] = {
         pipeline_class="ZImagePipeline",
         estimated_vram_gib=16.5,
         estimated_ram_gib=18.0,
+        default_recipe=Z_IMAGE_TURBO_DEFAULT,
         requires_torchao=False,
+        requires_sdnq=False,
+        supports_references=False,
+        max_references=0,
+        ram_cacheable=False,
     ),
     "krea-2-turbo": DiffusersModelSpec(
         model_id="krea-2-turbo",
@@ -60,14 +94,55 @@ DIFFUSERS_MODEL_SPECS: dict[str, DiffusersModelSpec] = {
         pipeline_class="Krea2Pipeline",
         estimated_vram_gib=18.5,
         estimated_ram_gib=20.0,
+        default_recipe=KREA2_TURBO_DEFAULT,
         requires_torchao=True,
+        requires_sdnq=False,
+        supports_references=False,
+        max_references=0,
+        ram_cacheable=False,
+    ),
+    "qwen-image-2.1-turbo": DiffusersModelSpec(
+        model_id="qwen-image-2.1-turbo",
+        display_name="Qwen-Image 2.1 (4-bit)",
+        default_repo_id=DEFAULT_QWEN_IMAGE_21_REPO,
+        pipeline_class="QwenImage21Pipeline",
+        estimated_vram_gib=11.5,
+        estimated_ram_gib=11.0,
+        default_recipe=QWEN_IMAGE_21_TURBO_DEFAULT,
+        requires_torchao=False,
+        requires_sdnq=True,
+        supports_references=True,
+        max_references=8,
+        ram_cacheable=True,
+    ),
+    "flux-3-klein": DiffusersModelSpec(
+        model_id="flux-3-klein",
+        display_name="FLUX 3 Klein (4-bit)",
+        default_repo_id=DEFAULT_FLUX3_KLEIN_REPO,
+        pipeline_class="ModularPipeline",
+        estimated_vram_gib=7.5,
+        estimated_ram_gib=6.5,
+        default_recipe=FLUX3_KLEIN_DEFAULT,
+        requires_torchao=False,
+        requires_sdnq=True,
+        supports_references=True,
+        max_references=8,
+        ram_cacheable=True,
     ),
 }
 
 
+@dataclass(frozen=True, slots=True)
+class DiffusersParkedInfo:
+    """驻留在 Diffusers 子进程 CPU 内存池中的热停泊轻量模型快照。"""
+
+    model_id: str
+    recipe: ImageRecipe
+    est_ram_gib: float
+
+
 def default_worker_script() -> Path:
     """定位位于仓库根目录下 workers/diffusers_worker.py 的独立执行脚本。"""
-    # src/h3_combo/pipelines/diffusers_bridge.py -> repo root = parents[3]
     repo_root = Path(__file__).resolve().parents[3]
     candidate = repo_root / "workers" / "diffusers_worker.py"
     if candidate.is_file():
@@ -128,7 +203,7 @@ def _probe_python_cuda_torch(python_exe: str, timeout: float = 15.0) -> tuple[bo
 
 
 class DiffusersSubprocessSession:
-    """管理单个按需拉起、闲置/切换即杀的 Diffusers 子进程会话。"""
+    """管理按需拉起、支持小模型 CPU 内存热停泊池与随时彻底释放的 Diffusers 子进程会话。"""
 
     def __init__(
         self,
@@ -140,6 +215,8 @@ class DiffusersSubprocessSession:
         auto_install: bool = True,
         z_image_repo: str = "",
         krea2_repo: str = "",
+        qwen_image_21_repo: str = "",
+        flux3_klein_repo: str = "",
         worker_script: Path | None = None,
     ) -> None:
         self._cache_dir = cache_dir
@@ -152,8 +229,13 @@ class DiffusersSubprocessSession:
             self._repo_overrides["z-image-turbo"] = z_image_repo.strip()
         if krea2_repo.strip():
             self._repo_overrides["krea-2-turbo"] = krea2_repo.strip()
+        if qwen_image_21_repo.strip():
+            self._repo_overrides["qwen-image-2.1-turbo"] = qwen_image_21_repo.strip()
+        if flux3_klein_repo.strip():
+            self._repo_overrides["flux-3-klein"] = flux3_klein_repo.strip()
         self._worker_script = worker_script or default_worker_script()
 
+        # self._lock 仅保护微秒级内存字段读写，绝不在持锁状态下做 I/O、等待或调用回调！
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._reader_thread: threading.Thread | None = None
@@ -161,6 +243,9 @@ class DiffusersSubprocessSession:
         self._event_queue: std_queue.Queue[dict[str, Any] | None] = std_queue.Queue()
         self._active_recipe: ImageRecipe | None = None
         self._active_model: str | None = None
+        self._active_in_vram: bool = False
+        self._parked_models: dict[str, ImageRecipe] = {}
+        self._model_loaded: bool = False
         self._last_used: float = 0.0
         self._resolved_python: str | None = None
         self._bootstrapped_models: set[str] = set()
@@ -171,22 +256,72 @@ class DiffusersSubprocessSession:
 
     @property
     def ready(self) -> bool:
+        """子进程存活且至少有一个活跃或热停泊模型（或刚拉起待用）。"""
         with self._lock:
             return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def active_in_vram(self) -> bool:
+        """当前是否有 Diffusers 模型驻留在 CUDA 显存中（热停泊在 CPU 内存时为 False）。"""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return False
+            return self._active_in_vram and self._active_recipe is not None
+
+    @property
+    def parked(self) -> bool:
+        """子进程存活、当前无显存驻留模型，但 CPU 内存池中仍有热停泊小模型。"""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return False
+            return (not self._active_in_vram) and bool(self._parked_models)
 
     @property
     def active_recipe(self) -> ImageRecipe | None:
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
                 return None
-            return self._active_recipe
+            return self._active_recipe if self._active_in_vram else None
 
     @property
     def active_model(self) -> str | None:
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
                 return None
-            return self._active_model
+            return self._active_model if self._active_in_vram else None
+
+    def list_parked_models(self) -> list[DiffusersParkedInfo]:
+        """返回当前热停泊在 Diffusers 子进程 CPU 内存池中的轻量模型列表。"""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return []
+            items: list[DiffusersParkedInfo] = []
+            for mid, rec in self._parked_models.items():
+                spec = DIFFUSERS_MODEL_SPECS.get(mid)
+                items.append(
+                    DiffusersParkedInfo(
+                        model_id=mid,
+                        recipe=rec,
+                        est_ram_gib=spec.estimated_ram_gib if spec is not None else 8.0,
+                    )
+                )
+            return items
+
+    def is_model_parked(self, model_id: str) -> bool:
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return False
+            return model_id in self._parked_models
+
+    def can_park_active(self) -> bool:
+        """当前处于显存的 Diffusers 模型是否支持移回 CPU RAM 热停泊（轻量 4-bit 小模型）。"""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return False
+            if not self._active_in_vram or self._active_model is None:
+                return bool(self._parked_models)
+            spec = DIFFUSERS_MODEL_SPECS.get(self._active_model)
+            return bool(spec and spec.ram_cacheable)
 
     @property
     def idle_remaining_s(self) -> float | None:
@@ -222,7 +357,6 @@ class DiffusersSubprocessSession:
 
         fallback_cpu: str | None = None
         for exe in candidates:
-            # 跳过当前无 PyTorch 的主 .venv 解释器，优先选系统 CUDA PyTorch
             if Path(exe).resolve() == Path(sys.executable).resolve():
                 continue
             ok, mode = _probe_python_cuda_torch(exe)
@@ -265,7 +399,9 @@ class DiffusersSubprocessSession:
 
         check_parts = [f"from diffusers import {spec.pipeline_class}"]
         if spec.requires_torchao:
-            check_parts.append("import torchao")
+            check_parts.append(_TORCHAO_V2_PROBE)
+        if spec.requires_sdnq:
+            check_parts.append(_SDNQ_PROBE)
         check_parts.append("import accelerate, transformers, safetensors")
         probe_code = "; ".join(check_parts)
 
@@ -293,8 +429,6 @@ class DiffusersSubprocessSession:
         if not uv_bin:
             raise RuntimeError("未找到 uv 命令，无法自动引导隔离的 diffusers_site 依赖。")
 
-        # 逐项检测缺失的轻量包，使用 --no-deps 安装到独立 diffusers_site，
-        # 绝不重复下载 2.5GB torch，也不污染主 .venv 或系统 site-packages。
         pkgs_to_install: list[str] = []
         diffusers_ok = (
             subprocess.run(
@@ -312,7 +446,7 @@ class DiffusersSubprocessSession:
         if spec.requires_torchao:
             ao_ok = (
                 subprocess.run(
-                    [python_exe, "-c", "import torchao"],
+                    [python_exe, "-c", _TORCHAO_V2_PROBE],
                     env=env,
                     capture_output=True,
                     timeout=20,
@@ -321,7 +455,21 @@ class DiffusersSubprocessSession:
                 == 0
             )
             if not ao_ok:
-                pkgs_to_install.append("torchao")
+                pkgs_to_install.append("torchao>=0.15.0")
+
+        if spec.requires_sdnq:
+            sdnq_ok = (
+                subprocess.run(
+                    [python_exe, "-c", _SDNQ_PROBE],
+                    env=env,
+                    capture_output=True,
+                    timeout=20,
+                    check=False,
+                ).returncode
+                == 0
+            )
+            if not sdnq_ok:
+                pkgs_to_install.append("sdnq>=0.2.8")
 
         for mod_name, pkg_name in (
             ("accelerate", "accelerate"),
@@ -360,6 +508,7 @@ class DiffusersSubprocessSession:
                 "--target",
                 str(self.site_dir),
                 "--no-deps",
+                "--upgrade",
                 *pkgs_to_install,
             ]
             inst = subprocess.run(
@@ -452,13 +601,191 @@ class DiffusersSubprocessSession:
         self._proc = None
         self._active_recipe = None
         self._active_model = None
+        self._active_in_vram = False
+        self._parked_models.clear()
+        self._model_loaded = False
         return proc
+
+    def _sync_parked_models_locked(
+        self,
+        parked_keys: Any,
+        *,
+        recipe_hint: ImageRecipe | None = None,
+    ) -> None:
+        if not isinstance(parked_keys, list):
+            return
+        updated: dict[str, ImageRecipe] = {}
+        for raw_id in parked_keys:
+            mid = str(raw_id)
+            if mid in self._parked_models:
+                updated[mid] = self._parked_models[mid]
+            elif recipe_hint is not None and recipe_hint.model == mid:
+                updated[mid] = recipe_hint
+            elif mid in DIFFUSERS_MODEL_SPECS:
+                updated[mid] = DIFFUSERS_MODEL_SPECS[mid].default_recipe
+        self._parked_models = updated
 
     def close(self) -> float:
         """立即结束 Diffusers 子进程，由操作系统 100% 回收 CUDA Context 与显存。"""
         with self._lock:
             proc = self._detach_locked()
         return _terminate_proc(proc)
+
+    def park(self) -> tuple[bool, float]:
+        """将当前轻量 Diffusers 模型移回 CPU RAM 热停泊（不退出进程）；若不支持则回退 close。"""
+        with self._lock:
+            proc = self._proc
+            eq = self._event_queue
+            if proc is None or proc.poll() is not None:
+                self._detach_locked()
+                return False, 0.0
+            active_id = self._active_model
+            active_rec = self._active_recipe
+            in_vram = self._active_in_vram
+            has_parked = bool(self._parked_models)
+
+        if not in_vram:
+            return has_parked, 0.0
+
+        spec = DIFFUSERS_MODEL_SPECS.get(active_id) if active_id else None
+        if spec is None or not spec.ram_cacheable:
+            unload_s = self.close()
+            return False, unload_s
+
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(json.dumps({"cmd": "park"}) + "\n")
+            proc.stdin.flush()
+            msg = eq.get(timeout=30.0)
+        except (OSError, std_queue.Empty):
+            unload_s = self.close()
+            return False, unload_s
+
+        if not isinstance(msg, dict) or msg.get("event") != "parked":
+            unload_s = self.close()
+            return False, unload_s
+
+        parked_ok = bool(msg.get("parked", False))
+        unload_s = float(msg.get("unload_s") or 0.0)
+        with self._lock:
+            self._active_in_vram = False
+            self._active_recipe = None
+            self._active_model = None
+            self._last_used = time.monotonic()
+            self._sync_parked_models_locked(msg.get("parked_models"), recipe_hint=active_rec)
+        return parked_ok, round(unload_s, 3)
+
+    def warm_park(
+        self,
+        recipe: ImageRecipe,
+        cancel: threading.Event,
+        notify: NotifyFn,
+    ) -> dict[str, Any]:
+        """空闲时将指定轻量 Diffusers 模型预载入 CPU 内存热停泊池（不占用显存）。"""
+        if cancel.is_set():
+            raise InterruptedError("预载已取消")
+        model_id = recipe.model
+        spec = DIFFUSERS_MODEL_SPECS.get(model_id)
+        if spec is None or not spec.ram_cacheable:
+            raise ValueError(f"{recipe.label} 不支持 Diffusers CPU 内存热停泊预载。")
+
+        repo_id = self.resolve_repo_id(model_id)
+        python_exe = self.resolve_python()
+        self._ensure_dependencies(python_exe, model_id, notify)
+
+        with self._lock:
+            proc = self._proc if (self._proc is not None and self._proc.poll() is None) else None
+            eq = self._event_queue if proc is not None else None
+
+        if proc is None or eq is None:
+            notify(f"正在拉起隔离 PyTorch 内存池（{spec.display_name}）…", 0.06, 0)
+            new_proc, new_eq, reader_thread, stderr_thread = self._spawn_worker(python_exe)
+            if cancel.is_set():
+                _terminate_proc(new_proc)
+                raise InterruptedError("预载已取消")
+            with self._lock:
+                self._proc = new_proc
+                self._event_queue = new_eq
+                self._reader_thread = reader_thread
+                self._stderr_thread = stderr_thread
+                self._last_used = time.monotonic()
+            proc = new_proc
+            eq = new_eq
+
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(
+                json.dumps(
+                    {"cmd": "warm_park", "model": model_id, "repo_id": repo_id},
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            proc.stdin.flush()
+        except OSError as exc:
+            self.close()
+            raise RuntimeError(f"发送内存预载请求失败：{exc}") from exc
+
+        while True:
+            if cancel.is_set():
+                self.close()
+                raise InterruptedError("预载已取消")
+            try:
+                msg = eq.get(timeout=0.2)
+            except std_queue.Empty:
+                if proc.poll() is not None:
+                    code = proc.returncode
+                    self.close()
+                    raise RuntimeError(f"Diffusers 子进程预载异常退出（code={code}）") from None
+                continue
+            if msg is None:
+                self.close()
+                raise RuntimeError("Diffusers 子进程连接断开。")
+            ev = msg.get("event")
+            if ev == "progress":
+                notify(
+                    str(msg.get("message") or "正在预载入内存…"),
+                    float(msg["fraction"]) if msg.get("fraction") is not None else None,
+                    0,
+                )
+            elif ev == "warm_parked":
+                result = dict(msg.get("result") or {})
+                with self._lock:
+                    self._last_used = time.monotonic()
+                    self._sync_parked_models_locked(result.get("parked_models"), recipe_hint=recipe)
+                return result
+            elif ev == "error":
+                raise RuntimeError(str(msg.get("error") or "Diffusers 内存预载失败"))
+
+    def evict(self, model_id: str) -> tuple[bool, float]:
+        """从 Diffusers CPU 内存池中手动释放指定热停泊模型。"""
+        with self._lock:
+            proc = self._proc
+            eq = self._event_queue
+            if proc is None or proc.poll() is not None or model_id not in self._parked_models:
+                return False, 0.0
+
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(json.dumps({"cmd": "evict", "model": model_id}) + "\n")
+            proc.stdin.flush()
+            msg = eq.get(timeout=15.0)
+        except (OSError, std_queue.Empty):
+            return False, self.close()
+
+        if not isinstance(msg, dict) or msg.get("event") != "evicted":
+            return False, 0.0
+
+        evicted = bool(msg.get("evicted", False))
+        unload_s = float(msg.get("unload_s") or 0.0)
+        close_empty = False
+        with self._lock:
+            self._sync_parked_models_locked(msg.get("parked_models"))
+            if not self._active_in_vram and not self._parked_models:
+                close_empty = True
+        if close_empty:
+            unload_s += self.close()
+        return evicted, round(unload_s, 3)
 
     def expire(self) -> bool:
         """空闲超时后自动关闭子进程，归还显存与主机内存。"""
@@ -469,8 +796,10 @@ class DiffusersSubprocessSession:
                 return False
             if self._idle_s <= 0:
                 return False
-            if (time.monotonic() - self._last_used) >= self._idle_s:
-                logger.info("Diffusers 子进程空闲超过 %ss，自动关闭以归还显存。", self._idle_s)
+            # 仅在显存驻留时按 idle_s 自动超时释放；热停泊在 CPU 内存中的小模型保留 3 倍空闲窗口
+            eff_idle = self._idle_s if self._active_in_vram else max(self._idle_s * 3, 600)
+            if (time.monotonic() - self._last_used) >= eff_idle:
+                logger.info("Diffusers 子进程空闲超过 %ss，自动关闭以归还显存与内存。", eff_idle)
                 proc_to_stop = self._detach_locked()
         if proc_to_stop is not None:
             _terminate_proc(proc_to_stop)
@@ -490,12 +819,14 @@ class DiffusersSubprocessSession:
         steps: int | None = None,
         variation_seed: int | None = None,
         variation_strength: int = 0,
+        reference_paths: tuple[Path, ...] = (),
     ) -> dict[str, Any]:
-        """调用隔离 Diffusers 子进程生成单张 PNG，支持实时步进进度与随时强杀取消。"""
+        """调用隔离 Diffusers 子进程生成/编辑单张 PNG，支持小模型内存热切换与随时强杀取消。"""
         if cancel.is_set():
             raise InterruptedError("任务已取消")
 
         model_id = recipe.model
+        spec = DIFFUSERS_MODEL_SPECS[model_id]
         repo_id = self.resolve_repo_id(model_id)
         eff_steps = int(steps if steps is not None else recipe.steps)
         eff_seed = (
@@ -507,20 +838,28 @@ class DiffusersSubprocessSession:
         python_exe = self.resolve_python()
         self._ensure_dependencies(python_exe, model_id, notify)
 
-        # 仅在微秒级状态交换期间持锁；绝不在持锁状态下调用 notify()、等待子进程或终止进程，
-        # 彻底杜绝与 VramPriorityJobQueue._lock 之间的 AB-BA 死锁及状态轮询阻塞。
+        # 仅在微秒级状态交换期间持锁；绝不在持锁状态下调用 notify()、等待子进程或终止进程！
         old_proc: subprocess.Popen[str] | None = None
         proc: subprocess.Popen[str] | None = None
         eq: std_queue.Queue[dict[str, Any] | None] | None = None
+        prev_active_recipe: ImageRecipe | None = None
         with self._lock:
-            if (
-                self._proc is not None
-                and self._proc.poll() is None
-                and self._active_model == model_id
-            ):
+            alive = self._proc is not None and self._proc.poll() is None
+            cur_spec = DIFFUSERS_MODEL_SPECS.get(self._active_model) if self._active_model else None
+            # 同模型复用，或两个均为可内存缓存的小模型（Qwen-Image 2.1 <-> FLUX 3 Klein），
+            # 或子进程仅处于小模型热停泊池态 -> 直接复用同一子进程！
+            can_reuse_proc = alive and (
+                self._active_model == model_id
+                or (spec.ram_cacheable and (cur_spec is None or cur_spec.ram_cacheable))
+            )
+            if can_reuse_proc:
                 proc = self._proc
                 eq = self._event_queue
+                prev_active_recipe = self._active_recipe
                 self._active_recipe = recipe
+                self._active_model = model_id
+                self._active_in_vram = True
+                self._parked_models.pop(model_id, None)
                 self._last_used = time.monotonic()
             else:
                 old_proc = self._detach_locked()
@@ -530,7 +869,7 @@ class DiffusersSubprocessSession:
 
         if proc is None or eq is None:
             notify(
-                f"正在拉起隔离 PyTorch 子进程（{DIFFUSERS_MODEL_SPECS[model_id].display_name}）…",
+                f"正在拉起隔离 PyTorch 子进程（{spec.display_name}）…",
                 0.05,
                 0,
             )
@@ -545,12 +884,13 @@ class DiffusersSubprocessSession:
                 self._stderr_thread = stderr_thread
                 self._active_recipe = recipe
                 self._active_model = model_id
+                self._active_in_vram = True
                 self._last_used = time.monotonic()
             proc = new_proc
             eq = new_eq
 
         assert proc.stdin is not None
-        req = {
+        req: dict[str, Any] = {
             "cmd": "generate",
             "model": model_id,
             "repo_id": repo_id,
@@ -561,6 +901,8 @@ class DiffusersSubprocessSession:
             "seed": eff_seed,
             "output": str(output),
         }
+        if reference_paths:
+            req["reference_paths"] = [str(p) for p in reference_paths]
         try:
             proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
             proc.stdin.flush()
@@ -568,7 +910,6 @@ class DiffusersSubprocessSession:
             self.close()
             raise RuntimeError(f"向 Diffusers 子进程写入请求失败：{exc}") from exc
 
-        # 循环读取子进程进度帧，同时响应用户取消信号
         while True:
             if cancel.is_set():
                 self.close()
@@ -594,9 +935,16 @@ class DiffusersSubprocessSession:
                     int(msg["step"]) if msg.get("step") is not None else None,
                 )
             elif event == "done":
-                with self._lock:
-                    self._last_used = time.monotonic()
                 metrics = msg.get("metrics")
+                with self._lock:
+                    self._model_loaded = True
+                    self._active_in_vram = True
+                    self._last_used = time.monotonic()
+                    if isinstance(metrics, dict) and "parked_models" in metrics:
+                        self._sync_parked_models_locked(
+                            metrics.get("parked_models"),
+                            recipe_hint=prev_active_recipe,
+                        )
                 return (
                     dict(metrics)
                     if isinstance(metrics, dict)
@@ -604,7 +952,10 @@ class DiffusersSubprocessSession:
                 )
             elif event == "error":
                 err_text = str(msg.get("error") or "Diffusers 推理失败")
-                # 发生 CUDA OOM 等严重错误时顺手重启子进程释放坏状态
-                if "out of memory" in err_text.lower() or "cuda" in err_text.lower():
+                if (
+                    not self._model_loaded
+                    or "out of memory" in err_text.lower()
+                    or "cuda" in err_text.lower()
+                ):
                     self.close()
                 raise RuntimeError(err_text)

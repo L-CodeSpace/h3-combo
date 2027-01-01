@@ -12,11 +12,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from h3_combo.benchmark_recipes import (
     FAST_TELA,
+    FLUX3_KLEIN_DEFAULT,
     IDEOGRAM_DEFAULT,
     IMAGE_INT4_QUALITY,
     IMAGE_QUALITY,
     QUALITY_INT4_TELA,
     QUALITY_TELA,
+    QWEN_IMAGE_21_TURBO_DEFAULT,
     REF2VA_DEFAULT,
     REF2VA_FAST,
     REF2VA_SINGULARITY_V3,
@@ -24,6 +26,10 @@ from h3_combo.benchmark_recipes import (
     ImageRecipe,
     VideoRecipe,
     is_diffusers_image_model,
+)
+from h3_combo.pipelines.diffusers_bridge import (
+    DIFFUSERS_MODEL_SPECS,
+    DiffusersParkedInfo,
 )
 from h3_combo.scheduler.eta import (
     AffinityState,
@@ -192,6 +198,24 @@ _DEFAULT_MODEL_SLOTS: tuple[_ModelSlotSpec, ...] = (
         recipe=IDEOGRAM_DEFAULT,
     ),
     _ModelSlotSpec(
+        slot_id="flux3_klein",
+        name="FLUX 3 Klein · 4-bit 6.2G 修图",
+        short_label="FLUX 3 Klein",
+        category="image",
+        tab="image_tela",
+        video_mode=None,
+        recipe=FLUX3_KLEIN_DEFAULT,
+    ),
+    _ModelSlotSpec(
+        slot_id="qwen_image_21_turbo",
+        name="Qwen-Image 2.1 · 4-bit 10.7G 编辑",
+        short_label="Qwen-Image 2.1",
+        category="image",
+        tab="image_tela",
+        video_mode=None,
+        recipe=QWEN_IMAGE_21_TURBO_DEFAULT,
+    ),
+    _ModelSlotSpec(
         slot_id="pih3_vae",
         name="π-H3 1.5 · 4步 VAE",
         short_label="π-H3 1.5 4步",
@@ -267,6 +291,10 @@ def resolve_model_slot(slot_id: str) -> _ModelSlotSpec | None:
 
 def _match_resident_slot(recipe: Recipe) -> str:
     if isinstance(recipe, ImageRecipe):
+        if recipe.model == "qwen-image-2.1-turbo":
+            return "qwen_image_21_turbo"
+        if recipe.model == "flux-3-klein":
+            return "flux3_klein"
         if is_diffusers_image_model(recipe.model):
             return recipe.model
         if recipe.model == "ideogram-4.6":
@@ -337,6 +365,19 @@ def _default_lookup_cached(weight: Weight) -> Path | None:
     return p if p.is_file() else None
 
 
+def _default_lookup_diffusers_repo_cached(repo_id: str) -> bool:
+    """零磁盘读取探测 Diffusers 仓库索引文件是否已存在于本地 HuggingFace 缓存。"""
+    try:
+        hub: Any = importlib.import_module("huggingface_hub")
+        for idx_file in ("model_index.json", "modular_model_index.json"):
+            found = hub.try_to_load_from_cache(repo_id, idx_file)
+            if isinstance(found, str) and Path(found).is_file():
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def build_model_residency_snapshot(
     *,
     resident_recipe: Recipe | None,
@@ -346,6 +387,8 @@ def build_model_residency_snapshot(
     tela_parked: bool,
     estimator: QueueTimingEstimator,
     parked_slots: Sequence[ParkedSlotInfo] = (),
+    diffusers_parked: Sequence[DiffusersParkedInfo] = (),
+    diffusers_repo_resolver: Callable[[str], str] | None = None,
     prewarm_status: dict[str, Any] | None = None,
     mock: bool = False,
     lookup_cached_fn: Callable[[Weight], Path | None] | None = None,
@@ -362,11 +405,16 @@ def build_model_residency_snapshot(
         resident_aff = recipe_affinity(resident_recipe, parked=tela_parked)
 
     parked_by_slot_id: dict[str, ParkedSlotInfo] = {}
+    diffusers_parked_by_slot_id: dict[str, DiffusersParkedInfo] = {}
     parked_affinities: list[AffinityState] = []
     for pinfo in parked_slots:
         psid = _match_resident_slot(pinfo.recipe)
         parked_by_slot_id[psid] = pinfo
         parked_affinities.append(recipe_affinity(pinfo.recipe, parked=True))
+    for dinfo in diffusers_parked:
+        dsid = _match_resident_slot(dinfo.recipe)
+        diffusers_parked_by_slot_id[dsid] = dinfo
+        parked_affinities.append(recipe_affinity(dinfo.recipe, parked=True))
 
     # 共享权重（如 32B 文本编码器、Video VAE）在同次请求中只查一次 HF 缓存与 mincore(2)
     weight_probe_cache: dict[tuple[str, str, str], tuple[Path | None, float | None, int]] = {}
@@ -396,10 +444,15 @@ def build_model_residency_snapshot(
     for default_idx, slot in enumerate(_DEFAULT_MODEL_SLOTS):
         is_matched = resident_slot_id == slot.slot_id and resident_recipe is not None
         parked_info = parked_by_slot_id.get(slot.slot_id)
+        dparked_info = diffusers_parked_by_slot_id.get(slot.slot_id)
         eff_recipe: Recipe = (
             resident_recipe
             if is_matched and resident_recipe is not None
-            else (parked_info.recipe if parked_info is not None else slot.recipe)
+            else (
+                parked_info.recipe
+                if parked_info is not None
+                else (dparked_info.recipe if dparked_info is not None else slot.recipe)
+            )
         )
         eff_vmode = (
             resident_video_mode
@@ -413,6 +466,113 @@ def build_model_residency_snapshot(
         eff_short = (
             resident_short_label if (is_matched and resident_short_label) else slot.short_label
         )
+
+        # 隔离 Diffusers 轻量小模型分支（Qwen-Image 2.1 / FLUX 3 Klein）
+        if isinstance(eff_recipe, ImageRecipe) and is_diffusers_image_model(eff_recipe.model):
+            dspec = DIFFUSERS_MODEL_SPECS[eff_recipe.model]
+            d_total_gib = round(dspec.estimated_ram_gib, 2)
+            is_vram = is_matched and tela_resident and not tela_parked
+            is_parked = (not is_vram) and (
+                dparked_info is not None or (is_matched and tela_resident and tela_parked)
+            )
+            repo_id = (
+                diffusers_repo_resolver(eff_recipe.model)
+                if diffusers_repo_resolver is not None
+                else dspec.default_repo_id
+            )
+            cached_repo = (
+                True
+                if (is_vram or is_parked or (mock and lookup_cached_fn is None))
+                else _default_lookup_diffusers_repo_cached(repo_id)
+            )
+            if is_vram:
+                d_tier: ResidencyTier = "vram"
+                d_state_label = "显存中"
+                d_est_switch_s = 0.0
+                d_transition: TransitionKind = "reuse"
+                d_ram_pct = 0.0
+                d_disk_only_pct = 0.0
+                d_ram_gib = 0.0
+                d_disk_only_gib = 0.0
+                d_missing_gib = 0.0
+                d_parked_ram_gib = 0.0
+            elif is_parked:
+                d_tier = "ram"
+                d_state_label = "内存热停泊"
+                d_est_switch_s = 2.5 if eff_recipe.model == "flux-3-klein" else 3.0
+                d_transition = "park_resume"
+                d_ram_pct = 100.0
+                d_disk_only_pct = 0.0
+                d_ram_gib = d_total_gib
+                d_disk_only_gib = 0.0
+                d_missing_gib = 0.0
+                d_parked_ram_gib = d_total_gib
+            elif cached_repo:
+                d_tier = "disk"
+                d_state_label = "硬盘已缓存"
+                d_est_switch_s = round(max(6.0, estimator.estimate_load_s("cold_diffusers")), 1)
+                d_transition = "cold_diffusers"
+                d_ram_pct = 0.0
+                d_disk_only_pct = 100.0
+                d_ram_gib = 0.0
+                d_disk_only_gib = d_total_gib
+                d_missing_gib = 0.0
+                d_parked_ram_gib = 0.0
+            else:
+                d_tier = "not_downloaded"
+                d_state_label = f"按需下载 · 约 {d_total_gib:.1f}G"
+                d_est_switch_s = round(max(8.0, estimator.estimate_load_s("cold_diffusers")), 1)
+                d_transition = "cold_diffusers"
+                d_ram_pct = 0.0
+                d_disk_only_pct = 0.0
+                d_ram_gib = 0.0
+                d_disk_only_gib = 0.0
+                d_missing_gib = d_total_gib
+                d_parked_ram_gib = 0.0
+
+            d_switch_label = _format_switch_label(
+                tier=d_tier,
+                transition=d_transition,
+                seconds=d_est_switch_s,
+                missing_gib=d_missing_gib,
+            )
+            d_item = ModelResidencyItem(
+                id=slot.slot_id,
+                name=slot.name,
+                short_label=eff_short,
+                detail_label=eff_recipe.label,
+                category=slot.category,
+                tab=slot.tab,
+                video_mode=None,
+                model_id=eff_recipe.model,
+                tier=d_tier,
+                state_label=d_state_label,
+                is_resident_vram=is_vram,
+                is_parked_ram=is_parked,
+                can_prewarm=(not is_vram) and (not is_parked) and dspec.ram_cacheable,
+                can_evict=is_parked,
+                parked_ram_gib=round(d_parked_ram_gib, 1),
+                ram_cached_pct=d_ram_pct,
+                disk_only_pct=d_disk_only_pct,
+                ram_cached_gib=d_ram_gib,
+                disk_only_gib=d_disk_only_gib,
+                missing_gib=d_missing_gib,
+                total_gib=d_total_gib,
+                estimated_switch_seconds=round(d_est_switch_s, 1),
+                switch_label=d_switch_label,
+                transition=d_transition,
+                recipe=eff_recipe.model_dump(),
+                components=(),
+            )
+            d_sort_key = (
+                _TIER_RANK[d_tier],
+                0 if is_parked else 1,
+                -d_ram_pct,
+                d_est_switch_s,
+                default_idx,
+            )
+            items.append((d_sort_key, d_item))
+            continue
 
         weights = resolve_recipe_weights(eff_recipe)
         total_bytes = 0

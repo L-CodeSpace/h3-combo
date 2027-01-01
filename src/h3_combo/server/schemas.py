@@ -214,15 +214,21 @@ class TelaImageRequest(TelaNoise):
     width: int = Field(default=1024, ge=256, le=4736, strict=True)
     height: int = Field(default=1024, ge=256, le=4736, strict=True)
     count: int = Field(default=1, ge=1, le=10, strict=True)
-    steps: int | None = Field(default=None, ge=4, le=24, strict=True)
+    steps: int | None = Field(default=None, ge=4, le=50, strict=True)
     reference_asset_ids: tuple[str, ...] = Field(
         default=(),
-        max_length=4,
-        description="仅 Ideogram 4.6 支持：最多 4 张参考图片 asset_id（--snapback 修图/融合）。",
+        max_length=8,
+        description=(
+            "参考图片 asset_id：Ideogram 4.6 支持 1～4 张（--snapback）；"
+            "Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张无遮罩参考编辑。"
+        ),
     )
     match_ref_size: bool = Field(
         default=False,
-        description="仅 Ideogram 4.6 附带参考图时生效：输出尺寸自动对齐第一张参考图。",
+        description=(
+            "附带参考图时生效（Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein）："
+            "输出尺寸自动对齐第一张参考图。"
+        ),
     )
     remove_background: bool = Field(
         default=False,
@@ -252,6 +258,10 @@ class TelaImageRequest(TelaNoise):
         self.validate_seeds(self.count)
         recipe = self.resolved_recipe
         if recipe.model == "ideogram-4.6":
+            if len(self.reference_asset_ids) > 4:
+                raise ValueError("Ideogram 4.6 最多支持 4 张参考图片")
+            if self.steps is not None and not (4 <= self.steps <= 24):
+                raise ValueError("Ideogram 4.6 步数范围 4～24")
             if 0 < self.variation_strength < 100:
                 raise ValueError("Ideogram 4.6 暂不支持中间 SLERP 随机度，请选择 0% 或 100%")
             if self.match_ref_size:
@@ -266,26 +276,48 @@ class TelaImageRequest(TelaNoise):
                     raise ValueError("Ideogram 4.6 长宽比不能超过 6:1")
             return self
 
-        if recipe.model in ("z-image-turbo", "krea-2-turbo"):
-            label = "Z-Image Turbo" if recipe.model == "z-image-turbo" else "Krea-2 Turbo"
+        if recipe.model in (
+            "z-image-turbo",
+            "krea-2-turbo",
+            "qwen-image-2.1-turbo",
+            "flux-3-klein",
+        ):
+            labels = {
+                "z-image-turbo": "Z-Image Turbo",
+                "krea-2-turbo": "Krea-2 Turbo",
+                "qwen-image-2.1-turbo": "Qwen-Image 2.1",
+                "flux-3-klein": "FLUX 3 Klein",
+            }
+            label = labels[recipe.model]
+            supports_refs = recipe.model in ("qwen-image-2.1-turbo", "flux-3-klein")
+            max_steps = 50 if supports_refs else 16
             if 0 < self.variation_strength < 100:
                 raise ValueError(f"{label} 暂不支持中间 SLERP 随机度，请选择 0% 或 100%")
-            if self.reference_asset_ids:
-                raise ValueError(f"{label} 为纯文生图模型，不支持参考图输入")
-            if self.match_ref_size:
-                raise ValueError("跟随首图尺寸仅适用于 Ideogram 4.6")
-            if self.steps is not None and not (4 <= self.steps <= 16):
-                raise ValueError(f"{label} 步数范围 4～16")
-            if not (512 <= self.width <= 2048 and 512 <= self.height <= 2048):
-                raise ValueError(f"{label} 单边尺寸范围 512～2048 px")
-            if self.width % 16 != 0 or self.height % 16 != 0:
-                raise ValueError(f"{label} 宽高必须为 16 的倍数")
+            if not supports_refs:
+                if self.reference_asset_ids:
+                    raise ValueError(f"{label} 为纯文生图模型，不支持参考图输入")
+                if self.match_ref_size:
+                    raise ValueError(
+                        "跟随首图尺寸仅适用于支持参考图的模型"
+                        "（Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein）"
+                    )
+            elif self.match_ref_size and not self.reference_asset_ids:
+                raise ValueError("跟随首图尺寸需要先上传至少 1 张参考图")
+            if self.steps is not None and not (4 <= self.steps <= max_steps):
+                raise ValueError(f"{label} 步数范围 4～{max_steps}")
+            if not (self.match_ref_size and self.reference_asset_ids):
+                if not (512 <= self.width <= 2048 and 512 <= self.height <= 2048):
+                    raise ValueError(f"{label} 单边尺寸范围 512～2048 px")
+                if self.width % 16 != 0 or self.height % 16 != 0:
+                    raise ValueError(f"{label} 宽高必须为 16 的倍数")
             return self
 
         if self.reference_asset_ids:
-            raise ValueError("多图参考编辑仅适用于 Ideogram 4.6，请切换图像模型")
+            raise ValueError(
+                "多图参考编辑仅适用于 Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein，请切换图像模型"
+            )
         if self.match_ref_size:
-            raise ValueError("跟随首图尺寸仅适用于 Ideogram 4.6")
+            raise ValueError("跟随首图尺寸仅适用于 Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein")
         if self.steps is not None and self.steps != 6:
             raise ValueError("MiniMax H3-Image 固定使用 6 步 PDD 调度")
         if self.width % 32 != 0 or self.height % 32 != 0:

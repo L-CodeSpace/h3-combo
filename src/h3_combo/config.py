@@ -123,6 +123,20 @@ class AppSettings(BaseSettings):
             "（默认 kavi-labs/Krea-2-Turbo-Diffusers-FP8，免 HF_TOKEN）。"
         ),
     )
+    qwen_image_21_repo: str = Field(
+        default="",
+        description=(
+            "可选覆盖 Qwen-Image-2.1 Turbo 的 HuggingFace 仓库 ID"
+            "（默认 SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256，10.74 GiB）。"
+        ),
+    )
+    flux3_klein_repo: str = Field(
+        default="",
+        description=(
+            "可选覆盖 FLUX 3 Image Klein 的 HuggingFace 仓库 ID"
+            "（默认 OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit，6.19 GiB）。"
+        ),
+    )
     output_ttl_hours: float = Field(
         default=0.0,
         ge=0.0,

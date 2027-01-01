@@ -437,14 +437,14 @@ export type ImageRecipe = {
   "attention"?: (("dense" | "spark") & string);
   "canvas"?: (("native" | "min-4mp") & string);
   "cleanup"?: (("raw" | "flat") & string);
-  "decoder"?: (("h3-image-fp16" | "flux2-vae" | "z-image-vae" | "krea2-vae") & string);
-  "encoder"?: (("text-w4a8" | "qwen3vl-8b-int8" | "qwen3-4b" | "qwen3vl-4b-fp8") & string);
-  "model"?: (("tela-image" | "tela-image-w4a8" | "ideogram-4.6" | "z-image-turbo" | "krea-2-turbo") & string);
+  "decoder"?: (("h3-image-fp16" | "flux2-vae" | "z-image-vae" | "krea2-vae" | "qwen21-vae" | "flux3-vae") & string);
+  "encoder"?: (("text-w4a8" | "qwen3vl-8b-int8" | "qwen3-4b" | "qwen3vl-4b-fp8" | "qwen3vl-8b-sdnq4" | "qwen3vl-4b-sdnq4") & string);
+  "model"?: (("tela-image" | "tela-image-w4a8" | "ideogram-4.6" | "z-image-turbo" | "krea-2-turbo" | "qwen-image-2.1-turbo" | "flux-3-klein") & string);
   "snapback"?: (("on" | "off") & string);
   "spectral"?: (("off" | "on") & string);
   /**
    * @minimum 4.0
-   * @maximum 24.0
+   * @maximum 50.0
    */
   "steps"?: number;
 };
@@ -1264,11 +1264,13 @@ export type RecipeCatalog = {
   "image_fast"?: ImageRecipe;
   "image_fast_large"?: ImageRecipe;
   "image_fast_large_pixels"?: number;
+  "image_flux3_klein"?: ImageRecipe;
   "image_ideogram"?: ImageRecipe;
   "image_int4_balanced"?: ImageRecipe;
   "image_int4_quality"?: ImageRecipe;
   "image_krea2_turbo"?: ImageRecipe;
   "image_quality"?: ImageRecipe;
+  "image_qwen_image_21_turbo"?: ImageRecipe;
   "image_spark_min_pixels"?: number;
   "image_z_image_turbo"?: ImageRecipe;
   "labels"?: {
@@ -1464,7 +1466,7 @@ export type TelaImageRequest = {
    */
   "height"?: number;
   /**
-   * 仅 Ideogram 4.6 附带参考图时生效：输出尺寸自动对齐第一张参考图。
+   * 附带参考图时生效（Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein）：输出尺寸自动对齐第一张参考图。
    */
   "match_ref_size"?: boolean;
   /**
@@ -1479,8 +1481,8 @@ export type TelaImageRequest = {
   "prompt": string;
   "recipe"?: (ImageRecipe | null);
   /**
-   * 仅 Ideogram 4.6 支持：最多 4 张参考图片 asset_id（--snapback 修图/融合）。
-   * @maxItems 4
+   * 参考图片 asset_id：Ideogram 4.6 支持 1～4 张（--snapback）；Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张无遮罩参考编辑。
+   * @maxItems 8
    */
   "reference_asset_ids"?: Array<string>;
   /**

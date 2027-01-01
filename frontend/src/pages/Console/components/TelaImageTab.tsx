@@ -82,7 +82,9 @@ export type ImageModelFamily =
   | "tela-image"
   | "ideogram-4.6"
   | "z-image-turbo"
-  | "krea-2-turbo";
+  | "krea-2-turbo"
+  | "qwen-image-2.1-turbo"
+  | "flux-3-klein";
 
 export interface TelaImageDraft extends NoiseDraft {
   modelFamily: ImageModelFamily;
@@ -187,7 +189,11 @@ export function TelaImageTab({
   const isIdeogram = modelFamily === "ideogram-4.6";
   const isZImage = modelFamily === "z-image-turbo";
   const isKrea2 = modelFamily === "krea-2-turbo";
-  const isDiffusers = isZImage || isKrea2;
+  const isQwen21 = modelFamily === "qwen-image-2.1-turbo";
+  const isFlux3 = modelFamily === "flux-3-klein";
+  const isDiffusers = isZImage || isKrea2 || isQwen21 || isFlux3;
+  const supportsRefEditing = isIdeogram || isQwen21 || isFlux3;
+  const maxRefCount = isIdeogram ? 4 : 8;
   const queue = system?.queue;
   const pixels = width * height;
   const canSpark = Boolean(catalog && pixels >= catalog.image_spark_min_pixels);
@@ -208,6 +214,10 @@ export function TelaImageTab({
     recipe = catalog?.image_z_image_turbo;
   } else if (isKrea2) {
     recipe = catalog?.image_krea2_turbo;
+  } else if (isQwen21) {
+    recipe = catalog?.image_qwen_image_21_turbo;
+  } else if (isFlux3) {
+    recipe = catalog?.image_flux3_klein;
   } else {
     const baseFast = fast;
     const targetModel = imageQuant === "int4" ? "tela-image-w4a8" : "tela-image";
@@ -230,8 +240,8 @@ export function TelaImageTab({
   }
 
   const prompt = draft.prompt.trim();
-  const hasRefs = isIdeogram && refFiles.length > 0;
-  const defaultDiffusersSteps = isZImage ? 9 : 8;
+  const hasRefs = supportsRefEditing && refFiles.length > 0;
+  const defaultDiffusersSteps = isZImage ? 9 : isFlux3 ? 16 : 8;
   const effectiveSteps = isIdeogram
     ? (steps ?? 12)
     : isDiffusers
@@ -257,12 +267,21 @@ export function TelaImageTab({
       problem = noiseProblem(draft, system?.hardware, count, false);
     }
   } else if (isDiffusers) {
-    const label = isZImage ? "Z-Image Turbo" : "Krea-2 Turbo";
-    if (width < 512 || height < 512 || width > 2048 || height > 2048) {
-      problem = `${label} 单边尺寸范围 512～2048 px`;
-    } else if (width % 16 !== 0 || height % 16 !== 0) {
-      problem = `${label} 宽高必须为 16 的倍数`;
-    } else {
+    const label = isZImage
+      ? "Z-Image Turbo"
+      : isKrea2
+        ? "Krea-2 Turbo"
+        : isQwen21
+          ? "Qwen-Image 2.1"
+          : "FLUX 3 Klein";
+    if (!(supportsRefEditing && matchRefSize && hasRefs)) {
+      if (width < 512 || height < 512 || width > 2048 || height > 2048) {
+        problem = `${label} 单边尺寸范围 512～2048 px`;
+      } else if (width % 16 !== 0 || height % 16 !== 0) {
+        problem = `${label} 宽高必须为 16 的倍数`;
+      }
+    }
+    if (!problem) {
       problem = noiseProblem(draft, system?.hardware, count, false);
     }
   } else {
@@ -280,7 +299,10 @@ export function TelaImageTab({
   function switchFamily(nextFamily: ImageModelFamily) {
     if (nextFamily === modelFamily) return;
     const nextIsDiffusers =
-      nextFamily === "z-image-turbo" || nextFamily === "krea-2-turbo";
+      nextFamily === "z-image-turbo" ||
+      nextFamily === "krea-2-turbo" ||
+      nextFamily === "qwen-image-2.1-turbo" ||
+      nextFamily === "flux-3-klein";
     const nextStep =
       nextFamily === "ideogram-4.6" || nextIsDiffusers
         ? IDEOGRAM_DIMENSION_STEP
@@ -298,6 +320,7 @@ export function TelaImageTab({
       nextFamily !== "tela-image" && draft.strength > 0 && draft.strength < 100
         ? 0
         : draft.strength;
+    const nextMaxRefs = nextFamily === "ideogram-4.6" ? 4 : 8;
     onChange({
       ...draft,
       modelFamily: nextFamily,
@@ -305,6 +328,10 @@ export function TelaImageTab({
       height: nextH,
       steps: null,
       strength: nextStrength,
+      refFiles:
+        nextFamily === "ideogram-4.6"
+          ? draft.refFiles.slice(0, nextMaxRefs)
+          : draft.refFiles,
     });
   }
 
@@ -334,7 +361,7 @@ export function TelaImageTab({
   function updateRefFiles(nextFiles: File[]) {
     onChange({
       ...draft,
-      refFiles: nextFiles.slice(0, 4),
+      refFiles: nextFiles.slice(0, maxRefCount),
       matchRefSize: nextFiles.length > 0 ? matchRefSize : false,
     });
   }
@@ -346,7 +373,7 @@ export function TelaImageTab({
     );
     if (picked.length === 0) return;
     void recordRecentReferenceFiles(picked);
-    updateRefFiles([...refFiles, ...picked].slice(0, 4));
+    updateRefFiles([...refFiles, ...picked].slice(0, maxRefCount));
     if (ideogramInputRef.current) {
       ideogramInputRef.current.value = "";
     }
@@ -378,13 +405,15 @@ export function TelaImageTab({
     setBusy(true);
     try {
       const refAssetIds: string[] = [];
-      if (isIdeogram && refFiles.length > 0) {
-        for (const f of refFiles.slice(0, 4)) {
+      if (supportsRefEditing && refFiles.length > 0) {
+        for (const f of refFiles.slice(0, maxRefCount)) {
           refAssetIds.push(await resolveAssetId(f));
         }
       }
       const noise = noiseParams(draft, count);
-      const useMatchRef = Boolean(isIdeogram && matchRefSize && refAssetIds.length > 0);
+      const useMatchRef = Boolean(
+        supportsRefEditing && matchRefSize && refAssetIds.length > 0
+      );
       const jobs = await submitTelaImages({
         body: {
           prompt,
@@ -481,7 +510,9 @@ export function TelaImageTab({
       !catalog ||
       recipe.model === "ideogram-4.6" ||
       recipe.model === "z-image-turbo" ||
-      recipe.model === "krea-2-turbo"
+      recipe.model === "krea-2-turbo" ||
+      recipe.model === "qwen-image-2.1-turbo" ||
+      recipe.model === "flux-3-klein"
     )
       return null;
     const currentRecipe = recipe;
@@ -522,7 +553,11 @@ export function TelaImageTab({
       >
         {/* 左侧：模型切换 + 配方 / 多图参考区 + 提示词 */}
         <div className="min-w-0 space-y-4">
-          <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="图像模型选择">
+          <div
+            className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3"
+            role="radiogroup"
+            aria-label="图像模型选择"
+          >
             <button
               type="button"
               role="radio"
@@ -548,6 +583,50 @@ export function TelaImageTab({
             <button
               type="button"
               role="radio"
+              aria-checked={isFlux3}
+              onClick={() => switchFamily("flux-3-klein")}
+              className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
+                isFlux3
+                  ? "border-primary bg-primary/8 ring-1 ring-primary/30"
+                  : "border-border bg-muted/20 hover:bg-muted/40"
+              }`}
+            >
+              <div className="flex w-full items-center justify-between gap-2">
+                <span className="text-sm font-semibold">FLUX 3 Klein</span>
+                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                  4-bit · 6.2G · 修图
+                </span>
+              </div>
+              <span className="text-[11px] text-muted-foreground">
+                SDNQ 4-bit 轻量常驻内存 · 16 步摄影质感 + 1–8 图无遮罩编辑
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={isQwen21}
+              onClick={() => switchFamily("qwen-image-2.1-turbo")}
+              className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
+                isQwen21
+                  ? "border-primary bg-primary/8 ring-1 ring-primary/30"
+                  : "border-border bg-muted/20 hover:bg-muted/40"
+              }`}
+            >
+              <div className="flex w-full items-center justify-between gap-2">
+                <span className="text-sm font-semibold">Qwen-Image 2.1</span>
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                  4-bit · 10.7G · 编辑
+                </span>
+              </div>
+              <span className="text-[11px] text-muted-foreground">
+                SDNQ 4-bit 8 步 Turbo · 强中英文排版 + 1–8 图编辑 · 内存秒切
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
               aria-checked={isIdeogram}
               onClick={() => switchFamily("ideogram-4.6")}
               className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
@@ -559,7 +638,7 @@ export function TelaImageTab({
               <div className="flex w-full items-center justify-between gap-2">
                 <span className="text-sm font-semibold">Ideogram 4.6 dev</span>
                 <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                  排版 + 修图
+                  Tela · 排版+修图
                 </span>
               </div>
               <span className="text-[11px] text-muted-foreground">
@@ -612,21 +691,29 @@ export function TelaImageTab({
             </button>
           </div>
 
-          {isDiffusers ? (
+          {isDiffusers && (
             <div className="flex items-start gap-2 rounded-xl border border-sky-500/30 bg-sky-500/[0.06] px-3 py-2.5 text-[11px] leading-relaxed text-sky-900 dark:text-sky-200">
               <Info className="mt-0.5 size-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
               <div className="space-y-0.5">
                 <p className="font-medium">
-                  隔离 PyTorch/Diffusers 子进程运行（主服务保持零 PyTorch）
+                  {isQwen21 || isFlux3
+                    ? "轻量 4-bit 内存热停泊池（可与轻量 Tela INT4 视频共存，约 2–3 秒切回）"
+                    : "隔离 PyTorch/Diffusers 子进程运行（主服务保持零 PyTorch）"}
                 </p>
                 <p className="text-[10px] opacity-85">
-                  {isZImage
-                    ? "默认拉取 Tongyi-MAI/Z-Image-Turbo（免 HF_TOKEN，~16 GB BF16）；运行前自动热停泊 Tela 显存，切回 Tela 或空闲 180s 后自动结束子进程 100% 归还显存。"
-                    : "默认拉取 kavi-labs/Krea-2-Turbo-Diffusers-FP8（免 HF_TOKEN，~16.7 GiB TorchAO FP8 W8A8）；首次自动在隔离目录引导 diffusers/torchao，退出即 100% 归还显存。"}
+                  {isFlux3
+                    ? "默认拉取 OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit（免 HF_TOKEN，仅 6.19 GiB）；支持文生图与 1–8 张参考图无遮罩编辑，建议配合右上角「AI 润色」生成完整场景描述。"
+                    : isQwen21
+                      ? "默认拉取 SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256（免 HF_TOKEN，10.74 GiB，含 Texture-Fix VAE）；8 步直出，原生支持文生图、中英文排版与 1–8 张参考图编辑。"
+                      : isZImage
+                        ? "默认拉取 Tongyi-MAI/Z-Image-Turbo（免 HF_TOKEN，~16 GB BF16）；运行前自动热停泊 Tela 显存，切回 Tela 或空闲 180s 后自动结束子进程 100% 归还显存。"
+                        : "默认拉取 kavi-labs/Krea-2-Turbo-Diffusers-FP8（免 HF_TOKEN，~16.7 GiB TorchAO FP8 W8A8）；首次自动在隔离目录引导 diffusers/torchao>=0.15，退出即 100% 归还显存。"}
                 </p>
               </div>
             </div>
-          ) : !isIdeogram ? (
+          )}
+
+          {!isDiffusers && !isIdeogram && (
             <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
               <div className="flex flex-wrap items-center gap-2">
                 <div
@@ -734,7 +821,9 @@ export function TelaImageTab({
                 )
               )}
             </div>
-          ) : (
+          )}
+
+          {supportsRefEditing && (
             <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
               <div className="min-w-0 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
@@ -742,10 +831,10 @@ export function TelaImageTab({
                     htmlFor={ideogramInputId}
                     className="truncate text-xs font-medium text-muted-foreground"
                   >
-                    参考图片（可选 · 最多 4 张，上传后自动进入多图编辑/融合）
+                    {`参考图片（可选 · 最多 ${maxRefCount} 张，上传后自动进入多图无遮罩编辑/融合）`}
                   </label>
                   <span className="shrink-0 text-[11px] text-muted-foreground/80">
-                    最多 4 张 · &lt;Picture 1..4&gt;
+                    {`最多 ${maxRefCount} 张${isIdeogram ? " · <Picture 1..4>" : ""}`}
                   </span>
                 </div>
 
@@ -782,7 +871,7 @@ export function TelaImageTab({
                     <button
                       type="button"
                       onClick={() => ideogramInputRef.current?.click()}
-                      disabled={refFiles.length >= 4}
+                      disabled={refFiles.length >= maxRefCount}
                       className="inline-flex items-center gap-1.5 rounded-md bg-background px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-foreground shadow-2xs ring-1 ring-border transition-colors hover:bg-muted disabled:opacity-50"
                     >
                       <ImagePlus className="size-3.5 text-primary" />
@@ -793,10 +882,10 @@ export function TelaImageTab({
 
                     <span className="text-[11px] whitespace-nowrap text-muted-foreground tabular-nums">
                       {refFiles.length > 0
-                        ? `已选 ${refFiles.length} / 4 张${
+                        ? `已选 ${refFiles.length} / ${maxRefCount} 张${
                             refFiles.length > 1 ? " · 支持拖拽或 ←/→ 排序" : ""
                           }`
-                        : "最多 4 张"}
+                        : `最多 ${maxRefCount} 张`}
                     </span>
                   </div>
 
@@ -936,44 +1025,52 @@ export function TelaImageTab({
                 </div>
 
                 <RecentReferencesBar
-                  hint="点击追加为下一张 <Picture N>"
+                  hint={
+                    isIdeogram
+                      ? "点击追加为下一张 <Picture N>"
+                      : "点击追加为下一张参考图"
+                  }
                   onPick={async (item, rawFile) => {
-                    if (refFiles.length >= 4) {
-                      toast.warning("Ideogram 4.6 最多支持 4 张参考图");
+                    if (refFiles.length >= maxRefCount) {
+                      toast.warning(`当前模型最多支持 ${maxRefCount} 张参考图`);
                       return;
                     }
                     const file = onPrepareRecentRef
                       ? await onPrepareRecentRef(item, rawFile)
                       : rawFile;
-                    updateRefFiles([...refFiles, file].slice(0, 4));
+                    updateRefFiles([...refFiles, file].slice(0, maxRefCount));
                     toast.success(
-                      `已填入最近参考图作为 <Picture ${refFiles.length + 1}>`
+                      isIdeogram
+                        ? `已填入最近参考图作为 <Picture ${refFiles.length + 1}>`
+                        : `已加入第 ${refFiles.length + 1} 张参考图`
                     );
                   }}
                 />
               </div>
 
               {hasRefs && (
-                <div className="grid gap-2 sm:grid-cols-2">
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-2.5 py-2">
-                    <div className="min-w-0">
-                      <span className="flex items-center gap-1 text-xs font-medium">
-                        <Wand2 className="size-3 text-primary" />
-                        锁背景 (--snapback)
-                      </span>
-                      <p className="text-[10px] text-muted-foreground">
-                        精确保留未修改区域与背景
-                      </p>
+                <div className={`grid gap-2 ${isIdeogram ? "sm:grid-cols-2" : ""}`}>
+                  {isIdeogram && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-2.5 py-2">
+                      <div className="min-w-0">
+                        <span className="flex items-center gap-1 text-xs font-medium">
+                          <Wand2 className="size-3 text-primary" />
+                          锁背景 (--snapback)
+                        </span>
+                        <p className="text-[10px] text-muted-foreground">
+                          精确保留未修改区域与背景
+                        </p>
+                      </div>
+                      <Switch
+                        size="sm"
+                        aria-label="锁定原图背景"
+                        checked={snapback}
+                        onCheckedChange={(checked) =>
+                          onChange({ ...draft, snapback: checked })
+                        }
+                      />
                     </div>
-                    <Switch
-                      size="sm"
-                      aria-label="锁定原图背景"
-                      checked={snapback}
-                      onCheckedChange={(checked) =>
-                        onChange({ ...draft, snapback: checked })
-                      }
-                    />
-                  </div>
+                  )}
 
                   <div className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-background px-2.5 py-2">
                     <div className="min-w-0">
@@ -994,13 +1091,15 @@ export function TelaImageTab({
                 </div>
               )}
 
-              <div className="flex items-start gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/[0.06] px-2.5 py-1.5 text-[11px] text-sky-800 dark:text-sky-300">
-                <Info className="mt-0.5 size-3.5 shrink-0" />
-                <span>
-                  Ideogram 4.6 dev 为门控权重，首次使用需先在 Hugging Face 同意协议并在
-                  Colab Cell 1 配置 <code className="font-mono">HF_TOKEN</code>。
-                </span>
-              </div>
+              {isIdeogram && (
+                <div className="flex items-start gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/[0.06] px-2.5 py-1.5 text-[11px] text-sky-800 dark:text-sky-300">
+                  <Info className="mt-0.5 size-3.5 shrink-0" />
+                  <span>
+                    Ideogram 4.6 dev 为门控权重，首次使用需先在 Hugging Face 同意协议并在
+                    Colab Cell 1 配置 <code className="font-mono">HF_TOKEN</code>。
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
@@ -1015,20 +1114,28 @@ export function TelaImageTab({
             />
           )}
 
-          {isIdeogram ? (
+          {supportsRefEditing ? (
             <PromptMentionTextarea
               id="tela-image-prompt-ideogram"
               label={
                 hasRefs
-                  ? "编辑指令（输入 @ 引用素材或历史图片，支持 <Picture 1..4>，文字请用双引号括起）"
-                  : "画面与文字排版描述（输入 @ 可引用历史图片进入修图，文字请用双引号括起）"
+                  ? isIdeogram
+                    ? "编辑指令（输入 @ 引用素材或历史图片，支持 <Picture 1..4>，文字请用双引号括起）"
+                    : "无遮罩编辑指令（输入 @ 引用历史生成图，直接描述需要修改或融合的内容）"
+                  : isIdeogram
+                    ? "画面与文字排版描述（输入 @ 可引用历史图片进入修图，文字请用双引号括起）"
+                    : "画面描述或修图指令（输入 @ 可直接引用历史图片进入多图编辑）"
               }
               value={draft.prompt}
               onChange={(next) => onChange({ ...draft, prompt: next })}
               placeholder={
                 hasRefs
-                  ? '例如：将 <Picture 1> 中人物的外套改为焦糖色羊绒大衣，背景保持不变，右下角加上白色衬线字 "AUTUMN 2026"…'
-                  : '例如：极简咖啡馆复古海报，居中粗体无衬线文字 "MORNING ROAST"，暖木质感与自然窗光…（输入 @ 可引用历史图片）'
+                  ? isIdeogram
+                    ? '例如：将 <Picture 1> 中人物的外套改为焦糖色羊绒大衣，背景保持不变，右下角加上白色衬线字 "AUTUMN 2026"…'
+                    : "例如：把第一张参考图中的人物换上深海军蓝羊毛大衣，置于黄昏雨后的东京街头，保持人物五官与自然光影一致…"
+                  : isFlux3
+                    ? "例如：电影级自然光摄影，透明棱纹玻璃杯里的冰抹茶拿铁放在阳光洒满的洞石桌面上，浅景深，85mm 镜头…（输入 @ 引用历史图片进入修图）"
+                    : '例如：极简咖啡馆复古海报，居中粗体无衬线文字 "MORNING ROAST"，暖木质感与自然窗光…（输入 @ 可引用历史图片）'
               }
               rows={6}
               headerAction={enhanceAction}
@@ -1036,7 +1143,7 @@ export function TelaImageTab({
               uploadedItems={ideogramUploadedMentions}
               cachedItems={cachedImageMentions}
               onSelectCached={onSelectCachedForIdeogram}
-              enableTagHighlight
+              enableTagHighlight={isIdeogram}
             />
           ) : (
             <div className="space-y-1.5">
@@ -1095,7 +1202,7 @@ export function TelaImageTab({
                 ? IDEOGRAM_RESOLUTION_OPTIONS
                 : undefined
             }
-            disabled={isIdeogram && matchRefSize && hasRefs}
+            disabled={supportsRefEditing && matchRefSize && hasRefs}
             disabledHint="已开启「跟随首图尺寸」，将自动匹配第 1 张参考图的分辨率输出。"
             onChange={(w, h) => onChange({ ...draft, width: w, height: h })}
           />
@@ -1168,7 +1275,7 @@ export function TelaImageTab({
                 autoValue={isIdeogram ? 12 : defaultDiffusersSteps}
                 autoLabel={`自动 (${isIdeogram ? 12 : defaultDiffusersSteps})`}
                 min={4}
-                max={isIdeogram ? 24 : 16}
+                max={isIdeogram ? 24 : supportsRefEditing ? 50 : 16}
                 step={1}
                 snapStep
                 onChange={(nextSteps) =>

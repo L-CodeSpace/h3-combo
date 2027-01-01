@@ -50,8 +50,10 @@ _DEFAULT_INFER_S: dict[str, float] = {
     "h3_image_1mp": 4.8,
     "h3_image_4mp": 18.0,
     "ideogram_1mp_12": 10.5,
-    "diffusers_z_image_1mp": 6.5,
-    "diffusers_krea2_1mp": 12.0,
+    "diffusers_z_image_1mp": 14.5,
+    "diffusers_krea2_1mp": 16.0,
+    "diffusers_qwen21_1mp": 14.0,
+    "diffusers_flux3_klein_1mp": 12.0,
     "video_dwd_480_3s": 25.0,
     "video_vae_480_5s": 58.0,
     "video_ref2va_480_3s": 68.0,
@@ -88,7 +90,7 @@ def recipe_affinity(recipe: Recipe, *, parked: bool = False) -> AffinityState:
                 process_group="diffusers",
                 backbone=recipe.model,
                 lora="",
-                parked=False,
+                parked=parked,
             )
         return AffinityState(
             process_group="h3",
@@ -296,6 +298,10 @@ class QueueTimingEstimator:
                 return "diffusers_z_image_1mp"
             if recipe.model == "krea-2-turbo":
                 return "diffusers_krea2_1mp"
+            if recipe.model == "qwen-image-2.1-turbo":
+                return "diffusers_qwen21_1mp"
+            if recipe.model == "flux-3-klein":
+                return "diffusers_flux3_klein_1mp"
             return "h3_image_4mp" if recipe.canvas == "min-4mp" else "h3_image_1mp"
         if recipe.model in (
             "tela-ref2va-int8",
@@ -337,7 +343,12 @@ class QueueTimingEstimator:
                     est += 18.0
             elif is_diffusers_image_model(recipe.model):
                 steps = int(payload.get("steps") or recipe.steps)
-                ref_steps = 9.0 if recipe.model == "z-image-turbo" else 8.0
+                ref_steps = {
+                    "z-image-turbo": 9.0,
+                    "krea-2-turbo": 8.0,
+                    "qwen-image-2.1-turbo": 8.0,
+                    "flux-3-klein": 16.0,
+                }.get(recipe.model, 8.0)
                 scale = (pixels / (1024 * 1024)) ** 0.75 * (steps / ref_steps)
                 est = max(3.0, base * max(0.45, scale))
             else:

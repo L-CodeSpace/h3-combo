@@ -68,6 +68,21 @@ def _derive_target_model(ctx: PromptCallContext) -> str:
     explicit = ctx.target_model.strip()
     if explicit:
         return explicit
+    recipe_model = str((ctx.recipe or {}).get("model") or "")
+    if recipe_model == "qwen-image-2.1-turbo":
+        return (
+            "Qwen-Image-2.1-Turbo (bilingual Chinese/English typography & mask-free "
+            "multi-reference image editing)"
+        )
+    if recipe_model == "flux-3-klein":
+        return (
+            "FLUX 3 Image Klein (write a rich, detailed full-scene photographic caption "
+            "describing subject, lighting, camera, and edits directly)"
+        )
+    if recipe_model == "z-image-turbo":
+        return "Z-Image Turbo (6B distilled text-to-image)"
+    if recipe_model == "krea-2-turbo":
+        return "Krea-2 Turbo FP8 (12B distilled photorealistic text-to-image)"
     if ctx.feature_id == FeatureId.IMAGE_IDEOGRAM or ctx.mode == "image_edit":
         return "Ideogram 4.6 dev"
     if ctx.feature_id == FeatureId.IMAGE_T2I or ctx.mode == "image_t2i":
@@ -93,6 +108,24 @@ def _derive_scene_meta(ctx: PromptCallContext) -> tuple[str, str]:
     dur_short = f"{ctx.duration_sec}s" if ctx.duration_sec else "5s"
     audio_off = ctx.audio_mode == "none" or ctx.generate_audio is False
     audio_tag = "无声" if audio_off else "含立体声"
+
+    recipe_model = str((ctx.recipe or {}).get("model") or "")
+    if recipe_model in ("qwen-image-2.1-turbo", "flux-3-klein", "z-image-turbo", "krea-2-turbo"):
+        short_map = {
+            "qwen-image-2.1-turbo": "Qwen-Image 2.1",
+            "flux-3-klein": "FLUX 3 Klein",
+            "z-image-turbo": "Z-Image Turbo",
+            "krea-2-turbo": "Krea-2 Turbo",
+        }
+        name = short_map[recipe_model]
+        if ctx.ref_image_count > 0:
+            return ("diffusers_edit", f"{name} 修图 · {ctx.ref_image_count}张参考图")
+        suffix = (
+            f" · {ctx.width}x{ctx.height} ({_format_aspect_ratio(ctx.width, ctx.height)})"
+            if ctx.width and ctx.height and ctx.width > 0 and ctx.height > 0
+            else ""
+        )
+        return ("diffusers_t2i", f"{name} 生图{suffix}")
 
     if fid == FeatureId.IMAGE_IDEOGRAM or ctx.mode == "image_edit":
         if ctx.ref_image_count > 0:

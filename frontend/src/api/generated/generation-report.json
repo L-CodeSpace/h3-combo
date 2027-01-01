@@ -3,7 +3,7 @@
   "version": "3.0.0",
   "openapi": "3.1.0",
   "title": "H3-Combo：纯 Tela 原生视频与图像创作引擎",
-  "apiVersion": "0.13.0",
+  "apiVersion": "0.14.0",
   "operations": 51,
   "schemas": 74,
   "componentResponses": 0,

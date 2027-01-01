@@ -14,6 +14,7 @@
 1. **Image Generation (`POST /jobs/image/tela`, batch `count: 1..10`)**
    - `tela-image` (MiniMax H3-Image INT8, default) & `tela-image-w4a8` (MiniMax H3-Image INT4, 10.97 GiB — enables 3-model concurrent hot-park in 53 GB RAM): up to 16.82 MP (width/height multiples of 32), fixed 6 steps, `variation_strength: 0..100` (default `100`: fresh random `variation_seed` per request; set `0` for strict `seed` reproducibility; `1..99` SLERP on L4 SM89).
    - `ideogram-4.6` (Ideogram 4.6 dev): typography & 1..4 reference image editing (`reference_asset_ids`, `match_ref_size`, `steps: 4..24`, width/height multiples of 16).
+   - `qwen-image-2.1-turbo` (`SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256`, 10.74 GiB, ungated, default 8 steps) & `flux-3-klein` (`OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit`, 6.19 GiB, ungated, default 16 steps): lightweight SDNQ 4-bit Diffusers models supporting **text-to-image + 1..8 mask-free reference image editing** (`reference_asset_ids`, `match_ref_size`, `steps: 4..50`, `512..2048` px multiples of 16), with **in-RAM CPU hot-park pool** (`~2–3s` bidirectional switch between each other and lightweight Tela W4A8 video models in 53 GiB RAM).
    - `z-image-turbo` (`Tongyi-MAI/Z-Image-Turbo`, 6B, Apache 2.0, ungated, default 9 steps) & `krea-2-turbo` (`kavi-labs/Krea-2-Turbo-Diffusers-FP8`, 12B TorchAO FP8 W8A8, ungated, default 8 steps): executed in an on-demand isolated PyTorch/Diffusers subprocess (`512..2048` px multiples of 16, `steps: 4..16`, auto-parks Tela VRAM before launch and exits on switch/idle for 100% OS VRAM reclamation).
    - Optional transparent PNG cutout (zero-PyTorch ONNX Runtime, async GPU/CPU pipeline overlap during batch generation + auto-park CUDA acceleration for idle batch matting): set `remove_background: true` and `matting_model: "ben2" | "birefnet"` (keeps original PNG + outputs `output_transparent.png`).
 2. **Video Generation (`POST /jobs/video/tela`, batch `count: 1..4`; `POST /jobs/batch-fl2va`, batch 1..10 images)**
@@ -95,7 +96,7 @@ POST /jobs/image/tela
 
 ## Operational Endpoints
 - `GET /tips.md` — full Markdown usage tips, L4 benchmarks, and underlying engineering rationale.
-- `GET /system/models` — list all 10 switchable models sorted by VRAM → RAM (hot-parked pool & Page Cache) → Hybrid → Disk → Not Downloaded, with `parked_pool_count`, `parked_pool_ram_gib`, `can_evict`, switch ETA, and live `prewarm` status.
+- `GET /system/models` — list all 12 switchable models (including `flux3_klein` & `qwen_image_21_turbo` lightweight 4-bit Diffusers slots) sorted by VRAM → RAM (hot-parked pool & Page Cache) → Hybrid → Disk → Not Downloaded, with `parked_pool_count`, `parked_pool_ram_gib`, `can_evict`, switch ETA, and live `prewarm` status.
 - `POST /system/models/{model_id}/prewarm` & `POST /system/models/prewarm/cancel` — manually preload a cached model into the RAM hot-park pool when GPU is idle (`warm_park`, with dual-hot preservation so an existing 20G model isn't evicted; returns `409` when GPU is busy).
 - `POST /system/models/{model_id}/evict` — release a single hot-parked model's host RAM & CUDA context from the standby pool.
 - `GET /system/queue` — inspect live affinity-ordered running & queued tasks (with privacy redaction and `can_cancel`).

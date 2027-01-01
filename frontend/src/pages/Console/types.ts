@@ -256,15 +256,25 @@ export interface ImageRecipe {
     | "tela-image-w4a8"
     | "ideogram-4.6"
     | "z-image-turbo"
-    | "krea-2-turbo";
+    | "krea-2-turbo"
+    | "qwen-image-2.1-turbo"
+    | "flux-3-klein";
   encoder:
     | "text-w4a8"
     | "qwen3vl-8b-int8"
     | "qwen3-4b"
-    | "qwen3vl-4b-fp8";
+    | "qwen3vl-4b-fp8"
+    | "qwen3vl-8b-sdnq4"
+    | "qwen3vl-4b-sdnq4";
   attention: "dense" | "spark";
   spectral: "off" | "on";
-  decoder: "h3-image-fp16" | "flux2-vae" | "z-image-vae" | "krea2-vae";
+  decoder:
+    | "h3-image-fp16"
+    | "flux2-vae"
+    | "z-image-vae"
+    | "krea2-vae"
+    | "qwen21-vae"
+    | "flux3-vae";
   canvas: "native" | "min-4mp";
   cleanup: "raw" | "flat";
   steps: number;
@@ -291,6 +301,8 @@ export interface RecipeCatalog {
   image_ideogram: ImageRecipe;
   image_z_image_turbo?: ImageRecipe;
   image_krea2_turbo?: ImageRecipe;
+  image_qwen_image_21_turbo?: ImageRecipe;
+  image_flux3_klein?: ImageRecipe;
   image_spark_min_pixels: number;
   image_fast_large_pixels: number;
   default_tela: VideoRecipe;

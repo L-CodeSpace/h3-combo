@@ -19,10 +19,20 @@ interface SwitchAnalysis {
 }
 
 function isDiffusersModelId(modelId: string): boolean {
-  return modelId === "z-image-turbo" || modelId === "krea-2-turbo";
+  return (
+    modelId === "z-image-turbo" ||
+    modelId === "krea-2-turbo" ||
+    modelId === "qwen-image-2.1-turbo" ||
+    modelId === "flux-3-klein"
+  );
+}
+
+function isSmallDiffusersModelId(modelId: string): boolean {
+  return modelId === "qwen-image-2.1-turbo" || modelId === "flux-3-klein";
 }
 
 function estimateBackboneEta(modelId: string, sampler?: string): string {
+  if (isSmallDiffusersModelId(modelId)) return "2–12 秒";
   if (isDiffusersModelId(modelId)) return "15–25 秒";
   if (modelId === "ideogram-4.6") return "30–35 秒";
   if (modelId === "tela-image-w4a8") return "20–35 秒";
@@ -67,12 +77,32 @@ function analyzeBackboneSwitch(
   if (resIsDiffusers || tgtIsDiffusers) {
     if (resident.model_id === target.modelId) return null;
     const eta = estimateBackboneEta(target.modelId, target.sampler);
+    if (
+      isSmallDiffusersModelId(resident.model_id) &&
+      isSmallDiffusersModelId(target.modelId)
+    ) {
+      return {
+        severity: "info",
+        title: `同内存池切换轻量模型：${resident.short_label} → ${target.shortLabel}`,
+        detail: `两个 4-bit 小模型共享 Diffusers 内存池，已载入后约 2–3 秒热切（首次约 ${eta}）`,
+        showQuickUseResident: true,
+      };
+    }
+    const tgtIsLightTela =
+      target.modelId === "tela-w4a8" ||
+      target.modelId === "tela-ref2va-w4a8" ||
+      target.modelId === "tela-viggle-swap-w4a8" ||
+      target.modelId === "tela-viggle-edit-w4a8" ||
+      target.modelId === "tela-image-w4a8" ||
+      target.modelId === "ideogram-4.6";
     return {
-      severity: "warning",
+      severity: isSmallDiffusersModelId(target.modelId) || (isSmallDiffusersModelId(resident.model_id) && tgtIsLightTela) ? "info" : "warning",
       title: `将跨引擎切换：${resident.short_label} → ${target.shortLabel}`,
       detail: tgtIsDiffusers
-        ? `自动热停泊 Tela 显存并拉起隔离 PyTorch/Diffusers 子进程，预计约 ${eta}`
-        : `将先关闭 Diffusers 子进程以 100% 归还显存，再恢复/载入 Tela（约 ${eta}）`,
+        ? `自动热停泊 Tela 显存并切入隔离 PyTorch/Diffusers 进程（${isSmallDiffusersModelId(target.modelId) ? "内存热停泊后约 2–3s 秒切" : `预计约 ${eta}`}）`
+        : isSmallDiffusersModelId(resident.model_id) && tgtIsLightTela
+          ? `轻量小模型将热停泊在主机内存（切回约 2–3s），再恢复/载入 Tela（约 ${eta}）`
+          : `将先关闭 Diffusers 子进程以 100% 归还显存，再恢复/载入 Tela（约 ${eta}）`,
       showQuickUseResident: true,
     };
   }
@@ -206,6 +236,10 @@ export function imageRecipeToSwitchTarget(
     shortLabel = "Z-Image Turbo";
   } else if (recipe.model === "krea-2-turbo") {
     shortLabel = "Krea-2 Turbo FP8";
+  } else if (recipe.model === "qwen-image-2.1-turbo") {
+    shortLabel = "Qwen-Image 2.1";
+  } else if (recipe.model === "flux-3-klein") {
+    shortLabel = "FLUX 3 Klein";
   }
   return {
     modelId: recipe.model,

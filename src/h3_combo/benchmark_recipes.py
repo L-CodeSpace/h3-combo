@@ -15,11 +15,24 @@ IMAGE_SPARK_MIN_PIXELS = 17 * 64 * 32 * 32
 IMAGE_FAST_LARGE_PIXELS = 12_288 * 32 * 32
 
 
-DIFFUSERS_IMAGE_MODELS: tuple[str, ...] = ("z-image-turbo", "krea-2-turbo")
+DIFFUSERS_IMAGE_MODELS: tuple[str, ...] = (
+    "z-image-turbo",
+    "krea-2-turbo",
+    "qwen-image-2.1-turbo",
+    "flux-3-klein",
+)
+DIFFUSERS_REF_EDIT_MODELS: tuple[str, ...] = (
+    "qwen-image-2.1-turbo",
+    "flux-3-klein",
+)
 
 
 def is_diffusers_image_model(model: str) -> bool:
     return model in DIFFUSERS_IMAGE_MODELS
+
+
+def diffusers_model_supports_references(model: str) -> bool:
+    return model in DIFFUSERS_REF_EDIT_MODELS
 
 
 class ImageRecipe(BaseModel):
@@ -31,14 +44,30 @@ class ImageRecipe(BaseModel):
         "ideogram-4.6",
         "z-image-turbo",
         "krea-2-turbo",
+        "qwen-image-2.1-turbo",
+        "flux-3-klein",
     ] = "tela-image"
-    encoder: Literal["text-w4a8", "qwen3vl-8b-int8", "qwen3-4b", "qwen3vl-4b-fp8"] = "text-w4a8"
+    encoder: Literal[
+        "text-w4a8",
+        "qwen3vl-8b-int8",
+        "qwen3-4b",
+        "qwen3vl-4b-fp8",
+        "qwen3vl-8b-sdnq4",
+        "qwen3vl-4b-sdnq4",
+    ] = "text-w4a8"
     attention: Literal["dense", "spark"] = "dense"
     spectral: Literal["off", "on"] = "off"
-    decoder: Literal["h3-image-fp16", "flux2-vae", "z-image-vae", "krea2-vae"] = "h3-image-fp16"
+    decoder: Literal[
+        "h3-image-fp16",
+        "flux2-vae",
+        "z-image-vae",
+        "krea2-vae",
+        "qwen21-vae",
+        "flux3-vae",
+    ] = "h3-image-fp16"
     canvas: Literal["native", "min-4mp"] = "native"
     cleanup: Literal["raw", "flat"] = "raw"
-    steps: int = Field(default=6, ge=4, le=24)
+    steps: int = Field(default=6, ge=4, le=50)
     snapback: Literal["on", "off"] = "on"
 
     @model_validator(mode="after")
@@ -74,6 +103,28 @@ class ImageRecipe(BaseModel):
                 raise ValueError("Krea-2 Turbo 仅支持按输出尺寸原生生成。")
             if not (4 <= self.steps <= 16):
                 raise ValueError("Krea-2 Turbo 推荐步数范围 4～16（默认 8 步）。")
+        elif self.model == "qwen-image-2.1-turbo":
+            if self.encoder != "qwen3vl-8b-sdnq4":
+                raise ValueError("Qwen-Image 2.1 Turbo 必须使用 Qwen3-VL 8B SDNQ 4-bit 编码器。")
+            if self.decoder != "qwen21-vae":
+                raise ValueError("Qwen-Image 2.1 Turbo 必须使用 Qwen-Image 2.1 Texture-Fix VAE。")
+            if self.attention != "dense" or self.spectral != "off":
+                raise ValueError("Qwen-Image 2.1 Turbo 不支持 Tela Spark/Spectral 选项。")
+            if self.canvas != "native" or self.cleanup != "raw":
+                raise ValueError("Qwen-Image 2.1 Turbo 仅支持按输出尺寸原生生成。")
+            if not (4 <= self.steps <= 50):
+                raise ValueError("Qwen-Image 2.1 步数范围 4～50（Turbo 默认 8 步）。")
+        elif self.model == "flux-3-klein":
+            if self.encoder != "qwen3vl-4b-sdnq4":
+                raise ValueError("FLUX 3 Image Klein 必须使用 Qwen3-VL 4B SDNQ 4-bit 编码器。")
+            if self.decoder != "flux3-vae":
+                raise ValueError("FLUX 3 Image Klein 必须使用 FLUX.3/2 32-ch VAE。")
+            if self.attention != "dense" or self.spectral != "off":
+                raise ValueError("FLUX 3 Image Klein 不支持 Tela Spark/Spectral 选项。")
+            if self.canvas != "native" or self.cleanup != "raw":
+                raise ValueError("FLUX 3 Image Klein 仅支持按输出尺寸原生生成。")
+            if not (4 <= self.steps <= 50):
+                raise ValueError("FLUX 3 Image Klein 步数范围 4～50（蒸馏默认 16 步）。")
         else:
             if self.encoder != "text-w4a8":
                 raise ValueError("H3-Image 仅支持 32B W4A8 文本编码器。")
@@ -91,6 +142,10 @@ class ImageRecipe(BaseModel):
             return f"Z-Image Turbo 6B (Diffusers) · {self.steps} 步"
         if self.model == "krea-2-turbo":
             return f"Krea-2 Turbo 12B FP8 (Diffusers) · {self.steps} 步"
+        if self.model == "qwen-image-2.1-turbo":
+            return f"Qwen-Image 2.1 Turbo 4-bit (Diffusers) · {self.steps} 步"
+        if self.model == "flux-3-klein":
+            return f"FLUX 3 Image Klein 4-bit (Diffusers) · {self.steps} 步"
         parts: list[str] = [self.model, self.encoder, self.attention, self.spectral, self.decoder]
         if self.canvas != "native":
             parts.append(self.canvas)
@@ -140,6 +195,28 @@ KREA2_TURBO_DEFAULT = ImageRecipe(
     steps=8,
     snapback="off",
 )
+QWEN_IMAGE_21_TURBO_DEFAULT = ImageRecipe(
+    model="qwen-image-2.1-turbo",
+    encoder="qwen3vl-8b-sdnq4",
+    attention="dense",
+    spectral="off",
+    decoder="qwen21-vae",
+    canvas="native",
+    cleanup="raw",
+    steps=8,
+    snapback="off",
+)
+FLUX3_KLEIN_DEFAULT = ImageRecipe(
+    model="flux-3-klein",
+    encoder="qwen3vl-4b-sdnq4",
+    attention="dense",
+    spectral="off",
+    decoder="flux3-vae",
+    canvas="native",
+    cleanup="raw",
+    steps=16,
+    snapback="off",
+)
 
 
 class VideoRecipe(BaseModel):
@@ -183,6 +260,8 @@ LABELS: dict[str, str] = {
     "ideogram-4.6": "Ideogram 4.6 INT8",
     "z-image-turbo": "Z-Image Turbo (Diffusers · 6B)",
     "krea-2-turbo": "Krea-2 Turbo FP8 (Diffusers · 12B)",
+    "qwen-image-2.1-turbo": "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 10.7G)",
+    "flux-3-klein": "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G)",
     "tela-int8": "Tela INT8",
     "tela-w4a8": "Tela W4A8",
     "tela-ref2va-int8": "Ref2VA INT8",
@@ -194,6 +273,8 @@ LABELS: dict[str, str] = {
     "qwen3vl-8b-int8": "Qwen3-VL 8B INT8",
     "qwen3-4b": "Qwen3-4B",
     "qwen3vl-4b-fp8": "Qwen3-VL 4B FP8",
+    "qwen3vl-8b-sdnq4": "Qwen3-VL 8B SDNQ 4-bit",
+    "qwen3vl-4b-sdnq4": "Qwen3-VL 4B SDNQ 4-bit",
     "piflow2": "π-H3 1.5 · 2 步",
     "piflow4": "π-H3 1.5 · 4 步",
     "anyflow4": "AnyFlow 2.0 · 4 步",
@@ -204,6 +285,8 @@ LABELS: dict[str, str] = {
     "flux2-vae": "Flux.2 32ch VAE",
     "z-image-vae": "Z-Image VAE",
     "krea2-vae": "Krea-2 VAE",
+    "qwen21-vae": "Qwen-Image 2.1 Texture-Fix VAE",
+    "flux3-vae": "FLUX.3 32ch VAE",
     "native": "按输出尺寸生成",
     "flat": "平坦区降噪",
     "raw": "关闭降噪",
@@ -437,6 +520,8 @@ class RecipeCatalog(BaseModel):
     image_ideogram: ImageRecipe = IDEOGRAM_DEFAULT
     image_z_image_turbo: ImageRecipe = Z_IMAGE_TURBO_DEFAULT
     image_krea2_turbo: ImageRecipe = KREA2_TURBO_DEFAULT
+    image_qwen_image_21_turbo: ImageRecipe = QWEN_IMAGE_21_TURBO_DEFAULT
+    image_flux3_klein: ImageRecipe = FLUX3_KLEIN_DEFAULT
     image_spark_min_pixels: int = IMAGE_SPARK_MIN_PIXELS
     image_fast_large_pixels: int = IMAGE_FAST_LARGE_PIXELS
     default_tela: VideoRecipe = DEFAULT_TELA
@@ -460,6 +545,8 @@ class RecipeCatalog(BaseModel):
         "Ideogram 4.6 dev (9.3B INT8)": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
         "Z-Image Turbo (6B · Apache 2.0)": "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo",
         "Krea-2 Turbo FP8 (12B · TorchAO 免 Token)": "https://huggingface.co/kavi-labs/Krea-2-Turbo-Diffusers-FP8",
+        "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 文生+多图编辑)": "https://huggingface.co/SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256",
+        "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G 文生+多图编辑)": "https://huggingface.co/OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit",
         "MiniMax-H3 INT4 (W4A8 全家桶)": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",
         "π-H3 1.5 (DWD & Video VAE)": "https://huggingface.co/Lakonik/pi-H3",
         "AnyFlow 2.0 (T2VA / Ref2VA)": "https://huggingface.co/sfumato-ai/AnyFlow2-H3-safetensors",

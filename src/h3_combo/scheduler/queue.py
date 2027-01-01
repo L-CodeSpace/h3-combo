@@ -401,29 +401,39 @@ class VramPriorityJobQueue:
     def release_idle_tela(
         self, *, mode: Literal["vram", "full"] = "vram"
     ) -> tuple[bool, bool, float]:
-        """释放空闲显存引擎：优先终止隔离 Diffusers 子进程，再热停泊或关闭 Tela 会话池。"""
+        """释放空闲显存引擎：vram 模式优先热停泊小模型/Tela；full 模式彻底释放显存与内存池。"""
         with self._lock:
             if self.tela_active or self._warm_park_active:
                 return False, False, 0.0
             diffusers_s = 0.0
             diffusers_released = False
+            diffusers_parked = False
             if self._diffusers.ready:
-                diffusers_s = self._diffusers.close()
-                diffusers_released = True
+                if (
+                    mode == "vram"
+                    and self._diffusers.active_in_vram
+                    and self._diffusers.can_park_active()
+                ):
+                    dp_ok, diffusers_s = self._diffusers.park()
+                    diffusers_released = True
+                    diffusers_parked = dp_ok
+                elif mode == "full" or self._diffusers.active_in_vram:
+                    diffusers_s = self._diffusers.close()
+                    diffusers_released = True
             has_any = bool(self._tela.key) or bool(self._tela.list_parked_slots())
             if not has_any:
-                return diffusers_released, False, diffusers_s
+                return diffusers_released, diffusers_parked, diffusers_s
             if mode == "vram":
                 if not self._tela.key:
-                    return diffusers_released, False, diffusers_s
+                    return diffusers_released, diffusers_parked, diffusers_s
                 parked, unload_s = self._tela.park()
                 if parked:
                     return True, True, round(unload_s + diffusers_s, 3)
                 # 若底层库不支持 tela_free_vram，则回退彻底释放
                 if not self._tela.ready:
-                    return True, False, round(unload_s + diffusers_s, 3)
+                    return True, diffusers_parked, round(unload_s + diffusers_s, 3)
                 full_s = self._tela.close()
-                return True, False, round(unload_s + full_s + diffusers_s, 3)
+                return True, diffusers_parked, round(unload_s + full_s + diffusers_s, 3)
             unload_s = self._tela.close()
             return True, False, round(unload_s + diffusers_s, 3)
 
@@ -914,22 +924,28 @@ class VramPriorityJobQueue:
             running_feature = running_rec.feature_id if running_rec is not None else None
             tela_active = self.tela_active
             running_tela = running_rec is not None and running_rec.tela_recipe is not None
-            diffusers_ready = self._diffusers.ready
+            diffusers_vram = self._diffusers.active_in_vram
+            diffusers_parked_list = self._diffusers.list_parked_models()
+            diffusers_any = diffusers_vram or bool(diffusers_parked_list)
             resident = (
                 True
-                if (running_tela or diffusers_ready)
+                if (running_tela or diffusers_any)
                 else (bool(self._tela.key) if tela_active else self._tela.ready)
             )
             parked = (
                 (not tela_active)
                 and (not running_tela)
-                and (not diffusers_ready)
-                and self._tela.parked
+                and (not diffusers_vram)
+                and (self._tela.parked or (not self._tela.ready and bool(diffusers_parked_list)))
             )
-            if diffusers_ready and not tela_active:
+            if diffusers_vram and not tela_active:
+                remaining = self._diffusers.idle_remaining_s
+            elif self._tela.ready and not tela_active:
+                remaining = self._tela.idle_remaining_s
+            elif diffusers_parked_list and not tela_active:
                 remaining = self._diffusers.idle_remaining_s
             else:
-                remaining = self._tela.idle_remaining_s if (resident and not tela_active) else None
+                remaining = None
             resident_model: ResidentModelInfo | None = None
             if running_tela and running_rec is not None and running_rec.tela_recipe is not None:
                 raw_mode = running_rec.payload.get("mode")
@@ -937,13 +953,15 @@ class VramPriorityJobQueue:
                     running_rec.tela_recipe,
                     raw_mode if isinstance(raw_mode, str) else None,
                 )
-            elif diffusers_ready and self._diffusers.active_recipe is not None:
+            elif diffusers_vram and self._diffusers.active_recipe is not None:
                 resident_model = _build_resident_model_info(self._diffusers.active_recipe, None)
-            elif resident and self._tela.active_recipe is not None:
+            elif self._tela.ready and self._tela.active_recipe is not None:
                 resident_model = _build_resident_model_info(
                     self._tela.active_recipe,
                     self._tela.active_video_mode,
                 )
+            elif diffusers_parked_list:
+                resident_model = _build_resident_model_info(diffusers_parked_list[-1].recipe, None)
             est_total_rem: float | None = None
             if running_rec is not None or self._pending_ids:
                 _, est_total_rem = self._simulate_queue_locked()
@@ -969,12 +987,19 @@ class VramPriorityJobQueue:
             )
             tela_active = self.tela_active
             running_tela = running_rec is not None and running_rec.tela_recipe is not None
+            diffusers_vram = self._diffusers.active_in_vram
+            diffusers_parked = self._diffusers.list_parked_models()
             resident = (
                 True
-                if running_tela
+                if (running_tela or diffusers_vram)
                 else (bool(self._tela.key) if tela_active else self._tela.ready)
             )
-            parked = (not tela_active) and (not running_tela) and self._tela.parked
+            parked = (
+                (not tela_active)
+                and (not running_tela)
+                and (not diffusers_vram)
+                and self._tela.parked
+            )
             active_recipe: VideoRecipe | ImageRecipe | None = None
             active_vmode: Literal["t2v", "fl2va", "ref2va", "remake"] | None = None
             short_label: str | None = None
@@ -985,7 +1010,7 @@ class VramPriorityJobQueue:
                     raw_mode if raw_mode in ("t2v", "fl2va", "ref2va", "remake") else None
                 )
                 short_label = _build_resident_model_info(active_recipe, active_vmode).short_label
-            elif self._diffusers.ready and self._diffusers.active_recipe is not None:
+            elif diffusers_vram and self._diffusers.active_recipe is not None:
                 active_recipe = self._diffusers.active_recipe
                 short_label = _build_resident_model_info(active_recipe, None).short_label
             elif resident and self._tela.active_recipe is not None:
@@ -1006,6 +1031,8 @@ class VramPriorityJobQueue:
             tela_parked=parked,
             estimator=estimator,
             parked_slots=parked_slots,
+            diffusers_parked=diffusers_parked,
+            diffusers_repo_resolver=self._diffusers.resolve_repo_id,
             prewarm_status=warm_status,
             mock=is_mock,
         )
@@ -1028,7 +1055,10 @@ class VramPriorityJobQueue:
                 raise ValueError(f"{matched.short_label} 当前已在显存中，无需预载到内存。")
             if matched.is_parked_ram:
                 raise ValueError(f"{matched.short_label} 已完整热停泊在主机内存中，无需重复预载。")
-            if matched.missing_gib > 0.01:
+            is_diffusers_slot = isinstance(slot.recipe, ImageRecipe) and is_diffusers_image_model(
+                slot.recipe.model
+            )
+            if (not is_diffusers_slot) and matched.missing_gib > 0.01:
                 raise ValueError(
                     f"{matched.short_label} 本地磁盘缺失 {matched.missing_gib:.1f} GiB 权重，"
                     "请先在顶部「权重预下载」中拉取到本地。"
@@ -1098,10 +1128,18 @@ class VramPriorityJobQueue:
         return self.get_model_residency()
 
     def evict_parked_model(self, model_id: str) -> ModelResidencyResponse:
-        """手动释放热停泊池中指定模型的主机内存与 CUDA 上下文。"""
+        """手动释放热停泊池中指定模型的主机内存与 CUDA 上下文（支持 Tela 与小模型池）。"""
         slot = resolve_model_slot(model_id)
         if slot is None:
             raise KeyError(f"未知模型槽位：{model_id}")
+        if isinstance(slot.recipe, ImageRecipe) and is_diffusers_image_model(slot.recipe.model):
+            evicted, unload_s = self._diffusers.evict(slot.recipe.model)
+            if not evicted:
+                raise ValueError(f"{slot.short_label} 当前不在内存热停泊池中，无需卸载。")
+            logger.info(
+                "用户手动释放 Diffusers 热停泊模型 %s（耗时 %.3fs）", slot.short_label, unload_s
+            )
+            return self.get_model_residency()
         with self._lock:
             evicted, unload_s = self._tela.evict_slot(pool_slot_key(slot.recipe))
             if not evicted:
@@ -1264,7 +1302,7 @@ class VramPriorityJobQueue:
                         del self._subscribers[job_id]
 
     def _current_resident_affinity_locked(self) -> AffinityState | None:
-        if self._diffusers.ready and self._diffusers.active_recipe is not None:
+        if self._diffusers.active_in_vram and self._diffusers.active_recipe is not None:
             return recipe_affinity(self._diffusers.active_recipe, parked=False)
         if self._tela.ready and self._tela.active_recipe is not None:
             return recipe_affinity(self._tela.active_recipe, parked=self._tela.parked)
@@ -1273,9 +1311,14 @@ class VramPriorityJobQueue:
         return None
 
     def _current_parked_affinities_locked(self) -> list[AffinityState]:
-        return [
+        affs = [
             recipe_affinity(info.recipe, parked=True) for info in self._tela.list_parked_slots()
         ]
+        affs.extend(
+            recipe_affinity(info.recipe, parked=True)
+            for info in self._diffusers.list_parked_models()
+        )
+        return affs
 
     def _recipe_hotness(self, recipe: VideoRecipe | ImageRecipe) -> float:
         """返回配方在 Linux Page Cache 中的热度 (0~1)；非 Linux 或 Mock 回退最近使用时间衰减。"""
@@ -1816,17 +1859,27 @@ class VramPriorityJobQueue:
         try:
             if is_diffusers:
                 assert isinstance(recipe, ImageRecipe)
-                # 1. 启动 Diffusers 前先热停泊 Tela 释放显存；主机内存不足时清停泊池防 OOM
+                # 1. 启动 Diffusers 前先热停泊 Tela 释放显存；内存充裕时保留 Tela 停泊池
                 if self._tela.key:
                     notify("正在热停泊 Tela 显存以让位给 Diffusers 隔离进程…", 0.02, 0)
                     parked_ok, _ = self._tela.park()
                     if not parked_ok and self._tela.ready:
                         self._tela.close()
                 spec = DIFFUSERS_MODEL_SPECS.get(recipe.model)
-                need_ram_gib = spec.estimated_ram_gib if spec is not None else 20.0
+                already_warm = (
+                    self._diffusers.active_model == recipe.model
+                    or self._diffusers.is_model_parked(recipe.model)
+                )
+                need_ram_gib = (
+                    0.0
+                    if already_warm
+                    else ((spec.estimated_ram_gib if spec is not None else 20.0) + 4.0)
+                )
                 avail_ram_gib = psutil.virtual_memory().available / (1024**3)
-                if avail_ram_gib < need_ram_gib and (
-                    self._tela.ready or self._tela.list_parked_slots()
+                if (
+                    need_ram_gib > 0.0
+                    and avail_ram_gib < need_ram_gib
+                    and (self._tela.ready or self._tela.list_parked_slots())
                 ):
                     notify(
                         f"主机可用内存 {avail_ram_gib:.1f} GiB 偏紧，先释放 Tela 停泊池以防 OOM…",
@@ -1845,12 +1898,33 @@ class VramPriorityJobQueue:
                     steps=int(steps_override) if steps_override is not None else None,
                     variation_seed=rec.payload.get("variation_seed"),
                     variation_strength=int(rec.payload.get("variation_strength", 0)),
+                    reference_paths=ref_paths,
                 )
             else:
-                # 切回纯 Tela 前彻底关闭 Diffusers 子进程，由 OS 100% 归还 CUDA Context 与显存
+                # 切回纯 Tela：轻量 W4A8/Ideogram 优先将小模型热停泊到 CPU RAM（2~3s 切回），
+                # 重型 INT8 视频或大体积 Diffusers 则彻底退出子进程 100% 归还 CUDA Context 防 OOM。
+                lightweight_tela = recipe.model in (
+                    "tela-w4a8",
+                    "tela-ref2va-w4a8",
+                    "tela-viggle-swap-w4a8",
+                    "tela-viggle-edit-w4a8",
+                    "tela-image-w4a8",
+                    "ideogram-4.6",
+                )
                 if self._diffusers.ready:
-                    notify("正在关闭 Diffusers 隔离进程以 100% 归还显存给 Tela…", 0.02, 0)
-                    self._diffusers.close()
+                    if lightweight_tela and self._diffusers.can_park_active():
+                        if self._diffusers.active_in_vram:
+                            notify(
+                                "正在将轻量 Diffusers 模型热停泊至主机内存（保留 2~3s 秒切）…",
+                                0.02,
+                                0,
+                            )
+                            parked_ok, _ = self._diffusers.park()
+                            if not parked_ok:
+                                self._diffusers.close()
+                    else:
+                        notify("正在关闭 Diffusers 隔离进程以 100% 归还显存给 Tela…", 0.02, 0)
+                        self._diffusers.close()
                 metrics = self._tela.generate(
                     recipe,
                     size,
@@ -1956,19 +2030,33 @@ class VramPriorityJobQueue:
                     }
 
         try:
-            res = self._tela.warm_park(
-                recipe,
-                self._warm_park_cancel,
-                _notify,
-                video_mode=video_mode,
-            )
-            with self._lock:
-                done_msg = (
-                    f"{label} 已双热预载入显存（原模型保留在内存热停泊，耗时 "
-                    f"{res.get('total_s', 0.0)}s，双向 3～6s 秒切）"
-                    if res.get("kept_in_vram")
-                    else f"{label} 已热停泊入内存池（耗时 {res.get('total_s', 0.0)}s，切换约 6s）"
+            if isinstance(recipe, ImageRecipe) and is_diffusers_image_model(recipe.model):
+                res = self._diffusers.warm_park(
+                    recipe,
+                    self._warm_park_cancel,
+                    lambda msg, frac, _step: _notify(msg, frac, None, None),
                 )
+            else:
+                res = self._tela.warm_park(
+                    recipe,
+                    self._warm_park_cancel,
+                    _notify,
+                    video_mode=video_mode,
+                )
+            with self._lock:
+                total_s = res.get("total_s", 0.0)
+                is_diff_slot = isinstance(recipe, ImageRecipe) and is_diffusers_image_model(
+                    recipe.model
+                )
+                if res.get("kept_in_vram"):
+                    done_msg = (
+                        f"{label} 已双热预载入显存（原模型保留在内存热停泊，"
+                        f"耗时 {total_s}s，双向 3～6s 秒切）"
+                    )
+                elif is_diff_slot:
+                    done_msg = f"{label} 已热停泊入主机内存池（耗时 {total_s}s，切换约 2～3s）"
+                else:
+                    done_msg = f"{label} 已热停泊入内存池（耗时 {total_s}s，切换约 6s）"
                 self._warm_park_status = {
                     "active": False,
                     "source": "manual",

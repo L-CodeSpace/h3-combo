@@ -2,7 +2,7 @@
 // 运行时协议适配器：负责路径段编码、Query/Querystring 序列化、Multipart/Urlencoded 报文构造
 // 与多服务器变量展开；响应读取、错误解包及业务鉴权由消费项目自主控制。
 import type { Options, ResponsePromise } from 'ky';
-import { apiClient, apiConfig } from '../client';
+import { apiClient, apiConfig } from '../client.js';
 
 type FieldPlan = Readonly<{
   kind: string;
