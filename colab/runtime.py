@@ -11,9 +11,11 @@ import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 UV_RUN = ["uv", "run", "--locked", "--extra", "colab"]
@@ -64,12 +66,45 @@ def _write_tunnel_state(
 
 def _stop(proc: subprocess.Popen[bytes] | None) -> None:
     if proc is not None and proc.poll() is None:
-        # 每次启动都新建会话，仅结束本 Notebook 拥有的 uv 和子进程。
-        if hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGTERM)
-        else:
-            proc.terminate()
-        proc.wait(timeout=30)
+        # 每次启动都新建会话，仅结束本 Notebook 拥有的 uv 和子进程；超时则升级 SIGKILL 强杀。
+        with contextlib.suppress(ProcessLookupError, OSError):
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                if hasattr(os, "killpg"):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+
+
+def _run_logged(cmd: list[str], *, cwd: Path, echo_on_success: bool = False) -> None:
+    """在 Notebook 单元格中可见地输出子进程错误或检查摘要（避免 stderr 被吞掉）。"""
+    proc = subprocess.run(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc is None:
+        return
+    out = (proc.stdout or "").strip()
+    if proc.returncode != 0:
+        if out:
+            print(out[-4000:])
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=out)
+    if echo_on_success and out:
+        print(out)
 
 
 class ColabRuntime:
@@ -97,17 +132,31 @@ class ColabRuntime:
         return (Path(self.control.name) / "active").resolve(strict=True)
 
     def prepare(self) -> None:
-        subprocess.run(["uv", "sync", "--locked", "--extra", "colab"], cwd=ROOT, check=True)
-        subprocess.run([*UV_RUN, "python", "-m", "h3_combo.colab"], cwd=ROOT, check=True)
+        _run_logged(["uv", "sync", "--locked", "--extra", "colab"], cwd=ROOT)
+        _run_logged(
+            [*UV_RUN, "python", "-m", "h3_combo.colab"],
+            cwd=ROOT,
+            echo_on_success=True,
+        )
 
     def stop(self, *, keep_tunnel: bool = False) -> None:
         if self.server and self.server.poll() is None:
             url = f"http://127.0.0.1:{self.port}/system/status"
-            with urllib.request.urlopen(url, timeout=5) as response:
-                status = json.load(response)
-            queue = status["queue"]
-            if queue["running_feature"] or queue["total_queued"]:
-                raise RuntimeError("服务正在处理任务，请等待空闲后再更新或重启。")
+            status: dict[str, Any] | None = None
+            try:
+                with urllib.request.urlopen(url, timeout=5) as response:
+                    parsed = json.load(response)
+                    if isinstance(parsed, dict):
+                        status = parsed
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                # 旧服务挂起或不可达时绝不阻断重跑 Cell 2/3，直接清理旧进程以便自动恢复。
+                print(f"旧服务无响应（{type(exc).__name__}），将强制终止并清理旧进程…")
+            if status is not None:
+                queue = status.get("queue")
+                if isinstance(queue, dict) and (
+                    queue.get("running_feature") or queue.get("total_queued")
+                ):
+                    raise RuntimeError("服务正在处理任务，请等待空闲后再更新或重启。")
         if not keep_tunnel:
             had_tunnel = self.tunnel is not None or bool(self.public_url)
             _stop(self.tunnel)
@@ -165,7 +214,7 @@ class ColabRuntime:
         print(self.server_log.read_text(encoding="utf-8", errors="replace")[-2000:])
         raise RuntimeError(f"服务启动失败或超时，请检查 {self.server_log}")
 
-    def open_tunnel(self, port: int, provider: str) -> str:
+    def open_tunnel(self, port: int, provider: str, *_legacy_args: Any) -> str:
         ui = importlib.import_module("IPython.display")
         _stop(self.tunnel)
         if provider == "colab_proxy":

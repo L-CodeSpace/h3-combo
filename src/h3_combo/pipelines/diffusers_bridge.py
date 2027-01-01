@@ -78,6 +78,33 @@ def default_worker_script() -> Path:
     return candidate
 
 
+def _terminate_proc(proc: subprocess.Popen[str] | None) -> float:
+    """无锁安全终止 Diffusers 子进程，由操作系统 100% 回收 CUDA Context 与显存。"""
+    if proc is None:
+        return 0.0
+    t0 = time.perf_counter()
+    if proc.poll() is None:
+        with contextlib.suppress(OSError, ValueError):
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
+                proc.stdin.flush()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=3.0)
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
+    return round(time.perf_counter() - t0, 3)
+
+
 def _probe_python_cuda_torch(python_exe: str, timeout: float = 15.0) -> tuple[bool, str]:
     """探测目标 Python 解释器是否具备可用 PyTorch（优先 CUDA）。"""
     try:
@@ -360,11 +387,19 @@ class DiffusersSubprocessSession:
             raise RuntimeError(f"Diffusers 依赖引导后校验失败：{tail}")
         self._bootstrapped_models.add(model_id)
 
-    def _spawn_worker_locked(self, python_exe: str) -> None:
+    def _spawn_worker(
+        self, python_exe: str
+    ) -> tuple[
+        subprocess.Popen[str],
+        std_queue.Queue[dict[str, Any] | None],
+        threading.Thread,
+        threading.Thread,
+    ]:
+        """无锁拉起隔离 Diffusers 子进程并等待 ready 握手（避免阻塞队列/状态轮询锁）。"""
         if not self._worker_script.is_file():
             raise RuntimeError(f"缺少 Diffusers Worker 脚本：{self._worker_script}")
 
-        self._event_queue = std_queue.Queue()
+        eq: std_queue.Queue[dict[str, Any] | None] = std_queue.Queue()
         proc = subprocess.Popen(
             [python_exe, str(self._worker_script)],
             stdin=subprocess.PIPE,
@@ -375,8 +410,6 @@ class DiffusersSubprocessSession:
             bufsize=1,
             env=self._build_env(),
         )
-        self._proc = proc
-        eq = self._event_queue
 
         def _read_stdout() -> None:
             assert proc.stdout is not None
@@ -399,72 +432,50 @@ class DiffusersSubprocessSession:
                 if line:
                     logger.info("[diffusers-worker] %s", line[:300])
 
-        self._reader_thread = threading.Thread(
-            target=_read_stdout, name="diffusers-stdout", daemon=True
-        )
-        self._stderr_thread = threading.Thread(
-            target=_read_stderr, name="diffusers-stderr", daemon=True
-        )
-        self._reader_thread.start()
-        self._stderr_thread.start()
+        reader_thread = threading.Thread(target=_read_stdout, name="diffusers-stdout", daemon=True)
+        stderr_thread = threading.Thread(target=_read_stderr, name="diffusers-stderr", daemon=True)
+        reader_thread.start()
+        stderr_thread.start()
 
         try:
             first = eq.get(timeout=45.0)
         except std_queue.Empty as exc:
-            self._terminate_locked()
+            _terminate_proc(proc)
             raise RuntimeError("Diffusers 子进程启动超时。") from exc
         if first is None or first.get("event") != "ready":
-            self._terminate_locked()
+            _terminate_proc(proc)
             raise RuntimeError(f"Diffusers 子进程启动失败：{first}")
+        return proc, eq, reader_thread, stderr_thread
 
-    def _terminate_locked(self) -> float:
+    def _detach_locked(self) -> subprocess.Popen[str] | None:
         proc = self._proc
         self._proc = None
         self._active_recipe = None
         self._active_model = None
-        if proc is None:
-            return 0.0
-        t0 = time.perf_counter()
-        if proc.poll() is None:
-            with contextlib.suppress(OSError, ValueError):
-                if proc.stdin and not proc.stdin.closed:
-                    proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
-                    proc.stdin.flush()
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=3.0)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()
-        return round(time.perf_counter() - t0, 3)
+        return proc
 
     def close(self) -> float:
         """立即结束 Diffusers 子进程，由操作系统 100% 回收 CUDA Context 与显存。"""
         with self._lock:
-            return self._terminate_locked()
+            proc = self._detach_locked()
+        return _terminate_proc(proc)
 
     def expire(self) -> bool:
         """空闲超时后自动关闭子进程，归还显存与主机内存。"""
+        proc_to_stop: subprocess.Popen[str] | None = None
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
-                self._proc = None
-                self._active_recipe = None
-                self._active_model = None
+                self._detach_locked()
                 return False
             if self._idle_s <= 0:
                 return False
             if (time.monotonic() - self._last_used) >= self._idle_s:
                 logger.info("Diffusers 子进程空闲超过 %ss，自动关闭以归还显存。", self._idle_s)
-                self._terminate_locked()
-                return True
-            return False
+                proc_to_stop = self._detach_locked()
+        if proc_to_stop is not None:
+            _terminate_proc(proc_to_stop)
+            return True
+        return False
 
     def generate(
         self,
@@ -496,40 +507,66 @@ class DiffusersSubprocessSession:
         python_exe = self.resolve_python()
         self._ensure_dependencies(python_exe, model_id, notify)
 
+        # 仅在微秒级状态交换期间持锁；绝不在持锁状态下调用 notify()、等待子进程或终止进程，
+        # 彻底杜绝与 VramPriorityJobQueue._lock 之间的 AB-BA 死锁及状态轮询阻塞。
+        old_proc: subprocess.Popen[str] | None = None
+        proc: subprocess.Popen[str] | None = None
+        eq: std_queue.Queue[dict[str, Any] | None] | None = None
         with self._lock:
-            # 切换模型时直接重启子进程，确保旧模型显存与内存 100% 清零
-            if self._proc is not None and (
-                self._proc.poll() is not None or self._active_model != model_id
+            if (
+                self._proc is not None
+                and self._proc.poll() is None
+                and self._active_model == model_id
             ):
-                self._terminate_locked()
-            if self._proc is None:
-                notify(
-                    f"正在拉起隔离 PyTorch 子进程"
-                    f"（{DIFFUSERS_MODEL_SPECS[model_id].display_name}）…",
-                    0.05,
-                    0,
-                )
-                self._spawn_worker_locked(python_exe)
-            proc = self._proc
-            eq = self._event_queue
-            assert proc is not None and proc.stdin is not None
-            self._active_recipe = recipe
-            self._active_model = model_id
-            self._last_used = time.monotonic()
+                proc = self._proc
+                eq = self._event_queue
+                self._active_recipe = recipe
+                self._last_used = time.monotonic()
+            else:
+                old_proc = self._detach_locked()
 
-            req = {
-                "cmd": "generate",
-                "model": model_id,
-                "repo_id": repo_id,
-                "prompt": prompt,
-                "width": int(size[0]),
-                "height": int(size[1]),
-                "steps": eff_steps,
-                "seed": eff_seed,
-                "output": str(output),
-            }
+        if old_proc is not None:
+            _terminate_proc(old_proc)
+
+        if proc is None or eq is None:
+            notify(
+                f"正在拉起隔离 PyTorch 子进程（{DIFFUSERS_MODEL_SPECS[model_id].display_name}）…",
+                0.05,
+                0,
+            )
+            new_proc, new_eq, reader_thread, stderr_thread = self._spawn_worker(python_exe)
+            if cancel.is_set():
+                _terminate_proc(new_proc)
+                raise InterruptedError("任务已取消")
+            with self._lock:
+                self._proc = new_proc
+                self._event_queue = new_eq
+                self._reader_thread = reader_thread
+                self._stderr_thread = stderr_thread
+                self._active_recipe = recipe
+                self._active_model = model_id
+                self._last_used = time.monotonic()
+            proc = new_proc
+            eq = new_eq
+
+        assert proc.stdin is not None
+        req = {
+            "cmd": "generate",
+            "model": model_id,
+            "repo_id": repo_id,
+            "prompt": prompt,
+            "width": int(size[0]),
+            "height": int(size[1]),
+            "steps": eff_steps,
+            "seed": eff_seed,
+            "output": str(output),
+        }
+        try:
             proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
             proc.stdin.flush()
+        except OSError as exc:
+            self.close()
+            raise RuntimeError(f"向 Diffusers 子进程写入请求失败：{exc}") from exc
 
         # 循环读取子进程进度帧，同时响应用户取消信号
         while True:
@@ -540,16 +577,13 @@ class DiffusersSubprocessSession:
                 msg = eq.get(timeout=0.15)
             except std_queue.Empty:
                 if proc.poll() is not None:
-                    with self._lock:
-                        self._terminate_locked()
-                    raise RuntimeError(
-                        f"Diffusers 子进程异常退出（code={proc.returncode}）"
-                    ) from None
+                    exit_code = proc.returncode
+                    self.close()
+                    raise RuntimeError(f"Diffusers 子进程异常退出（code={exit_code}）") from None
                 continue
 
             if msg is None:
-                with self._lock:
-                    self._terminate_locked()
+                self.close()
                 raise RuntimeError("Diffusers 子进程连接意外断开。")
 
             event = msg.get("event")

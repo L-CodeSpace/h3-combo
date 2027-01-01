@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import json
 import os
 import sys
@@ -16,8 +17,14 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-# 将所有非协议日志定向到 stderr，确保 stdout 严格只输出单行 JSON 协议帧。
-_PROTO_OUT = sys.stdout
+# 将 Python stdout 与底层 fd 1 均定向到 stderr，确保独立协议通道严格只输出单行 JSON 帧，
+# 避免 C++/CUDA/HuggingFace 扩展直接写入 fd 1 污染 NDJSON 协议。
+try:
+    _PROTO_FD = os.dup(1)
+    os.dup2(2, 1)
+    _PROTO_OUT = os.fdopen(_PROTO_FD, "w", encoding="utf-8", buffering=1)
+except OSError:
+    _PROTO_OUT = sys.stdout
 sys.stdout = sys.stderr
 
 
@@ -208,11 +215,18 @@ class _WorkerState:
             "width": width,
             "height": height,
             "num_inference_steps": steps,
-            "guidance_scale": 0.0,
             "generator": generator,
-            "callback_on_step_end": _on_step_end,
-            "callback_on_step_end_tensor_inputs": [],
         }
+        try:
+            call_params = inspect.signature(self.pipe.__call__).parameters
+        except (TypeError, ValueError):
+            call_params = {}
+        if not call_params or "guidance_scale" in call_params:
+            call_kwargs["guidance_scale"] = 0.0
+        if not call_params or "callback_on_step_end" in call_params:
+            call_kwargs["callback_on_step_end"] = _on_step_end
+        if not call_params or "callback_on_step_end_tensor_inputs" in call_params:
+            call_kwargs["callback_on_step_end_tensor_inputs"] = []
 
         with torch.inference_mode():
             result = self.pipe(**call_kwargs)
