@@ -23,7 +23,9 @@ import io
 import json
 import math
 import os
+import queue as std_queue
 import sys
+import threading
 import time
 import traceback
 from collections import OrderedDict
@@ -52,6 +54,11 @@ _MAX_PROMPT_EMBED_CACHE = 16
 _MIN_FREE_RAM_FOR_PIN_GIB = 18.0
 _PREVIEW_MAX_SIDE = 256
 _CUDA_PERF_CONFIGURED = False
+
+
+class _GenerationCancelled(Exception):
+    """步边界安全热取消异常：中止本次推理但不销毁显存常驻模型与内存热停泊池。"""
+
 
 # ComfyUI Wan2.1 / 16 通道潜空间默认 Latent2RGB 兜底矩阵（仅在 VAE 标定不可用时启用）
 _FALLBACK_16CH_RGB_FACTORS: tuple[tuple[float, float, float], ...] = (
@@ -573,6 +580,7 @@ def _scheduler_step_preview_hook(
     label: str,
     enable_preview: bool,
     proj: tuple[Any, Any, int] | None,
+    cancel_event: threading.Event | None = None,
 ) -> Any:
     """挂钩 scheduler.step：同时为 Qwen-Image 2.1 与 FLUX 3 Klein 提供逐格进度与 x0 实时草图。"""
     scheduler = getattr(pipe, "scheduler", None)
@@ -586,6 +594,8 @@ def _scheduler_step_preview_hook(
 
     def _wrapped_step(*args: Any, **kwargs: Any) -> Any:
         nonlocal step_counter
+        if cancel_event is not None and cancel_event.is_set():
+            raise _GenerationCancelled("cancelled at step boundary")
         step_counter += 1
         model_output = args[0] if len(args) >= 1 else kwargs.get("model_output")
         timestep = args[1] if len(args) >= 2 else kwargs.get("timestep")
@@ -649,6 +659,8 @@ def _scheduler_step_preview_hook(
         if preview_url is not None:
             evt["preview_data_url"] = preview_url
         _emit(evt)
+        if cancel_event is not None and cancel_event.is_set():
+            raise _GenerationCancelled("cancelled at step boundary")
         return out
 
     had_instance_step = "step" in getattr(scheduler, "__dict__", {})
@@ -686,6 +698,7 @@ class _WorkerState:
     def __init__(self) -> None:
         self.active_key: tuple[str, str] | None = None
         self.pool: OrderedDict[tuple[str, str], _CachedPipe] = OrderedDict()
+        self.cancel_event = threading.Event()
 
     def parked_model_keys(self) -> list[str]:
         return [
@@ -1048,6 +1061,8 @@ class _WorkerState:
             height = _snap_dim(height or 1024, step=dim_step)
 
         entry, load_s, resumed_from_park = self.ensure_loaded(model_key, repo_id, total_steps=steps)
+        if self.cancel_event.is_set():
+            raise _GenerationCancelled("cancelled before inference")
         pipe = entry.pipe
         entry.session_run += 1
 
@@ -1091,6 +1106,8 @@ class _WorkerState:
             _timestep: Any,
             callback_kwargs: dict[str, Any],
         ) -> dict[str, Any]:
+            if self.cancel_event.is_set():
+                raise _GenerationCancelled("cancelled at step callback")
             done_step = min(steps, step_index + 1)
             frac = 0.2 + 0.72 * (done_step / max(steps, 1))
             evt: dict[str, Any] = {
@@ -1203,10 +1220,13 @@ class _WorkerState:
                 label=label,
                 enable_preview=enable_preview,
                 proj=entry.latent_rgb_proj,
+                cancel_event=self.cancel_event,
             ) as hook_state,
             torch.inference_mode(),
         ):
             result = pipe(**call_kwargs)
+        if self.cancel_event.is_set():
+            raise _GenerationCancelled("cancelled before save")
 
         images: Any = None
         if isinstance(result, list):
@@ -1284,15 +1304,39 @@ class _WorkerState:
 
 def main() -> None:
     state = _WorkerState()
-    _emit({"event": "ready", "pid": os.getpid()})
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
+    cmd_q: std_queue.Queue[dict[str, Any] | None] = std_queue.Queue()
+
+    def _read_stdin() -> None:
         try:
-            msg = json.loads(line)
-        except Exception as exc:
-            _emit({"event": "error", "error": f"InvalidJSON: {exc}"})
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except Exception as exc:
+                    cmd_q.put({"_parse_error": str(exc)})
+                    continue
+                if isinstance(parsed, dict):
+                    cmd_name = parsed.get("cmd")
+                    if cmd_name == "cancel":
+                        # 独立读线程立即置位，确保正在执行的去噪步在当前步边界毫秒级感知取消
+                        state.cancel_event.set()
+                        continue
+                    if cmd_name == "generate":
+                        state.cancel_event.clear()
+                cmd_q.put(parsed)
+        finally:
+            cmd_q.put(None)
+
+    threading.Thread(target=_read_stdin, name="diffusers-stdin", daemon=True).start()
+    _emit({"event": "ready", "pid": os.getpid()})
+    while True:
+        msg = cmd_q.get()
+        if msg is None:
+            break
+        if "_parse_error" in msg:
+            _emit({"event": "error", "error": f"InvalidJSON: {msg['_parse_error']}"})
             continue
         cmd = msg.get("cmd")
         if cmd == "ping":
@@ -1350,6 +1394,10 @@ def main() -> None:
             try:
                 metrics = state.generate(msg)
                 _emit({"event": "done", "metrics": metrics})
+            except _GenerationCancelled:
+                state.cancel_event.clear()
+                _cuda_gc()
+                _emit({"event": "cancelled", "parked_models": state.parked_model_keys()})
             except Exception as exc:
                 tb = traceback.format_exc(limit=4)
                 sys.stderr.write(tb + "\n")

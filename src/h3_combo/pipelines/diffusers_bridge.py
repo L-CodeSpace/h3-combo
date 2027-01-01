@@ -182,7 +182,9 @@ class DiffusersSubprocessSession:
         cache_dir: Path,
         hf_token: str | None = None,
         python_executable: str = "",
-        idle_s: int = 180,
+        idle_s: int = 600,
+        parked_idle_s: int | None = None,
+        cancel_grace_s: float = 6.0,
         auto_install: bool = True,
         qwen_image_21_repo: str = "",
         flux3_klein_repo: str = "",
@@ -192,6 +194,12 @@ class DiffusersSubprocessSession:
         self._hf_token = hf_token
         self._configured_python = python_executable.strip()
         self._idle_s = max(0, int(idle_s))
+        self._parked_idle_s = (
+            max(0, int(parked_idle_s))
+            if parked_idle_s is not None
+            else (max(self._idle_s * 3, 1800) if self._idle_s > 0 else 0)
+        )
+        self._cancel_grace_s = max(0.2, float(cancel_grace_s))
         self._auto_install = bool(auto_install)
         self._repo_overrides: dict[str, str] = {}
         if qwen_image_21_repo.strip():
@@ -293,10 +301,11 @@ class DiffusersSubprocessSession:
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
                 return None
-            if self._idle_s <= 0:
+            window = self._idle_s if self._active_in_vram else self._parked_idle_s
+            if window <= 0:
                 return 0.0
             elapsed = max(0.0, time.monotonic() - self._last_used)
-            return round(max(0.0, self._idle_s - elapsed), 1)
+            return round(max(0.0, window - elapsed), 1)
 
     def resolve_repo_id(self, model_id: str) -> str:
         spec = DIFFUSERS_MODEL_SPECS.get(model_id)
@@ -746,7 +755,8 @@ class DiffusersSubprocessSession:
         return evicted, round(unload_s, 3)
 
     def expire(self) -> bool:
-        """空闲超时后自动关闭子进程，归还显存与主机内存。"""
+        """两阶段空闲回收：满 idle_s 先热停泊至内存释放显存；停泊满 parked_idle_s 再退出进程。"""
+        action: str = "none"
         proc_to_stop: subprocess.Popen[str] | None = None
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
@@ -754,11 +764,39 @@ class DiffusersSubprocessSession:
                 return False
             if self._idle_s <= 0:
                 return False
-            # 仅在显存驻留时按 idle_s 自动超时释放；热停泊在 CPU 内存中的小模型保留 3 倍空闲窗口
-            eff_idle = self._idle_s if self._active_in_vram else max(self._idle_s * 3, 600)
-            if (time.monotonic() - self._last_used) >= eff_idle:
-                logger.info("Diffusers 子进程空闲超过 %ss，自动关闭以归还显存与内存。", eff_idle)
+            elapsed = time.monotonic() - self._last_used
+            if self._active_in_vram:
+                if elapsed >= self._idle_s:
+                    spec = (
+                        DIFFUSERS_MODEL_SPECS.get(self._active_model)
+                        if self._active_model
+                        else None
+                    )
+                    if spec is not None and spec.ram_cacheable:
+                        action = "park"
+                    else:
+                        logger.info(
+                            "Diffusers 子进程空闲超过 %ss，自动关闭以归还显存与内存。",
+                            self._idle_s,
+                        )
+                        proc_to_stop = self._detach_locked()
+                        action = "close"
+            elif self._parked_idle_s > 0 and elapsed >= self._parked_idle_s:
+                logger.info(
+                    "Diffusers 热停泊池空闲超过 %ss，自动关闭以归还主机内存。",
+                    self._parked_idle_s,
+                )
                 proc_to_stop = self._detach_locked()
+                action = "close"
+        if action == "park":
+            logger.info(
+                "Diffusers 显存空闲超过 %ss，自动热停泊至主机内存（保留 2~5s 秒切）。",
+                self._idle_s,
+            )
+            parked_ok, _ = self.park()
+            if not parked_ok:
+                self.close()
+            return True
         if proc_to_stop is not None:
             _terminate_proc(proc_to_stop)
             return True
@@ -872,25 +910,63 @@ class DiffusersSubprocessSession:
             self.close()
             raise RuntimeError(f"向 Diffusers 子进程写入请求失败：{exc}") from exc
 
+        cancel_sent = False
+        cancel_deadline = 0.0
         while True:
-            if cancel.is_set():
+            if cancel.is_set() and not cancel_sent:
+                cancel_sent = True
+                cancel_deadline = time.monotonic() + self._cancel_grace_s
+                _emit_notify(
+                    notify,
+                    "正在步边界安全取消（保留显存模型免重载）…",
+                    None,
+                    None,
+                )
+                try:
+                    proc.stdin.write(json.dumps({"cmd": "cancel"}) + "\n")
+                    proc.stdin.flush()
+                except OSError:
+                    self.close()
+                    raise InterruptedError("任务已取消") from None
+
+            if cancel_sent and time.monotonic() >= cancel_deadline:
+                logger.warning(
+                    "Diffusers 热取消在 %.1fs 内未响应，回退强杀子进程。",
+                    self._cancel_grace_s,
+                )
                 self.close()
                 raise InterruptedError("任务已取消")
+
             try:
                 msg = eq.get(timeout=0.15)
             except std_queue.Empty:
                 if proc.poll() is not None:
                     exit_code = proc.returncode
                     self.close()
+                    if cancel_sent:
+                        raise InterruptedError("任务已取消") from None
                     raise RuntimeError(f"Diffusers 子进程异常退出（code={exit_code}）") from None
                 continue
 
             if msg is None:
                 self.close()
+                if cancel_sent:
+                    raise InterruptedError("任务已取消") from None
                 raise RuntimeError("Diffusers 子进程连接意外断开。")
 
             event = msg.get("event")
+            if event == "cancelled":
+                with self._lock:
+                    self._last_used = time.monotonic()
+                    if "parked_models" in msg:
+                        self._sync_parked_models_locked(
+                            msg.get("parked_models"),
+                            recipe_hint=prev_active_recipe,
+                        )
+                raise InterruptedError("任务已取消")
             if event == "progress":
+                if cancel_sent:
+                    continue
                 raw_preview = msg.get("preview_data_url")
                 preview_url = (
                     raw_preview
@@ -915,6 +991,11 @@ class DiffusersSubprocessSession:
                             metrics.get("parked_models"),
                             recipe_hint=prev_active_recipe,
                         )
+                if cancel_sent:
+                    with contextlib.suppress(OSError):
+                        if output.is_file():
+                            output.unlink()
+                    raise InterruptedError("任务已取消")
                 return (
                     dict(metrics)
                     if isinstance(metrics, dict)
@@ -922,6 +1003,9 @@ class DiffusersSubprocessSession:
                 )
             elif event == "error":
                 err_text = str(msg.get("error") or "Diffusers 推理失败")
+                if cancel_sent:
+                    self.close()
+                    raise InterruptedError("任务已取消")
                 if (
                     not self._model_loaded
                     or "out of memory" in err_text.lower()

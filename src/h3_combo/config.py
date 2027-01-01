@@ -102,9 +102,12 @@ class AppSettings(BaseSettings):
         ),
     )
     diffusers_idle_s: int = Field(
-        default=180,
+        default=600,
         ge=0,
-        description="Diffusers 独立子进程空闲多久后自动退出并 100% 归还显存（秒）。",
+        description=(
+            "Diffusers 独立子进程显存空闲多久后先热停泊至主机内存（默认 600 秒，与 Tela 对齐；"
+            "停泊后继续空闲 30 分钟再自动退出）。"
+        ),
     )
     diffusers_auto_install: bool = Field(
         default=True,
