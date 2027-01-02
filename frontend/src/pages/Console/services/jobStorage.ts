@@ -272,6 +272,9 @@ function parseParams(value: unknown): StoredJobParams | undefined {
     params.audio_mode = r.audio_mode;
   }
   if (typeof r.match_ref_size === "boolean") params.match_ref_size = r.match_ref_size;
+  if (typeof r.native_rgba === "boolean") {
+    params.native_rgba = r.native_rgba;
+  }
   if (typeof r.remove_background === "boolean") {
     params.remove_background = r.remove_background;
   }

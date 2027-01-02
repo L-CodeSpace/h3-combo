@@ -104,6 +104,88 @@ export const FEATURE_CREATOR_LABELS: Record<string, string> = {
   image_diffusers: "Diffusers 轻量生图",
 };
 
+function readRecipeField(
+  obj: unknown,
+  key: string
+): string | undefined {
+  if (!obj || typeof obj !== "object") return undefined;
+  const val = (obj as Record<string, unknown>)[key];
+  return typeof val === "string" && val.trim() ? val.trim() : undefined;
+}
+
+/** 从服务端 params_summary 或本地持久化参数解析精确的模型展示名，供产物标签与预览标题使用。 */
+export function resolveJobModelLabel(input: {
+  featureId?: string | null;
+  paramsSummary?: Record<string, unknown> | null;
+  storedParams?: {
+    image_recipe?: { model?: string } | null;
+    tela_recipe?: {
+      model?: string;
+      sampler?: string;
+      decoder?: string;
+    } | null;
+  } | null;
+}): string {
+  const rawRecipe =
+    (input.paramsSummary && typeof input.paramsSummary === "object"
+      ? input.paramsSummary.tela_recipe
+      : undefined) ??
+    input.storedParams?.image_recipe ??
+    input.storedParams?.tela_recipe;
+
+  const model = readRecipeField(rawRecipe, "model");
+  const sampler = readRecipeField(rawRecipe, "sampler");
+  const decoder = readRecipeField(rawRecipe, "decoder");
+
+  switch (model) {
+    case "flux-3-klein":
+      return "FLUX 3 Klein";
+    case "qwen-image-2.1-turbo":
+      return "Qwen-Image 2.1";
+    case "krea-2-turbo":
+      return "Krea-2-Turbo";
+    case "ideogram-4.6":
+      return "Ideogram 4.6 dev";
+    case "wan2.2-i2v-a14b":
+      return "Wan 2.2 I2V";
+    case "wan2.2-t2v-a14b":
+      return "Wan 2.2 T2V";
+    case "tela-int8":
+      if (decoder === "dwd") {
+        return sampler === "piflow2" ? "π-H3 DWD 2步" : "π-H3 DWD 4步";
+      }
+      if (sampler === "anyflow4" || sampler === "anyflow6") {
+        return "AnyFlow 2.0";
+      }
+      return "π-H3 1.5";
+    case "tela-w4a8":
+      return sampler === "piflow2" || sampler === "piflow4"
+        ? "π-H3 INT4"
+        : "AnyFlow INT4";
+    case "tela-ref2va-int8":
+      return sampler === "pika6" ? "Ref2VA · Pika Flex" : "Ref2VA INT8";
+    case "tela-ref2va-w4a8":
+      return "Ref2VA INT4";
+    case "tela-ref2va-singularity-v3":
+      return "Singularity V3";
+    case "tela-viggle-swap-w4a8":
+      return "Viggle 换人";
+    case "tela-viggle-edit-w4a8":
+      return "Viggle 编辑";
+    // 兼容磁盘中历史已移除模型的旧产物展示
+    case "tela-image":
+      return "MiniMax H3-Image";
+    case "tela-image-w4a8":
+      return "MiniMax H3-Image INT4";
+    case "z-image-turbo":
+      return "Z-Image Turbo";
+    default: {
+      const fid = input.featureId ?? "";
+      return FEATURE_CREATOR_LABELS[fid] ?? (fid || "未知模型");
+    }
+  }
+}
+
 export const ACTIVITY_PHASE_LABELS: Record<ActivityPhase, string> = {
   idle: "就绪",
   downloading: "下载权重中",

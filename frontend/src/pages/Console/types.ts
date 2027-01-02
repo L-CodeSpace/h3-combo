@@ -165,6 +165,7 @@ export interface StoredJobParams {
   steps?: number | null;
   generate_audio?: boolean;
   match_ref_size?: boolean;
+  native_rgba?: boolean;
   remove_background?: boolean;
   matting_model?: MattingModelId;
   ref_count?: number;

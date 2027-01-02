@@ -20,10 +20,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import {
-  FEATURE_CREATOR_LABELS,
   JOB_STATUS_LABELS,
   buildArtifactDownloadUrl,
   formatBytes,
+  resolveJobModelLabel,
 } from "../constants";
 import {
   interpolateVideoArtifact,
@@ -401,8 +401,19 @@ export function JobCard({
         meta?.params?.tela_recipe?.sampler === "piflow2")
   );
 
-  const creator = FEATURE_CREATOR_LABELS[snap.feature_id] ?? snap.feature_id;
+  const creator = resolveJobModelLabel({
+    featureId: snap.feature_id,
+    paramsSummary: snap.params_summary,
+    storedParams: meta?.params,
+  });
   const statusLabel = JOB_STATUS_LABELS[snap.status];
+
+  const handlePreviewWithModel = (artifact: LightboxMediaItem) => {
+    onPreviewArtifact({
+      ...artifact,
+      title_label: artifact.title_label || creator,
+    });
+  };
 
   const primaryAspectClass = primaryArtifact?.content_type.startsWith("video/")
     ? "aspect-video"
@@ -426,7 +437,7 @@ export function JobCard({
               isPlaying={Boolean(playingVideos[primaryArtifact.filename])}
               coverThumbUrl={coverThumbUrl}
               onStartPlay={handleStartPlay}
-              onPreviewArtifact={onPreviewArtifact}
+              onPreviewArtifact={handlePreviewWithModel}
             />
             {displayArtifacts.length > 1 && (
               <div className="flex flex-wrap items-center gap-1 border-t border-border/60 bg-[var(--surface-subtle)] px-2 py-1">
@@ -456,7 +467,10 @@ export function JobCard({
 
         <div className="flex flex-1 flex-col gap-2.5 p-3">
           <div className="flex flex-wrap items-center gap-1.5">
-            <Badge variant="secondary" className="h-5 text-[10px] font-medium">
+            <Badge
+              variant="outline"
+              className="h-5 border-primary/30 bg-primary/10 text-[10px] font-medium text-primary"
+            >
               {creator}
             </Badge>
             <Badge
@@ -731,7 +745,7 @@ export function JobCard({
             isPlaying={Boolean(playingVideos[primaryArtifact.filename])}
             coverThumbUrl={coverThumbUrl}
             onStartPlay={handleStartPlay}
-            onPreviewArtifact={onPreviewArtifact}
+            onPreviewArtifact={handlePreviewWithModel}
           />
           {displayArtifacts.length > 1 && (
             <div className="flex flex-wrap items-center gap-1 border-t border-border/60 bg-[var(--surface-subtle)] px-2 py-1">
@@ -767,7 +781,7 @@ export function JobCard({
                   type="button"
                   size="icon-xs"
                   variant="ghost"
-                  onClick={() => onPreviewArtifact(primaryArtifact)}
+                  onClick={() => handlePreviewWithModel(primaryArtifact)}
                   aria-label="弹窗播放视频"
                 >
                   <Maximize2 className="size-3" />
@@ -802,8 +816,8 @@ export function JobCard({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <Badge
-                variant="secondary"
-                className="h-5 text-[11px] font-medium"
+                variant="outline"
+                className="h-5 border-primary/30 bg-primary/10 text-[11px] font-medium text-primary"
               >
                 {creator}
               </Badge>

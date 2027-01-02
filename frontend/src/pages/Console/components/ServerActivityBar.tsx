@@ -90,7 +90,9 @@ function inferenceTitle(
   inference: NonNullable<ServerActivitySnapshot["inference"]>
 ) {
   return (
-    FEATURE_CREATOR_LABELS[inference.feature_id] ?? inference.feature_name
+    inference.feature_name ||
+    FEATURE_CREATOR_LABELS[inference.feature_id] ||
+    inference.feature_id
   );
 }
 

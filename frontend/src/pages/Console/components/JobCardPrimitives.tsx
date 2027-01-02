@@ -174,6 +174,9 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
   if (typeof params.steps === "number") {
     chips.push(`Steps ${params.steps}`);
   }
+  if (params.native_rgba) {
+    chips.push("原生 RGBA");
+  }
   if (params.remove_background) {
     chips.push(
       `透明 PNG · ${(params.matting_model ?? "ben2") === "birefnet" ? "BiRefNet" : "BEN2"}`

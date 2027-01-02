@@ -13,7 +13,7 @@ import {
 import { motion } from "motion/react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { FEATURE_CREATOR_LABELS } from "../constants";
+import { resolveJobModelLabel } from "../constants";
 import type {
   ArtifactReuseTarget,
   CachedArtifactSummary,
@@ -51,6 +51,12 @@ export function UnfetchedJobCard({
   ) => Promise<void>;
 }) {
   const cachedArts = meta?.artifacts ?? [];
+  const modelLabel = meta?.feature_id
+    ? resolveJobModelLabel({
+        featureId: meta.feature_id,
+        storedParams: meta.params,
+      })
+    : null;
   return (
     <motion.div
       layout="position"
@@ -63,9 +69,12 @@ export function UnfetchedJobCard({
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            {meta?.feature_id && (
-              <Badge variant="secondary" className="h-5 text-[10px]">
-                {FEATURE_CREATOR_LABELS[meta.feature_id] ?? meta.feature_id}
+            {modelLabel && (
+              <Badge
+                variant="outline"
+                className="h-5 border-primary/30 bg-primary/10 text-[10px] font-medium text-primary"
+              >
+                {modelLabel}
               </Badge>
             )}
             <span className="font-mono text-[11px] text-muted-foreground">
@@ -229,6 +238,12 @@ export function ErrorJobCard({
   onReuseJob?: (entry: StoredJobEntry) => void;
 }) {
   const cachedArts = meta?.artifacts ?? [];
+  const modelLabel = meta?.feature_id
+    ? resolveJobModelLabel({
+        featureId: meta.feature_id,
+        storedParams: meta.params,
+      })
+    : null;
   return (
     <motion.div
       layout="position"
@@ -240,6 +255,14 @@ export function ErrorJobCard({
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            {modelLabel && (
+              <Badge
+                variant="outline"
+                className="h-5 border-primary/30 bg-primary/10 text-[10px] font-medium text-primary"
+              >
+                {modelLabel}
+              </Badge>
+            )}
             <span className="font-mono text-xs font-semibold">
               #{jobId.slice(0, 8)}
             </span>
