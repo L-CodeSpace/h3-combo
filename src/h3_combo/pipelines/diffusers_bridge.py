@@ -395,6 +395,9 @@ class DiffusersSubprocessSession:
         triton_mm_flag = env.get("H3_DIFFUSERS_TRITON_MM", "").strip().lower()
         if triton_mm_flag not in ("1", "true", "yes", "on"):
             env.setdefault("SDNQ_USE_TORCH_COMPILE", "0")
+        sage_flag = env.get("H3_DIFFUSERS_SAGEATTN", "").strip().lower()
+        if sage_flag not in ("0", "false", "no", "off"):
+            env.setdefault("DIFFUSERS_TRUST_REMOTE_KERNELS", "true")
         if self._hf_token and not env.get("HF_TOKEN"):
             env["HF_TOKEN"] = self._hf_token
         return env

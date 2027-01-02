@@ -344,6 +344,33 @@ def _register_flux3_blocks_for_fbcache() -> None:
         sys.stderr.flush()
 
 
+@contextlib.contextmanager
+def _fbcache_context(pipe: Any, *, enabled: bool) -> Any:
+    """为 FLUX 3 等 ModularPipeline 包裹 FBCache cache_context 并在推理后重置状态。"""
+    if not enabled:
+        yield
+        return
+    transformer = getattr(pipe, "transformer", None)
+    ctx_fn = getattr(transformer, "cache_context", None) if transformer is not None else None
+    if not callable(ctx_fn):
+        yield
+        return
+    try:
+        with ctx_fn("cond"):
+            yield
+    finally:
+        reset_fn = getattr(transformer, "reset_stateful_cache", None)
+        if callable(reset_fn):
+            with contextlib.suppress(Exception):
+                reset_fn()
+        else:
+            hook_reg = getattr(transformer, "_diffusers_hook", None)
+            reset_hooks = getattr(hook_reg, "reset_stateful_hooks", None)
+            if callable(reset_hooks):
+                with contextlib.suppress(Exception):
+                    reset_hooks()
+
+
 def _maybe_enable_fbcache(pipe: Any, model_key: str) -> float | None:
     """为 16 步 FLUX 3 Klein 按需挂载 Diffusers First-Block Cache（跳过高相似去噪步，提速约 30%）。
 
@@ -1401,8 +1428,10 @@ class _WorkerState:
                         ["latents"] if enable_preview else []
                     )
 
+        fbcache_on = entry.fbcache_threshold is not None
         try:
             with (
+                _fbcache_context(pipe, enabled=fbcache_on),
                 _scheduler_step_preview_hook(
                     pipe,
                     steps=steps,
@@ -1426,6 +1455,7 @@ class _WorkerState:
                 _reset_attention_to_sdpa(entry)
                 call_kwargs["generator"] = torch.Generator(device=gen_device).manual_seed(seed)
                 with (
+                    _fbcache_context(pipe, enabled=fbcache_on),
                     _scheduler_step_preview_hook(
                         pipe,
                         steps=steps,
