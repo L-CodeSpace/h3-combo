@@ -142,7 +142,7 @@ def classify_transition(
             return "park_resume"
         if prev.lora != nxt.lora:
             # DWD 适配器直接折叠进 DiT 权重，切换 DWD 步数或 DWD↔VAE 需重读整份 DiT（~70s）；
-            # 非 DWD 的 :branch LoRA（如 π-H3 4步 VAE ↔ AnyFlow）才走 ~7s 轻切路径。
+            # 非 DWD 的 :branch LoRA（如 π-H3 4步 VAE ↔ AnyFlow ↔ 未蒸馏 base25）走 ~7s 轻切路径。
             if prev.lora.endswith(":dwd") or nxt.lora.endswith(":dwd"):
                 if any(_affinity_matches_parked(nxt, p) for p in parked_affinities):
                     return "park_resume"
@@ -358,6 +358,11 @@ class QueueTimingEstimator:
         else:
             dur_scale = dur / 5.0
             step_scale = steps / 4.0
+        if recipe.sampler == "base25":
+            # 未蒸馏 25 步：固定编解码不随步数线性放大，CFG > 1.0 触发双路 2x DiT NFE
+            cfg_val = float(payload.get("guidance_scale") or 1.0)
+            cfg_mult = 1.9 if cfg_val > 1.0 else 1.0
+            step_scale = max(1.0, (steps / 4.0) * 0.85 * cfg_mult)
         est = max(12.0, base * max(0.5, pix_scale) * max(0.5, dur_scale) * max(0.5, step_scale))
         if cold_encoder:
             est += 12.0

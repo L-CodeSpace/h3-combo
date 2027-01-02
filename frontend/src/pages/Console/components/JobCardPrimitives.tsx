@@ -174,6 +174,9 @@ export function ParameterChips({ params }: { params?: StoredJobParams }) {
   if (typeof params.steps === "number") {
     chips.push(`Steps ${params.steps}`);
   }
+  if (typeof params.guidance_scale === "number" && params.guidance_scale > 1.0) {
+    chips.push(`CFG ${params.guidance_scale}`);
+  }
   if (params.native_rgba) {
     chips.push("原生 RGBA");
   }

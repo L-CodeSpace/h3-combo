@@ -175,6 +175,7 @@ class VideoRecipe(BaseModel):
         "piflow4",
         "anyflow4",
         "anyflow6",
+        "base25",
         "pika6",
         "viggle6",
         "wan-lightning4",
@@ -193,6 +194,7 @@ class VideoRecipe(BaseModel):
             "piflow4": 4,
             "anyflow4": 4,
             "anyflow6": 6,
+            "base25": 25,
             "pika6": 6,
             "viggle6": 6,
             "wan-lightning4": 4,
@@ -230,6 +232,7 @@ LABELS: dict[str, str] = {
     "piflow4": "π-H3 1.5 · 4 步",
     "anyflow4": "AnyFlow 2.0 · 4 步",
     "anyflow6": "AnyFlow 2.0 · 6 步",
+    "base25": "未蒸馏原版 · 25 步",
     "pika6": "Pika Flex · 6 步",
     "viggle6": "Viggle Remake · 6 步",
     "wan-lightning4": "LightX2V · 4 步极速",
@@ -260,7 +263,7 @@ def _supported() -> tuple[VideoRecipe, ...]:
     for model, encoder, sampler, attention, spectral, decoder, refiner in product(
         ("tela-int8", "tela-w4a8"),
         ("text-w4a8",),
-        ("piflow2", "piflow4", "anyflow4", "anyflow6"),
+        ("piflow2", "piflow4", "anyflow4", "anyflow6", "base25"),
         ("dense", "spark", "spark-full"),
         ("off", "on"),
         ("vae-fp16", "vae-int8", "dwd"),
@@ -344,18 +347,30 @@ ANYFLOW_TELA = VideoRecipe(
     decoder="vae-fp16",
 )
 
+BASE25_TELA = VideoRecipe(
+    model="tela-int8",
+    encoder="text-w4a8",
+    sampler="base25",
+    attention="dense",
+    spectral="off",
+    decoder="vae-fp16",
+)
+
 
 def _ref2va_supported() -> tuple[VideoRecipe, ...]:
     variants: list[VideoRecipe] = []
     for model, encoder, sampler, attention, spectral, decoder, refiner in product(
         ("tela-ref2va-int8", "tela-ref2va-w4a8", "tela-ref2va-singularity-v3"),
         ("text-w4a8",),
-        ("anyflow4", "pika6"),
+        ("anyflow4", "pika6", "base25"),
         ("spark", "dense", "spark-full"),
         ("off", "on"),
         ("vae-fp16", "vae-int8"),
         ("auto", "host"),
     ):
+        # spark-full（warmup=0, topk=0.2）仅面向蒸馏快速采样器，未蒸馏 25 步保留 Dense/Spark
+        if attention == "spark-full" and sampler == "base25":
+            continue
         variants.append(
             VideoRecipe.model_validate(
                 dict(
@@ -404,6 +419,15 @@ REF2VA_SINGULARITY_V3 = VideoRecipe(
     model="tela-ref2va-singularity-v3",
     encoder="text-w4a8",
     sampler="anyflow4",
+    attention="spark",
+    spectral="off",
+    decoder="vae-fp16",
+)
+
+REF2VA_BASE25 = VideoRecipe(
+    model="tela-ref2va-int8",
+    encoder="text-w4a8",
+    sampler="base25",
     attention="spark",
     spectral="off",
     decoder="vae-fp16",
@@ -533,10 +557,12 @@ class RecipeCatalog(BaseModel):
     balanced_tela: VideoRecipe = BALANCED_TELA
     fast_tela: VideoRecipe = FAST_TELA
     anyflow_tela: VideoRecipe = ANYFLOW_TELA
+    base25_tela: VideoRecipe = BASE25_TELA
     ref2va_default: VideoRecipe = REF2VA_DEFAULT
     ref2va_fast: VideoRecipe = REF2VA_FAST
     ref2va_pika: VideoRecipe = REF2VA_PIKA
     ref2va_singularity_v3: VideoRecipe = REF2VA_SINGULARITY_V3
+    ref2va_base25: VideoRecipe = REF2VA_BASE25
     viggle_swap_default: VideoRecipe = VIGGLE_SWAP_DEFAULT
     viggle_edit_default: VideoRecipe = VIGGLE_EDIT_DEFAULT
     wan22_t2v_default: VideoRecipe = WAN22_T2V_LIGHTNING4

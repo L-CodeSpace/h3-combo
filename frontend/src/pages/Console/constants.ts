@@ -151,6 +151,9 @@ export function resolveJobModelLabel(input: {
     case "wan2.2-t2v-a14b":
       return "Wan 2.2 T2V";
     case "tela-int8":
+      if (sampler === "base25") {
+        return "H3 未蒸馏 25步";
+      }
       if (decoder === "dwd") {
         return sampler === "piflow2" ? "π-H3 DWD 2步" : "π-H3 DWD 4步";
       }
@@ -159,15 +162,21 @@ export function resolveJobModelLabel(input: {
       }
       return "π-H3 1.5";
     case "tela-w4a8":
+      if (sampler === "base25") {
+        return "H3 INT4 未蒸馏";
+      }
       return sampler === "piflow2" || sampler === "piflow4"
         ? "π-H3 INT4"
         : "AnyFlow INT4";
     case "tela-ref2va-int8":
+      if (sampler === "base25") {
+        return "Ref2VA 未蒸馏 25步";
+      }
       return sampler === "pika6" ? "Ref2VA · Pika Flex" : "Ref2VA INT8";
     case "tela-ref2va-w4a8":
-      return "Ref2VA INT4";
+      return sampler === "base25" ? "Ref2VA INT4 未蒸馏" : "Ref2VA INT4";
     case "tela-ref2va-singularity-v3":
-      return "Singularity V3";
+      return sampler === "base25" ? "Singularity V3 未蒸馏" : "Singularity V3";
     case "tela-viggle-swap-w4a8":
       return "Viggle 换人";
     case "tela-viggle-edit-w4a8":

@@ -167,6 +167,8 @@ def _build_case(
         extend_anchor=eo.get("extend_anchor", "tail"),
         extend_soft=bool(eo.get("extend_soft", True)),
         dub_video_path=eo.get("dub_video_path"),
+        cfg=float(eo["guidance_scale"]) if eo.get("guidance_scale") is not None else 1.0,
+        negative_prompt=str(eo.get("negative_prompt") or ""),
         steps=steps,
         preview=True,
     )

@@ -200,10 +200,15 @@ def build_resident_model_info(
     ):
         eff_mode = "ref2va"
         if recipe.model == "tela-ref2va-singularity-v3":
-            short = "Singularity V3"
+            short = "Singularity V3 · 未蒸馏" if recipe.sampler == "base25" else "Singularity V3"
         else:
             prefix = "Ref2VA INT4" if recipe.model == "tela-ref2va-w4a8" else "Ref2VA"
-            short = f"{prefix} · Pika Flex" if recipe.sampler == "pika6" else f"{prefix} · AnyFlow"
+            if recipe.sampler == "base25":
+                short = f"{prefix} · 未蒸馏 25步"
+            elif recipe.sampler == "pika6":
+                short = f"{prefix} · Pika Flex"
+            else:
+                short = f"{prefix} · AnyFlow"
     else:
         if video_mode == "fl2va":
             eff_mode = "fl2va"
@@ -213,7 +218,9 @@ def build_resident_model_info(
             eff_mode = "dub"
         else:
             eff_mode = "t2v"
-        if recipe.model == "tela-w4a8":
+        if recipe.sampler == "base25":
+            short = "H3 INT4 未蒸馏 25步" if recipe.model == "tela-w4a8" else "H3 未蒸馏 25步"
+        elif recipe.model == "tela-w4a8":
             short = "AnyFlow INT4"
         elif recipe.decoder == "dwd":
             short = f"π-H3 1.5 DWD {recipe.steps}步"

@@ -130,7 +130,11 @@ def _derive_target_model(ctx: PromptCallContext) -> str:
             and (ctx.mode == "video_edit" or ctx.ref_image_count > 0)
         )
     ):
+        if (ctx.recipe or {}).get("sampler") == "base25":
+            return "MiniMax-H3 Ref2VA (undistilled 25-step base, optional CFG & negative prompt)"
         return "MiniMax-H3 Ref2VA"
+    if (ctx.recipe or {}).get("sampler") == "base25":
+        return "MiniMax-H3 Base (undistilled 25-step Euler, optional CFG & negative prompt)"
     return "MiniMax-H3 (pi-H3 1.5)"
 
 
@@ -210,6 +214,8 @@ def _supports_negative_prompt(ctx: PromptCallContext) -> bool:
     recipe = ctx.recipe or {}
     if recipe.get("model") in ("wan2.2-t2v-a14b", "wan2.2-i2v-a14b"):
         return recipe.get("sampler") == "wan-native"
+    if recipe.get("sampler") == "base25":
+        return True
     if ctx.feature_id is not None:
         return ctx.feature_id not in _DISTILLED_NO_NEGATIVE_FEATURES
     return False

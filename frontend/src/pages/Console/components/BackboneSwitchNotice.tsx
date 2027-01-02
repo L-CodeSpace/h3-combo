@@ -129,7 +129,10 @@ export function videoRecipeToSwitchTarget(
   } else if (recipe.model === "tela-viggle-edit-w4a8") {
     shortLabel = "Viggle 编辑";
   } else if (recipe.model === "tela-ref2va-singularity-v3") {
-    shortLabel = "Singularity V3";
+    shortLabel =
+      recipe.sampler === "base25"
+        ? "Singularity V3 · 未蒸馏"
+        : "Singularity V3";
   } else if (
     recipe.model === "tela-ref2va-int8" ||
     recipe.model === "tela-ref2va-w4a8"
@@ -137,9 +140,14 @@ export function videoRecipeToSwitchTarget(
     const prefix =
       recipe.model === "tela-ref2va-w4a8" ? "Ref2VA INT4" : "Ref2VA";
     shortLabel =
-      recipe.sampler === "pika6"
-        ? `${prefix} · Pika Flex`
-        : `${prefix} · AnyFlow`;
+      recipe.sampler === "base25"
+        ? `${prefix} · 未蒸馏 25步`
+        : recipe.sampler === "pika6"
+          ? `${prefix} · Pika Flex`
+          : `${prefix} · AnyFlow`;
+  } else if (recipe.sampler === "base25") {
+    shortLabel =
+      recipe.model === "tela-w4a8" ? "H3 INT4 未蒸馏 25步" : "H3 未蒸馏 25步";
   } else if (recipe.model === "tela-w4a8") {
     shortLabel = "AnyFlow INT4";
   } else if (recipe.decoder === "dwd") {

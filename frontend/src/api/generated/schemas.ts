@@ -1277,6 +1277,7 @@ export type QueueSummary = {
 export type RecipeCatalog = {
   "anyflow_tela"?: VideoRecipe;
   "balanced_tela"?: VideoRecipe;
+  "base25_tela"?: VideoRecipe;
   "choices"?: Array<VideoRecipe>;
   "default_tela"?: VideoRecipe;
   "fast_tela"?: VideoRecipe;
@@ -1289,6 +1290,7 @@ export type RecipeCatalog = {
 };
   "quality_int4_tela"?: VideoRecipe;
   "quality_tela"?: VideoRecipe;
+  "ref2va_base25"?: VideoRecipe;
   "ref2va_choices"?: Array<VideoRecipe>;
   "ref2va_default"?: VideoRecipe;
   "ref2va_fast"?: VideoRecipe;
@@ -1662,7 +1664,7 @@ export type TelaVideoRequest = {
    */
   "generate_audio"?: boolean;
   /**
-   * 仅 Wan 2.2 原生 CFG 精绘模式生效：高噪阶段引导强度（默认 4.0；LightX2V 固定 1.0）。
+   * CFG 引导强度：MiniMax-H3 未蒸馏 25 步（base25，默认 1.0 单路裸跑，推荐 2.5～5.0 启用双路 CFG）或 Wan 2.2 原生 CFG 精绘高噪阶段（默认 4.0）。
    */
   "guidance_scale"?: (number | null);
   /**
@@ -1693,7 +1695,7 @@ export type TelaVideoRequest = {
    */
   "mode"?: (("t2v" | "fl2va" | "ref2va" | "remake" | "extend" | "dub") & string);
   /**
-   * 仅 Wan 2.2 原生 CFG 精绘模式生效：负向提示词。
+   * 负向提示词：适用于 MiniMax-H3 未蒸馏 25 步（base25，需 guidance_scale > 1.0）或 Wan 2.2 原生 CFG 精绘模式（wan-native）。
    * @maxLength 2000
    */
   "negative_prompt"?: string;
@@ -1736,7 +1738,7 @@ export type TelaVideoRequest = {
    */
   "seed"?: number;
   /**
-   * 可选步数覆盖（留空使用配方默认步数；Tela H3 上限 32，Wan 2.2 原生上限 50）。
+   * 可选步数覆盖（留空使用配方默认步数；Tela H3 蒸馏档上限 32，未蒸馏 base25 档 8～50，Wan 2.2 原生上限 50）。
    */
   "steps"?: (number | null);
   "variation_seed"?: (number | null);
@@ -1839,7 +1841,7 @@ export type VideoRecipe = {
   "encoder"?: (("text-w4a8" | "umt5-xxl") & string);
   "model": (("tela-int8" | "tela-w4a8" | "tela-ref2va-int8" | "tela-ref2va-w4a8" | "tela-ref2va-singularity-v3" | "tela-viggle-swap-w4a8" | "tela-viggle-edit-w4a8" | "wan2.2-t2v-a14b" | "wan2.2-i2v-a14b") & string);
   "refiner"?: (("auto" | "host") & string);
-  "sampler": (("piflow2" | "piflow4" | "anyflow4" | "anyflow6" | "pika6" | "viggle6" | "wan-lightning4" | "wan-lightning8" | "wan-native") & string);
+  "sampler": (("piflow2" | "piflow4" | "anyflow4" | "anyflow6" | "base25" | "pika6" | "viggle6" | "wan-lightning4" | "wan-lightning8" | "wan-native") & string);
   "spectral": (("off" | "on") & string);
 };
 

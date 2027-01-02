@@ -445,14 +445,18 @@ class TelaVideoRequest(TelaNoise):
     negative_prompt: str = Field(
         default="",
         max_length=2000,
-        description="仅 Wan 2.2 原生 CFG 精绘模式生效：负向提示词。",
+        description=(
+            "负向提示词：适用于 MiniMax-H3 未蒸馏 25 步（base25，需 guidance_scale > 1.0）"
+            "或 Wan 2.2 原生 CFG 精绘模式（wan-native）。"
+        ),
     )
     guidance_scale: float | None = Field(
         default=None,
         ge=1.0,
         le=12.0,
         description=(
-            "仅 Wan 2.2 原生 CFG 精绘模式生效：高噪阶段引导强度（默认 4.0；LightX2V 固定 1.0）。"
+            "CFG 引导强度：MiniMax-H3 未蒸馏 25 步（base25，默认 1.0 单路裸跑，"
+            "推荐 2.5～5.0 启用双路 CFG）或 Wan 2.2 原生 CFG 精绘高噪阶段（默认 4.0）。"
         ),
     )
     guidance_scale_2: float | None = Field(
@@ -544,7 +548,10 @@ class TelaVideoRequest(TelaNoise):
         ge=1,
         le=50,
         strict=True,
-        description="可选步数覆盖（留空使用配方默认步数；Tela H3 上限 32，Wan 2.2 原生上限 50）。",
+        description=(
+            "可选步数覆盖（留空使用配方默认步数；Tela H3 蒸馏档上限 32，"
+            "未蒸馏 base25 档 8～50，Wan 2.2 原生上限 50）。"
+        ),
     )
     count: int = Field(default=1, ge=1, le=4, strict=True, description="单次批量生成条数（1～4）。")
 
@@ -624,20 +631,33 @@ class TelaVideoRequest(TelaNoise):
 
         if self.duration_sec < 3.0:
             raise ValueError("Tela H3 视频时长至少 3 秒")
-        if self.steps is not None and self.steps > 32:
-            raise ValueError("Tela H3 视频步数上限为 32")
+        if recipe.sampler == "base25":
+            if self.steps is not None and not (8 <= self.steps <= 50):
+                raise ValueError("Tela H3 未蒸馏原版模式步数范围 8～50（推荐 25）")
+            if self.guidance_scale_2 is not None:
+                raise ValueError(
+                    "MiniMax-H3 未蒸馏模式仅使用单阶段 CFG（guidance_scale），无需 guidance_scale_2"
+                )
+            if "\x00" in self.negative_prompt:
+                raise ValueError("负向提示词不支持空字符")
+        else:
+            if self.steps is not None and self.steps > 32:
+                raise ValueError("Tela H3 蒸馏视频步数上限为 32")
+            if (
+                self.negative_prompt.strip()
+                or self.guidance_scale is not None
+                or self.guidance_scale_2 is not None
+            ):
+                raise ValueError(
+                    "负向提示词与 CFG 引导强度仅适用于 MiniMax-H3 未蒸馏 25 步（base25）"
+                    "或 Wan 2.2 原生精绘模式"
+                )
         if (
             self.width is not None
             and self.height is not None
             and (self.width % 32 != 0 or self.height % 32 != 0)
         ):
             raise ValueError("Tela H3 视频宽高必须为 32 的倍数")
-        if (
-            self.negative_prompt.strip()
-            or self.guidance_scale is not None
-            or self.guidance_scale_2 is not None
-        ):
-            raise ValueError("负向提示词与 CFG 引导强度仅适用于 Wan 2.2 原生精绘模式")
 
         if self.mode == "extend":
             if recipe not in (*SUPPORTED, *REF2VA_SUPPORTED):

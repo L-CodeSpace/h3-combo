@@ -75,9 +75,12 @@ class NativeCase:
     last_frame_path: str | None = None
     use_piflow: bool = False
     use_pika_knots: bool = False
+    is_undistilled: bool = False
     is_dwd: bool = False
     is_viggle_remake: bool = False
     remake_pins: str | None = None
+    cfg: float = 1.0
+    negative_prompt: str = ""
     snapback: bool = True
     preview: bool = False
     canvas_path: str | None = None
@@ -227,6 +230,8 @@ class NativeCase:
         extend_anchor: Literal["tail", "head"] = "tail",
         extend_soft: bool = True,
         dub_video_path: str | None = None,
+        cfg: float = 1.0,
+        negative_prompt: str = "",
         steps: int | None = None,
         preview: bool = False,
     ) -> NativeCase:
@@ -245,6 +250,7 @@ class NativeCase:
             "tela-viggle-edit-w4a8": assets.VIGGLE_EDIT_INT4,
         }[recipe.model]
         is_piflow = recipe.sampler in ("piflow2", "piflow4")
+        is_undistilled = recipe.sampler == "base25"
         is_dwd = recipe.decoder == "dwd"
         is_viggle = recipe.model in ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8")
         if recipe.model == "tela-w4a8" and is_piflow:
@@ -256,7 +262,7 @@ class NativeCase:
             raise ValueError("首尾帧图生视频不支持 DWD 免解码，请切换为 Video VAE（高质量档）。")
 
         adapter: assets.Weight | None
-        if is_viggle:
+        if is_viggle or is_undistilled:
             adapter = None
         elif recipe.model in (
             "tela-ref2va-int8",
@@ -279,6 +285,8 @@ class NativeCase:
             }[recipe.sampler]
 
         eff_steps = 6 if is_viggle else (steps if steps is not None else recipe.steps)
+        eff_cfg = max(1.0, float(cfg)) if is_undistilled else 1.0
+        eff_negative = negative_prompt.strip() if (is_undistilled and eff_cfg > 1.0) else ""
         use_pika_knots = recipe.sampler == "pika6" and eff_steps == 6
         resolved_audio: AudioModeOption = (
             "generate"
@@ -308,9 +316,12 @@ class NativeCase:
             last_frame_path=last_frame_path,
             use_piflow=is_piflow,
             use_pika_knots=use_pika_knots,
+            is_undistilled=is_undistilled,
             is_dwd=is_dwd,
             is_viggle_remake=is_viggle,
             remake_pins=(remake_pins.strip() or None) if remake_pins else None,
+            cfg=eff_cfg,
+            negative_prompt=eff_negative,
             preview=preview,
             canvas_path=canvas_path,
             mask_path=mask_path,
@@ -410,7 +421,8 @@ class NativeCase:
         if self.use_pika_knots:
             opts.extend([f"knots={PIKA_FLEX_KNOTS}", audio_opt])
         else:
-            opts.extend([f"steps={self.steps}", "shift=12/3", audio_opt])
+            shift = "6/3" if self.is_undistilled else "12/3"
+            opts.extend([f"steps={self.steps}", f"shift={shift}", audio_opt])
         if self.first_frame_path:
             opts.append(f"first-frame={self.first_frame_path}")
         if self.last_frame_path:
@@ -439,6 +451,10 @@ class NativeCase:
             opts.append("quant=vae-video-dec=fp16")
         if self.host_refiner:
             opts.append("refiner-residency=host")
+        if self.is_undistilled:
+            # 未蒸馏原版 MiniMax-H3 25 步裸跑：不挂载加速 LoRA，使用原生 Euler + shift=6/3，
+            # CFG 与负向提示词通过 C ABI Inputs 每轮按需传入（0s 切换）。
+            return [*opts, "lora=none", "sampler=euler"]
         assert self.adapter is not None
         # pi-H3 1.5 含 DiT 权重覆盖层，INT8 必须 :fold；纯低秩 LoRA（AnyFlow / Pika）
         # 使用 :branch 跳过 20 GiB 反量化+重量化，切 LoRA 时走 WeightAction::rebranch。
@@ -825,12 +841,19 @@ class NativeEngine:
             if (case.is_viggle_remake and guide_count > 0) or bool(case.dub_video_path)
             else self.frames
         )
+        eff_cfg = case.cfg if case.is_undistilled else 1.0
+        neg_bytes: bytes | None = (
+            case.negative_prompt.encode("utf-8")
+            if case.is_undistilled and eff_cfg > 1.0 and case.negative_prompt
+            else None
+        )
         inputs = Inputs(
             prompt=prompt.encode("utf-8"),
+            negative=neg_bytes,
             width=eff_width,
             height=eff_height,
             frames=eff_frames,
-            cfg=1.0,
+            cfg=eff_cfg,
             seed=variation_seed if variation_strength == 100 else seed,
             sheets=sheets_ptr,
             sheet_count=sheet_count,
@@ -846,6 +869,8 @@ class NativeEngine:
         )
         if inputs.width > 0 and (width, height) != (case.width, case.height):
             size += f" → 缩小至 {case.width}×{case.height}"
+        if eff_cfg > 1.0:
+            size += f" · CFG {eff_cfg:g}"
         if case.first_frame_path and case.last_frame_path:
             size += " · 首尾帧"
         elif case.first_frame_path:
@@ -906,8 +931,8 @@ class NativeEngine:
                 out = render(self.lib, self.handle, inputs, on_progress=on_native_event)
             else:
                 out = render(self.lib, self.handle, inputs)
-        # 显式保持参考图、参考视频与参考音频 buffer 引用直到 render 结束
-        del ref_buffers, ref_array, vid_buffers, vid_array, aud_buffers, aud_array
+        # 显式保持参考图、参考视频、参考音频与负向提示词 buffer 引用直到 render 结束
+        del neg_bytes, ref_buffers, ref_array, vid_buffers, vid_array, aud_buffers, aud_array
         rendered = time.monotonic()
         metrics = _metrics(
             out,
@@ -990,7 +1015,7 @@ def native_session(
         "height": case.height,
         "frames": frames,
         "generate_audio": case.generate_audio and not image,
-        "guidance_scale": 1.0,
+        "guidance_scale": case.cfg if case.is_undistilled else 1.0,
         "steps": case.steps,
     }
     cache_test = report.get("prompt_mode") == "cache"

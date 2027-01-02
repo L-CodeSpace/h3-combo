@@ -118,6 +118,7 @@ export function WorkbenchCard({
     negativePrompt: "",
     guidanceScale: 4.0,
     guidanceScale2: 3.0,
+    telaGuidanceScale: 1.0,
     videoMode: "t2v",
     prompt: "",
     dynamicPrompts: true,
@@ -783,8 +784,9 @@ export function WorkbenchCard({
         ...prev,
         prompt: resp.enhanced_prompt,
         negativePrompt:
-          prev.videoEngine === "wan22" &&
-          prev.wanPreset === "native" &&
+          ((prev.videoEngine === "wan22" && prev.wanPreset === "native") ||
+            (prev.videoEngine === "tela" &&
+              effectiveVideoRecipe?.sampler === "base25")) &&
           resp.negative_prompt
             ? resp.negative_prompt
             : prev.negativePrompt,
@@ -1191,9 +1193,10 @@ export function WorkbenchCard({
           ...prev,
           videoEngine: isWan22Job ? "wan22" : "tela",
           wanPreset: isWan22Job ? nextWanPreset : prev.wanPreset,
-          negativePrompt: isWan22Job
-            ? (p?.negative_prompt ?? "")
-            : prev.negativePrompt,
+          negativePrompt:
+            isWan22Job || p?.tela_recipe?.sampler === "base25"
+              ? (p?.negative_prompt ?? "")
+              : prev.negativePrompt,
           guidanceScale:
             isWan22Job && typeof p?.guidance_scale === "number"
               ? p.guidance_scale
@@ -1202,6 +1205,12 @@ export function WorkbenchCard({
             isWan22Job && typeof p?.guidance_scale_2 === "number"
               ? p.guidance_scale_2
               : prev.guidanceScale2,
+          telaGuidanceScale:
+            !isWan22Job &&
+            p?.tela_recipe?.sampler === "base25" &&
+            typeof p?.guidance_scale === "number"
+              ? p.guidance_scale
+              : prev.telaGuidanceScale,
           videoMode: nextVideoMode,
           remakePins: p?.remake_pins ?? "",
           prompt: nextPrompt || prev.prompt,

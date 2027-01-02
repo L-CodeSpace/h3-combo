@@ -1926,6 +1926,8 @@ class VramPriorityJobQueue:
             "extend_anchor",
             "extend_soft",
             "dub_video_path",
+            "negative_prompt",
+            "guidance_scale",
         ):
             if k in rec.payload and rec.payload[k] is not None:
                 edit_opts[k] = rec.payload[k]

@@ -45,6 +45,7 @@ export function readTelaRecipe(value: unknown): VideoRecipe | undefined {
       normSampler === "piflow4" ||
       normSampler === "anyflow4" ||
       normSampler === "anyflow6" ||
+      normSampler === "base25" ||
       normSampler === "pika6" ||
       normSampler === "viggle6") &&
     (attention === "dense" ||

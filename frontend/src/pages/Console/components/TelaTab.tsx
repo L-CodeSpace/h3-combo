@@ -88,6 +88,7 @@ export interface TelaDraft extends NoiseDraft {
   negativePrompt: string;
   guidanceScale: number;
   guidanceScale2: number;
+  telaGuidanceScale: number;
   videoMode: VideoCreationMode;
   prompt: string;
   dynamicPrompts: boolean;
@@ -285,6 +286,7 @@ export function TelaTab({
     negativePrompt,
     guidanceScale,
     guidanceScale2,
+    telaGuidanceScale,
     videoMode,
     prompt,
     width,
@@ -439,6 +441,15 @@ export function TelaTab({
                     },
                   ]
                 : []),
+              ...(catalog.ref2va_base25
+                ? [
+                    {
+                      name: "未蒸馏精绘",
+                      sub: "25 步 · 原版 CFG",
+                      value: catalog.ref2va_base25,
+                    },
+                  ]
+                : []),
             ]
           : isFl2va || isExtend || isDub
             ? [
@@ -466,6 +477,15 @@ export function TelaTab({
                         name: "电影对照",
                         sub: "AnyFlow 2.0 · 4步",
                         value: catalog.anyflow_tela,
+                      },
+                    ]
+                  : []),
+                ...(catalog.base25_tela
+                  ? [
+                      {
+                        name: "未蒸馏精绘",
+                        sub: "25 步 · 原版 CFG",
+                        value: catalog.base25_tela,
                       },
                     ]
                   : []),
@@ -516,6 +536,15 @@ export function TelaTab({
                       },
                     ]
                   : []),
+                ...(catalog.base25_tela
+                  ? [
+                      {
+                        name: "未蒸馏精绘",
+                        sub: "25 步 · 原版 CFG",
+                        value: catalog.base25_tela,
+                      },
+                    ]
+                  : []),
               ]
   );
 
@@ -535,19 +564,22 @@ export function TelaTab({
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const isTelaBase25 = !isWan22 && recipe?.sampler === "base25";
   const defaultSteps = isWan22
     ? wanPreset === "lightning4"
       ? 4
       : wanPreset === "lightning8"
         ? 8
         : 28
-    : recipe?.sampler === "piflow2"
-      ? 2
-      : recipe?.sampler === "anyflow6" ||
-          recipe?.sampler === "pika6" ||
-          recipe?.sampler === "viggle6"
-        ? 6
-        : 4;
+    : recipe?.sampler === "base25"
+      ? 25
+      : recipe?.sampler === "piflow2"
+        ? 2
+        : recipe?.sampler === "anyflow6" ||
+            recipe?.sampler === "pika6" ||
+            recipe?.sampler === "viggle6"
+          ? 6
+          : 4;
   const wan22Frames = Math.max(
     33,
     Math.min(97, Math.floor((Math.round(durationSec * 16) + 2) / 4) * 4 + 1)
@@ -843,11 +875,17 @@ export function TelaTab({
             generate_audio: !isWan22 && effectiveAudioMode !== "none",
             audio_mode: isWan22 ? "none" : effectiveAudioMode,
             negative_prompt:
-              isWan22 && wanPreset === "native" && negativePrompt.trim()
+              ((isWan22 && wanPreset === "native") ||
+                (isTelaBase25 && telaGuidanceScale > 1.0)) &&
+              negativePrompt.trim()
                 ? negativePrompt.trim()
                 : undefined,
             guidance_scale:
-              isWan22 && wanPreset === "native" ? guidanceScale : null,
+              isWan22 && wanPreset === "native"
+                ? guidanceScale
+                : isTelaBase25
+                  ? telaGuidanceScale
+                  : null,
             guidance_scale_2:
               isWan22 && wanPreset === "native" ? guidanceScale2 : null,
             first_frame_asset_id: firstFrameAssetId,
@@ -889,11 +927,17 @@ export function TelaTab({
             steps: job.total_steps,
             generate_audio: !isWan22 && effectiveAudioMode !== "none",
             negative_prompt:
-              isWan22 && wanPreset === "native" && negativePrompt.trim()
+              ((isWan22 && wanPreset === "native") ||
+                (isTelaBase25 && telaGuidanceScale > 1.0)) &&
+              negativePrompt.trim()
                 ? negativePrompt.trim()
                 : undefined,
             guidance_scale:
-              isWan22 && wanPreset === "native" ? guidanceScale : undefined,
+              isWan22 && wanPreset === "native"
+                ? guidanceScale
+                : isTelaBase25
+                  ? telaGuidanceScale
+                  : undefined,
             guidance_scale_2:
               isWan22 && wanPreset === "native" ? guidanceScale2 : undefined,
             ref_count: refImageAssetIds.length,
@@ -1632,12 +1676,91 @@ export function TelaTab({
               <p className="text-[11px] text-muted-foreground">
                 {isRemake
                   ? "Swap 用于整体替换视频中的人物/角色；Edit 用于保留人物动作仅修改服饰、道具或环境。可在顶部「权重预下载」提前拉取 Viggle Remake INT4。"
-                  : isRef2va
-                    ? "Ref2VA 与文生视频共享 32B W4A8 编码器与 VAE；在顶部「权重预下载」弹窗中可提前拉取 Ref2VA / Singularity V3 权重包。"
-                    : recipe.decoder === "dwd"
-                      ? "DWD 免视频 VAE 直出速度极快，偶尔可能出现额外人声或背景配乐；追求最佳音画质量推荐「高质量 · VAE FP16」。"
-                      : "同配方变更分辨率或时长无需重新装载权重，直接热复用驻留引擎。"}
+                  : isTelaBase25
+                    ? "未蒸馏原版 MiniMax-H3（lora=none · Euler 25 步 · shift=6/3 · 零新增下载）：复用现有 19.5 GiB INT8 / 11 GiB INT4 主干直出最高物理一致性与细节上限。"
+                    : isRef2va
+                      ? "Ref2VA 与文生视频共享 32B W4A8 编码器与 VAE；在顶部「权重预下载」弹窗中可提前拉取 Ref2VA / Singularity V3 权重包。"
+                      : recipe.decoder === "dwd"
+                        ? "DWD 免视频 VAE 直出速度极快，偶尔可能出现额外人声或背景配乐；追求最佳音画质量推荐「高质量 · VAE FP16」。"
+                        : "同配方变更分辨率或时长无需重新装载权重，直接热复用驻留引擎。"}
               </p>
+
+              {isTelaBase25 && (
+                <div className="space-y-2.5 rounded-lg border border-border/80 bg-background/85 p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[11px] font-medium text-foreground">
+                      未蒸馏 CFG 引导与负向提示词
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {(
+                        [
+                          { val: 1.0, label: "1.0 裸跑 (1×)" },
+                          { val: 2.5, label: "2.5 轻 CFG" },
+                          { val: 4.5, label: "4.5 官方精绘 (2×)" },
+                        ] as const
+                      ).map((opt) => (
+                        <Button
+                          key={opt.val}
+                          type="button"
+                          size="xs"
+                          variant={
+                            Math.abs(telaGuidanceScale - opt.val) < 0.05
+                              ? "default"
+                              : "outline"
+                          }
+                          onClick={() =>
+                            onChange({ ...draft, telaGuidanceScale: opt.val })
+                          }
+                          className="h-6 px-2 text-[10px]"
+                        >
+                          {opt.label}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                  <ParameterSlider
+                    label="CFG 引导强度 (guidance_scale)"
+                    value={telaGuidanceScale}
+                    min={1.0}
+                    max={10.0}
+                    step={0.5}
+                    hint={
+                      telaGuidanceScale > 1.0
+                        ? "双路 CFG（2× DiT 计算，配合下方负向提示词）"
+                        : "单路裸跑（1× 计算，无须负向提示词）"
+                    }
+                    onChange={(v) =>
+                      onChange({
+                        ...draft,
+                        telaGuidanceScale: Number(v.toFixed(1)),
+                      })
+                    }
+                  />
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="tela-base25-negative-prompt"
+                      className="text-[11px] font-medium text-muted-foreground"
+                    >
+                      负向提示词（Negative Prompt，CFG &gt; 1.0 时生效）
+                    </label>
+                    <textarea
+                      id="tela-base25-negative-prompt"
+                      rows={2}
+                      value={negativePrompt}
+                      disabled={telaGuidanceScale <= 1.0}
+                      onChange={(e) =>
+                        onChange({ ...draft, negativePrompt: e.target.value })
+                      }
+                      placeholder={
+                        telaGuidanceScale > 1.0
+                          ? "例如：blurry, deformed, low quality, jitter, artifacts…"
+                          : "当前 CFG = 1.0（单路裸跑）；将上方 CFG 调至 > 1.0 后可输入负向提示词…"
+                      }
+                      className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs focus:ring-1 focus:ring-primary focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1977,8 +2100,8 @@ export function TelaTab({
               value={steps}
               autoValue={defaultSteps}
               autoLabel={`自动 (${defaultSteps})`}
-              min={isWan22 && wanPreset === "native" ? 8 : 1}
-              max={isWan22 && wanPreset === "native" ? 50 : 32}
+              min={(isWan22 && wanPreset === "native") || isTelaBase25 ? 8 : 1}
+              max={(isWan22 && wanPreset === "native") || isTelaBase25 ? 50 : 32}
               step={1}
               snapStep
               onChange={(nextSteps) =>

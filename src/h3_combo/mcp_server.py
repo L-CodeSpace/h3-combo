@@ -324,20 +324,25 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "minimum": 1,
                     "maximum": 50,
                     "description": (
-                        "Optional denoising steps override (Wan 2.2 native supports up to 50)."
+                        "Optional denoising steps override (MiniMax-H3 undistilled base25 & "
+                        "Wan 2.2 native support 8..50)."
                     ),
                 },
                 "negative_prompt": {
                     "type": "string",
                     "maxLength": 2000,
-                    "description": "Wan 2.2 native CFG mode only: negative prompt.",
+                    "description": (
+                        "Negative prompt for MiniMax-H3 undistilled base25 "
+                        "(when guidance_scale > 1.0) or Wan 2.2 native CFG mode."
+                    ),
                 },
                 "guidance_scale": {
                     "type": "number",
-                    "minimum": 0.5,
-                    "maximum": 15.0,
+                    "minimum": 1.0,
+                    "maximum": 12.0,
                     "description": (
-                        "Wan 2.2 high-noise CFG scale (default 1.0 Lightning / 4.0 native)."
+                        "CFG scale for MiniMax-H3 base25 (1.0=fast bare run, 2.5..5.0=CFG) "
+                        "or Wan 2.2 native high-noise stage (default 4.0)."
                     ),
                 },
                 "guidance_scale_2": {
