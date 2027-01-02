@@ -271,9 +271,12 @@ def _kernels_supports_hub_sage() -> bool:
         return parts >= (0, 12)
 
 
-def _maybe_enable_attention_backend(pipe: Any) -> str:
+def _maybe_enable_attention_backend(pipe: Any, model_key: str = "") -> str:
     """优先启用预编译 SageAttention 2（Hub 预编译 sage_hub -> 本地 sage），否则走 Flash SDPA。"""
     if not _env_flag("H3_DIFFUSERS_SAGEATTN", True):
+        return "sdpa"
+    # Krea2Pipeline 推理期传递 attn_mask，SageAttention 暂不支持带掩码的注意力
+    if model_key == "krea-2-turbo":
         return "sdpa"
     transformer = getattr(pipe, "transformer", None)
     if transformer is None or not hasattr(transformer, "set_attention_backend"):
@@ -346,29 +349,45 @@ def _register_flux3_blocks_for_fbcache() -> None:
 
 @contextlib.contextmanager
 def _fbcache_context(pipe: Any, *, enabled: bool) -> Any:
-    """为 FLUX 3 等 ModularPipeline 包裹 FBCache cache_context 并在推理后重置状态。"""
+    """为 FLUX 3 等未继承 CacheMixin 的模型设置 FBCache 上下文并在每次推理后彻底重置状态。"""
     if not enabled:
         yield
         return
     transformer = getattr(pipe, "transformer", None)
-    ctx_fn = getattr(transformer, "cache_context", None) if transformer is not None else None
-    if not callable(ctx_fn):
+    if transformer is None:
         yield
         return
+    ctx_fn = getattr(transformer, "cache_context", None)
+    if callable(ctx_fn):
+        try:
+            with ctx_fn("cond"):
+                yield
+        finally:
+            try:
+                from diffusers.hooks import HookRegistry
+
+                HookRegistry.check_if_exists_or_initialize(transformer).reset_stateful_hooks(
+                    recurse=True
+                )
+            except Exception:
+                pass
+        return
     try:
-        with ctx_fn("cond"):
-            yield
+        from diffusers.hooks import HookRegistry
+        from diffusers.hooks.hooks import CacheContext, _set_cache_context
+    except Exception:
+        yield
+        return
+    _set_cache_context(transformer, CacheContext("cond"))
+    try:
+        yield
     finally:
-        reset_fn = getattr(transformer, "reset_stateful_cache", None)
-        if callable(reset_fn):
-            with contextlib.suppress(Exception):
-                reset_fn()
-        else:
-            hook_reg = getattr(transformer, "_diffusers_hook", None)
-            reset_hooks = getattr(hook_reg, "reset_stateful_hooks", None)
-            if callable(reset_hooks):
-                with contextlib.suppress(Exception):
-                    reset_hooks()
+        with contextlib.suppress(Exception):
+            _set_cache_context(transformer, None)
+        with contextlib.suppress(Exception):
+            HookRegistry.check_if_exists_or_initialize(transformer).reset_stateful_hooks(
+                recurse=True
+            )
 
 
 def _maybe_enable_fbcache(pipe: Any, model_key: str) -> float | None:
@@ -978,7 +997,7 @@ class _WorkerState:
             _ = sdnq
             pipe = QwenImage21Pipeline.from_pretrained(repo_id, **load_kwargs)
             triton_mm = _maybe_apply_sdnq_triton(pipe)
-            attn_backend = _maybe_enable_attention_backend(pipe)
+            attn_backend = _maybe_enable_attention_backend(pipe, model_key)
             use_offload = (not for_cpu_park) and (free_gib < 13.5)
             return (
                 pipe,
@@ -1002,7 +1021,7 @@ class _WorkerState:
             pipe = blocks.init_pipeline(repo_id)
             pipe.load_components(dtype=torch.bfloat16)
             triton_mm = _maybe_apply_sdnq_triton(pipe)
-            attn_backend = _maybe_enable_attention_backend(pipe)
+            attn_backend = _maybe_enable_attention_backend(pipe, model_key)
             fbcache_thr = _maybe_enable_fbcache(pipe, model_key)
             use_offload = (not for_cpu_park) and (free_gib < 10.5)
             return (
@@ -1018,7 +1037,7 @@ class _WorkerState:
             _ = sdnq
             pipe = Krea2Pipeline.from_pretrained(repo_id, **load_kwargs)
             triton_mm = _maybe_apply_sdnq_triton(pipe)
-            attn_backend = _maybe_enable_attention_backend(pipe)
+            attn_backend = _maybe_enable_attention_backend(pipe, model_key)
             use_offload = (not for_cpu_park) and (free_gib < 13.5)
             return (
                 pipe,
@@ -1034,7 +1053,7 @@ class _WorkerState:
             pipe_cls = WanImageToVideoPipeline if model_key == "wan2.2-i2v-a14b" else WanPipeline
             pipe = pipe_cls.from_pretrained(repo_id, **load_kwargs)
             triton_mm = _maybe_apply_sdnq_triton(pipe)
-            attn_backend = _maybe_enable_attention_backend(pipe)
+            attn_backend = _maybe_enable_attention_backend(pipe, model_key)
             vae_tiling_fn = getattr(pipe, "enable_vae_tiling", None)
             if callable(vae_tiling_fn):
                 vae_tiling_fn()
