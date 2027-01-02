@@ -97,6 +97,12 @@ def _derive_target_model(ctx: PromptCallContext) -> str:
             "lighting, composition, and camera"
         )
         return f"FLUX 3 Image Klein ({ref_rule})"
+    if recipe_model == "krea-2-turbo":
+        return (
+            "Krea-2-Turbo (8-step distilled photographic text-to-image model powered by "
+            "Qwen3-VL multi-layer fusion; write natural, vivid photographic composition, "
+            "lighting, lens, and texture descriptions without reference-image tags)"
+        )
     if recipe_model == "wan2.2-t2v-a14b":
         return (
             "Alibaba/Qwen Wan 2.2 T2V A14B (MoE 27B silent 16fps cinematic video; "
@@ -136,8 +142,12 @@ def _derive_scene_meta(ctx: PromptCallContext) -> tuple[str, str]:
     audio_tag = "无声" if audio_off else "含立体声"
 
     recipe_model = str((ctx.recipe or {}).get("model") or "")
-    if recipe_model in ("qwen-image-2.1-turbo", "flux-3-klein"):
-        name = "Qwen-Image 2.1" if recipe_model == "qwen-image-2.1-turbo" else "FLUX 3 Klein"
+    if recipe_model in ("qwen-image-2.1-turbo", "flux-3-klein", "krea-2-turbo"):
+        name = (
+            "Qwen-Image 2.1"
+            if recipe_model == "qwen-image-2.1-turbo"
+            else ("Krea-2-Turbo" if recipe_model == "krea-2-turbo" else "FLUX 3 Klein")
+        )
         if ctx.ref_image_count > 0:
             return ("diffusers_edit", f"{name} 修图 · {ctx.ref_image_count}张参考图")
         suffix = (

@@ -58,6 +58,7 @@ _DEFAULT_INFER_S: dict[str, float] = {
     "ideogram_1mp_12": 10.5,
     "diffusers_qwen21_1mp": 14.0,
     "diffusers_flux3_klein_1mp": 12.0,
+    "diffusers_krea2_turbo_1mp": 11.0,
     "diffusers_wan22_480_5s": 65.0,
     "video_dwd_480_3s": 25.0,
     "video_vae_480_5s": 58.0,
@@ -291,6 +292,8 @@ class QueueTimingEstimator:
                 return "diffusers_qwen21_1mp"
             if recipe.model == "flux-3-klein":
                 return "diffusers_flux3_klein_1mp"
+            if recipe.model == "krea-2-turbo":
+                return "diffusers_krea2_turbo_1mp"
             return "h3_image_4mp" if recipe.canvas == "min-4mp" else "h3_image_1mp"
         if is_diffusers_video_model(recipe.model):
             return "diffusers_wan22_480_5s"

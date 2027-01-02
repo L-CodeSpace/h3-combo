@@ -19,6 +19,7 @@ from h3_combo.benchmark_recipes import (
     IDEOGRAM_DEFAULT,
     IMAGE_INT4_QUALITY,
     IMAGE_QUALITY,
+    KREA2_TURBO_DEFAULT,
     QUALITY_INT4_TELA,
     QUALITY_TELA,
     QWEN_IMAGE_21_TURBO_DEFAULT,
@@ -37,6 +38,7 @@ VideoModeLiteral = Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"]
 
 DEFAULT_QWEN_IMAGE_21_REPO = "SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256"
 DEFAULT_FLUX3_KLEIN_REPO = "OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit"
+DEFAULT_KREA2_REPO = "OzzyGT/Krea_2_Turbo_sdnq_dynamic_4bit"
 DEFAULT_WAN22_T2V_REPO = "Disty0/Wan2.2-T2V-A14B-SDNQ-uint4-svd-r32"
 DEFAULT_WAN22_I2V_REPO = "Disty0/Wan2.2-I2V-A14B-SDNQ-uint4-svd-r32"
 DEFAULT_WAN22_LIGHTNING_REPO = "lightx2v/Wan2.2-Lightning"
@@ -154,6 +156,30 @@ MODEL_REGISTRY: tuple[ModelRegistryEntry, ...] = (
         approx_disk_gib=10.74,
         estimated_vram_gib=17.5,
         estimated_ram_gib=11.0,
+    ),
+    ModelRegistryEntry(
+        slot_id="krea2_turbo",
+        name="Krea-2-Turbo · 4-bit 10.2G 写实文生",
+        short_label="Krea-2-Turbo",
+        category="image",
+        tab="image_tela",
+        video_mode=None,
+        engine="diffusers",
+        recipe=KREA2_TURBO_DEFAULT,
+        bundle_id="krea2_turbo",
+        description=(
+            "SDNQ 4-bit 8 步蒸馏写实摄影模型（免 HF_TOKEN · 10.18 GiB · Qwen3-VL 多层融合），"
+            "支持内存热停泊秒切、Prompt 缓存与实时草图预览"
+            "（Diffusers 版仅文生图，待 Tela #223 开放修图）"
+        ),
+        hf_repo_id=DEFAULT_KREA2_REPO,
+        pipeline_class="Krea2Pipeline",
+        approx_disk_gib=10.18,
+        estimated_vram_gib=13.5,
+        estimated_ram_gib=10.5,
+        supports_references=False,
+        max_references=0,
+        ram_cacheable=True,
     ),
     ModelRegistryEntry(
         slot_id="pih3_vae",

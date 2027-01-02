@@ -109,8 +109,21 @@ export function readImageRecipe(value: unknown): ImageRecipe | undefined {
       snapback: "off",
     };
   }
+  if (model === "krea-2-turbo") {
+    return {
+      model: "krea-2-turbo",
+      encoder: "qwen3vl-8b-sdnq4",
+      attention: "dense",
+      spectral: "off",
+      decoder: "krea2-vae",
+      canvas: "native",
+      cleanup: "raw",
+      steps: typeof raw.steps === "number" ? raw.steps : 8,
+      snapback: "off",
+    };
+  }
   // 历史缓存中已移除的旧 Diffusers 模型自动回退到 MiniMax H3-Image
-  if (model === "z-image-turbo" || model === "krea-2-turbo") {
+  if (model === "z-image-turbo") {
     return {
       model: "tela-image",
       encoder: "text-w4a8",

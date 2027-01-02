@@ -85,6 +85,7 @@ TelaWeightBundleId = Literal[
     "ostris_image_vae",
     "flux3_klein",
     "qwen_image_21_turbo",
+    "krea2_turbo",
     "wan22_i2v_a14b",
     "wan22_t2v_a14b",
     "wan22_lightning_lora",
@@ -337,24 +338,41 @@ class TelaImageRequest(TelaNoise):
                     raise ValueError("Ideogram 4.6 长宽比不能超过 6:1")
             return self
 
-        if recipe.model in ("qwen-image-2.1-turbo", "flux-3-klein"):
+        if recipe.model in ("qwen-image-2.1-turbo", "flux-3-klein", "krea-2-turbo"):
             is_qwen21 = recipe.model == "qwen-image-2.1-turbo"
-            label = "Qwen-Image 2.1" if is_qwen21 else "FLUX 3 Klein"
+            is_krea2 = recipe.model == "krea-2-turbo"
+            label = (
+                "Qwen-Image 2.1" if is_qwen21 else ("Krea-2-Turbo" if is_krea2 else "FLUX 3 Klein")
+            )
             if self.native_rgba and not is_qwen21:
                 raise ValueError(
-                    "原生 RGBA 透明直出仅支持 Qwen-Image 2.1；FLUX 3 Klein 请使用 remove_background"
+                    f"原生 RGBA 透明直出仅支持 Qwen-Image 2.1；{label} 请使用 remove_background"
                 )
             if 0 < self.variation_strength < 100:
                 raise ValueError(f"{label} 暂不支持中间 SLERP 随机度，请选择 0% 或 100%")
-            if self.canvas_asset_id or self.mask_asset_id or self.facefix or self.denoise < 1.0:
-                raise ValueError(
-                    f"{label} 采用无遮罩指令编辑，请直接上传参考图（reference_asset_ids），"
-                    "勿传 canvas/mask/facefix"
-                )
-            if self.match_ref_size and not self.reference_asset_ids:
-                raise ValueError("跟随首图尺寸需要先上传至少 1 张参考图")
-            if self.steps is not None and not (4 <= self.steps <= 50):
-                raise ValueError(f"{label} 步数范围 4～50")
+            if is_krea2:
+                if self.reference_asset_ids or self.match_ref_size:
+                    raise ValueError(
+                        "Krea-2-Turbo (Diffusers 版) 当前仅支持文生图，"
+                        "参考图与遮罩编辑待 Tela #223 合入正式版后开放"
+                    )
+                if self.canvas_asset_id or self.mask_asset_id or self.facefix or self.denoise < 1.0:
+                    raise ValueError(
+                        "Krea-2-Turbo (Diffusers 版) 当前仅支持文生图，"
+                        "遮罩局部重绘待 Tela #223 合入正式版后开放"
+                    )
+                if self.steps is not None and not (4 <= self.steps <= 20):
+                    raise ValueError("Krea-2-Turbo 步数范围 4～20（默认 8 步）")
+            else:
+                if self.canvas_asset_id or self.mask_asset_id or self.facefix or self.denoise < 1.0:
+                    raise ValueError(
+                        f"{label} 采用无遮罩指令编辑，请直接上传参考图（reference_asset_ids），"
+                        "勿传 canvas/mask/facefix"
+                    )
+                if self.match_ref_size and not self.reference_asset_ids:
+                    raise ValueError("跟随首图尺寸需要先上传至少 1 张参考图")
+                if self.steps is not None and not (4 <= self.steps <= 50):
+                    raise ValueError(f"{label} 步数范围 4～50")
             if not (self.match_ref_size and self.reference_asset_ids):
                 if not (512 <= self.width <= 2048 and 512 <= self.height <= 2048):
                     raise ValueError(f"{label} 单边尺寸范围 512～2048 px")

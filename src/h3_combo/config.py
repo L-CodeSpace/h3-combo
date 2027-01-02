@@ -127,6 +127,13 @@ class AppSettings(BaseSettings):
             "（默认 OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit，6.19 GiB）。"
         ),
     )
+    krea2_repo: str = Field(
+        default="",
+        description=(
+            "可选覆盖 Krea-2-Turbo 的 HuggingFace 仓库 ID"
+            "（默认 OzzyGT/Krea_2_Turbo_sdnq_dynamic_4bit，10.18 GiB）。"
+        ),
+    )
     wan22_t2v_repo: str = Field(
         default="",
         description=(

@@ -61,7 +61,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "Submit 1..10 image generation/editing jobs across MiniMax H3-Image (INT8/INT4, "
             "1..8 <Picture 1..8> refs, mask inpainting & FaceFix, optional Ostris 2D VAE), "
             "FLUX 3 Klein (ungated 4-bit 6.2G, 1..8 ref edit), Qwen-Image 2.1 Turbo (ungated "
-            "4-bit 10.7G, 1..8 ref edit), and Ideogram 4.6 dev (gated, 1..4 refs + inpainting). "
+            "4-bit 10.7G, 1..8 ref edit, native RGBA), Krea-2-Turbo (ungated 4-bit 10.2G, "
+            "8-step photorealistic T2I), and Ideogram 4.6 dev (gated, 1..4 refs + inpainting). "
             "Supports Dynamic Prompts and optional ONNX RGBA transparent PNG cutout."
         ),
         "inputSchema": {
@@ -83,6 +84,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                         "tela-image-w4a8",
                         "flux-3-klein",
                         "qwen-image-2.1-turbo",
+                        "krea-2-turbo",
                         "ideogram-4.6",
                     ],
                     "description": (
@@ -594,7 +596,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "h3_models",
         "description": (
-            "List all 14 switchable image & video models sorted by VRAM -> RAM hot-park -> "
+            "List all 15 switchable image & video models sorted by VRAM -> RAM hot-park -> "
             "hybrid -> disk -> not_downloaded, with exact switch ETA."
         ),
         "inputSchema": {

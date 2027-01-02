@@ -89,7 +89,8 @@ export type ImageModelFamily =
   | "tela-image"
   | "ideogram-4.6"
   | "qwen-image-2.1-turbo"
-  | "flux-3-klein";
+  | "flux-3-klein"
+  | "krea-2-turbo";
 
 export interface TelaImageDraft extends NoiseDraft {
   modelFamily: ImageModelFamily;
@@ -240,8 +241,9 @@ export function TelaImageTab({
   const isIdeogram = modelFamily === "ideogram-4.6";
   const isQwen21 = modelFamily === "qwen-image-2.1-turbo";
   const isFlux3 = modelFamily === "flux-3-klein";
-  const isDiffusers = isQwen21 || isFlux3;
-  const supportsRefEditing = true;
+  const isKrea2 = modelFamily === "krea-2-turbo";
+  const isDiffusers = isQwen21 || isFlux3 || isKrea2;
+  const supportsRefEditing = !isKrea2;
   const supportsInpaint = isH3Image || isIdeogram;
   const usesPictureTags = isH3Image || isIdeogram;
   const maxRefCount = isIdeogram ? 4 : 8;
@@ -279,6 +281,8 @@ export function TelaImageTab({
     recipe = catalog?.image_qwen_image_21_turbo;
   } else if (isFlux3) {
     recipe = catalog?.image_flux3_klein;
+  } else if (isKrea2) {
+    recipe = catalog?.image_krea2_turbo;
   } else {
     const baseFast = fast;
     const targetModel = imageQuant === "int4" ? "tela-image-w4a8" : "tela-image";
@@ -338,7 +342,11 @@ export function TelaImageTab({
       problem = noiseProblem(draft, system?.hardware, count, false);
     }
   } else if (isDiffusers) {
-    const label = isQwen21 ? "Qwen-Image 2.1" : "FLUX 3 Klein";
+    const label = isQwen21
+      ? "Qwen-Image 2.1"
+      : isKrea2
+        ? "Krea-2-Turbo"
+        : "FLUX 3 Klein";
     const dimStep = isQwen21 ? DIMENSION_STEP : IDEOGRAM_DIMENSION_STEP;
     if (!(supportsRefEditing && matchRefSize && hasRefs)) {
       if (width < 512 || height < 512 || width > 2048 || height > 2048) {
@@ -366,9 +374,10 @@ export function TelaImageTab({
     if (nextFamily === modelFamily) return;
     const nextIsQwen = nextFamily === "qwen-image-2.1-turbo";
     const nextIsFlux = nextFamily === "flux-3-klein";
-    const nextIsDiffusers = nextIsQwen || nextIsFlux;
+    const nextIsKrea2 = nextFamily === "krea-2-turbo";
+    const nextIsDiffusers = nextIsQwen || nextIsFlux || nextIsKrea2;
     const nextStep =
-      nextFamily === "ideogram-4.6" || nextIsFlux
+      nextFamily === "ideogram-4.6" || nextIsFlux || nextIsKrea2
         ? IDEOGRAM_DIMENSION_STEP
         : DIMENSION_STEP;
     const nextMin = nextIsDiffusers ? 512 : 256;
@@ -473,6 +482,7 @@ export function TelaImageTab({
   }
 
   function handleTabPaste(e: ReactClipboardEvent<HTMLElement>) {
+    if (!supportsRefEditing) return;
     const pasted = extractClipboardFiles(e.clipboardData, "image/*");
     if (pasted.length === 0) return;
     e.preventDefault();
@@ -630,7 +640,8 @@ export function TelaImageTab({
       !catalog ||
       recipe.model === "ideogram-4.6" ||
       recipe.model === "qwen-image-2.1-turbo" ||
-      recipe.model === "flux-3-klein"
+      recipe.model === "flux-3-klein" ||
+      recipe.model === "krea-2-turbo"
     )
       return null;
     const currentRecipe = recipe;
@@ -745,6 +756,28 @@ export function TelaImageTab({
             <button
               type="button"
               role="radio"
+              aria-checked={isKrea2}
+              onClick={() => switchFamily("krea-2-turbo")}
+              className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
+                isKrea2
+                  ? "border-primary bg-primary/8 ring-1 ring-primary/30"
+                  : "border-border bg-muted/20 hover:bg-muted/40"
+              }`}
+            >
+              <div className="flex w-full items-center justify-between gap-2">
+                <span className="text-sm font-semibold">Krea-2-Turbo</span>
+                <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
+                  免 Token · 4-bit · 10.2G
+                </span>
+              </div>
+              <span className="text-[11px] text-muted-foreground">
+                8 步写实摄影文生图 · Qwen3-VL · 内存秒切 + 实时草图预览
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
               aria-checked={isIdeogram}
               onClick={() => switchFamily("ideogram-4.6")}
               className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
@@ -775,7 +808,9 @@ export function TelaImageTab({
                 <p className="text-[10px] opacity-85">
                   {isFlux3
                     ? "OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit（免 HF_TOKEN · 6.19 GiB）；多图修图请用 image 1 / image 2 并说明「修改项 + 保留项」，Ctrl+V 可直接粘贴截图。"
-                    : "SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit（免 HF_TOKEN · 10.74 GiB · 64ch RGBA VAE）；支持原生透明 PNG 直出与透明参考图编辑，多图请用 <image1> / <image2>（单图直接自然语言描述）。"}
+                    : isKrea2
+                      ? "OzzyGT/Krea_2_Turbo_sdnq_dynamic_4bit（免 HF_TOKEN · 10.18 GiB · 8 步免 CFG）；支持同提示词 Prompt Embedding 缓存与 2 槽 LRU 热停泊秒切。Diffusers 版暂仅支持文生图，待 Tela #223 合并正式版后将无缝切换原生引擎并开放参考图与遮罩局部重绘。"
+                      : "SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit（免 HF_TOKEN · 10.74 GiB · 64ch RGBA VAE）；支持原生透明 PNG 直出与透明参考图编辑，多图请用 <image1> / <image2>（单图直接自然语言描述）。"}
                 </p>
               </div>
             </div>
@@ -1456,7 +1491,7 @@ export function TelaImageTab({
             width={width}
             height={height}
             step={
-              isIdeogram || isFlux3
+              isIdeogram || isFlux3 || isKrea2
                 ? IDEOGRAM_DIMENSION_STEP
                 : DIMENSION_STEP
             }
@@ -1608,7 +1643,7 @@ export function TelaImageTab({
                 autoValue={isIdeogram ? 12 : defaultDiffusersSteps}
                 autoLabel={`自动 (${isIdeogram ? 12 : defaultDiffusersSteps})`}
                 min={4}
-                max={isIdeogram ? 24 : supportsRefEditing ? 50 : 16}
+                max={isIdeogram ? 24 : isKrea2 ? 20 : 50}
                 step={1}
                 snapStep
                 onChange={(nextSteps) =>

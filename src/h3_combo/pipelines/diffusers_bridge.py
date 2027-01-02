@@ -32,6 +32,9 @@ from h3_combo.model_registry import (
     DEFAULT_FLUX3_KLEIN_REPO as DEFAULT_FLUX3_KLEIN_REPO,
 )
 from h3_combo.model_registry import (
+    DEFAULT_KREA2_REPO as DEFAULT_KREA2_REPO,
+)
+from h3_combo.model_registry import (
     DEFAULT_QWEN_IMAGE_21_REPO as DEFAULT_QWEN_IMAGE_21_REPO,
 )
 from h3_combo.model_registry import (
@@ -200,6 +203,7 @@ class DiffusersSubprocessSession:
         auto_install: bool = True,
         qwen_image_21_repo: str = "",
         flux3_klein_repo: str = "",
+        krea2_repo: str = "",
         wan22_t2v_repo: str = "",
         wan22_i2v_repo: str = "",
         wan22_lightning_repo: str = "",
@@ -221,6 +225,8 @@ class DiffusersSubprocessSession:
             self._repo_overrides["qwen-image-2.1-turbo"] = qwen_image_21_repo.strip()
         if flux3_klein_repo.strip():
             self._repo_overrides["flux-3-klein"] = flux3_klein_repo.strip()
+        if krea2_repo.strip():
+            self._repo_overrides["krea-2-turbo"] = krea2_repo.strip()
         if wan22_t2v_repo.strip():
             self._repo_overrides["wan2.2-t2v-a14b"] = wan22_t2v_repo.strip()
         if wan22_i2v_repo.strip():

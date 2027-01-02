@@ -172,6 +172,8 @@ export function imageRecipeToSwitchTarget(
     shortLabel = "Qwen-Image 2.1";
   } else if (recipe.model === "flux-3-klein") {
     shortLabel = "FLUX 3 Klein";
+  } else if (recipe.model === "krea-2-turbo") {
+    shortLabel = "Krea-2-Turbo";
   }
   return {
     modelId: recipe.model ?? "tela-image",

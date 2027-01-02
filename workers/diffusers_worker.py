@@ -48,6 +48,7 @@ sys.stdout = sys.stderr
 _MODEL_LABELS: dict[str, str] = {
     "qwen-image-2.1-turbo": "Qwen-Image 2.1 (4-bit)",
     "flux-3-klein": "FLUX 3 Klein (4-bit)",
+    "krea-2-turbo": "Krea-2-Turbo (4-bit)",
     "wan2.2-t2v-a14b": "Wan 2.2 T2V A14B (4-bit)",
     "wan2.2-i2v-a14b": "Wan 2.2 I2V A14B (4-bit)",
 }
@@ -57,7 +58,9 @@ _WAN22_LIGHTNING_SUBDIRS: dict[str, str] = {
     "wan2.2-i2v-a14b": "Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1",
 }
 
-_RAM_CACHEABLE_MODELS: frozenset[str] = frozenset({"qwen-image-2.1-turbo", "flux-3-klein"})
+_RAM_CACHEABLE_MODELS: frozenset[str] = frozenset(
+    {"qwen-image-2.1-turbo", "flux-3-klein", "krea-2-turbo"}
+)
 _MAX_RAM_POOL_MODELS = 2
 _MAX_PROMPT_EMBED_CACHE = 16
 _MIN_FREE_RAM_FOR_PIN_GIB = 18.0
@@ -916,6 +919,21 @@ class _WorkerState:
                 {"triton_mm": triton_mm, "attn_backend": attn_backend, "fbcache": fbcache_thr},
             )
 
+        if model_key == "krea-2-turbo":
+            import sdnq
+            from diffusers import Krea2Pipeline
+
+            _ = sdnq
+            pipe = Krea2Pipeline.from_pretrained(repo_id, **load_kwargs)
+            triton_mm = _maybe_apply_sdnq_triton(pipe)
+            attn_backend = _maybe_enable_attention_backend(pipe)
+            use_offload = (not for_cpu_park) and (free_gib < 13.5)
+            return (
+                pipe,
+                use_offload,
+                {"triton_mm": triton_mm, "attn_backend": attn_backend, "fbcache": None},
+            )
+
         if model_key in ("wan2.2-t2v-a14b", "wan2.2-i2v-a14b"):
             import sdnq
             from diffusers import WanImageToVideoPipeline, WanPipeline
@@ -1046,7 +1064,7 @@ class _WorkerState:
         if existing is not None:
             free_bytes, _ = torch.cuda.mem_get_info()
             free_gib = free_bytes / (1024**3)
-            min_vram = 13.5 if model_key == "qwen-image-2.1-turbo" else 10.5
+            min_vram = 13.5 if model_key in ("qwen-image-2.1-turbo", "krea-2-turbo") else 10.5
             use_offload = free_gib < min_vram
             _emit(
                 {
@@ -1140,6 +1158,7 @@ class _WorkerState:
         default_steps = {
             "qwen-image-2.1-turbo": 8,
             "flux-3-klein": 16,
+            "krea-2-turbo": 8,
         }.get(model_key, 8)
         steps = int(req.get("steps", default_steps))
         seed = int(req.get("seed", 42))
@@ -1261,53 +1280,54 @@ class _WorkerState:
             if model_key == "qwen-image-2.1-turbo":
                 if not call_params or "true_cfg_scale" in call_params:
                     call_kwargs["true_cfg_scale"] = 1.0
-                # 纯文生图启用 Prompt Embedding LRU 缓存：同提示词连抽/换种跳过 8B 文本编码
-                if (
-                    not ref_images
-                    and _env_flag("H3_DIFFUSERS_PROMPT_CACHE", True)
-                    and hasattr(pipe, "encode_prompt")
-                    and "prompt_embeds" in call_params
-                    and "prompt_embeds_mask" in call_params
-                ):
-                    try:
-                        cached_emb = entry.prompt_embed_cache.get(prompt)
-                        if cached_emb is not None:
-                            entry.prompt_embed_cache.move_to_end(prompt)
-                            emb_cpu, mask_cpu = cached_emb
-                            call_kwargs.pop("prompt", None)
-                            call_kwargs["prompt_embeds"] = emb_cpu.to("cuda", non_blocking=True)
-                            call_kwargs["prompt_embeds_mask"] = mask_cpu.to(
-                                "cuda", non_blocking=True
-                            )
-                            prompt_cache_hit = True
-                        else:
-                            with torch.inference_mode():
-                                encoded = pipe.encode_prompt(prompt=prompt, device="cuda")
-                            if (
-                                isinstance(encoded, tuple)
-                                and len(encoded) == 2
-                                and isinstance(encoded[0], torch.Tensor)
-                                and isinstance(encoded[1], torch.Tensor)
-                            ):
-                                emb_gpu, mask_gpu = encoded
-                                emb_cpu = emb_gpu.detach().cpu()
-                                mask_cpu = mask_gpu.detach().cpu()
-                                entry.prompt_embed_cache[prompt] = (emb_cpu, mask_cpu)
-                                entry.prompt_embed_cache.move_to_end(prompt)
-                                while len(entry.prompt_embed_cache) > _MAX_PROMPT_EMBED_CACHE:
-                                    entry.prompt_embed_cache.popitem(last=False)
-                                call_kwargs.pop("prompt", None)
-                                call_kwargs["prompt_embeds"] = emb_gpu
-                                call_kwargs["prompt_embeds_mask"] = mask_gpu
-                    except Exception as exc:
-                        sys.stderr.write(f"[diffusers-worker] prompt embed cache skipped: {exc}\n")
-                        sys.stderr.flush()
-                        call_kwargs["prompt"] = prompt
-                        call_kwargs.pop("prompt_embeds", None)
-                        call_kwargs.pop("prompt_embeds_mask", None)
             else:
                 if not call_params or "guidance_scale" in call_params:
                     call_kwargs["guidance_scale"] = 0.0
+
+            # 纯文生图启用 Prompt Embedding LRU 缓存（Qwen 2.1 & Krea-2 均用 Qwen3-VL）：
+            # 同提示词连抽/换种直接复用缓存张量，跳过 8B 文本编码。
+            if (
+                model_key in ("qwen-image-2.1-turbo", "krea-2-turbo")
+                and not ref_images
+                and _env_flag("H3_DIFFUSERS_PROMPT_CACHE", True)
+                and hasattr(pipe, "encode_prompt")
+                and "prompt_embeds" in call_params
+                and "prompt_embeds_mask" in call_params
+            ):
+                try:
+                    cached_emb = entry.prompt_embed_cache.get(prompt)
+                    if cached_emb is not None:
+                        entry.prompt_embed_cache.move_to_end(prompt)
+                        emb_cpu, mask_cpu = cached_emb
+                        call_kwargs.pop("prompt", None)
+                        call_kwargs["prompt_embeds"] = emb_cpu.to("cuda", non_blocking=True)
+                        call_kwargs["prompt_embeds_mask"] = mask_cpu.to("cuda", non_blocking=True)
+                        prompt_cache_hit = True
+                    else:
+                        with torch.inference_mode():
+                            encoded = pipe.encode_prompt(prompt=prompt, device="cuda")
+                        if (
+                            isinstance(encoded, tuple)
+                            and len(encoded) == 2
+                            and isinstance(encoded[0], torch.Tensor)
+                            and isinstance(encoded[1], torch.Tensor)
+                        ):
+                            emb_gpu, mask_gpu = encoded
+                            emb_cpu = emb_gpu.detach().cpu()
+                            mask_cpu = mask_gpu.detach().cpu()
+                            entry.prompt_embed_cache[prompt] = (emb_cpu, mask_cpu)
+                            entry.prompt_embed_cache.move_to_end(prompt)
+                            while len(entry.prompt_embed_cache) > _MAX_PROMPT_EMBED_CACHE:
+                                entry.prompt_embed_cache.popitem(last=False)
+                            call_kwargs.pop("prompt", None)
+                            call_kwargs["prompt_embeds"] = emb_gpu
+                            call_kwargs["prompt_embeds_mask"] = mask_gpu
+                except Exception as exc:
+                    sys.stderr.write(f"[diffusers-worker] prompt embed cache skipped: {exc}\n")
+                    sys.stderr.flush()
+                    call_kwargs["prompt"] = prompt
+                    call_kwargs.pop("prompt_embeds", None)
+                    call_kwargs.pop("prompt_embeds_mask", None)
             if not has_scheduler_step:
                 if not call_params or "callback_on_step_end" in call_params:
                     call_kwargs["callback_on_step_end"] = _on_step_end

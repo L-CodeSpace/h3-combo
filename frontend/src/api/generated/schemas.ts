@@ -437,9 +437,9 @@ export type ImageRecipe = {
   "attention"?: (("dense" | "spark") & string);
   "canvas"?: (("native" | "min-4mp") & string);
   "cleanup"?: (("raw" | "flat") & string);
-  "decoder"?: (("h3-image-fp16" | "ostris-vae" | "flux2-vae" | "qwen21-vae" | "flux3-vae") & string);
+  "decoder"?: (("h3-image-fp16" | "ostris-vae" | "flux2-vae" | "qwen21-vae" | "flux3-vae" | "krea2-vae") & string);
   "encoder"?: (("text-w4a8" | "qwen3vl-8b-int8" | "qwen3vl-8b-sdnq4" | "qwen3vl-4b-sdnq4") & string);
-  "model"?: (("tela-image" | "tela-image-w4a8" | "ideogram-4.6" | "qwen-image-2.1-turbo" | "flux-3-klein") & string);
+  "model"?: (("tela-image" | "tela-image-w4a8" | "ideogram-4.6" | "qwen-image-2.1-turbo" | "flux-3-klein" | "krea-2-turbo") & string);
   "snapback"?: (("on" | "off") & string);
   "spectral"?: (("off" | "on") & string);
   /**
@@ -1288,6 +1288,7 @@ export type RecipeCatalog = {
   "image_ideogram"?: ImageRecipe;
   "image_int4_balanced"?: ImageRecipe;
   "image_int4_quality"?: ImageRecipe;
+  "image_krea2_turbo"?: ImageRecipe;
   "image_quality"?: ImageRecipe;
   "image_qwen_image_21_turbo"?: ImageRecipe;
   "image_spark_min_pixels"?: number;
@@ -1760,7 +1761,7 @@ export type TelaVideoRequest = {
  * 单个 Tela 权重包的本地缓存状态。
  */
 export type TelaWeightBundleStatus = {
-  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ostris_image_vae" | "flux3_klein" | "qwen_image_21_turbo" | "wan22_i2v_a14b" | "wan22_t2v_a14b" | "wan22_lightning_lora" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
+  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ostris_image_vae" | "flux3_klein" | "qwen_image_21_turbo" | "krea2_turbo" | "wan22_i2v_a14b" | "wan22_t2v_a14b" | "wan22_lightning_lora" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
   "cached_files": number;
   "cached_gib": number;
   "category": (("video" | "image") & string);
@@ -1777,7 +1778,7 @@ export type TelaWeightBundleStatus = {
  * 发起指定 Tela 权重包的后台预下载。
  */
 export type TelaWeightPrefetchRequest = {
-  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ostris_image_vae" | "flux3_klein" | "qwen_image_21_turbo" | "wan22_i2v_a14b" | "wan22_t2v_a14b" | "wan22_lightning_lora" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
+  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ostris_image_vae" | "flux3_klein" | "qwen_image_21_turbo" | "krea2_turbo" | "wan22_i2v_a14b" | "wan22_t2v_a14b" | "wan22_lightning_lora" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
 };
 
 /**

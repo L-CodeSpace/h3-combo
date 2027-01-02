@@ -174,6 +174,8 @@ def build_resident_model_info(
             short = "Qwen-Image 2.1"
         elif recipe.model == "flux-3-klein":
             short = "FLUX 3 Klein"
+        elif recipe.model == "krea-2-turbo":
+            short = "Krea-2-Turbo"
         else:
             short = "H3-Image"
         return ResidentModelInfo(

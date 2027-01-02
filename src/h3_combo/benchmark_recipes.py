@@ -18,6 +18,7 @@ IMAGE_FAST_LARGE_PIXELS = 12_288 * 32 * 32
 DIFFUSERS_IMAGE_MODELS: tuple[str, ...] = (
     "qwen-image-2.1-turbo",
     "flux-3-klein",
+    "krea-2-turbo",
 )
 DIFFUSERS_VIDEO_MODELS: tuple[str, ...] = (
     "wan2.2-t2v-a14b",
@@ -54,6 +55,7 @@ class ImageRecipe(BaseModel):
         "ideogram-4.6",
         "qwen-image-2.1-turbo",
         "flux-3-klein",
+        "krea-2-turbo",
     ] = "tela-image"
     encoder: Literal[
         "text-w4a8",
@@ -69,6 +71,7 @@ class ImageRecipe(BaseModel):
         "flux2-vae",
         "qwen21-vae",
         "flux3-vae",
+        "krea2-vae",
     ] = "h3-image-fp16"
     canvas: Literal["native", "min-4mp"] = "native"
     cleanup: Literal["raw", "flat"] = "raw"
@@ -108,6 +111,17 @@ class ImageRecipe(BaseModel):
                 raise ValueError("FLUX 3 Image Klein 仅支持按输出尺寸原生生成。")
             if not (4 <= self.steps <= 50):
                 raise ValueError("FLUX 3 Image Klein 步数范围 4～50（蒸馏默认 16 步）。")
+        elif self.model == "krea-2-turbo":
+            if self.encoder != "qwen3vl-8b-sdnq4":
+                raise ValueError("Krea-2-Turbo 必须使用 Qwen3-VL 8B SDNQ 4-bit 编码器。")
+            if self.decoder != "krea2-vae":
+                raise ValueError("Krea-2-Turbo 必须使用 Krea 2 VAE。")
+            if self.attention != "dense" or self.spectral != "off":
+                raise ValueError("Krea-2-Turbo 不支持 Tela Spark/Spectral 选项。")
+            if self.canvas != "native" or self.cleanup != "raw":
+                raise ValueError("Krea-2-Turbo 仅支持按输出尺寸原生生成。")
+            if not (4 <= self.steps <= 20):
+                raise ValueError("Krea-2-Turbo 步数范围 4～20（蒸馏默认 8 步）。")
         else:
             if self.encoder != "text-w4a8":
                 raise ValueError("H3-Image 仅支持 32B W4A8 文本编码器。")
@@ -125,6 +139,8 @@ class ImageRecipe(BaseModel):
             return f"Qwen-Image 2.1 Turbo 4-bit (Diffusers) · {self.steps} 步"
         if self.model == "flux-3-klein":
             return f"FLUX 3 Image Klein 4-bit (Diffusers) · {self.steps} 步"
+        if self.model == "krea-2-turbo":
+            return f"Krea-2-Turbo 4-bit (Diffusers) · {self.steps} 步"
         parts: list[str] = [self.model, self.encoder, self.attention, self.spectral, self.decoder]
         if self.canvas != "native":
             parts.append(self.canvas)
@@ -172,6 +188,17 @@ FLUX3_KLEIN_DEFAULT = ImageRecipe(
     canvas="native",
     cleanup="raw",
     steps=16,
+    snapback="off",
+)
+KREA2_TURBO_DEFAULT = ImageRecipe(
+    model="krea-2-turbo",
+    encoder="qwen3vl-8b-sdnq4",
+    attention="dense",
+    spectral="off",
+    decoder="krea2-vae",
+    canvas="native",
+    cleanup="raw",
+    steps=8,
     snapback="off",
 )
 
@@ -234,6 +261,7 @@ LABELS: dict[str, str] = {
     "ideogram-4.6": "Ideogram 4.6 INT8",
     "qwen-image-2.1-turbo": "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 10.7G)",
     "flux-3-klein": "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G)",
+    "krea-2-turbo": "Krea-2-Turbo (SDNQ 4-bit · 10.2G)",
     "tela-int8": "Tela INT8",
     "tela-w4a8": "Tela W4A8",
     "tela-ref2va-int8": "Ref2VA INT8",
@@ -262,6 +290,7 @@ LABELS: dict[str, str] = {
     "flux2-vae": "Flux.2 32ch VAE",
     "qwen21-vae": "Qwen-Image 2.1 Texture-Fix VAE",
     "flux3-vae": "FLUX.3 32ch VAE",
+    "krea2-vae": "Krea 2 VAE",
     "wan22-vae": "Wan 2.2 3D VAE",
     "native": "按输出尺寸生成",
     "flat": "平坦区降噪",
@@ -557,6 +586,7 @@ class RecipeCatalog(BaseModel):
     image_ideogram: ImageRecipe = IDEOGRAM_DEFAULT
     image_qwen_image_21_turbo: ImageRecipe = QWEN_IMAGE_21_TURBO_DEFAULT
     image_flux3_klein: ImageRecipe = FLUX3_KLEIN_DEFAULT
+    image_krea2_turbo: ImageRecipe = KREA2_TURBO_DEFAULT
     image_spark_min_pixels: int = IMAGE_SPARK_MIN_PIXELS
     image_fast_large_pixels: int = IMAGE_FAST_LARGE_PIXELS
     default_tela: VideoRecipe = DEFAULT_TELA
@@ -588,6 +618,7 @@ class RecipeCatalog(BaseModel):
         "Ostris 2D Image VAE (免 Token)": "https://huggingface.co/ostris/ostris_h3_image_vae",
         "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 文生+多图编辑)": "https://huggingface.co/SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256",
         "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G 文生+多图编辑)": "https://huggingface.co/OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit",
+        "Krea-2-Turbo (SDNQ 4-bit · 10.2G 8 步写实文生图)": "https://huggingface.co/OzzyGT/Krea_2_Turbo_sdnq_dynamic_4bit",
         "Wan 2.2 T2V A14B (SDNQ 4-bit · MoE 旗舰文生视频)": "https://huggingface.co/Disty0/Wan2.2-T2V-A14B-SDNQ-uint4-svd-r32",
         "Wan 2.2 I2V A14B (SDNQ 4-bit · MoE 旗舰首尾帧图生视频)": "https://huggingface.co/Disty0/Wan2.2-I2V-A14B-SDNQ-uint4-svd-r32",
         "LightX2V Wan 2.2 Lightning (4 步蒸馏加速 LoRA)": "https://huggingface.co/lightx2v/Wan2.2-Lightning",
