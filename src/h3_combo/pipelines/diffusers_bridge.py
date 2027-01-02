@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from h3_combo.benchmark_recipes import ImageRecipe
+from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe, is_diffusers_video_model
 from h3_combo.model_registry import (
     DEFAULT_FLUX3_KLEIN_REPO as DEFAULT_FLUX3_KLEIN_REPO,
 )
@@ -35,8 +35,19 @@ from h3_combo.model_registry import (
     DEFAULT_QWEN_IMAGE_21_REPO as DEFAULT_QWEN_IMAGE_21_REPO,
 )
 from h3_combo.model_registry import (
+    DEFAULT_WAN22_I2V_REPO as DEFAULT_WAN22_I2V_REPO,
+)
+from h3_combo.model_registry import (
+    DEFAULT_WAN22_LIGHTNING_REPO as DEFAULT_WAN22_LIGHTNING_REPO,
+)
+from h3_combo.model_registry import (
+    DEFAULT_WAN22_T2V_REPO as DEFAULT_WAN22_T2V_REPO,
+)
+from h3_combo.model_registry import (
     DIFFUSERS_REGISTRY_ENTRIES,
 )
+
+DiffusersRecipe = ImageRecipe | VideoRecipe
 
 logger = logging.getLogger(__name__)
 
@@ -77,8 +88,9 @@ class DiffusersModelSpec:
     pipeline_class: str
     estimated_vram_gib: float
     estimated_ram_gib: float
-    default_recipe: ImageRecipe
+    default_recipe: DiffusersRecipe
     requires_sdnq: bool = True
+    requires_peft: bool = False
     supports_references: bool = True
     max_references: int = 8
     ram_cacheable: bool = True
@@ -94,12 +106,12 @@ DIFFUSERS_MODEL_SPECS: dict[str, DiffusersModelSpec] = {
         estimated_ram_gib=entry.estimated_ram_gib,
         default_recipe=entry.recipe,
         requires_sdnq=True,
+        requires_peft=is_diffusers_video_model(entry.recipe.model),
         supports_references=entry.supports_references,
         max_references=entry.max_references,
         ram_cacheable=entry.ram_cacheable,
     )
     for entry in DIFFUSERS_REGISTRY_ENTRIES
-    if isinstance(entry.recipe, ImageRecipe)
 }
 
 
@@ -108,7 +120,7 @@ class DiffusersParkedInfo:
     """驻留在 Diffusers 子进程 CPU 内存池中的热停泊轻量模型快照。"""
 
     model_id: str
-    recipe: ImageRecipe
+    recipe: DiffusersRecipe
     est_ram_gib: float
 
 
@@ -188,6 +200,9 @@ class DiffusersSubprocessSession:
         auto_install: bool = True,
         qwen_image_21_repo: str = "",
         flux3_klein_repo: str = "",
+        wan22_t2v_repo: str = "",
+        wan22_i2v_repo: str = "",
+        wan22_lightning_repo: str = "",
         worker_script: Path | None = None,
     ) -> None:
         self._cache_dir = cache_dir
@@ -206,6 +221,11 @@ class DiffusersSubprocessSession:
             self._repo_overrides["qwen-image-2.1-turbo"] = qwen_image_21_repo.strip()
         if flux3_klein_repo.strip():
             self._repo_overrides["flux-3-klein"] = flux3_klein_repo.strip()
+        if wan22_t2v_repo.strip():
+            self._repo_overrides["wan2.2-t2v-a14b"] = wan22_t2v_repo.strip()
+        if wan22_i2v_repo.strip():
+            self._repo_overrides["wan2.2-i2v-a14b"] = wan22_i2v_repo.strip()
+        self._wan22_lightning_repo = wan22_lightning_repo.strip() or DEFAULT_WAN22_LIGHTNING_REPO
         self._worker_script = worker_script or default_worker_script()
 
         # self._lock 仅保护微秒级内存字段读写，绝不在持锁状态下做 I/O、等待或调用回调！
@@ -214,10 +234,10 @@ class DiffusersSubprocessSession:
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._event_queue: std_queue.Queue[dict[str, Any] | None] = std_queue.Queue()
-        self._active_recipe: ImageRecipe | None = None
+        self._active_recipe: DiffusersRecipe | None = None
         self._active_model: str | None = None
         self._active_in_vram: bool = False
-        self._parked_models: dict[str, ImageRecipe] = {}
+        self._parked_models: dict[str, DiffusersRecipe] = {}
         self._model_loaded: bool = False
         self._last_used: float = 0.0
         self._resolved_python: str | None = None
@@ -250,7 +270,7 @@ class DiffusersSubprocessSession:
             return (not self._active_in_vram) and bool(self._parked_models)
 
     @property
-    def active_recipe(self) -> ImageRecipe | None:
+    def active_recipe(self) -> DiffusersRecipe | None:
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
                 return None
@@ -381,6 +401,8 @@ class DiffusersSubprocessSession:
         check_parts = [f"from diffusers import {spec.pipeline_class}"]
         if spec.requires_sdnq:
             check_parts.append(_SDNQ_PROBE)
+        if spec.requires_peft:
+            check_parts.append("import peft, ftfy")
         check_parts.append("import accelerate, transformers, safetensors")
         probe_code = "; ".join(check_parts)
 
@@ -436,13 +458,17 @@ class DiffusersSubprocessSession:
             if not sdnq_ok:
                 pkgs_to_install.append("sdnq>=0.2.8")
 
-        for mod_name, pkg_name in (
+        extra_mods: list[tuple[str, str]] = [
             ("accelerate", "accelerate"),
             ("transformers", "transformers>=4.49.0"),
             ("safetensors", "safetensors"),
             ("sentencepiece", "sentencepiece"),
             ("google.protobuf", "protobuf"),
-        ):
+        ]
+        if spec.requires_peft:
+            extra_mods.extend([("peft", "peft"), ("ftfy", "ftfy")])
+
+        for mod_name, pkg_name in extra_mods:
             mod_ok = (
                 subprocess.run(
                     [python_exe, "-c", f"import {mod_name}"],
@@ -576,11 +602,11 @@ class DiffusersSubprocessSession:
         self,
         parked_keys: Any,
         *,
-        recipe_hint: ImageRecipe | None = None,
+        recipe_hint: DiffusersRecipe | None = None,
     ) -> None:
         if not isinstance(parked_keys, list):
             return
-        updated: dict[str, ImageRecipe] = {}
+        updated: dict[str, DiffusersRecipe] = {}
         for raw_id in parked_keys:
             mid = str(raw_id)
             if mid in self._parked_models:
@@ -643,7 +669,7 @@ class DiffusersSubprocessSession:
 
     def warm_park(
         self,
-        recipe: ImageRecipe,
+        recipe: DiffusersRecipe,
         cancel: threading.Event,
         notify: NotifyFn,
     ) -> dict[str, Any]:
@@ -823,7 +849,6 @@ class DiffusersSubprocessSession:
             raise InterruptedError("任务已取消")
 
         model_id = recipe.model
-        spec = DIFFUSERS_MODEL_SPECS[model_id]
         repo_id = self.resolve_repo_id(model_id)
         eff_steps = int(steps if steps is not None else recipe.steps)
         eff_seed = (
@@ -831,7 +856,105 @@ class DiffusersSubprocessSession:
             if variation_strength > 0 and variation_seed is not None
             else int(seed)
         )
+        req: dict[str, Any] = {
+            "cmd": "generate",
+            "model": model_id,
+            "repo_id": repo_id,
+            "prompt": prompt,
+            "width": int(size[0]),
+            "height": int(size[1]),
+            "steps": eff_steps,
+            "seed": eff_seed,
+            "output": str(output),
+        }
+        if reference_paths:
+            req["reference_paths"] = [str(p) for p in reference_paths]
+        if native_rgba:
+            req["native_rgba"] = True
+        return self._run_generation_cmd(
+            recipe=recipe,
+            model_id=model_id,
+            req=req,
+            output=output,
+            cancel=cancel,
+            notify=notify,
+        )
 
+    def generate_video(
+        self,
+        recipe: VideoRecipe,
+        size: tuple[int, int],
+        prompt: str,
+        seed: int,
+        output: Path,
+        cancel: threading.Event,
+        notify: NotifyFn,
+        *,
+        duration_sec: float = 5.0,
+        steps: int | None = None,
+        variation_seed: int | None = None,
+        variation_strength: int = 0,
+        first_frame_path: Path | None = None,
+        last_frame_path: Path | None = None,
+        negative_prompt: str = "",
+        guidance_scale: float | None = None,
+        guidance_scale_2: float | None = None,
+    ) -> dict[str, Any]:
+        """调用隔离 Diffusers 子进程生成 Wan 2.2 A14B 视频（最保守独占释放 + 步边界热取消）。"""
+        if cancel.is_set():
+            raise InterruptedError("任务已取消")
+
+        model_id = recipe.model
+        repo_id = self.resolve_repo_id(model_id)
+        eff_steps = int(steps if steps is not None else recipe.steps)
+        eff_seed = (
+            int(variation_seed)
+            if variation_strength > 0 and variation_seed is not None
+            else int(seed)
+        )
+        req: dict[str, Any] = {
+            "cmd": "generate_video",
+            "model": model_id,
+            "repo_id": repo_id,
+            "lightning_repo": self._wan22_lightning_repo,
+            "sampler": recipe.sampler,
+            "prompt": prompt,
+            "negative_prompt": negative_prompt,
+            "width": int(size[0]),
+            "height": int(size[1]),
+            "duration_sec": float(duration_sec),
+            "steps": eff_steps,
+            "seed": eff_seed,
+            "output": str(output),
+        }
+        if guidance_scale is not None:
+            req["guidance_scale"] = float(guidance_scale)
+        if guidance_scale_2 is not None:
+            req["guidance_scale_2"] = float(guidance_scale_2)
+        if first_frame_path is not None:
+            req["first_frame_path"] = str(first_frame_path)
+        if last_frame_path is not None:
+            req["last_frame_path"] = str(last_frame_path)
+        return self._run_generation_cmd(
+            recipe=recipe,
+            model_id=model_id,
+            req=req,
+            output=output,
+            cancel=cancel,
+            notify=notify,
+        )
+
+    def _run_generation_cmd(
+        self,
+        *,
+        recipe: DiffusersRecipe,
+        model_id: str,
+        req: dict[str, Any],
+        output: Path,
+        cancel: threading.Event,
+        notify: NotifyFn,
+    ) -> dict[str, Any]:
+        spec = DIFFUSERS_MODEL_SPECS[model_id]
         python_exe = self.resolve_python()
         self._ensure_dependencies(python_exe, model_id, notify)
 
@@ -839,12 +962,13 @@ class DiffusersSubprocessSession:
         old_proc: subprocess.Popen[str] | None = None
         proc: subprocess.Popen[str] | None = None
         eq: std_queue.Queue[dict[str, Any] | None] | None = None
-        prev_active_recipe: ImageRecipe | None = None
+        prev_active_recipe: DiffusersRecipe | None = None
         with self._lock:
             alive = self._proc is not None and self._proc.poll() is None
             cur_spec = DIFFUSERS_MODEL_SPECS.get(self._active_model) if self._active_model else None
             # 同模型复用，或两个均为可内存缓存的小模型（Qwen-Image 2.1 <-> FLUX 3 Klein），
             # 或子进程仅处于小模型热停泊池态 -> 直接复用同一子进程！
+            # Wan 2.2 (ram_cacheable=False) 切向任何其他模型或从其他模型切入均独占重建进程防 OOM。
             can_reuse_proc = alive and (
                 self._active_model == model_id
                 or (spec.ram_cacheable and (cur_spec is None or cur_spec.ram_cacheable))
@@ -888,21 +1012,6 @@ class DiffusersSubprocessSession:
             eq = new_eq
 
         assert proc.stdin is not None
-        req: dict[str, Any] = {
-            "cmd": "generate",
-            "model": model_id,
-            "repo_id": repo_id,
-            "prompt": prompt,
-            "width": int(size[0]),
-            "height": int(size[1]),
-            "steps": eff_steps,
-            "seed": eff_seed,
-            "output": str(output),
-        }
-        if reference_paths:
-            req["reference_paths"] = [str(p) for p in reference_paths]
-        if native_rgba:
-            req["native_rgba"] = True
         try:
             proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
             proc.stdin.flush()

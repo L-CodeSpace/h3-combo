@@ -186,7 +186,13 @@ def build_resident_model_info(
         )
 
     eff_mode: Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"]
-    if recipe.model in ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8"):
+    if recipe.model == "wan2.2-t2v-a14b":
+        eff_mode = "t2v"
+        short = "Wan 2.2 T2V"
+    elif recipe.model == "wan2.2-i2v-a14b":
+        eff_mode = "fl2va"
+        short = "Wan 2.2 I2V"
+    elif recipe.model in ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8"):
         eff_mode = "remake"
         short = "Viggle 换人" if recipe.model == "tela-viggle-swap-w4a8" else "Viggle 编辑"
     elif recipe.model in (

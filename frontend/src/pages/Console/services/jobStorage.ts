@@ -16,6 +16,22 @@ export function readTelaRecipe(value: unknown): VideoRecipe | undefined {
   if (!value || typeof value !== "object") return;
   const r: Record<string, unknown> = Object.fromEntries(Object.entries(value));
   const { model, sampler, attention, spectral, decoder, refiner } = r;
+  if (
+    (model === "wan2.2-t2v-a14b" || model === "wan2.2-i2v-a14b") &&
+    (sampler === "wan-lightning4" ||
+      sampler === "wan-lightning8" ||
+      sampler === "wan-native")
+  ) {
+    return {
+      model,
+      encoder: "umt5-xxl",
+      sampler,
+      attention: "dense",
+      spectral: "off",
+      decoder: "wan22-vae",
+      refiner: "auto",
+    };
+  }
   const normSampler = sampler === "turbo4" ? "anyflow4" : sampler;
   if (
     (model === "tela-int8" ||
@@ -243,6 +259,18 @@ function parseParams(value: unknown): StoredJobParams | undefined {
   }
   if (typeof r.remake_pins === "string" && r.remake_pins.trim()) {
     params.remake_pins = r.remake_pins.trim();
+  }
+  if (typeof r.negative_prompt === "string" && r.negative_prompt.trim()) {
+    params.negative_prompt = r.negative_prompt.trim();
+  }
+  if (typeof r.guidance_scale === "number" && Number.isFinite(r.guidance_scale)) {
+    params.guidance_scale = r.guidance_scale;
+  }
+  if (
+    typeof r.guidance_scale_2 === "number" &&
+    Number.isFinite(r.guidance_scale_2)
+  ) {
+    params.guidance_scale_2 = r.guidance_scale_2;
   }
   if (
     r.audio_mode === "auto" ||

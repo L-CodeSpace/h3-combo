@@ -73,10 +73,15 @@ function analyzeBackboneSwitch(
     }
 
     if (estimate.transition === "cold_diffusers") {
+      const isWan22Target = target.modelId.startsWith("wan2.2-");
       return {
-        severity: "info",
-        title: `将切入轻量 Diffusers 进程：${resident.short_label} → ${target.shortLabel}`,
-        detail: `自动热停泊现有显存并载入 4-bit 轻量模型（预计 ${loadLabel}）${missingHint}`,
+        severity: isWan22Target ? "warning" : "info",
+        title: isWan22Target
+          ? `将切入 Wan 2.2 A14B 独占进程：${resident.short_label} → ${target.shortLabel}`
+          : `将切入轻量 Diffusers 进程：${resident.short_label} → ${target.shortLabel}`,
+        detail: isWan22Target
+          ? `将自动释放当前显存与内存池以防 OOM，并载入 4-bit MoE 视频引擎（预计 ${loadLabel}）${missingHint}`
+          : `自动热停泊现有显存并载入 4-bit 轻量模型（预计 ${loadLabel}）${missingHint}`,
         showQuickUseResident: !parked,
       };
     }
@@ -115,7 +120,11 @@ export function videoRecipeToSwitchTarget(
 ): BackboneSwitchTarget | null {
   if (!recipe) return null;
   let shortLabel = "π-H3 1.5";
-  if (recipe.model === "tela-viggle-swap-w4a8") {
+  if (recipe.model === "wan2.2-t2v-a14b") {
+    shortLabel = "Wan 2.2 T2V";
+  } else if (recipe.model === "wan2.2-i2v-a14b") {
+    shortLabel = "Wan 2.2 I2V";
+  } else if (recipe.model === "tela-viggle-swap-w4a8") {
     shortLabel = "Viggle 换人";
   } else if (recipe.model === "tela-viggle-edit-w4a8") {
     shortLabel = "Viggle 编辑";

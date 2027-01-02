@@ -10,7 +10,11 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from fastapi.responses import FileResponse
 from sse_starlette.sse import EventSourceResponse
 
-from h3_combo.benchmark_recipes import RecipeCatalog, is_diffusers_image_model
+from h3_combo.benchmark_recipes import (
+    RecipeCatalog,
+    is_diffusers_image_model,
+    is_diffusers_video_model,
+)
 from h3_combo.catalog import FeatureId, QualityPreset
 from h3_combo.config import EngineMode
 from h3_combo.pipelines.dynamic_prompts import expand_dynamic_prompts, has_dynamic_syntax
@@ -57,7 +61,9 @@ def _check_tela_variation(
     container: ContainerDep, strength: int, *, is_ideogram: bool = False
 ) -> None:
     if is_ideogram and 0 < strength < 100:
-        raise HTTPException(409, "Ideogram 4.6 暂不支持中间 SLERP 随机度，请选择 0% 或 100%")
+        raise HTTPException(
+            409, "当前模型暂不支持中间 SLERP 随机度，请选择 0%（固定种子）或 100%（自由创意）"
+        )
     if (
         container.hardware.effective_engine == EngineMode.CUDA
         and 0 < strength < 100
@@ -230,8 +236,9 @@ def submit_tela_video(
     - `ref2va` 支持 8 张参考图（`<Picture 1..8>`）、4 段参考视频（`<Video 1..4>`）与 4 段音频
       （`<Audio 1..4>`），所有参考素材自动归档至 `GET /jobs/{job_id}/references/{filename}`。
     """
-    _check_tela_variation(container, body.variation_strength)
     recipe = body.resolved_recipe
+    is_diffusers_video = is_diffusers_video_model(recipe.model)
+    _check_tela_variation(container, body.variation_strength, is_ideogram=is_diffusers_video)
     width, height = body.resolved_size
     longest = max(width, height)
     if longest >= 1600:
@@ -280,11 +287,18 @@ def submit_tela_video(
     noise_list = body.noise_batch(body.count)
     expanded_prompts, dynamic_meta = _resolve_batch_prompts(body, noise_list)
 
+    video_feature_id = FeatureId.VIDEO_DIFFUSERS if is_diffusers_video else FeatureId.VIDEO_TELA
+    eff_generate_audio = (
+        False if is_diffusers_video else (True if body.mode == "dub" else body.generate_audio)
+    )
+    eff_audio_mode = (
+        "none" if is_diffusers_video else ("generate" if body.mode == "dub" else body.audio_mode)
+    )
     with model_admission(container):
         try:
             return [
                 container.queue.submit_job(
-                    feature_id=FeatureId.VIDEO_TELA,
+                    feature_id=video_feature_id,
                     owner_id=identity.user_id,
                     quality_preset=preset,
                     tela_recipe=recipe,
@@ -297,8 +311,13 @@ def submit_tela_video(
                         "height": height,
                         "duration_sec": body.duration_sec,
                         "steps": body.resolved_steps,
-                        "generate_audio": True if body.mode == "dub" else body.generate_audio,
-                        "audio_mode": "generate" if body.mode == "dub" else body.audio_mode,
+                        "generate_audio": eff_generate_audio,
+                        "audio_mode": eff_audio_mode,
+                        "negative_prompt": body.negative_prompt.strip()
+                        if body.negative_prompt and body.negative_prompt.strip()
+                        else None,
+                        "guidance_scale": body.guidance_scale,
+                        "guidance_scale_2": body.guidance_scale_2,
                         "first_frame_path": first_frame_path,
                         "last_frame_path": last_frame_path,
                         "has_first_frame": first_frame_path is not None,

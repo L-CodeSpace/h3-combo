@@ -12,7 +12,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe, is_diffusers_image_model
+from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe, is_diffusers_model
 from h3_combo.tela_assets import Weight
 
 Recipe = ImageRecipe | VideoRecipe
@@ -122,7 +122,7 @@ def sample_file_page_cache_ratio(
 
 def resolve_recipe_weights(recipe: Recipe) -> tuple[Weight, ...]:
     """解析配方运行所需的权重清单（去重并保持主干/编码器优先顺序）。"""
-    if isinstance(recipe, ImageRecipe) and is_diffusers_image_model(recipe.model):
+    if is_diffusers_model(recipe.model):
         return ()
     from h3_combo.tela_benchmark import NativeCase
 

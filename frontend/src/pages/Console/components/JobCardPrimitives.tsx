@@ -804,6 +804,19 @@ export function JobReuseActions({
             size="xs"
             variant="outline"
             onClick={() =>
+              void onAddArtifactRef(jobId, summary, "wan22-i2v")
+            }
+            title="零上传使用 Wan 2.2 A14B (Diffusers 4-bit) 图生视频"
+            className="h-6 gap-1 border-indigo-500/35 bg-indigo-500/8 px-1.5 text-[11px] text-indigo-700 hover:bg-indigo-500/15 dark:text-indigo-300"
+          >
+            <Film className="size-3" />
+            {compact ? "Wan 2.2 图生" : "Wan 2.2 图生视频"}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() =>
               void onAddArtifactRef(jobId, summary, "video-ref-image")
             }
             title="零上传加入 Ref2VA 多图参考槽位"

@@ -21,7 +21,11 @@ from typing import Any, Literal
 import psutil
 from PIL import Image
 
-from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe, is_diffusers_image_model
+from h3_combo.benchmark_recipes import (
+    ImageRecipe,
+    VideoRecipe,
+    is_diffusers_model,
+)
 from h3_combo.catalog import FEATURES, FeatureId, QualityPreset
 from h3_combo.config import EngineMode, HardwareProfile
 from h3_combo.pipelines.diffusers_bridge import (
@@ -375,6 +379,9 @@ class VramPriorityJobQueue:
             "facefix",
             "extend_anchor",
             "extend_soft",
+            "negative_prompt",
+            "guidance_scale",
+            "guidance_scale_2",
             "dynamic_prompt_mode",
         ):
             val = payload.get(key)
@@ -1075,9 +1082,14 @@ class VramPriorityJobQueue:
                 raise ValueError(f"{matched.short_label} 当前已在显存中，无需预载到内存。")
             if matched.is_parked_ram:
                 raise ValueError(f"{matched.short_label} 已完整热停泊在主机内存中，无需重复预载。")
-            is_diffusers_slot = isinstance(slot.recipe, ImageRecipe) and is_diffusers_image_model(
-                slot.recipe.model
-            )
+            is_diffusers_slot = is_diffusers_model(slot.recipe.model)
+            if is_diffusers_slot:
+                dspec = DIFFUSERS_MODEL_SPECS.get(slot.recipe.model)
+                if dspec is not None and not dspec.ram_cacheable:
+                    raise ValueError(
+                        f"{matched.short_label} 体积较大采用独占显存/内存运行，"
+                        "不支持常驻热停泊，请直接在顶部「权重预下载」中提前拉取到本地。"
+                    )
             if (not is_diffusers_slot) and matched.missing_gib > 0.01:
                 raise ValueError(
                     f"{matched.short_label} 本地磁盘缺失 {matched.missing_gib:.1f} GiB 权重，"
@@ -1152,7 +1164,7 @@ class VramPriorityJobQueue:
         slot = resolve_model_slot(model_id)
         if slot is None:
             raise KeyError(f"未知模型槽位：{model_id}")
-        if isinstance(slot.recipe, ImageRecipe) and is_diffusers_image_model(slot.recipe.model):
+        if is_diffusers_model(slot.recipe.model):
             evicted, unload_s = self._diffusers.evict(slot.recipe.model)
             if not evicted:
                 raise ValueError(f"{slot.short_label} 当前不在内存热停泊池中，无需卸载。")
@@ -1883,7 +1895,7 @@ class VramPriorityJobQueue:
             self._finish_single_job(rec, outputs)
             return
 
-        is_diffusers = isinstance(recipe, ImageRecipe) and is_diffusers_image_model(recipe.model)
+        is_diffusers = is_diffusers_model(recipe.model)
         size = (int(rec.payload.get("width", 1280)), int(rec.payload.get("height", 768)))
         duration_sec = float(rec.payload.get("duration_sec", 5.0))
         generate_audio = bool(rec.payload.get("generate_audio", not image))
@@ -1918,51 +1930,81 @@ class VramPriorityJobQueue:
                 edit_opts[k] = rec.payload[k]
         try:
             if is_diffusers:
-                assert isinstance(recipe, ImageRecipe)
-                # 1. 启动 Diffusers 前先热停泊 Tela 释放显存；内存充裕时保留 Tela 停泊池
-                if self._tela.key:
-                    notify("正在热停泊 Tela 显存以让位给 Diffusers 隔离进程…", 0.02, 0)
-                    parked_ok, _ = self._tela.park()
-                    if not parked_ok and self._tela.ready:
-                        self._tela.close()
                 spec = DIFFUSERS_MODEL_SPECS.get(recipe.model)
-                already_warm = (
-                    self._diffusers.active_model == recipe.model
-                    or self._diffusers.is_model_parked(recipe.model)
-                )
-                need_ram_gib = (
-                    0.0
-                    if already_warm
-                    else ((spec.estimated_ram_gib if spec is not None else 20.0) + 4.0)
-                )
-                avail_ram_gib = psutil.virtual_memory().available / (1024**3)
-                if (
-                    need_ram_gib > 0.0
-                    and avail_ram_gib < need_ram_gib
-                    and (self._tela.ready or self._tela.list_parked_slots())
-                ):
-                    notify(
-                        f"主机可用内存 {avail_ram_gib:.1f} GiB 偏紧，先释放 Tela 停泊池以防 OOM…",
-                        0.03,
-                        0,
+                if isinstance(recipe, VideoRecipe):
+                    # Wan 2.2 A14B 采用独占显存与主机内存模式：先彻底关闭 Tela 进程池防 53G OOM
+                    if self._tela.ready or self._tela.list_parked_slots():
+                        notify(
+                            "正在释放 Tela 进程池以让出独占显存与内存给 Wan 2.2 A14B…",
+                            0.02,
+                            0,
+                        )
+                        self._tela.close()
+                    metrics = self._diffusers.generate_video(
+                        recipe,
+                        size,
+                        str(rec.payload["prompt"]),
+                        int(rec.payload["seed"]),
+                        output,
+                        rec.cancel_event,
+                        lambda msg, frac, step_n, preview_url=None: notify(
+                            msg, frac, step_n, preview_url
+                        ),
+                        duration_sec=duration_sec,
+                        steps=int(steps_override) if steps_override is not None else None,
+                        variation_seed=rec.payload.get("variation_seed"),
+                        variation_strength=int(rec.payload.get("variation_strength", 0)),
+                        first_frame_path=Path(first_frame_raw) if first_frame_raw else None,
+                        last_frame_path=Path(last_frame_raw) if last_frame_raw else None,
+                        negative_prompt=str(rec.payload.get("negative_prompt") or ""),
+                        guidance_scale=rec.payload.get("guidance_scale"),
+                        guidance_scale_2=rec.payload.get("guidance_scale_2"),
                     )
-                    self._tela.close()
-                metrics = self._diffusers.generate(
-                    recipe,
-                    size,
-                    str(rec.payload["prompt"]),
-                    int(rec.payload["seed"]),
-                    output,
-                    rec.cancel_event,
-                    lambda msg, frac, step_n, preview_url=None: notify(
-                        msg, frac, step_n, preview_url
-                    ),
-                    steps=int(steps_override) if steps_override is not None else None,
-                    variation_seed=rec.payload.get("variation_seed"),
-                    variation_strength=int(rec.payload.get("variation_strength", 0)),
-                    reference_paths=ref_paths,
-                    native_rgba=bool(rec.payload.get("native_rgba")),
-                )
+                else:
+                    # 1. 启动轻量 Diffusers 生图前先热停泊 Tela 释放显存；内存充裕时保留 Tela 停泊池
+                    if self._tela.key:
+                        notify("正在热停泊 Tela 显存以让位给 Diffusers 隔离进程…", 0.02, 0)
+                        parked_ok, _ = self._tela.park()
+                        if not parked_ok and self._tela.ready:
+                            self._tela.close()
+                    already_warm = (
+                        self._diffusers.active_model == recipe.model
+                        or self._diffusers.is_model_parked(recipe.model)
+                    )
+                    need_ram_gib = (
+                        0.0
+                        if already_warm
+                        else ((spec.estimated_ram_gib if spec is not None else 20.0) + 4.0)
+                    )
+                    avail_ram_gib = psutil.virtual_memory().available / (1024**3)
+                    if (
+                        need_ram_gib > 0.0
+                        and avail_ram_gib < need_ram_gib
+                        and (self._tela.ready or self._tela.list_parked_slots())
+                    ):
+                        notify(
+                            f"主机可用内存 {avail_ram_gib:.1f} GiB 偏紧，"
+                            "先释放 Tela 停泊池以防 OOM…",
+                            0.03,
+                            0,
+                        )
+                        self._tela.close()
+                    metrics = self._diffusers.generate(
+                        recipe,
+                        size,
+                        str(rec.payload["prompt"]),
+                        int(rec.payload["seed"]),
+                        output,
+                        rec.cancel_event,
+                        lambda msg, frac, step_n, preview_url=None: notify(
+                            msg, frac, step_n, preview_url
+                        ),
+                        steps=int(steps_override) if steps_override is not None else None,
+                        variation_seed=rec.payload.get("variation_seed"),
+                        variation_strength=int(rec.payload.get("variation_strength", 0)),
+                        reference_paths=ref_paths,
+                        native_rgba=bool(rec.payload.get("native_rgba")),
+                    )
             else:
                 # 切回纯 Tela：轻量 W4A8/Ideogram 优先将小模型热停泊到 CPU RAM（2~3s 切回），
                 # 重型 INT8 视频或大体积 Diffusers 则彻底退出子进程 100% 归还 CUDA Context 防 OOM。
@@ -2095,7 +2137,7 @@ class VramPriorityJobQueue:
                     }
 
         try:
-            if isinstance(recipe, ImageRecipe) and is_diffusers_image_model(recipe.model):
+            if is_diffusers_model(recipe.model):
                 res = self._diffusers.warm_park(
                     recipe,
                     self._warm_park_cancel,
@@ -2110,9 +2152,7 @@ class VramPriorityJobQueue:
                 )
             with self._lock:
                 total_s = res.get("total_s", 0.0)
-                is_diff_slot = isinstance(recipe, ImageRecipe) and is_diffusers_image_model(
-                    recipe.model
-                )
+                is_diff_slot = is_diffusers_model(recipe.model)
                 if res.get("kept_in_vram"):
                     done_msg = (
                         f"{label} 已双热预载入显存（原模型保留在内存热停泊，"

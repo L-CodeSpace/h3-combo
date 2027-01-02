@@ -13,7 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe, is_diffusers_image_model
+from h3_combo.benchmark_recipes import (
+    ImageRecipe,
+    VideoRecipe,
+    is_diffusers_image_model,
+    is_diffusers_video_model,
+)
 from h3_combo.model_registry import bundle_id_for_recipe
 
 logger = logging.getLogger(__name__)
@@ -53,6 +58,7 @@ _DEFAULT_INFER_S: dict[str, float] = {
     "ideogram_1mp_12": 10.5,
     "diffusers_qwen21_1mp": 14.0,
     "diffusers_flux3_klein_1mp": 12.0,
+    "diffusers_wan22_480_5s": 65.0,
     "video_dwd_480_3s": 25.0,
     "video_vae_480_5s": 58.0,
     "video_ref2va_480_3s": 68.0,
@@ -93,6 +99,13 @@ def recipe_affinity(recipe: Recipe, *, parked: bool = False) -> AffinityState:
             )
         return AffinityState(
             process_group="h3",
+            backbone=recipe.model,
+            lora="",
+            parked=parked,
+        )
+    if is_diffusers_video_model(recipe.model):
+        return AffinityState(
+            process_group="diffusers",
             backbone=recipe.model,
             lora="",
             parked=parked,
@@ -155,6 +168,8 @@ def recipe_bundle_ids(recipe: Recipe, payload: dict[str, Any]) -> tuple[str, ...
         if payload.get("remove_background"):
             m = str(payload.get("matting_model") or "ben2")
             bundles.append("matting_birefnet" if m == "birefnet" else "matting_ben2")
+    elif is_diffusers_video_model(recipe.model) and recipe.sampler != "wan-native":
+        bundles.append("wan22_lightning_lora")
     return tuple(bundles)
 
 
@@ -277,6 +292,8 @@ class QueueTimingEstimator:
             if recipe.model == "flux-3-klein":
                 return "diffusers_flux3_klein_1mp"
             return "h3_image_4mp" if recipe.canvas == "min-4mp" else "h3_image_1mp"
+        if is_diffusers_video_model(recipe.model):
+            return "diffusers_wan22_480_5s"
         if recipe.model in (
             "tela-ref2va-int8",
             "tela-ref2va-w4a8",
@@ -341,7 +358,10 @@ class QueueTimingEstimator:
         steps = int(payload.get("steps") or recipe.steps)
         base_pixels = 832 * 480
         pix_scale = (pixels / base_pixels) ** 0.85
-        if bucket == "video_dwd_480_3s":
+        if bucket == "diffusers_wan22_480_5s":
+            dur_scale = dur / 5.0
+            step_scale = steps / 4.0
+        elif bucket == "video_dwd_480_3s":
             dur_scale = dur / 3.0
             step_scale = steps / 2.0
         elif bucket == "video_ref2va_480_3s":

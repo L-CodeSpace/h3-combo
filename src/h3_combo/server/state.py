@@ -110,6 +110,9 @@ def build_container(settings: AppSettings | None = None) -> AppContainer:
         auto_install=cfg.diffusers_auto_install,
         qwen_image_21_repo=cfg.qwen_image_21_repo,
         flux3_klein_repo=cfg.flux3_klein_repo,
+        wan22_t2v_repo=cfg.wan22_t2v_repo,
+        wan22_i2v_repo=cfg.wan22_i2v_repo,
+        wan22_lightning_repo=cfg.wan22_lightning_repo,
     )
     queue = VramPriorityJobQueue(
         hardware=hardware,

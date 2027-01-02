@@ -56,6 +56,29 @@ export const IDEOGRAM_RESOLUTION_OPTIONS: ReadonlyArray<{
   { value: "2560x1440", label: "2560×1440 (16:9 · 2K)" },
 ];
 
+export const WAN22_RESOLUTION_OPTIONS: ReadonlyArray<{
+  value: string;
+  label: string;
+}> = [
+  { value: "832x480", label: "832×480 (16:9 · 480p 推荐)" },
+  { value: "480x832", label: "480×832 (9:16 · 480p 竖屏)" },
+  { value: "1280x720", label: "1280×720 (16:9 · 720p 高清)" },
+  { value: "720x1280", label: "720×1280 (9:16 · 720p 竖屏)" },
+  { value: "960x544", label: "960×544 (16:9 · 540p 均衡)" },
+  { value: "544x960", label: "544×960 (9:16 · 540p 竖屏)" },
+  { value: "768x768", label: "768×768 (1:1 · 方屏)" },
+];
+
+export const WAN22_ASPECT_SHORTCUTS: ReadonlyArray<{
+  label: string;
+  value: string;
+}> = [
+  { label: "480p 16:9", value: "832x480" },
+  { label: "720p 16:9", value: "1280x720" },
+  { label: "9:16", value: "480x832" },
+  { label: "1:1", value: "768x768" },
+];
+
 export const VIDEO_ASPECT_SHORTCUTS: ReadonlyArray<{
   label: string;
   value: string;
@@ -78,6 +101,7 @@ export const IMAGE_ASPECT_SHORTCUTS: ReadonlyArray<{
 
 export const FEATURE_CREATOR_LABELS: Record<string, string> = {
   video_tela: "Tela 视频 · π-H3 1.5",
+  video_diffusers: "Wan 2.2 A14B 视频",
   image_t2i: "Tela H3-Image",
   image_ideogram: "Ideogram 4.6 dev",
   image_diffusers: "Diffusers 扩展生图",

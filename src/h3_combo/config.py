@@ -127,6 +127,26 @@ class AppSettings(BaseSettings):
             "（默认 OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit，6.19 GiB）。"
         ),
     )
+    wan22_t2v_repo: str = Field(
+        default="",
+        description=(
+            "可选覆盖 Wan 2.2 T2V A14B 的 HuggingFace 仓库 ID"
+            "（默认 Disty0/Wan2.2-T2V-A14B-SDNQ-uint4-svd-r32，23.55 GiB）。"
+        ),
+    )
+    wan22_i2v_repo: str = Field(
+        default="",
+        description=(
+            "可选覆盖 Wan 2.2 I2V A14B 的 HuggingFace 仓库 ID"
+            "（默认 Disty0/Wan2.2-I2V-A14B-SDNQ-uint4-svd-r32，23.55 GiB）。"
+        ),
+    )
+    wan22_lightning_repo: str = Field(
+        default="",
+        description=(
+            "可选覆盖 Wan 2.2 LightX2V 4 步加速 LoRA 仓库 ID（默认 lightx2v/Wan2.2-Lightning）。"
+        ),
+    )
     output_ttl_hours: float = Field(
         default=0.0,
         ge=0.0,

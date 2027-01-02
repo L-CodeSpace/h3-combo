@@ -619,6 +619,32 @@ class WeightBundle:
         return self.repo_gated or any(w.gated for _, w in self.weights)
 
 
+WAN22_LIGHTNING_T2V_HIGH = Weight(
+    "lightx2v/Wan2.2-Lightning",
+    "main",
+    "Wan2.2-T2V-A14B-4steps-lora-rank64-Seko-V2.0/high_noise_model.safetensors",
+    1_226_977_424,
+)
+WAN22_LIGHTNING_T2V_LOW = Weight(
+    "lightx2v/Wan2.2-Lightning",
+    "main",
+    "Wan2.2-T2V-A14B-4steps-lora-rank64-Seko-V2.0/low_noise_model.safetensors",
+    1_226_977_424,
+)
+WAN22_LIGHTNING_I2V_HIGH = Weight(
+    "lightx2v/Wan2.2-Lightning",
+    "main",
+    "Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1/high_noise_model.safetensors",
+    1_226_977_424,
+)
+WAN22_LIGHTNING_I2V_LOW = Weight(
+    "lightx2v/Wan2.2-Lightning",
+    "main",
+    "Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1/low_noise_model.safetensors",
+    1_226_977_424,
+)
+
+
 def _diffusers_snapshot_bundles() -> tuple[WeightBundle, ...]:
     from h3_combo.model_registry import DIFFUSERS_REGISTRY_ENTRIES
 
@@ -797,6 +823,21 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
         weights=(("vae", OSTRIS_IMAGE_VAE),),
     ),
     *_diffusers_snapshot_bundles(),
+    WeightBundle(
+        bundle_id="wan22_lightning_lora",
+        name="Wan 2.2 LightX2V 4/8 步加速 LoRA（T2V + I2V 双阶段 · 4.57 GiB）",
+        description=(
+            "lightx2v/Wan2.2-Lightning 高低噪双阶段蒸馏 LoRA（免 HF_TOKEN），"
+            "开启后 Wan 2.2 A14B 仅需 4～8 步免 CFG 极速出片"
+        ),
+        category="video",
+        weights=(
+            ("loras", WAN22_LIGHTNING_T2V_HIGH),
+            ("loras", WAN22_LIGHTNING_T2V_LOW),
+            ("loras", WAN22_LIGHTNING_I2V_HIGH),
+            ("loras", WAN22_LIGHTNING_I2V_LOW),
+        ),
+    ),
     WeightBundle(
         bundle_id="ideogram_46",
         name="Ideogram 4.6 dev 排版与多图编辑",

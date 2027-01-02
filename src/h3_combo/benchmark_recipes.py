@@ -19,6 +19,10 @@ DIFFUSERS_IMAGE_MODELS: tuple[str, ...] = (
     "qwen-image-2.1-turbo",
     "flux-3-klein",
 )
+DIFFUSERS_VIDEO_MODELS: tuple[str, ...] = (
+    "wan2.2-t2v-a14b",
+    "wan2.2-i2v-a14b",
+)
 DIFFUSERS_REF_EDIT_MODELS: tuple[str, ...] = (
     "qwen-image-2.1-turbo",
     "flux-3-klein",
@@ -27,6 +31,14 @@ DIFFUSERS_REF_EDIT_MODELS: tuple[str, ...] = (
 
 def is_diffusers_image_model(model: str) -> bool:
     return model in DIFFUSERS_IMAGE_MODELS
+
+
+def is_diffusers_video_model(model: str) -> bool:
+    return model in DIFFUSERS_VIDEO_MODELS
+
+
+def is_diffusers_model(model: str) -> bool:
+    return model in DIFFUSERS_IMAGE_MODELS or model in DIFFUSERS_VIDEO_MODELS
 
 
 def diffusers_model_supports_references(model: str) -> bool:
@@ -175,12 +187,24 @@ class VideoRecipe(BaseModel):
         "tela-ref2va-singularity-v3",
         "tela-viggle-swap-w4a8",
         "tela-viggle-edit-w4a8",
+        "wan2.2-t2v-a14b",
+        "wan2.2-i2v-a14b",
     ]
-    encoder: Literal["text-w4a8"] = "text-w4a8"
-    sampler: Literal["piflow2", "piflow4", "anyflow4", "anyflow6", "pika6", "viggle6"]
+    encoder: Literal["text-w4a8", "umt5-xxl"] = "text-w4a8"
+    sampler: Literal[
+        "piflow2",
+        "piflow4",
+        "anyflow4",
+        "anyflow6",
+        "pika6",
+        "viggle6",
+        "wan-lightning4",
+        "wan-lightning8",
+        "wan-native",
+    ]
     attention: TelaAttention
     spectral: Literal["off", "on"]
-    decoder: Literal["vae-fp16", "vae-int8", "dwd"]
+    decoder: Literal["vae-fp16", "vae-int8", "dwd", "wan22-vae"]
     refiner: Literal["auto", "host"] = "auto"
 
     @property
@@ -192,10 +216,15 @@ class VideoRecipe(BaseModel):
             "anyflow6": 6,
             "pika6": 6,
             "viggle6": 6,
+            "wan-lightning4": 4,
+            "wan-lightning8": 8,
+            "wan-native": 28,
         }[self.sampler]
 
     @property
     def label(self) -> str:
+        if is_diffusers_video_model(self.model):
+            return f"{LABELS[self.model]} · {LABELS[self.sampler]}"
         return " · ".join(LABELS[v] for v in self.model_dump().values())
 
 
@@ -212,7 +241,10 @@ LABELS: dict[str, str] = {
     "tela-ref2va-singularity-v3": "Singularity V3 (电影动感)",
     "tela-viggle-swap-w4a8": "Viggle 角色替换 INT4",
     "tela-viggle-edit-w4a8": "Viggle 视频编辑 INT4",
+    "wan2.2-t2v-a14b": "Wan 2.2 T2V A14B (4-bit)",
+    "wan2.2-i2v-a14b": "Wan 2.2 I2V A14B (4-bit)",
     "text-w4a8": "32B W4A8",
+    "umt5-xxl": "UMT5-XXL",
     "qwen3vl-8b-int8": "Qwen3-VL 8B INT8",
     "qwen3vl-8b-sdnq4": "Qwen3-VL 8B SDNQ 4-bit",
     "qwen3vl-4b-sdnq4": "Qwen3-VL 4B SDNQ 4-bit",
@@ -222,11 +254,15 @@ LABELS: dict[str, str] = {
     "anyflow6": "AnyFlow 2.0 · 6 步",
     "pika6": "Pika Flex · 6 步",
     "viggle6": "Viggle Remake · 6 步",
+    "wan-lightning4": "LightX2V · 4 步极速",
+    "wan-lightning8": "LightX2V · 8 步高质",
+    "wan-native": "原生 CFG 精绘",
     "h3-image-fp16": "H3 原版 FP16",
     "ostris-vae": "Ostris 2D VAE (推荐)",
     "flux2-vae": "Flux.2 32ch VAE",
     "qwen21-vae": "Qwen-Image 2.1 Texture-Fix VAE",
     "flux3-vae": "FLUX.3 32ch VAE",
+    "wan22-vae": "Wan 2.2 3D VAE",
     "native": "按输出尺寸生成",
     "flat": "平坦区降噪",
     "raw": "关闭降噪",
@@ -442,12 +478,73 @@ VIGGLE_EDIT_DEFAULT = VideoRecipe(
     decoder="vae-fp16",
 )
 
+WAN22_T2V_LIGHTNING4 = VideoRecipe(
+    model="wan2.2-t2v-a14b",
+    encoder="umt5-xxl",
+    sampler="wan-lightning4",
+    attention="dense",
+    spectral="off",
+    decoder="wan22-vae",
+)
+WAN22_T2V_LIGHTNING8 = VideoRecipe(
+    model="wan2.2-t2v-a14b",
+    encoder="umt5-xxl",
+    sampler="wan-lightning8",
+    attention="dense",
+    spectral="off",
+    decoder="wan22-vae",
+)
+WAN22_T2V_NATIVE = VideoRecipe(
+    model="wan2.2-t2v-a14b",
+    encoder="umt5-xxl",
+    sampler="wan-native",
+    attention="dense",
+    spectral="off",
+    decoder="wan22-vae",
+)
+WAN22_I2V_LIGHTNING4 = VideoRecipe(
+    model="wan2.2-i2v-a14b",
+    encoder="umt5-xxl",
+    sampler="wan-lightning4",
+    attention="dense",
+    spectral="off",
+    decoder="wan22-vae",
+)
+WAN22_I2V_LIGHTNING8 = VideoRecipe(
+    model="wan2.2-i2v-a14b",
+    encoder="umt5-xxl",
+    sampler="wan-lightning8",
+    attention="dense",
+    spectral="off",
+    decoder="wan22-vae",
+)
+WAN22_I2V_NATIVE = VideoRecipe(
+    model="wan2.2-i2v-a14b",
+    encoder="umt5-xxl",
+    sampler="wan-native",
+    attention="dense",
+    spectral="off",
+    decoder="wan22-vae",
+)
+
+WAN22_T2V_SUPPORTED: tuple[VideoRecipe, ...] = (
+    WAN22_T2V_LIGHTNING4,
+    WAN22_T2V_LIGHTNING8,
+    WAN22_T2V_NATIVE,
+)
+WAN22_I2V_SUPPORTED: tuple[VideoRecipe, ...] = (
+    WAN22_I2V_LIGHTNING4,
+    WAN22_I2V_LIGHTNING8,
+    WAN22_I2V_NATIVE,
+)
+WAN22_SUPPORTED: tuple[VideoRecipe, ...] = (*WAN22_T2V_SUPPORTED, *WAN22_I2V_SUPPORTED)
+
 REF2VA_SUPPORTED = _ref2va_supported()
 VIGGLE_SUPPORTED = _viggle_supported()
 
 DEFAULT_TELA = QUALITY_TELA
 SUPPORTED = _supported()
-ALL_VIDEO_SUPPORTED = (*SUPPORTED, *REF2VA_SUPPORTED, *VIGGLE_SUPPORTED)
+ALL_VIDEO_SUPPORTED = (*SUPPORTED, *REF2VA_SUPPORTED, *VIGGLE_SUPPORTED, *WAN22_SUPPORTED)
 
 
 class RecipeCatalog(BaseModel):
@@ -474,9 +571,16 @@ class RecipeCatalog(BaseModel):
     ref2va_singularity_v3: VideoRecipe = REF2VA_SINGULARITY_V3
     viggle_swap_default: VideoRecipe = VIGGLE_SWAP_DEFAULT
     viggle_edit_default: VideoRecipe = VIGGLE_EDIT_DEFAULT
+    wan22_t2v_default: VideoRecipe = WAN22_T2V_LIGHTNING4
+    wan22_t2v_quality: VideoRecipe = WAN22_T2V_LIGHTNING8
+    wan22_t2v_native: VideoRecipe = WAN22_T2V_NATIVE
+    wan22_i2v_default: VideoRecipe = WAN22_I2V_LIGHTNING4
+    wan22_i2v_quality: VideoRecipe = WAN22_I2V_LIGHTNING8
+    wan22_i2v_native: VideoRecipe = WAN22_I2V_NATIVE
     choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: SUPPORTED)
     ref2va_choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: REF2VA_SUPPORTED)
     viggle_choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: VIGGLE_SUPPORTED)
+    wan22_choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: WAN22_SUPPORTED)
     labels: dict[str, str] = LABELS
     sources: dict[str, str] = {
         "Tela 0.6.3 · 量化/采样/稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#benchmarks",
@@ -484,6 +588,9 @@ class RecipeCatalog(BaseModel):
         "Ostris 2D Image VAE (免 Token)": "https://huggingface.co/ostris/ostris_h3_image_vae",
         "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 文生+多图编辑)": "https://huggingface.co/SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256",
         "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G 文生+多图编辑)": "https://huggingface.co/OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit",
+        "Wan 2.2 T2V A14B (SDNQ 4-bit · MoE 旗舰文生视频)": "https://huggingface.co/Disty0/Wan2.2-T2V-A14B-SDNQ-uint4-svd-r32",
+        "Wan 2.2 I2V A14B (SDNQ 4-bit · MoE 旗舰首尾帧图生视频)": "https://huggingface.co/Disty0/Wan2.2-I2V-A14B-SDNQ-uint4-svd-r32",
+        "LightX2V Wan 2.2 Lightning (4 步蒸馏加速 LoRA)": "https://huggingface.co/lightx2v/Wan2.2-Lightning",
         "MiniMax-H3 INT4 (W4A8 全家桶)": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",
         "π-H3 1.5 (DWD & Video VAE)": "https://huggingface.co/Lakonik/pi-H3",
         "AnyFlow 2.0 (T2VA / Ref2VA)": "https://huggingface.co/sfumato-ai/AnyFlow2-H3-safetensors",

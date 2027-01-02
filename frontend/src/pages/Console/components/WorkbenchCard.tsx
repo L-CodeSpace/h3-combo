@@ -113,6 +113,11 @@ export function WorkbenchCard({
 
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("tela");
   const [tela, setTela] = useState<TelaDraft>({
+    videoEngine: "tela",
+    wanPreset: "lightning4",
+    negativePrompt: "",
+    guidanceScale: 4.0,
+    guidanceScale2: 3.0,
     videoMode: "t2v",
     prompt: "",
     dynamicPrompts: true,
@@ -548,6 +553,21 @@ export function WorkbenchCard({
   );
 
   const effectiveVideoRecipe = useMemo(() => {
+    if (tela.videoEngine === "wan22") {
+      const isI2v = tela.videoMode === "fl2va";
+      if (isI2v) {
+        return tela.wanPreset === "lightning8"
+          ? catalog?.wan22_i2v_quality
+          : tela.wanPreset === "native"
+            ? catalog?.wan22_i2v_native
+            : catalog?.wan22_i2v_default;
+      }
+      return tela.wanPreset === "lightning8"
+        ? catalog?.wan22_t2v_quality
+        : tela.wanPreset === "native"
+          ? catalog?.wan22_t2v_native
+          : catalog?.wan22_t2v_default;
+    }
     const isRemake = tela.videoMode === "remake";
     const isRef2va = tela.videoMode === "ref2va";
     const isFl2va = tela.videoMode === "fl2va";
@@ -562,7 +582,15 @@ export function WorkbenchCard({
       return catalog?.quality_tela ?? raw;
     }
     return raw;
-  }, [tela.videoMode, tela.remakeRecipe, tela.ref2vaRecipe, tela.recipe, catalog]);
+  }, [
+    tela.videoEngine,
+    tela.wanPreset,
+    tela.videoMode,
+    tela.remakeRecipe,
+    tela.ref2vaRecipe,
+    tela.recipe,
+    catalog,
+  ]);
 
   const effectiveImageRecipe = useMemo(() => {
     if (telaImage.modelFamily === "ideogram-4.6") {
@@ -740,39 +768,62 @@ export function WorkbenchCard({
           }
         }
       }
+      const isWan22Engine = tela.videoEngine === "wan22";
       const targetModel =
         effectiveVideoRecipe?.model ??
-        (tela.videoMode === "ref2va" ? "tela-ref2va-int8" : "tela-pih3");
+        (isWan22Engine
+          ? tela.videoMode === "fl2va"
+            ? "wan2.2-i2v-a14b"
+            : "wan2.2-t2v-a14b"
+          : tela.videoMode === "ref2va"
+            ? "tela-ref2va-int8"
+            : "tela-pih3");
       const resp = await enhancePrompt({
         body: {
           prompt: trimmed,
           mode,
           language: "auto",
-          feature_id: "video_tela",
+          feature_id: isWan22Engine ? "video_diffusers" : "video_tela",
           target_model: targetModel,
-          video_mode: tela.videoMode,
+          video_mode: isWan22Engine
+            ? tela.videoMode === "fl2va"
+              ? "fl2va"
+              : "t2v"
+            : tela.videoMode,
           width: tela.width,
           height: tela.height,
           duration_sec: tela.durationSec,
           steps: tela.steps,
-          generate_audio: tela.generateAudio,
-          audio_mode: tela.audioMode,
+          generate_audio: isWan22Engine ? false : tela.generateAudio,
+          audio_mode: isWan22Engine ? "none" : tela.audioMode,
           has_first_frame:
             tela.videoMode === "fl2va" && tela.firstFrameFiles.length > 0,
           has_last_frame:
             tela.videoMode === "fl2va" && tela.lastFrameFiles.length > 0,
           ref_image_count: refImages.length,
           ref_video_count:
-            tela.videoMode === "ref2va" || tela.videoMode === "remake"
+            !isWan22Engine &&
+            (tela.videoMode === "ref2va" || tela.videoMode === "remake")
               ? tela.refVideoFiles.length
               : 0,
           ref_audio_count:
-            tela.videoMode === "ref2va" ? tela.refAudioFiles.length : 0,
+            !isWan22Engine && tela.videoMode === "ref2va"
+              ? tela.refAudioFiles.length
+              : 0,
           recipe: effectiveVideoRecipe ? { ...effectiveVideoRecipe } : null,
           visual_inputs: visualInputs,
         },
       }).json();
-      setTela((prev) => ({ ...prev, prompt: resp.enhanced_prompt }));
+      setTela((prev) => ({
+        ...prev,
+        prompt: resp.enhanced_prompt,
+        negativePrompt:
+          prev.videoEngine === "wan22" &&
+          prev.wanPreset === "native" &&
+          resp.negative_prompt
+            ? resp.negative_prompt
+            : prev.negativePrompt,
+      }));
       toast.success(
         resp.used_model
           ? `已润色 · ${resp.scene_label || resp.model_name || "外接模型"}`
@@ -932,33 +983,78 @@ export function WorkbenchCard({
         });
       } else {
         const parsedVid = readTelaRecipe(model.recipe);
-        const isRemake =
-          model.model_id === "tela-viggle-swap-w4a8" ||
-          model.model_id === "tela-viggle-edit-w4a8" ||
-          model.video_mode === "remake";
-        const isRef2va =
-          !isRemake &&
-          (model.model_id === "tela-ref2va-int8" ||
-            model.model_id === "tela-ref2va-w4a8" ||
-            model.model_id === "tela-ref2va-singularity-v3" ||
-            model.video_mode === "ref2va");
-        const nextMode = isRemake
-          ? "remake"
-          : isRef2va
-            ? "ref2va"
-            : model.video_mode === "fl2va"
-              ? "fl2va"
-              : "t2v";
-        setActiveTab("tela");
-        setTela((prev) => ({
-          ...prev,
-          videoMode: nextMode,
-          steps: null,
-          recipe: !isRef2va && !isRemake && parsedVid ? parsedVid : prev.recipe,
-          ref2vaRecipe: isRef2va && parsedVid ? parsedVid : prev.ref2vaRecipe,
-          remakeRecipe: isRemake && parsedVid ? parsedVid : prev.remakeRecipe,
-          batch: false,
-        }));
+        const isWan22Model =
+          model.model_id === "wan2.2-t2v-a14b" ||
+          model.model_id === "wan2.2-i2v-a14b";
+        if (isWan22Model) {
+          const isI2v = model.model_id === "wan2.2-i2v-a14b";
+          const nextWanPreset =
+            parsedVid?.sampler === "wan-lightning8"
+              ? "lightning8"
+              : parsedVid?.sampler === "wan-native"
+                ? "native"
+                : "lightning4";
+          setActiveTab("tela");
+          setTela((prev) => {
+            const snapWan = (v: number) =>
+              Math.min(1280, Math.max(480, Math.round(v / 16) * 16));
+            const useDefault = prev.width === 1280 && prev.height === 768;
+            return {
+              ...prev,
+              videoEngine: "wan22",
+              wanPreset: nextWanPreset,
+              videoMode: isI2v ? "fl2va" : "t2v",
+              width: useDefault ? 832 : snapWan(prev.width),
+              height: useDefault ? 480 : snapWan(prev.height),
+              durationSec: Math.min(6, Math.max(2, Math.round(prev.durationSec))),
+              strength:
+                prev.strength > 0 && prev.strength < 100 ? 100 : prev.strength,
+              steps: null,
+              batch: false,
+            };
+          });
+        } else {
+          const isRemake =
+            model.model_id === "tela-viggle-swap-w4a8" ||
+            model.model_id === "tela-viggle-edit-w4a8" ||
+            model.video_mode === "remake";
+          const isRef2va =
+            !isRemake &&
+            (model.model_id === "tela-ref2va-int8" ||
+              model.model_id === "tela-ref2va-w4a8" ||
+              model.model_id === "tela-ref2va-singularity-v3" ||
+              model.video_mode === "ref2va");
+          const nextMode = isRemake
+            ? "remake"
+            : isRef2va
+              ? "ref2va"
+              : model.video_mode === "fl2va"
+                ? "fl2va"
+                : "t2v";
+          setActiveTab("tela");
+          setTela((prev) => ({
+            ...prev,
+            videoEngine: "tela",
+            videoMode: nextMode,
+            width:
+              prev.videoEngine === "wan22"
+                ? Math.min(1920, Math.max(256, Math.round(prev.width / 32) * 32))
+                : prev.width,
+            height:
+              prev.videoEngine === "wan22"
+                ? Math.min(
+                    1920,
+                    Math.max(256, Math.round(prev.height / 32) * 32)
+                  )
+                : prev.height,
+            durationSec: Math.min(15, Math.max(3, Math.round(prev.durationSec))),
+            steps: null,
+            recipe: !isRef2va && !isRemake && parsedVid ? parsedVid : prev.recipe,
+            ref2vaRecipe: isRef2va && parsedVid ? parsedVid : prev.ref2vaRecipe,
+            remakeRecipe: isRemake && parsedVid ? parsedVid : prev.remakeRecipe,
+            batch: false,
+          }));
+        }
       }
       toast.success(
         customToast ??
@@ -1125,6 +1221,10 @@ export function WorkbenchCard({
         }
 
         setActiveTab("tela");
+        const isWan22Job =
+          entry.feature_id === "video_diffusers" ||
+          p?.tela_recipe?.model === "wan2.2-t2v-a14b" ||
+          p?.tela_recipe?.model === "wan2.2-i2v-a14b";
         const isRemakeRecipe =
           p?.tela_recipe?.model === "tela-viggle-swap-w4a8" ||
           p?.tela_recipe?.model === "tela-viggle-edit-w4a8";
@@ -1138,17 +1238,39 @@ export function WorkbenchCard({
         const hasRef2vaRefs = refs.some(
           (r) => r.role === "image" || r.role === "video" || r.role === "audio"
         );
-        const nextVideoMode =
-          p?.video_mode ??
-          (isRemakeRecipe
-            ? "remake"
-            : isRef2vaRecipe || hasRef2vaRefs
-              ? "ref2va"
-              : hasFl2vaRefs
-                ? "fl2va"
-                : "t2v");
+        const nextVideoMode = isWan22Job
+          ? p?.tela_recipe?.model === "wan2.2-i2v-a14b" || hasFl2vaRefs
+            ? "fl2va"
+            : "t2v"
+          : (p?.video_mode ??
+            (isRemakeRecipe
+              ? "remake"
+              : isRef2vaRecipe || hasRef2vaRefs
+                ? "ref2va"
+                : hasFl2vaRefs
+                  ? "fl2va"
+                  : "t2v"));
+        const nextWanPreset =
+          p?.tela_recipe?.sampler === "wan-lightning8"
+            ? "lightning8"
+            : p?.tela_recipe?.sampler === "wan-native"
+              ? "native"
+              : "lightning4";
         setTela((prev) => ({
           ...prev,
+          videoEngine: isWan22Job ? "wan22" : "tela",
+          wanPreset: isWan22Job ? nextWanPreset : prev.wanPreset,
+          negativePrompt: isWan22Job
+            ? (p?.negative_prompt ?? "")
+            : prev.negativePrompt,
+          guidanceScale:
+            isWan22Job && typeof p?.guidance_scale === "number"
+              ? p.guidance_scale
+              : prev.guidanceScale,
+          guidanceScale2:
+            isWan22Job && typeof p?.guidance_scale_2 === "number"
+              ? p.guidance_scale_2
+              : prev.guidanceScale2,
           videoMode: nextVideoMode,
           remakePins: p?.remake_pins ?? "",
           prompt: nextPrompt || prev.prompt,
@@ -1161,8 +1283,8 @@ export function WorkbenchCard({
           height: p?.height && p.height >= 256 ? p.height : prev.height,
           durationSec:
             typeof p?.duration_sec === "number" &&
-            p.duration_sec >= 3 &&
-            p.duration_sec <= 15
+            p.duration_sec >= (isWan22Job ? 2 : 3) &&
+            p.duration_sec <= (isWan22Job ? 6 : 15)
               ? Math.round(p.duration_sec)
               : prev.durationSec,
           generateAudio:
@@ -1172,15 +1294,15 @@ export function WorkbenchCard({
           audioMode: p?.audio_mode ?? prev.audioMode,
           steps: typeof p?.steps === "number" ? p.steps : null,
           recipe:
-            !isRef2vaRecipe && !isRemakeRecipe && p?.tela_recipe
+            !isWan22Job && !isRef2vaRecipe && !isRemakeRecipe && p?.tela_recipe
               ? p.tela_recipe
               : prev.recipe,
           ref2vaRecipe:
-            isRef2vaRecipe && p?.tela_recipe
+            !isWan22Job && isRef2vaRecipe && p?.tela_recipe
               ? p.tela_recipe
               : prev.ref2vaRecipe,
           remakeRecipe:
-            isRemakeRecipe && p?.tela_recipe
+            !isWan22Job && isRemakeRecipe && p?.tela_recipe
               ? p.tela_recipe
               : prev.remakeRecipe,
           firstFrameFiles: nextVideoMode === "fl2va" ? [] : prev.firstFrameFiles,
@@ -1587,9 +1709,31 @@ export function WorkbenchCard({
           }
 
           setActiveTab("tela");
-          if (target === "video-extend") {
+          if (target === "wan22-i2v") {
             setTela((prev) => ({
               ...prev,
+              videoEngine: "wan22",
+              videoMode: "fl2va",
+              width:
+                prev.videoEngine === "wan22"
+                  ? prev.width
+                  : 832,
+              height:
+                prev.videoEngine === "wan22"
+                  ? prev.height
+                  : 480,
+              durationSec: Math.min(6, Math.max(2, Math.round(prev.durationSec))),
+              strength:
+                prev.strength > 0 && prev.strength < 100 ? 100 : prev.strength,
+              steps: null,
+              firstFrameFiles: [file],
+              batch: false,
+            }));
+            toast.success("已零上传载入 Wan 2.2 A14B 图生视频首帧");
+          } else if (target === "video-extend") {
+            setTela((prev) => ({
+              ...prev,
+              videoEngine: "tela",
               videoMode: "extend",
               recipe:
                 prev.recipe?.decoder === "dwd" && catalogRef.current?.quality_tela
@@ -1602,6 +1746,7 @@ export function WorkbenchCard({
           } else if (target === "video-dub") {
             setTela((prev) => ({
               ...prev,
+              videoEngine: "tela",
               videoMode: "dub",
               recipe:
                 prev.recipe?.decoder === "dwd" && catalogRef.current?.quality_tela
@@ -1614,6 +1759,7 @@ export function WorkbenchCard({
           } else if (target === "video-first-frame") {
             setTela((prev) => ({
               ...prev,
+              videoEngine: "tela",
               videoMode: "fl2va",
               recipe:
                 prev.recipe?.decoder === "dwd" && catalogRef.current?.quality_tela
@@ -1630,6 +1776,7 @@ export function WorkbenchCard({
           } else if (target === "video-last-frame") {
             setTela((prev) => ({
               ...prev,
+              videoEngine: "tela",
               videoMode: "fl2va",
               recipe:
                 prev.recipe?.decoder === "dwd" && catalogRef.current?.quality_tela
@@ -1643,10 +1790,11 @@ export function WorkbenchCard({
             setTela((prev) => {
               if (prev.refImageFiles.length >= 8) {
                 toast.warning("Ref2VA 最多支持 8 张参考图");
-                return { ...prev, videoMode: "ref2va" };
+                return { ...prev, videoEngine: "tela", videoMode: "ref2va" };
               }
               return {
                 ...prev,
+                videoEngine: "tela",
                 videoMode: "ref2va",
                 refImageFiles: [...prev.refImageFiles, file].slice(0, 8),
               };
@@ -1656,10 +1804,11 @@ export function WorkbenchCard({
             setTela((prev) => {
               if (prev.refVideoFiles.length >= 4) {
                 toast.warning("Ref2VA 最多支持 4 段参考视频");
-                return { ...prev, videoMode: "ref2va" };
+                return { ...prev, videoEngine: "tela", videoMode: "ref2va" };
               }
               return {
                 ...prev,
+                videoEngine: "tela",
                 videoMode: "ref2va",
                 refVideoFiles: [...prev.refVideoFiles, file].slice(0, 4),
               };

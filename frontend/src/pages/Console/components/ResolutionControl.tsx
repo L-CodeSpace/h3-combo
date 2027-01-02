@@ -37,8 +37,10 @@ interface ResolutionControlProps {
   width: number;
   height: number;
   step?: number;
+  minDimOverride?: number;
   maxDimOverride?: number;
   presetsOverride?: ReadonlyArray<{ value: string; label: string }>;
+  shortcutsOverride?: ReadonlyArray<{ label: string; value: string }>;
   disabled?: boolean;
   disabledHint?: string;
   onChange: (width: number, height: number) => void;
@@ -51,8 +53,10 @@ export function ResolutionControl({
   width,
   height,
   step = DIMENSION_STEP,
+  minDimOverride,
   maxDimOverride,
   presetsOverride,
+  shortcutsOverride,
   disabled = false,
   disabledHint,
   onChange,
@@ -61,8 +65,10 @@ export function ResolutionControl({
     presetsOverride ??
     (mode === "image" ? IMAGE_RESOLUTION_OPTIONS : VIDEO_RESOLUTION_OPTIONS);
   const shortcuts =
-    mode === "image" ? IMAGE_ASPECT_SHORTCUTS : VIDEO_ASPECT_SHORTCUTS;
-  const minDim = mode === "image" ? IMAGE_DIM_MIN : VIDEO_DIM_MIN;
+    shortcutsOverride ??
+    (mode === "image" ? IMAGE_ASPECT_SHORTCUTS : VIDEO_ASPECT_SHORTCUTS);
+  const minDim =
+    minDimOverride ?? (mode === "image" ? IMAGE_DIM_MIN : VIDEO_DIM_MIN);
   const maxDim =
     maxDimOverride ?? (mode === "image" ? IMAGE_DIM_MAX : VIDEO_DIM_MAX);
 

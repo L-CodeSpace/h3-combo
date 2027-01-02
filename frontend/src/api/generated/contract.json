@@ -906,6 +906,7 @@
         "description": "纯 Tela 引擎支持的生成功能标识。",
         "enum": [
           "video_tela",
+          "video_diffusers",
           "image_t2i",
           "image_ideogram",
           "image_diffusers"
@@ -3466,9 +3467,16 @@
               "tela-viggle-swap-w4a8": "Viggle 角色替换 INT4",
               "tela-w4a8": "Tela W4A8",
               "text-w4a8": "32B W4A8",
+              "umt5-xxl": "UMT5-XXL",
               "vae-fp16": "VAE FP16",
               "vae-int8": "VAE INT8",
-              "viggle6": "Viggle Remake · 6 步"
+              "viggle6": "Viggle Remake · 6 步",
+              "wan-lightning4": "LightX2V · 4 步极速",
+              "wan-lightning8": "LightX2V · 8 步高质",
+              "wan-native": "原生 CFG 精绘",
+              "wan2.2-i2v-a14b": "Wan 2.2 I2V A14B (4-bit)",
+              "wan2.2-t2v-a14b": "Wan 2.2 T2V A14B (4-bit)",
+              "wan22-vae": "Wan 2.2 3D VAE"
             },
             "title": "Labels",
             "type": "object"
@@ -3560,6 +3568,7 @@
               "AnyFlow 2.0 (T2VA / Ref2VA)": "https://huggingface.co/sfumato-ai/AnyFlow2-H3-safetensors",
               "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G 文生+多图编辑)": "https://huggingface.co/OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit",
               "Ideogram 4.6 dev (9.3B INT8)": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
+              "LightX2V Wan 2.2 Lightning (4 步蒸馏加速 LoRA)": "https://huggingface.co/lightx2v/Wan2.2-Lightning",
               "MiniMax-H3 INT4 (W4A8 全家桶)": "https://huggingface.co/sfumato-ai/MiniMax-H3-INT4",
               "Ostris 2D Image VAE (免 Token)": "https://huggingface.co/ostris/ostris_h3_image_vae",
               "Pika Flex Ref2VA (6 步)": "https://huggingface.co/Comfy-Org/MiniMax-H3",
@@ -3572,6 +3581,8 @@
               "Spectral 叠加 Spark": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#spectral-tracing---spectral",
               "Tela 0.6.3 · 量化/采样/稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#benchmarks",
               "Viggle Remake INT4 (角色换人/编辑)": "https://huggingface.co/sfumato-ai/Viggle-Remake-INT4",
+              "Wan 2.2 I2V A14B (SDNQ 4-bit · MoE 旗舰首尾帧图生视频)": "https://huggingface.co/Disty0/Wan2.2-I2V-A14B-SDNQ-uint4-svd-r32",
+              "Wan 2.2 T2V A14B (SDNQ 4-bit · MoE 旗舰文生视频)": "https://huggingface.co/Disty0/Wan2.2-T2V-A14B-SDNQ-uint4-svd-r32",
               "π-H3 1.5 (DWD \u0026 Video VAE)": "https://huggingface.co/Lakonik/pi-H3"
             },
             "title": "Sources",
@@ -3605,6 +3616,85 @@
               "model": "tela-viggle-swap-w4a8",
               "refiner": "auto",
               "sampler": "viggle6",
+              "spectral": "off"
+            }
+          },
+          "wan22_choices": {
+            "items": {
+              "$ref": "#/components/schemas/VideoRecipe"
+            },
+            "title": "Wan22 Choices",
+            "type": "array"
+          },
+          "wan22_i2v_default": {
+            "$ref": "#/components/schemas/VideoRecipe",
+            "default": {
+              "attention": "dense",
+              "decoder": "wan22-vae",
+              "encoder": "umt5-xxl",
+              "model": "wan2.2-i2v-a14b",
+              "refiner": "auto",
+              "sampler": "wan-lightning4",
+              "spectral": "off"
+            }
+          },
+          "wan22_i2v_native": {
+            "$ref": "#/components/schemas/VideoRecipe",
+            "default": {
+              "attention": "dense",
+              "decoder": "wan22-vae",
+              "encoder": "umt5-xxl",
+              "model": "wan2.2-i2v-a14b",
+              "refiner": "auto",
+              "sampler": "wan-native",
+              "spectral": "off"
+            }
+          },
+          "wan22_i2v_quality": {
+            "$ref": "#/components/schemas/VideoRecipe",
+            "default": {
+              "attention": "dense",
+              "decoder": "wan22-vae",
+              "encoder": "umt5-xxl",
+              "model": "wan2.2-i2v-a14b",
+              "refiner": "auto",
+              "sampler": "wan-lightning8",
+              "spectral": "off"
+            }
+          },
+          "wan22_t2v_default": {
+            "$ref": "#/components/schemas/VideoRecipe",
+            "default": {
+              "attention": "dense",
+              "decoder": "wan22-vae",
+              "encoder": "umt5-xxl",
+              "model": "wan2.2-t2v-a14b",
+              "refiner": "auto",
+              "sampler": "wan-lightning4",
+              "spectral": "off"
+            }
+          },
+          "wan22_t2v_native": {
+            "$ref": "#/components/schemas/VideoRecipe",
+            "default": {
+              "attention": "dense",
+              "decoder": "wan22-vae",
+              "encoder": "umt5-xxl",
+              "model": "wan2.2-t2v-a14b",
+              "refiner": "auto",
+              "sampler": "wan-native",
+              "spectral": "off"
+            }
+          },
+          "wan22_t2v_quality": {
+            "$ref": "#/components/schemas/VideoRecipe",
+            "default": {
+              "attention": "dense",
+              "decoder": "wan22-vae",
+              "encoder": "umt5-xxl",
+              "model": "wan2.2-t2v-a14b",
+              "refiner": "auto",
+              "sampler": "wan-lightning8",
               "spectral": "off"
             }
           }
@@ -4248,9 +4338,9 @@
           },
           "duration_sec": {
             "default": 5.0,
-            "description": "视频时长（3～15 秒）。",
+            "description": "视频时长（Tela H3：3～15 秒；Wan 2.2 A14B：2～6 秒，16fps）。",
             "maximum": 15.0,
-            "minimum": 3.0,
+            "minimum": 2.0,
             "title": "Duration Sec",
             "type": "number"
           },
@@ -4322,12 +4412,40 @@
             "title": "Generate Audio",
             "type": "boolean"
           },
+          "guidance_scale": {
+            "anyOf": [
+              {
+                "maximum": 12.0,
+                "minimum": 1.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "仅 Wan 2.2 原生 CFG 精绘模式生效：高噪阶段引导强度（默认 4.0；LightX2V 固定 1.0）。",
+            "title": "Guidance Scale"
+          },
+          "guidance_scale_2": {
+            "anyOf": [
+              {
+                "maximum": 12.0,
+                "minimum": 1.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "仅 Wan 2.2 原生 CFG 精绘模式生效：低噪阶段引导强度（默认 3.0；LightX2V 固定 1.0）。",
+            "title": "Guidance Scale 2"
+          },
           "height": {
             "anyOf": [
               {
                 "maximum": 1920.0,
                 "minimum": 256.0,
-                "multipleOf": 32.0,
+                "multipleOf": 16.0,
                 "type": "integer"
               },
               {
@@ -4386,6 +4504,13 @@
               "dub"
             ],
             "title": "Mode",
+            "type": "string"
+          },
+          "negative_prompt": {
+            "default": "",
+            "description": "仅 Wan 2.2 原生 CFG 精绘模式生效：负向提示词。",
+            "maxLength": 2000,
+            "title": "Negative Prompt",
             "type": "string"
           },
           "prompt": {
@@ -4466,7 +4591,7 @@
                 "type": "null"
               }
             ],
-            "description": "可选快捷分辨率标签（未传 width/height 时生效，默认 720p = 1280×768）。",
+            "description": "可选快捷分辨率标签（未传 width/height 时生效：H3 720p=1280×768；Wan 2.2 720p=1280×720）。",
             "title": "Resolution"
           },
           "seed": {
@@ -4479,7 +4604,7 @@
           "steps": {
             "anyOf": [
               {
-                "maximum": 32.0,
+                "maximum": 50.0,
                 "minimum": 1.0,
                 "type": "integer"
               },
@@ -4487,7 +4612,7 @@
                 "type": "null"
               }
             ],
-            "description": "可选步数覆盖（留空使用配方默认步数）。",
+            "description": "可选步数覆盖（留空使用配方默认步数；Tela H3 上限 32，Wan 2.2 原生上限 50）。",
             "title": "Steps"
           },
           "variation_seed": {
@@ -4516,7 +4641,7 @@
               {
                 "maximum": 1920.0,
                 "minimum": 256.0,
-                "multipleOf": 32.0,
+                "multipleOf": 16.0,
                 "type": "integer"
               },
               {
@@ -4550,6 +4675,9 @@
               "ostris_image_vae",
               "flux3_klein",
               "qwen_image_21_turbo",
+              "wan22_i2v_a14b",
+              "wan22_t2v_a14b",
+              "wan22_lightning_lora",
               "ideogram_46",
               "upscaler_seedvr2_3b",
               "upscaler_seedvr2_7b",
@@ -4640,6 +4768,9 @@
               "ostris_image_vae",
               "flux3_klein",
               "qwen_image_21_turbo",
+              "wan22_i2v_a14b",
+              "wan22_t2v_a14b",
+              "wan22_lightning_lora",
               "ideogram_46",
               "upscaler_seedvr2_3b",
               "upscaler_seedvr2_7b",
@@ -4887,14 +5018,18 @@
             "enum": [
               "vae-fp16",
               "vae-int8",
-              "dwd"
+              "dwd",
+              "wan22-vae"
             ],
             "title": "Decoder",
             "type": "string"
           },
           "encoder": {
-            "const": "text-w4a8",
             "default": "text-w4a8",
+            "enum": [
+              "text-w4a8",
+              "umt5-xxl"
+            ],
             "title": "Encoder",
             "type": "string"
           },
@@ -4906,7 +5041,9 @@
               "tela-ref2va-w4a8",
               "tela-ref2va-singularity-v3",
               "tela-viggle-swap-w4a8",
-              "tela-viggle-edit-w4a8"
+              "tela-viggle-edit-w4a8",
+              "wan2.2-t2v-a14b",
+              "wan2.2-i2v-a14b"
             ],
             "title": "Model",
             "type": "string"
@@ -4927,7 +5064,10 @@
               "anyflow4",
               "anyflow6",
               "pika6",
-              "viggle6"
+              "viggle6",
+              "wan-lightning4",
+              "wan-lightning8",
+              "wan-native"
             ],
             "title": "Sampler",
             "type": "string"
@@ -4956,7 +5096,7 @@
   "info": {
     "description": "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务（项目仓库：https://github.com/L-CodeSpace/h3-combo/ ）。\n\n\u003e **AI Agent 快速接入**：直接读取 [`GET /llms.txt`](/llms.txt) 获取精简 Markdown 调用指南，读取 [`GET /tips.md`](/tips.md) 获取实测使用技巧与底层原因，读取 [`/openapi.json`](/openapi.json) 获取完整 Schema，或直接通过零额外依赖标准 MCP 服务 `h3-combo-mcp`（stdio JSON-RPC 2.0）接入。\n\n### 核心能力\n- **Tela 视频生成**（`POST /jobs/video/tela`，1～4 条批量；批量图生 `POST /jobs/batch-fl2va`，1～10 条）：支持文生视频 `t2v`（π-H3 1.5 / AnyFlow 2.0，支持 INT8 与 10.97 GiB W4A8 轻量秒切、DWD 与 Spark-Full）、首尾帧图生 `fl2va`（支持首尾同图循环）、多模态参考 `ref2va`（最多 8 张参考图 `\u003cPicture 1..8\u003e` + 4 段参考视频 `\u003cVideo 1..4\u003e` + 4 段参考音频 `\u003cAudio 1..4\u003e`，支持 AnyFlow 2.0 / Singularity V3 电影动感 / Singularity W4A8 INT4 轻量 / Pika Flex / 32kHz 立体声）与 `remake`（Viggle Remake INT4 6 步角色换人与视频编辑，无损保留源视频原声）；支持去噪步实时低清草图预览（`preview_data_url`）与 `tela_cancel` 步边界热取消止损（保留驻留显存权重），以及零 PyTorch ONNX GPU RIFE 4.25 Lite 一键 48fps 插帧（`POST /jobs/{job_id}/artifacts/{filename}/interpolate`）与独立原生超分 SeedVR2 3B/7B ×2 / RelayVSR ×2/×4（`POST /jobs/{job_id}/artifacts/{filename}/upscale`）。\n- **Tela 图像生成**（`POST /jobs/image/tela`，1～10 张批量）：支持 MiniMax-H3-Image（INT8 / 10.97 GiB W4A8 轻量，最高 16.82 MP、6 步 PDD、SLERP 随机度）与 Ideogram 4.6 dev（精准文字排版与 1～4 张参考图 `--snapback` 编辑）。\n- **Dynamic Prompts（动态提示词）**：默认开启（`dynamic_prompts=true`），支持多行 `{A|B|C}`、空分支 `{|发光}`、权重 `{3::A|1::B}`、多选与范围 `{2$$A|B|C}` / `{1-3$$、$$A|B|C}`、任意嵌套与转义（`\\{` `\\}` `\\|` `\\\\`）。模板最长 `16000` 字符，单条展开后校验 `1..4000` 字符；批量生成逐条独立展开（`random` 批内去重 / `combinatorial` 顺序组合），`prompt_preview` 记录实际展开文本，`params_summary.dynamic_prompt_template` 保留原模板。\n- **零 PyTorch 透明通道 PNG 抠图与批量产物操作**：ONNX Runtime CPU/GPU 推理，支持 `ben2`（极速 213MB）与 `birefnet`（发丝精细 897MB）；生图可设 `remove_background=true` 自动附带透明 PNG（保留原图），支持单条去背景 `POST /jobs/{job_id}/artifacts/{filename}/remove-background`、批量去背景 `POST /jobs/batch-remove-background` 与批量 ZIP 打包下载 `POST /jobs/batch-zip`。\n- **结构化参数透传提示词润色（无硬编码 Skills）**：`POST /prompts/enhance` 直接将目标模型、模式、分辨率、步数、参考素材与配方以结构化 JSON 透传给润色模型，原生适配多模态参考图。\n- **参考素材归档、时间戳筛选与零上传复用**：`GET /artifacts` 与 `GET /jobs` 支持按 `job_id`、`started_after`/`started_before`（Unix 秒/毫秒或 ISO-8601）、`media_type`（`image`/`video`）与 `q` 组合检索；`POST /assets/from-artifact` 支持复用产物或归档参考素材。\n- **多槽热停泊显存池、120s 亲和排队与持久化 EMA 预估**：`GET /system/status` 返回 `queue.resident_model`（同家族直出免重载）与 `queue.estimated_queue_remaining_seconds`；`GET /system/models` 展示 10 个模型槽位的显存/内存热停泊/页缓存分布并支持空闲时一键 `warm_park` 预载至内存（约 3.5 秒秒切）；`GET /system/queue` 返回真实亲和执行顺位并自动脱敏其他用户隐私；`POST /system/queue/estimate` 提供提交前无副作用换模与排队预估；配合 `mincore(2)` 页缓存热度二阶亲和与 `timing_ema.json` 持久化耗时学习；`POST /system/tela/release` 支持热停泊归还显存（`mode=vram`）或彻底释放（`mode=full`）。\n\n### 身份隔离与请求头\n- **普通调用免登录**：不传 `X-H3-User-Id` 提交的任务归为公开产物（`owner_id=null`，所有访客可见且可删）；传入 `X-H3-User-Id` 则仅本人可见/可删。\n- **管理员密钥**：传入 `X-H3-Admin-Secret` 可查看/管理全部任务、采集资源并调用热更新接口（`POST /system/update`）。",
     "title": "H3-Combo：纯 Tela 原生视频与图像创作引擎",
-    "version": "0.18.2"
+    "version": "0.18.3"
   },
   "openapi": "3.1.0",
   "paths": {

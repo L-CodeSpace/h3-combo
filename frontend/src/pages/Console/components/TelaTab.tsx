@@ -22,7 +22,12 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { TabsContent } from "@/components/ui/tabs";
-import { inferVideoQualityPreset } from "../constants";
+import {
+  inferVideoQualityPreset,
+  snapToStep,
+  WAN22_ASPECT_SHORTCUTS,
+  WAN22_RESOLUTION_OPTIONS,
+} from "../constants";
 import {
   releaseTelaSession,
   submitTelaVideo,
@@ -74,7 +79,15 @@ import {
   BatchCountPicker,
 } from "./WorkbenchPrimitives";
 
+export type VideoEngineFamily = "tela" | "wan22";
+export type Wan22PresetId = "lightning4" | "lightning8" | "native";
+
 export interface TelaDraft extends NoiseDraft {
+  videoEngine: VideoEngineFamily;
+  wanPreset: Wan22PresetId;
+  negativePrompt: string;
+  guidanceScale: number;
+  guidanceScale2: number;
   videoMode: VideoCreationMode;
   prompt: string;
   dynamicPrompts: boolean;
@@ -197,6 +210,39 @@ const VIDEO_MODES: ReadonlyArray<{
   },
 ];
 
+const WAN22_MODES: ReadonlyArray<{
+  id: "t2v" | "fl2va";
+  label: string;
+  badge: string;
+  desc: string;
+  icon: typeof Film;
+}> = [
+  {
+    id: "t2v",
+    label: "文生视频",
+    badge: "Wan 2.2 T2V",
+    desc: "27B MoE 双专家纯文生 16fps 电影级视频",
+    icon: Film,
+  },
+  {
+    id: "fl2va",
+    label: "首尾帧图生",
+    badge: "Wan 2.2 I2V",
+    desc: "锁定首帧（可选尾帧）自然运动驱动",
+    icon: ImageIcon,
+  },
+];
+
+const WAN22_PRESETS: ReadonlyArray<{
+  id: Wan22PresetId;
+  name: string;
+  sub: string;
+}> = [
+  { id: "lightning4", name: "极速 4 步", sub: "LightX2V · 免 CFG" },
+  { id: "lightning8", name: "高质量 8 步", sub: "LightX2V · 细节更稳" },
+  { id: "native", name: "原生 CFG 精绘", sub: "无 LoRA · 28 步 · 负向词" },
+];
+
 const AUDIO_MODE_OPTIONS: ReadonlyArray<{
   value: VideoAudioMode;
   label: string;
@@ -234,6 +280,11 @@ export function TelaTab({
   const queue = system?.queue;
 
   const {
+    videoEngine,
+    wanPreset,
+    negativePrompt,
+    guidanceScale,
+    guidanceScale2,
     videoMode,
     prompt,
     width,
@@ -261,12 +312,19 @@ export function TelaTab({
     batch,
   } = draft;
 
-  const isRef2va = videoMode === "ref2va";
-  const isFl2va = videoMode === "fl2va";
-  const isRemake = videoMode === "remake";
-  const isExtend = videoMode === "extend";
-  const isDub = videoMode === "dub";
-  const supportsVideoInpaint = videoMode === "t2v" || isRef2va;
+  const isWan22 = videoEngine === "wan22";
+  const effectiveVideoMode: VideoCreationMode = isWan22
+    ? videoMode === "fl2va"
+      ? "fl2va"
+      : "t2v"
+    : videoMode;
+  const isRef2va = !isWan22 && effectiveVideoMode === "ref2va";
+  const isFl2va = effectiveVideoMode === "fl2va";
+  const isRemake = !isWan22 && effectiveVideoMode === "remake";
+  const isExtend = !isWan22 && effectiveVideoMode === "extend";
+  const isDub = !isWan22 && effectiveVideoMode === "dub";
+  const supportsVideoInpaint =
+    !isWan22 && (effectiveVideoMode === "t2v" || isRef2va);
   const hasCanvasVideo = supportsVideoInpaint && canvasVideoFiles.length > 0;
   const hasVideoMask = hasCanvasVideo && maskFiles.length > 0;
   const isSingleRefVideo =
@@ -281,26 +339,41 @@ export function TelaTab({
   const viggleChoices = catalog?.viggle_choices ?? [];
   const activeChoices: VideoRecipe[] = !catalog
     ? []
-    : isRemake
-      ? viggleChoices
-      : isRef2va
-        ? (catalog.ref2va_choices ?? [])
-        : isFl2va || isExtend || isDub || hasCanvasVideo
-          ? fl2vaChoices
-          : (catalog.choices ?? []);
+    : isWan22
+      ? (catalog.wan22_choices ?? [])
+      : isRemake
+        ? viggleChoices
+        : isRef2va
+          ? (catalog.ref2va_choices ?? [])
+          : isFl2va || isExtend || isDub || hasCanvasVideo
+            ? fl2vaChoices
+            : (catalog.choices ?? []);
 
-  const rawRecipe = isRemake
-    ? (draft.remakeRecipe ?? catalog?.viggle_swap_default)
-    : isRef2va
-      ? (draft.ref2vaRecipe ?? catalog?.ref2va_default)
-      : (draft.recipe ?? catalog?.default_tela);
+  const rawRecipe = isWan22
+    ? isFl2va
+      ? wanPreset === "lightning8"
+        ? catalog?.wan22_i2v_quality
+        : wanPreset === "native"
+          ? catalog?.wan22_i2v_native
+          : catalog?.wan22_i2v_default
+      : wanPreset === "lightning8"
+        ? catalog?.wan22_t2v_quality
+        : wanPreset === "native"
+          ? catalog?.wan22_t2v_native
+          : catalog?.wan22_t2v_default
+    : isRemake
+      ? (draft.remakeRecipe ?? catalog?.viggle_swap_default)
+      : isRef2va
+        ? (draft.ref2vaRecipe ?? catalog?.ref2va_default)
+        : (draft.recipe ?? catalog?.default_tela);
   let recipe =
+    !isWan22 &&
     rawRecipe &&
     (isFl2va || isExtend || isDub || hasCanvasVideo) &&
     rawRecipe.decoder === "dwd"
       ? (catalog?.quality_tela ?? rawRecipe)
       : rawRecipe;
-  if (recipe && hasCanvasVideo && recipe.spectral === "on") {
+  if (!isWan22 && recipe && hasCanvasVideo && recipe.spectral === "on") {
     recipe = { ...recipe, spectral: "off" };
   }
 
@@ -462,25 +535,36 @@ export function TelaTab({
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const defaultSteps =
-    recipe?.sampler === "piflow2"
+  const defaultSteps = isWan22
+    ? wanPreset === "lightning4"
+      ? 4
+      : wanPreset === "lightning8"
+        ? 8
+        : 28
+    : recipe?.sampler === "piflow2"
       ? 2
       : recipe?.sampler === "anyflow6" ||
           recipe?.sampler === "pika6" ||
           recipe?.sampler === "viggle6"
         ? 6
         : 4;
+  const wan22Frames = Math.max(
+    33,
+    Math.min(97, Math.floor((Math.round(durationSec * 16) + 2) / 4) * 4 + 1)
+  );
   const totalJobs = effectiveBatch ? prompts.length * count : count;
 
-  const effectiveAudioMode: VideoAudioMode = isDub
-    ? "generate"
-    : isRemake
-      ? "auto"
-      : showAudioStrategy
-        ? audioMode
-        : generateAudio
-          ? "generate"
-          : "none";
+  const effectiveAudioMode: VideoAudioMode = isWan22
+    ? "none"
+    : isDub
+      ? "generate"
+      : isRemake
+        ? "auto"
+        : showAudioStrategy
+          ? audioMode
+          : generateAudio
+            ? "generate"
+            : "none";
 
   let problem = "";
   if (!catalog || !recipe) {
@@ -519,7 +603,53 @@ export function TelaTab({
   ) {
     problem = "每批最多 10 行提示词，每条最多 16000 字，不支持空字符";
   } else {
-    problem = noiseProblem(draft, system?.hardware, count, true);
+    problem = noiseProblem(draft, system?.hardware, count, !isWan22);
+  }
+
+  function switchVideoEngine(nextEngine: VideoEngineFamily) {
+    if (nextEngine === videoEngine) return;
+    if (nextEngine === "wan22") {
+      const nextMode: VideoCreationMode =
+        videoMode === "fl2va" ? "fl2va" : "t2v";
+      const isDefaultTelaSize = width === 1280 && height === 768;
+      const nextW = isDefaultTelaSize
+        ? 832
+        : snapToStep(width, 16, 480, 1280);
+      const nextH = isDefaultTelaSize
+        ? 480
+        : snapToStep(height, 16, 480, 1280);
+      const nextDur = Math.min(6, Math.max(2, Math.round(durationSec)));
+      const nextStrength =
+        draft.strength > 0 && draft.strength < 100 ? 100 : draft.strength;
+      onChange({
+        ...draft,
+        videoEngine: "wan22",
+        videoMode: nextMode,
+        width: nextW,
+        height: nextH,
+        durationSec: nextDur,
+        steps: null,
+        strength: nextStrength,
+        batch: false,
+      });
+      return;
+    }
+    const isDefaultWanSize = width === 832 && height === 480;
+    const nextW = isDefaultWanSize
+      ? 1280
+      : snapToStep(width, 32, 256, 1920);
+    const nextH = isDefaultWanSize
+      ? 768
+      : snapToStep(height, 32, 256, 1920);
+    const nextDur = Math.min(15, Math.max(3, Math.round(durationSec)));
+    onChange({
+      ...draft,
+      videoEngine: "tela",
+      width: nextW,
+      height: nextH,
+      durationSec: nextDur,
+      steps: null,
+    });
   }
 
   function updateActiveRecipe(nextRecipe: VideoRecipe) {
@@ -705,13 +835,21 @@ export function TelaTab({
         const jobs = await submitTelaVideo({
           body: {
             prompt: text,
-            mode: videoMode,
+            mode: effectiveVideoMode,
             recipe,
             width,
             height,
             duration_sec: durationSec,
-            generate_audio: effectiveAudioMode !== "none",
-            audio_mode: effectiveAudioMode,
+            generate_audio: !isWan22 && effectiveAudioMode !== "none",
+            audio_mode: isWan22 ? "none" : effectiveAudioMode,
+            negative_prompt:
+              isWan22 && wanPreset === "native" && negativePrompt.trim()
+                ? negativePrompt.trim()
+                : undefined,
+            guidance_scale:
+              isWan22 && wanPreset === "native" ? guidanceScale : null,
+            guidance_scale_2:
+              isWan22 && wanPreset === "native" ? guidanceScale2 : null,
             first_frame_asset_id: firstFrameAssetId,
             last_frame_asset_id: lastFrameAssetId,
             reference_image_asset_ids: refImageAssetIds,
@@ -742,14 +880,22 @@ export function TelaTab({
           submitted++;
           onSubmit(job, job.prompt_preview || text, {
             tab: "tela",
-            video_mode: videoMode,
-            audio_mode: effectiveAudioMode,
+            video_mode: effectiveVideoMode,
+            audio_mode: isWan22 ? "none" : effectiveAudioMode,
             tela_recipe: recipe,
             width,
             height,
             duration_sec: durationSec,
             steps: job.total_steps,
-            generate_audio: effectiveAudioMode !== "none",
+            generate_audio: !isWan22 && effectiveAudioMode !== "none",
+            negative_prompt:
+              isWan22 && wanPreset === "native" && negativePrompt.trim()
+                ? negativePrompt.trim()
+                : undefined,
+            guidance_scale:
+              isWan22 && wanPreset === "native" ? guidanceScale : undefined,
+            guidance_scale_2:
+              isWan22 && wanPreset === "native" ? guidanceScale2 : undefined,
             ref_count: refImageAssetIds.length,
             ref_video_count: refVideoAssetIds.length,
             ref_audio_count: refAudioAssetIds.length,
@@ -808,65 +954,178 @@ export function TelaTab({
         disabled={busy}
         className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1.22fr)_minmax(320px,0.78fr)]"
       >
-        {/* 左侧：6 模式切换、参考素材、配方档位与提示词 */}
+        {/* 左侧：视频引擎家族、创作模式、参考素材、配方档位与提示词 */}
         <div className="min-w-0 space-y-4">
-          {/* 6-way 视频创作模式切换 */}
+          {/* 顶层视频引擎切换：MiniMax H3 (Tela 原生) vs Wan 2.2 A14B (Diffusers 4-bit) */}
           <div
-            className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3"
+            className="grid gap-2 sm:grid-cols-2"
             role="radiogroup"
-            aria-label="视频创作模式"
+            aria-label="视频模型引擎"
           >
-            {VIDEO_MODES.map(({ id, label, badge, desc, icon: Icon }) => {
-              const active = videoMode === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  onClick={() => switchVideoMode(id)}
-                  className={`flex flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition-colors ${
-                    active
-                      ? "border-primary bg-primary/8 ring-1 ring-primary/30"
-                      : "border-border bg-muted/20 hover:bg-muted/40"
-                  }`}
-                >
-                  <div className="flex w-full items-center justify-between gap-1.5">
-                    <span className="flex items-center gap-1.5 text-xs font-semibold sm:text-sm">
-                      <Icon className="size-3.5 shrink-0 text-primary" />
-                      {label}
-                    </span>
-                    <span className="rounded bg-primary/12 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                      {badge}
-                    </span>
-                  </div>
-                  <span className="text-[11px] leading-snug text-muted-foreground">
-                    {desc}
-                  </span>
-                </button>
-              );
-            })}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={!isWan22}
+              onClick={() => switchVideoEngine("tela")}
+              className={`flex flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition-colors ${
+                !isWan22
+                  ? "border-primary bg-primary/8 ring-1 ring-primary/30"
+                  : "border-border bg-muted/20 hover:bg-muted/40"
+              }`}
+            >
+              <div className="flex w-full items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5 text-xs font-semibold sm:text-sm">
+                  <Film className="size-3.5 shrink-0 text-primary" />
+                  MiniMax H3
+                </span>
+                <span className="rounded bg-primary/12 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                  Tela 原生 · 24fps 音画同步
+                </span>
+              </div>
+              <span className="text-[11px] leading-snug text-muted-foreground">
+                文生 / 首尾帧 / 多参考 / Viggle 换人 / 续写 / 无损配音 · 热停泊秒切
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={isWan22}
+              onClick={() => switchVideoEngine("wan22")}
+              className={`flex flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition-colors ${
+                isWan22
+                  ? "border-indigo-500 bg-indigo-500/10 ring-1 ring-indigo-500/35"
+                  : "border-border bg-muted/20 hover:bg-muted/40"
+              }`}
+            >
+              <div className="flex w-full items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5 text-xs font-semibold sm:text-sm">
+                  <Sparkles className="size-3.5 shrink-0 text-indigo-500" />
+                  Wan 2.2 A14B
+                </span>
+                <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                  Diffusers 4-bit · 免 Token
+                </span>
+              </div>
+              <span className="text-[11px] leading-snug text-muted-foreground">
+                阿里 27B MoE 双专家 · LightX2V 4/8步加速 + 原生 CFG · 16fps 无声直出
+              </span>
+            </button>
           </div>
+
+          {/* 视频创作模式切换 */}
+          {isWan22 ? (
+            <div
+              className="grid gap-2 sm:grid-cols-2"
+              role="radiogroup"
+              aria-label="Wan 2.2 创作模式"
+            >
+              {WAN22_MODES.map(({ id, label, badge, desc, icon: Icon }) => {
+                const active = effectiveVideoMode === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => switchVideoMode(id)}
+                    className={`flex flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition-colors ${
+                      active
+                        ? "border-indigo-500 bg-indigo-500/8 ring-1 ring-indigo-500/30"
+                        : "border-border bg-muted/20 hover:bg-muted/40"
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between gap-1.5">
+                      <span className="flex items-center gap-1.5 text-xs font-semibold sm:text-sm">
+                        <Icon className="size-3.5 shrink-0 text-indigo-500" />
+                        {label}
+                      </span>
+                      <span className="rounded bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                        {badge}
+                      </span>
+                    </div>
+                    <span className="text-[11px] leading-snug text-muted-foreground">
+                      {desc}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div
+              className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3"
+              role="radiogroup"
+              aria-label="视频创作模式"
+            >
+              {VIDEO_MODES.map(({ id, label, badge, desc, icon: Icon }) => {
+                const active = videoMode === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => switchVideoMode(id)}
+                    className={`flex flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition-colors ${
+                      active
+                        ? "border-primary bg-primary/8 ring-1 ring-primary/30"
+                        : "border-border bg-muted/20 hover:bg-muted/40"
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between gap-1.5">
+                      <span className="flex items-center gap-1.5 text-xs font-semibold sm:text-sm">
+                        <Icon className="size-3.5 shrink-0 text-primary" />
+                        {label}
+                      </span>
+                      <span className="rounded bg-primary/12 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                        {badge}
+                      </span>
+                    </div>
+                    <span className="text-[11px] leading-snug text-muted-foreground">
+                      {desc}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-muted-foreground">
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 font-medium text-primary">
-                {recipe && catalog
-                  ? `${catalog.labels?.[recipe.sampler] ?? recipe.sampler} · ${catalog.labels?.[recipe.decoder] ?? recipe.decoder}`
-                  : "π-H3 1.5"}
+              <span
+                className={`rounded-md px-2 py-0.5 font-medium ${
+                  isWan22
+                    ? "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
+                    : "bg-primary/10 text-primary"
+                }`}
+              >
+                {isWan22
+                  ? `Wan 2.2 ${isFl2va ? "I2V" : "T2V"} A14B · ${
+                      wanPreset === "lightning4"
+                        ? "LightX2V 4步"
+                        : wanPreset === "lightning8"
+                          ? "LightX2V 8步"
+                          : "原生 CFG"
+                    }`
+                  : recipe && catalog
+                    ? `${catalog.labels?.[recipe.sampler] ?? recipe.sampler} · ${catalog.labels?.[recipe.decoder] ?? recipe.decoder}`
+                    : "π-H3 1.5"}
               </span>
               <span>
-                {durationSec} 秒 · 24 fps ·{" "}
-                {effectiveAudioMode === "none"
-                  ? "静音"
-                  : effectiveAudioMode === "forced"
-                    ? "保留原声"
-                    : effectiveAudioMode === "auto" && isSingleRefVideo
-                      ? "自动保留原声"
-                      : "立体声"}
+                {isWan22
+                  ? `${durationSec} 秒 · 16 fps (${wan22Frames} 帧) · 无声直出`
+                  : `${durationSec} 秒 · 24 fps · ${
+                      effectiveAudioMode === "none"
+                        ? "静音"
+                        : effectiveAudioMode === "forced"
+                          ? "保留原声"
+                          : effectiveAudioMode === "auto" && isSingleRefVideo
+                            ? "自动保留原声"
+                            : "立体声"
+                    }`}
               </span>
             </div>
-            {videoMode === "t2v" && (
+            {effectiveVideoMode === "t2v" && (
               <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground select-none">
                 <input
                   type="checkbox"
@@ -1018,7 +1277,9 @@ export function TelaTab({
               />
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
                 <span>
-                  复用 FL2VA INT8 + π-H3 1.5 4 步（Video VAE），首次使用会自动补齐 2.62 GiB Video VAE 编码器。
+                  {isWan22
+                    ? "Wan 2.2 I2V A14B（SDNQ 4-bit · 23.55 GiB）：锁定首帧（可选尾帧），原生 16fps 无声高清直出，同模型连跑零重载。"
+                    : "复用 FL2VA INT8 + π-H3 1.5 4 步（Video VAE），首次使用会自动补齐 2.62 GiB Video VAE 编码器。"}
                 </span>
                 {firstFrameFiles.length === 1 && lastFrameFiles.length === 0 && (
                   <Button
@@ -1198,7 +1459,105 @@ export function TelaTab({
             </div>
           )}
 
-          {catalog && recipe && (
+          {catalog && recipe && isWan22 && (
+            <div className="space-y-2.5 rounded-xl border border-indigo-500/30 bg-indigo-500/5 p-3">
+              <div
+                className="flex flex-wrap items-center gap-1.5"
+                role="group"
+                aria-label="Wan 2.2 采样加速档位"
+              >
+                {WAN22_PRESETS.map(({ id, name, sub }) => {
+                  const active = wanPreset === id;
+                  return (
+                    <Button
+                      key={id}
+                      type="button"
+                      size="sm"
+                      variant={active ? "default" : "outline"}
+                      aria-pressed={active}
+                      onClick={() =>
+                        onChange({
+                          ...draft,
+                          wanPreset: id,
+                          steps: null,
+                        })
+                      }
+                      className="h-8 gap-1.5 text-xs"
+                    >
+                      <span>{name}</span>
+                      <span
+                        className={
+                          active
+                            ? "text-[10px] opacity-85"
+                            : "text-[10px] text-muted-foreground"
+                        }
+                      >
+                        {sub}
+                      </span>
+                    </Button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                {wanPreset === "native"
+                  ? "原生非蒸馏模式（卸载 LoRA · 双阶段 CFG 引导，默认 28 步，支持负向提示词），与 LightX2V 之间支持 0 秒原地切换 LoRA。"
+                  : "默认挂载 lightx2v/Wan2.2-Lightning 高/低噪双专家 LoRA（4/8 步免 CFG），在 NVIDIA L4 22.5G 显存上采用 CPU Offload + VAE Tiling 安全运行。"}
+              </p>
+
+              {wanPreset === "native" && (
+                <div className="space-y-2.5 rounded-lg border border-border/80 bg-background/85 p-2.5">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="wan22-negative-prompt"
+                      className="text-[11px] font-medium text-muted-foreground"
+                    >
+                      负向提示词（Negative Prompt，可选）
+                    </label>
+                    <textarea
+                      id="wan22-negative-prompt"
+                      rows={2}
+                      value={negativePrompt}
+                      onChange={(e) =>
+                        onChange({ ...draft, negativePrompt: e.target.value })
+                      }
+                      placeholder="例如：blurry, low quality, distorted hands, static, watermark, oversaturated…"
+                      className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs focus:ring-1 focus:ring-primary focus:outline-none"
+                    />
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <ParameterSlider
+                      label="高噪阶段 CFG (guidance_scale)"
+                      value={guidanceScale}
+                      min={1.0}
+                      max={10.0}
+                      step={0.5}
+                      onChange={(v) =>
+                        onChange({
+                          ...draft,
+                          guidanceScale: Number(v.toFixed(1)),
+                        })
+                      }
+                    />
+                    <ParameterSlider
+                      label="低噪阶段 CFG (guidance_scale_2)"
+                      value={guidanceScale2}
+                      min={1.0}
+                      max={10.0}
+                      step={0.5}
+                      onChange={(v) =>
+                        onChange({
+                          ...draft,
+                          guidanceScale2: Number(v.toFixed(1)),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {catalog && recipe && !isWan22 && (
             <div className="space-y-2 rounded-xl border bg-muted/20 p-3">
               <div
                 className="flex flex-wrap items-center gap-1.5"
@@ -1457,7 +1816,7 @@ export function TelaTab({
             </details>
           )}
 
-          {catalog && recipe && (
+          {catalog && recipe && !isWan22 && (
             <details className="rounded-xl border bg-muted/20 p-3 text-xs">
               <summary className="cursor-pointer font-medium">
                 自定义技术组合 · {catalog.labels?.[recipe.model] ?? recipe.model} ·{" "}
@@ -1499,7 +1858,12 @@ export function TelaTab({
             mode="video"
             width={width}
             height={height}
-            disabled={isDub || isExtend || isRemake}
+            step={isWan22 ? 16 : 32}
+            minDimOverride={isWan22 ? 480 : undefined}
+            maxDimOverride={isWan22 ? 1280 : undefined}
+            presetsOverride={isWan22 ? WAN22_RESOLUTION_OPTIONS : undefined}
+            shortcutsOverride={isWan22 ? WAN22_ASPECT_SHORTCUTS : undefined}
+            disabled={!isWan22 && (isDub || isExtend || isRemake)}
             disabledHint={
               isDub
                 ? "无损配音模式自动保留源视频原始分辨率与画质。"
@@ -1514,19 +1878,33 @@ export function TelaTab({
             <ParameterSlider
               label={isExtend ? "续写新增时长" : "视频时长"}
               value={durationSec}
-              min={3}
-              max={15}
+              min={isWan22 ? 2 : 3}
+              max={isWan22 ? 6 : 15}
               step={1}
               snapStep
               unit="秒"
-              hint="24 帧/秒 · 单段原生直出"
+              hint={
+                isWan22
+                  ? `16 帧/秒 · 共 ${wan22Frames} 帧 · 独占显存防 OOM`
+                  : "24 帧/秒 · 单段原生直出"
+              }
               onChange={(nextDur) =>
                 onChange({ ...draft, durationSec: Math.round(nextDur) })
               }
             />
           )}
 
-          {isDub ? (
+          {isWan22 ? (
+            <div className="flex items-start gap-2 rounded-lg border border-indigo-500/30 bg-indigo-500/8 px-3 py-2 text-[11px] leading-relaxed text-indigo-900 dark:text-indigo-200">
+              <Info className="mt-0.5 size-3.5 shrink-0" />
+              <span>
+                Wan 2.2 A14B 输出 16fps 无声 MP4；成片后可在作品卡片一键
+                <strong>「无损 AI 配音 (Tela Dub)」</strong>、
+                <strong>「2× 补帧 (32fps)」</strong>或
+                <strong>「SeedVR2 超分」</strong>。
+              </span>
+            </div>
+          ) : isDub ? (
             <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200">
               音轨策略：强制生成 32kHz 立体声并与原视频无损封装（-c:v copy）。
             </div>
@@ -1599,8 +1977,8 @@ export function TelaTab({
               value={steps}
               autoValue={defaultSteps}
               autoLabel={`自动 (${defaultSteps})`}
-              min={1}
-              max={32}
+              min={isWan22 && wanPreset === "native" ? 8 : 1}
+              max={isWan22 && wanPreset === "native" ? 50 : 32}
               step={1}
               snapStep
               onChange={(nextSteps) =>
@@ -1612,6 +1990,7 @@ export function TelaTab({
             <TelaNoise
               value={draft}
               count={count}
+              slerpSupported={!isWan22}
               onChange={(patch) => onChange({ ...draft, ...patch })}
             />
           </AdvancedParamsCollapsible>
@@ -1648,18 +2027,22 @@ export function TelaTab({
             <Sparkles className="size-4" />
             <span>
               {totalJobs > 1
-                ? `开始生成 ${totalJobs} 条视频`
-                : isDub
-                  ? "开始无损 AI 配音"
-                  : isExtend
-                    ? "开始视音频无缝续写"
-                    : isRemake
-                      ? "开始 Viggle 角色换人/编辑"
-                      : isRef2va
-                        ? "开始生成参考视频"
-                        : isFl2va
-                          ? "开始图生视频"
-                          : "开始生成视频"}
+                ? `开始生成 ${totalJobs} 条${isWan22 ? " Wan 2.2 " : ""}视频`
+                : isWan22
+                  ? isFl2va
+                    ? "开始 Wan 2.2 图生视频"
+                    : "开始 Wan 2.2 文生视频"
+                  : isDub
+                    ? "开始无损 AI 配音"
+                    : isExtend
+                      ? "开始视音频无缝续写"
+                      : isRemake
+                        ? "开始 Viggle 角色换人/编辑"
+                        : isRef2va
+                          ? "开始生成参考视频"
+                          : isFl2va
+                            ? "开始图生视频"
+                            : "开始生成视频"}
             </span>
           </Button>
 

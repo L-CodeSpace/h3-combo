@@ -360,7 +360,7 @@ export type EngineMode = (("auto" | "cuda" | "mock") & string);
 /**
  * 纯 Tela 引擎支持的生成功能标识。
  */
-export type FeatureId = (("video_tela" | "image_t2i" | "image_ideogram" | "image_diffusers") & string);
+export type FeatureId = (("video_tela" | "video_diffusers" | "image_t2i" | "image_ideogram" | "image_diffusers") & string);
 
 export type HTTPValidationError = {
   "detail"?: Array<ValidationError>;
@@ -1307,6 +1307,13 @@ export type RecipeCatalog = {
   "viggle_choices"?: Array<VideoRecipe>;
   "viggle_edit_default"?: VideoRecipe;
   "viggle_swap_default"?: VideoRecipe;
+  "wan22_choices"?: Array<VideoRecipe>;
+  "wan22_i2v_default"?: VideoRecipe;
+  "wan22_i2v_native"?: VideoRecipe;
+  "wan22_i2v_quality"?: VideoRecipe;
+  "wan22_t2v_default"?: VideoRecipe;
+  "wan22_t2v_native"?: VideoRecipe;
+  "wan22_t2v_quality"?: VideoRecipe;
 };
 
 /**
@@ -1624,8 +1631,8 @@ export type TelaVideoRequest = {
    */
   "dub_video_asset_id"?: (string | null);
   /**
-   * 视频时长（3～15 秒）。
-   * @minimum 3.0
+   * 视频时长（Tela H3：3～15 秒；Wan 2.2 A14B：2～6 秒，16fps）。
+   * @minimum 2.0
    * @maximum 15.0
    */
   "duration_sec"?: number;
@@ -1661,6 +1668,14 @@ export type TelaVideoRequest = {
    * 是否同步生成 32kHz 立体声音轨。
    */
   "generate_audio"?: boolean;
+  /**
+   * 仅 Wan 2.2 原生 CFG 精绘模式生效：高噪阶段引导强度（默认 4.0；LightX2V 固定 1.0）。
+   */
+  "guidance_scale"?: (number | null);
+  /**
+   * 仅 Wan 2.2 原生 CFG 精绘模式生效：低噪阶段引导强度（默认 3.0；LightX2V 固定 1.0）。
+   */
+  "guidance_scale_2"?: (number | null);
   "height"?: (number | null);
   /**
    * 仅 fl2va 模式：可选尾帧图片 asset_id（传入与首帧相同 ID 可生成无缝循环）。
@@ -1684,6 +1699,11 @@ export type TelaVideoRequest = {
    * 视频创作模式：t2v（文生视频）、fl2va（首尾帧图生）、ref2va（多图与视频参考）、remake（Viggle 角色换人/编辑）、extend（视音频无缝续写）、dub（无损视频 AI 配音）。
    */
   "mode"?: (("t2v" | "fl2va" | "ref2va" | "remake" | "extend" | "dub") & string);
+  /**
+   * 仅 Wan 2.2 原生 CFG 精绘模式生效：负向提示词。
+   * @maxLength 2000
+   */
+  "negative_prompt"?: string;
   /**
    * 正向提示词（支持 Dynamic Prompts 动态模板，模板最长 16000 字符，单条展开后须在 1～4000 字符内）。语法支持：{A|B|C} 随机/顺序选项、{|空分支}、权重 {3::A|1::B}、多选与范围 {2$$A|B|C} / {1-3$$、$$A|B|C}、任意嵌套与转义（\{ \} \| \\）；不含 | 与 $$ 的 {text} 原样保留。 Ref2VA 模式可用 <Picture 1..8>、<Video 1..4>、<Audio 1..4> 指向对应参考素材。
    * @minLength 1
@@ -1714,7 +1734,7 @@ export type TelaVideoRequest = {
    */
   "remake_pins"?: (string | null);
   /**
-   * 可选快捷分辨率标签（未传 width/height 时生效，默认 720p = 1280×768）。
+   * 可选快捷分辨率标签（未传 width/height 时生效：H3 720p=1280×768；Wan 2.2 720p=1280×720）。
    */
   "resolution"?: ((("480p" | "720p") & string) | null);
   /**
@@ -1723,7 +1743,7 @@ export type TelaVideoRequest = {
    */
   "seed"?: number;
   /**
-   * 可选步数覆盖（留空使用配方默认步数）。
+   * 可选步数覆盖（留空使用配方默认步数；Tela H3 上限 32，Wan 2.2 原生上限 50）。
    */
   "steps"?: (number | null);
   "variation_seed"?: (number | null);
@@ -1740,7 +1760,7 @@ export type TelaVideoRequest = {
  * 单个 Tela 权重包的本地缓存状态。
  */
 export type TelaWeightBundleStatus = {
-  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ostris_image_vae" | "flux3_klein" | "qwen_image_21_turbo" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
+  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ostris_image_vae" | "flux3_klein" | "qwen_image_21_turbo" | "wan22_i2v_a14b" | "wan22_t2v_a14b" | "wan22_lightning_lora" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
   "cached_files": number;
   "cached_gib": number;
   "category": (("video" | "image") & string);
@@ -1757,7 +1777,7 @@ export type TelaWeightBundleStatus = {
  * 发起指定 Tela 权重包的后台预下载。
  */
 export type TelaWeightPrefetchRequest = {
-  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ostris_image_vae" | "flux3_klein" | "qwen_image_21_turbo" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
+  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ostris_image_vae" | "flux3_klein" | "qwen_image_21_turbo" | "wan22_i2v_a14b" | "wan22_t2v_a14b" | "wan22_lightning_lora" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
 };
 
 /**
@@ -1822,11 +1842,11 @@ export type Version = {
 
 export type VideoRecipe = {
   "attention": (("dense" | "spark" | "spark-full") & string);
-  "decoder": (("vae-fp16" | "vae-int8" | "dwd") & string);
-  "encoder"?: ("text-w4a8" & string);
-  "model": (("tela-int8" | "tela-w4a8" | "tela-ref2va-int8" | "tela-ref2va-w4a8" | "tela-ref2va-singularity-v3" | "tela-viggle-swap-w4a8" | "tela-viggle-edit-w4a8") & string);
+  "decoder": (("vae-fp16" | "vae-int8" | "dwd" | "wan22-vae") & string);
+  "encoder"?: (("text-w4a8" | "umt5-xxl") & string);
+  "model": (("tela-int8" | "tela-w4a8" | "tela-ref2va-int8" | "tela-ref2va-w4a8" | "tela-ref2va-singularity-v3" | "tela-viggle-swap-w4a8" | "tela-viggle-edit-w4a8" | "wan2.2-t2v-a14b" | "wan2.2-i2v-a14b") & string);
   "refiner"?: (("auto" | "host") & string);
-  "sampler": (("piflow2" | "piflow4" | "anyflow4" | "anyflow6" | "pika6" | "viggle6") & string);
+  "sampler": (("piflow2" | "piflow4" | "anyflow4" | "anyflow6" | "pika6" | "viggle6" | "wan-lightning4" | "wan-lightning8" | "wan-native") & string);
   "spectral": (("off" | "on") & string);
 };
 

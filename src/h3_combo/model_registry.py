@@ -26,6 +26,8 @@ from h3_combo.benchmark_recipes import (
     REF2VA_FAST,
     REF2VA_SINGULARITY_V3,
     VIGGLE_SWAP_DEFAULT,
+    WAN22_I2V_LIGHTNING4,
+    WAN22_T2V_LIGHTNING4,
     ImageRecipe,
     VideoRecipe,
 )
@@ -35,6 +37,9 @@ VideoModeLiteral = Literal["t2v", "fl2va", "ref2va", "remake", "extend", "dub"]
 
 DEFAULT_QWEN_IMAGE_21_REPO = "SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256"
 DEFAULT_FLUX3_KLEIN_REPO = "OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit"
+DEFAULT_WAN22_T2V_REPO = "Disty0/Wan2.2-T2V-A14B-SDNQ-uint4-svd-r32"
+DEFAULT_WAN22_I2V_REPO = "Disty0/Wan2.2-I2V-A14B-SDNQ-uint4-svd-r32"
+DEFAULT_WAN22_LIGHTNING_REPO = "lightx2v/Wan2.2-Lightning"
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,6 +254,53 @@ MODEL_REGISTRY: tuple[ModelRegistryEntry, ...] = (
         estimated_ram_gib=14.0,
         max_references=4,
     ),
+    ModelRegistryEntry(
+        slot_id="wan22_i2v_a14b",
+        name="Wan 2.2 I2V A14B · 4-bit 旗舰图生",
+        short_label="Wan 2.2 I2V",
+        category="video",
+        tab="tela",
+        video_mode="fl2va",
+        engine="diffusers",
+        recipe=WAN22_I2V_LIGHTNING4,
+        bundle_id="wan22_i2v_a14b",
+        description=(
+            "阿里 Wan 2.2 A14B 双阶段 MoE 首尾帧图生视频（SDNQ 4-bit · 免 HF_TOKEN · "
+            "23.55 GiB），默认 LightX2V 4/8 步加速，支持原生 CFG、16fps 无声直出"
+            "（可一键 Tela 无损配音/RIFE 32fps）"
+        ),
+        hf_repo_id=DEFAULT_WAN22_I2V_REPO,
+        pipeline_class="WanImageToVideoPipeline",
+        approx_disk_gib=23.55,
+        estimated_vram_gib=14.0,
+        estimated_ram_gib=21.0,
+        supports_references=False,
+        max_references=0,
+        ram_cacheable=False,
+    ),
+    ModelRegistryEntry(
+        slot_id="wan22_t2v_a14b",
+        name="Wan 2.2 T2V A14B · 4-bit 旗舰文生",
+        short_label="Wan 2.2 T2V",
+        category="video",
+        tab="tela",
+        video_mode="t2v",
+        engine="diffusers",
+        recipe=WAN22_T2V_LIGHTNING4,
+        bundle_id="wan22_t2v_a14b",
+        description=(
+            "阿里 Wan 2.2 A14B 双阶段 MoE 电影级文生视频（SDNQ 4-bit · 免 HF_TOKEN · 23.55 GiB），"
+            "默认 LightX2V 4/8 步加速，支持原生 CFG 与负向提示词（可一键 Tela 无损配音/RIFE 32fps）"
+        ),
+        hf_repo_id=DEFAULT_WAN22_T2V_REPO,
+        pipeline_class="WanPipeline",
+        approx_disk_gib=23.55,
+        estimated_vram_gib=14.0,
+        estimated_ram_gib=21.0,
+        supports_references=False,
+        max_references=0,
+        ram_cacheable=False,
+    ),
 )
 
 MODEL_REGISTRY_BY_SLOT: dict[str, ModelRegistryEntry] = {
@@ -267,6 +319,10 @@ def slot_id_for_recipe(recipe: Recipe) -> str:
     if isinstance(recipe, ImageRecipe):
         hit = MODEL_REGISTRY_BY_MODEL_ID.get(recipe.model)
         return hit.slot_id if hit is not None else "h3_image"
+    if recipe.model == "wan2.2-i2v-a14b":
+        return "wan22_i2v_a14b"
+    if recipe.model == "wan2.2-t2v-a14b":
+        return "wan22_t2v_a14b"
     if recipe.model in ("tela-viggle-swap-w4a8", "tela-viggle-edit-w4a8"):
         return "viggle_swap_int4"
     if recipe.model == "tela-ref2va-singularity-v3":

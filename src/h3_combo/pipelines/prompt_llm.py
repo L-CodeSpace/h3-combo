@@ -97,6 +97,18 @@ def _derive_target_model(ctx: PromptCallContext) -> str:
             "lighting, composition, and camera"
         )
         return f"FLUX 3 Image Klein ({ref_rule})"
+    if recipe_model == "wan2.2-t2v-a14b":
+        return (
+            "Alibaba/Qwen Wan 2.2 T2V A14B (MoE 27B silent 16fps cinematic video; "
+            "focus purely on visual motion, camera choreography, lighting, and atmosphere "
+            "without audio/dialogue tags)"
+        )
+    if recipe_model == "wan2.2-i2v-a14b":
+        return (
+            "Alibaba/Qwen Wan 2.2 I2V A14B (MoE 27B silent 16fps image-to-video; "
+            "describe natural motion, subject dynamics, camera movement, and lighting "
+            "transitions starting from the first frame without audio tags)"
+        )
     if ctx.feature_id == FeatureId.IMAGE_IDEOGRAM or ctx.mode == "image_edit":
         return "Ideogram 4.6 dev"
     if ctx.feature_id == FeatureId.IMAGE_T2I or ctx.mode == "image_t2i":
@@ -134,6 +146,14 @@ def _derive_scene_meta(ctx: PromptCallContext) -> tuple[str, str]:
             else ""
         )
         return ("diffusers_t2i", f"{name} 生图{suffix}")
+
+    if recipe_model in ("wan2.2-t2v-a14b", "wan2.2-i2v-a14b"):
+        is_i2v = recipe_model == "wan2.2-i2v-a14b" or ctx.has_first_frame
+        kind = "I2V 图生视频" if is_i2v else "T2V 文生视频"
+        return (
+            "wan22_i2v" if is_i2v else "wan22_t2v",
+            f"Wan 2.2 A14B {kind} · {dur_short} · 16fps 无声",
+        )
 
     if fid == FeatureId.IMAGE_IDEOGRAM or ctx.mode == "image_edit":
         if ctx.ref_image_count > 0:
@@ -178,6 +198,9 @@ def _derive_scene_meta(ctx: PromptCallContext) -> tuple[str, str]:
 
 
 def _supports_negative_prompt(ctx: PromptCallContext) -> bool:
+    recipe = ctx.recipe or {}
+    if recipe.get("model") in ("wan2.2-t2v-a14b", "wan2.2-i2v-a14b"):
+        return recipe.get("sampler") == "wan-native"
     if ctx.feature_id is not None:
         return ctx.feature_id not in _DISTILLED_NO_NEGATIVE_FEATURES
     return False

@@ -8,6 +8,7 @@ class FeatureId(StrEnum):
     """纯 Tela 引擎支持的生成功能标识。"""
 
     VIDEO_TELA = "video_tela"
+    VIDEO_DIFFUSERS = "video_diffusers"
     IMAGE_T2I = "image_t2i"
     IMAGE_IDEOGRAM = "image_ideogram"
     IMAGE_DIFFUSERS = "image_diffusers"
@@ -52,6 +53,14 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         supports_audio=True,
         native_fps=24,
     ),
+    FeatureId.VIDEO_DIFFUSERS: FeatureSpec(
+        id=FeatureId.VIDEO_DIFFUSERS,
+        display_name="Wan 2.2 A14B 视频 (Diffusers 4-bit · T2V / 首尾帧 I2V)",
+        modality=FeatureModality.VIDEO,
+        default_steps=4,
+        supports_audio=False,
+        native_fps=16,
+    ),
     FeatureId.IMAGE_T2I: FeatureSpec(
         id=FeatureId.IMAGE_T2I,
         display_name="MiniMax-H3-Image (Tela · 原生 16.82 MP)",
@@ -66,9 +75,9 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
     ),
     FeatureId.IMAGE_DIFFUSERS: FeatureSpec(
         id=FeatureId.IMAGE_DIFFUSERS,
-        display_name="Diffusers 扩展生图 (Z-Image Turbo / Krea-2 Turbo FP8)",
+        display_name="Diffusers 轻量图像 (FLUX 3 Klein / Qwen-Image 2.1)",
         modality=FeatureModality.IMAGE,
-        default_steps=9,
+        default_steps=8,
     ),
 }
 

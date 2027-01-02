@@ -10,7 +10,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
-from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
+from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe, is_diffusers_video_model
 from h3_combo.catalog import FeatureId
 from h3_combo.pipelines.media_io import (
     build_artifact_metadata,
@@ -92,16 +92,18 @@ def render_mock_tela(
             "mode": canvas.mode,
         }
     else:
+        is_wan = is_diffusers_video_model(recipe.model)
+        eff_fps = 16 if is_wan else 24
         frame = Image.new("RGB", (min(width, 640), min(height, 384)), color=(24, 42, 68))
         draw = ImageDraw.Draw(frame)
-        draw.text((24, 24), f"Mock Tela Video: {recipe.sampler}", fill=(240, 248, 255))
+        draw.text((24, 24), f"Mock Video: {recipe.model} ({recipe.sampler})", fill=(240, 248, 255))
         draw.text((24, 52), prompt_preview[:80], fill=(195, 220, 255))
         mux_video_and_audio_mp4(
             [frame, frame],
             None,
             32000,
             output,
-            fps=24,
+            fps=eff_fps,
             metadata_tag=f"job={job_id};mock=1",
             allow_mock=True,
         )
@@ -111,8 +113,9 @@ def render_mock_tela(
         media = {
             "width": width,
             "height": height,
+            "fps": eff_fps,
             "duration_sec": float(payload.get("duration_sec", 5.0)),
-            "has_audio": bool(payload.get("generate_audio", True)),
+            "has_audio": False if is_wan else bool(payload.get("generate_audio", True)),
         }
 
     elapsed = round(max(time.monotonic() - t0, 0.001), 4)

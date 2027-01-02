@@ -24,6 +24,8 @@ import json
 import math
 import os
 import queue as std_queue
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -46,6 +48,13 @@ sys.stdout = sys.stderr
 _MODEL_LABELS: dict[str, str] = {
     "qwen-image-2.1-turbo": "Qwen-Image 2.1 (4-bit)",
     "flux-3-klein": "FLUX 3 Klein (4-bit)",
+    "wan2.2-t2v-a14b": "Wan 2.2 T2V A14B (4-bit)",
+    "wan2.2-i2v-a14b": "Wan 2.2 I2V A14B (4-bit)",
+}
+
+_WAN22_LIGHTNING_SUBDIRS: dict[str, str] = {
+    "wan2.2-t2v-a14b": "Wan2.2-T2V-A14B-4steps-lora-rank64-Seko-V2.0",
+    "wan2.2-i2v-a14b": "Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1",
 }
 
 _RAM_CACHEABLE_MODELS: frozenset[str] = frozenset({"qwen-image-2.1-turbo", "flux-3-klein"})
@@ -58,6 +67,71 @@ _CUDA_PERF_CONFIGURED = False
 
 class _GenerationCancelled(Exception):
     """步边界安全热取消异常：中止本次推理但不销毁显存常驻模型与内存热停泊池。"""
+
+
+def _save_video_frames_mp4(frames_seq: Any, output_path: Path, *, fps: int = 16) -> None:
+    """将 Diffusers 返回的视频帧序列编码为浏览器通用 H.264 yuv420p +faststart MP4。"""
+    from PIL import Image
+
+    pil_frames: list[Any] = []
+    for frame in frames_seq:
+        if isinstance(frame, Image.Image):
+            pil_frames.append(frame.convert("RGB"))
+        else:
+            import numpy as np
+
+            arr = np.asarray(frame)
+            if arr.dtype != np.uint8:
+                arr = np.clip(arr * 255.0 if arr.max() <= 1.0 else arr, 0, 255).astype(np.uint8)
+            pil_frames.append(Image.fromarray(arr, mode="RGB"))
+    if not pil_frames:
+        raise RuntimeError("视频帧列表为空。")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    w, h = pil_frames[0].size
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        raw_buf = b"".join(im.tobytes() for im in pil_frames)
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "rawvideo",
+                "-vcodec",
+                "rawvideo",
+                "-s",
+                f"{w}x{h}",
+                "-pix_fmt",
+                "rgb24",
+                "-r",
+                str(fps),
+                "-i",
+                "-",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-crf",
+                "17",
+                "-movflags",
+                "+faststart",
+                str(output_path),
+            ],
+            input=raw_buf,
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        if proc.returncode == 0 and output_path.is_file():
+            return
+        err_tail = proc.stderr.decode("utf-8", errors="ignore")[-300:]
+        sys.stderr.write(f"[diffusers-worker] ffmpeg encode fallback: {err_tail}\n")
+        sys.stderr.flush()
+
+    from diffusers.utils import export_to_video
+
+    export_to_video(pil_frames, str(output_path), fps=fps)
 
 
 # ComfyUI Wan2.1 / 16 通道潜空间默认 Latent2RGB 兜底矩阵（仅在 VAE 标定不可用时启用）
@@ -169,6 +243,10 @@ def _maybe_apply_sdnq_triton(pipe: Any) -> bool:
             pipe.transformer = apply_sdnq_options_to_model(
                 pipe.transformer, use_quantized_matmul=True
             )
+            if getattr(pipe, "transformer_2", None) is not None:
+                pipe.transformer_2 = apply_sdnq_options_to_model(
+                    pipe.transformer_2, use_quantized_matmul=True
+                )
             return True
     except Exception as exc:
         sys.stderr.write(f"[diffusers-worker] SDNQ Triton matmul skipped: {exc}\n")
@@ -187,6 +265,10 @@ def _maybe_enable_attention_backend(pipe: Any) -> str:
         return "sdpa"
     try:
         transformer.set_attention_backend("sage")
+        transformer_2 = getattr(pipe, "transformer_2", None)
+        if transformer_2 is not None and hasattr(transformer_2, "set_attention_backend"):
+            with contextlib.suppress(Exception):
+                transformer_2.set_attention_backend("sage")
     except Exception as exc:
         sys.stderr.write(f"[diffusers-worker] SageAttention backend skipped: {exc}\n")
         sys.stderr.flush()
@@ -691,6 +773,8 @@ class _CachedPipe:
     pinned_tensors: int = 0
     latent_rgb_proj: tuple[Any, Any, int] | None = None
     latent_rgb_calibrated: bool = False
+    wan_lora_loaded: bool = False
+    wan_lora_active: bool = False
     prompt_embed_cache: OrderedDict[str, tuple[Any, Any]] = field(default_factory=OrderedDict)
 
 
@@ -830,6 +914,27 @@ class _WorkerState:
                 pipe,
                 use_offload,
                 {"triton_mm": triton_mm, "attn_backend": attn_backend, "fbcache": fbcache_thr},
+            )
+
+        if model_key in ("wan2.2-t2v-a14b", "wan2.2-i2v-a14b"):
+            import sdnq
+            from diffusers import WanImageToVideoPipeline, WanPipeline
+
+            _ = sdnq
+            pipe_cls = WanImageToVideoPipeline if model_key == "wan2.2-i2v-a14b" else WanPipeline
+            pipe = pipe_cls.from_pretrained(repo_id, **load_kwargs)
+            triton_mm = _maybe_apply_sdnq_triton(pipe)
+            attn_backend = _maybe_enable_attention_backend(pipe)
+            vae_tiling_fn = getattr(pipe, "enable_vae_tiling", None)
+            if callable(vae_tiling_fn):
+                vae_tiling_fn()
+            elif hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+                pipe.vae.enable_tiling()
+            # Wan 2.2 A14B 双 14B DiT + UMT5 需组件级 CPU Offload（L4 峰值 ~12-14 GiB 防 OOM）
+            return (
+                pipe,
+                True,
+                {"triton_mm": triton_mm, "attn_backend": attn_backend, "fbcache": None},
             )
 
         raise ValueError(f"不支持的 Diffusers 模型: {model_key}")
@@ -1301,6 +1406,257 @@ class _WorkerState:
             "diagnostics": diagnostics,
         }
 
+    def _sync_wan_lightning_lora(
+        self,
+        entry: _CachedPipe,
+        *,
+        use_lightning: bool,
+        lightning_repo: str,
+        total_steps: int,
+    ) -> str:
+        pipe = entry.pipe
+        if not use_lightning:
+            if entry.wan_lora_loaded and entry.wan_lora_active:
+                if hasattr(pipe, "disable_lora"):
+                    pipe.disable_lora()
+                elif hasattr(pipe, "set_adapters"):
+                    pipe.set_adapters(["high", "low"], adapter_weights=[0.0, 0.0])
+                entry.wan_lora_active = False
+            return "native_cfg"
+
+        if not entry.wan_lora_loaded:
+            subdir = _WAN22_LIGHTNING_SUBDIRS[entry.model_key]
+            _emit(
+                {
+                    "event": "progress",
+                    "step": 0,
+                    "total_steps": total_steps,
+                    "fraction": 0.18,
+                    "message": (f"正在挂载 LightX2V 双阶段蒸馏 LoRA（{lightning_repo}/{subdir}）…"),
+                }
+            )
+            token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or None
+            lora_kw: dict[str, Any] = {}
+            if token:
+                lora_kw["token"] = token
+            pipe.load_lora_weights(
+                lightning_repo,
+                weight_name=f"{subdir}/high_noise_model.safetensors",
+                adapter_name="high",
+                **lora_kw,
+            )
+            pipe.load_lora_weights(
+                lightning_repo,
+                weight_name=f"{subdir}/low_noise_model.safetensors",
+                adapter_name="low",
+                load_into_transformer_2=True,
+                **lora_kw,
+            )
+            entry.wan_lora_loaded = True
+
+        if not entry.wan_lora_active:
+            if hasattr(pipe, "enable_lora"):
+                pipe.enable_lora()
+            if hasattr(pipe, "set_adapters"):
+                pipe.set_adapters(["high", "low"], adapter_weights=[1.0, 1.0])
+            entry.wan_lora_active = True
+        return "lightx2v"
+
+    def generate_video(self, req: dict[str, Any]) -> dict[str, Any]:
+        import torch
+        from PIL import Image, ImageOps
+
+        model_key = str(req["model"])
+        repo_id = str(req["repo_id"])
+        lightning_repo = str(req.get("lightning_repo") or "lightx2v/Wan2.2-Lightning")
+        sampler = str(req.get("sampler") or "wan-lightning4")
+        use_lightning = sampler != "wan-native"
+        prompt = str(req["prompt"]).strip()
+        negative_prompt = str(req.get("negative_prompt") or "").strip()
+        width = _snap_dim(int(req.get("width", 832)), step=16, lo=480, hi=1280)
+        height = _snap_dim(int(req.get("height", 480)), step=16, lo=480, hi=1280)
+        duration_sec = max(2.0, min(6.0, float(req.get("duration_sec", 5.0))))
+        # Wan 2.2 原生 16fps，帧数严格满足 4k + 1（3s=49, 4s=65, 5s=81, 6s=97）
+        raw_frames = round(duration_sec * 16.0) + 1
+        num_frames = max(33, min(97, ((raw_frames - 1 + 2) // 4) * 4 + 1))
+        default_steps = (
+            4 if sampler == "wan-lightning4" else (8 if sampler == "wan-lightning8" else 28)
+        )
+        steps = int(req.get("steps", default_steps))
+        seed = int(req.get("seed", 42))
+        output_path = Path(str(req["output"]))
+
+        first_img: Any = None
+        last_img: Any = None
+        first_raw = req.get("first_frame_path")
+        if first_raw and Path(str(first_raw)).is_file():
+            with Image.open(str(first_raw)) as im:
+                first_img = ImageOps.fit(
+                    im.convert("RGB"), (width, height), method=Image.Resampling.LANCZOS
+                )
+        last_raw = req.get("last_frame_path")
+        if last_raw and Path(str(last_raw)).is_file():
+            with Image.open(str(last_raw)) as im:
+                last_img = ImageOps.fit(
+                    im.convert("RGB"), (width, height), method=Image.Resampling.LANCZOS
+                )
+
+        entry, load_s, resumed_from_park = self.ensure_loaded(model_key, repo_id, total_steps=steps)
+        if self.cancel_event.is_set():
+            raise _GenerationCancelled("cancelled before video inference")
+
+        t_lora = time.perf_counter()
+        lora_mode = self._sync_wan_lightning_lora(
+            entry,
+            use_lightning=use_lightning,
+            lightning_repo=lightning_repo,
+            total_steps=steps,
+        )
+        load_s = round(load_s + (time.perf_counter() - t_lora), 3)
+        if self.cancel_event.is_set():
+            raise _GenerationCancelled("cancelled after lora load")
+
+        pipe = entry.pipe
+        entry.session_run += 1
+        label = _MODEL_LABELS.get(model_key, model_key)
+        mode_tag = "LightX2V 蒸馏" if use_lightning else "原生 CFG"
+        _emit(
+            {
+                "event": "progress",
+                "step": 0,
+                "total_steps": steps,
+                "fraction": 0.2,
+                "message": (
+                    f"{label} 开始去噪（{width}×{height} · {num_frames} 帧 16fps · "
+                    f"{steps} 步 · {mode_tag}）…"
+                ),
+            }
+        )
+
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+
+        generator = torch.Generator(device="cpu").manual_seed(seed & 0xFFFFFFFFFFFFFFFF)
+        enable_preview = _env_flag("H3_DIFFUSERS_PREVIEW", True)
+
+        t_infer = time.perf_counter()
+        try:
+            call_params = inspect.signature(pipe.__call__).parameters
+        except (TypeError, ValueError):
+            call_params = {}
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in call_params.values())
+
+        def _accepts_kw(name: str) -> bool:
+            return (not call_params) or has_var_kw or (name in call_params)
+
+        call_kwargs: dict[str, Any] = {
+            "prompt": prompt,
+            "width": width,
+            "height": height,
+            "num_frames": num_frames,
+            "num_inference_steps": steps,
+            "generator": generator,
+        }
+        if first_img is not None:
+            call_kwargs["image"] = first_img
+        if last_img is not None and _accepts_kw("last_image"):
+            call_kwargs["last_image"] = last_img
+
+        if use_lightning:
+            call_kwargs["guidance_scale"] = 1.0
+            if _accepts_kw("guidance_scale_2"):
+                call_kwargs["guidance_scale_2"] = 1.0
+        else:
+            gs1 = float(req.get("guidance_scale") or 4.0)
+            gs2 = float(req.get("guidance_scale_2") or 3.0)
+            call_kwargs["guidance_scale"] = gs1
+            if _accepts_kw("guidance_scale_2"):
+                call_kwargs["guidance_scale_2"] = gs2
+            if negative_prompt and _accepts_kw("negative_prompt"):
+                call_kwargs["negative_prompt"] = negative_prompt
+
+        with (
+            _scheduler_step_preview_hook(
+                pipe,
+                steps=steps,
+                width=width,
+                height=height,
+                label=label,
+                enable_preview=enable_preview,
+                proj=entry.latent_rgb_proj,
+                cancel_event=self.cancel_event,
+            ) as hook_state,
+            torch.inference_mode(),
+        ):
+            result = pipe(**call_kwargs)
+
+        if self.cancel_event.is_set():
+            raise _GenerationCancelled("cancelled before video encode")
+
+        frames_seq: Any = None
+        if isinstance(result, dict):
+            frames_seq = result.get("frames")
+        else:
+            frames_seq = getattr(result, "frames", None)
+        if frames_seq is not None and len(frames_seq) > 0:
+            first_item = frames_seq[0]
+            if isinstance(first_item, (list, tuple)) or getattr(first_item, "ndim", 0) == 4:
+                frames_seq = first_item
+        if frames_seq is None or len(frames_seq) == 0:
+            raise RuntimeError("Wan 2.2 推理未返回视频帧结果。")
+
+        _emit(
+            {
+                "event": "progress",
+                "step": steps,
+                "total_steps": steps,
+                "fraction": 0.95,
+                "message": f"正在封装 {len(frames_seq)} 帧 16fps H.264 MP4 视频…",
+            }
+        )
+        _save_video_frames_mp4(frames_seq, output_path, fps=16)
+        elapsed_s = round(time.perf_counter() - t_infer, 3)
+
+        vram_peak_gb = 0.0
+        if torch.cuda.is_available():
+            vram_peak_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 2)
+
+        diagnostics = [
+            f"diffusers_subprocess:{model_key}",
+            f"repo={repo_id}",
+            f"mode={lora_mode}",
+            f"frames={len(frames_seq)}@16fps",
+            f"offload={'on' if entry.offloaded else 'off'}",
+            f"vram_peak={vram_peak_gb}GB",
+            f"attn={entry.attn_backend}",
+        ]
+        if entry.triton_mm:
+            diagnostics.append("triton_mm=dit_only")
+        if hook_state["preview_frames"] > 0:
+            diagnostics.append(f"preview=latent2rgb(wan16,{hook_state['preview_frames']})")
+        if last_img is not None:
+            diagnostics.append("fl2v=first+last")
+
+        return {
+            "engine": "diffusers_subprocess",
+            "model": model_key,
+            "repo_id": repo_id,
+            "load_s": load_s,
+            "elapsed_s": elapsed_s,
+            "total_s": round(load_s + elapsed_s, 3),
+            "fetch_s": 0.0,
+            "session_run": entry.session_run,
+            "steps": steps,
+            "frames": len(frames_seq),
+            "fps": 16,
+            "offloaded": entry.offloaded,
+            "resumed_from_park": resumed_from_park,
+            "parked_models": self.parked_model_keys(),
+            "vram_peak_gb": vram_peak_gb,
+            "stage_wall_s": {"load": load_s, "infer": elapsed_s},
+            "diagnostics": diagnostics,
+        }
+
 
 def main() -> None:
     state = _WorkerState()
@@ -1390,6 +1746,19 @@ def main() -> None:
             state.unload_all()
             _emit({"event": "bye"})
             break
+        elif cmd == "generate_video":
+            try:
+                metrics = state.generate_video(msg)
+                _emit({"event": "done", "metrics": metrics})
+            except _GenerationCancelled:
+                state.cancel_event.clear()
+                _cuda_gc()
+                _emit({"event": "cancelled", "parked_models": state.parked_model_keys()})
+            except Exception as exc:
+                tb = traceback.format_exc(limit=4)
+                sys.stderr.write(tb + "\n")
+                sys.stderr.flush()
+                _emit({"event": "error", "error": f"{type(exc).__name__}: {exc}"})
         elif cmd == "generate":
             try:
                 metrics = state.generate(msg)

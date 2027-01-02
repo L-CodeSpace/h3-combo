@@ -21,7 +21,7 @@ from urllib.parse import quote
 import httpx
 
 from h3_combo import APP_VERSION
-from h3_combo.benchmark_recipes import ImageRecipe
+from h3_combo.benchmark_recipes import ImageRecipe, VideoRecipe
 from h3_combo.model_registry import MODEL_REGISTRY_BY_MODEL_ID
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -242,9 +242,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "h3_generate_video",
         "description": (
-            "Submit 1..4 Tela video generation jobs supporting 't2v', 'fl2va', 'ref2va' "
-            "(<Picture 1..8>, <Video 1..4>, <Audio 1..4>), 'remake' (Viggle Swap/Edit INT4), "
-            "'extend' (seamless video+audio continuation), and 'dub' (lossless AI audio dubbing)."
+            "Submit 1..4 video generation jobs across MiniMax-H3 Tela ('t2v', 'fl2va', 'ref2va', "
+            "'remake', 'extend', 'dub') and Alibaba/Qwen Wan 2.2 A14B Diffusers 4-bit "
+            "(model='wan2.2-t2v-a14b' or 'wan2.2-i2v-a14b', 16fps silent MP4 with LightX2V "
+            "4/8-step or native CFG)."
         ),
         "inputSchema": {
             "type": "object",
@@ -256,6 +257,22 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "description": (
                         "Positive prompt or Dynamic Prompts template. In ref2va/remake mode, "
                         "reference assets via <Picture 1..8>, <Video 1..4>, <Audio 1..4>."
+                    ),
+                },
+                "model": {
+                    "type": "string",
+                    "enum": [
+                        "tela-int8",
+                        "tela-w4a8",
+                        "tela-ref2va-int8",
+                        "tela-ref2va-w4a8",
+                        "tela-ref2va-singularity-v3",
+                        "wan2.2-t2v-a14b",
+                        "wan2.2-i2v-a14b",
+                    ],
+                    "description": (
+                        "Optional shorthand video model family (ignored if explicit 'recipe' is "
+                        "provided). Use 'wan2.2-t2v-a14b' or 'wan2.2-i2v-a14b' for Wan 2.2 A14B."
                     ),
                 },
                 "mode": {
@@ -278,7 +295,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "minimum": 256,
                     "maximum": 1920,
                     "description": (
-                        "Explicit width in px (multiple of 32; must be paired with height)."
+                        "Explicit width in px (multiple of 32 for Tela H3, 16 for Wan 2.2)."
                     ),
                 },
                 "height": {
@@ -286,15 +303,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "minimum": 256,
                     "maximum": 1920,
                     "description": (
-                        "Explicit height in px (multiple of 32; must be paired with width)."
+                        "Explicit height in px (multiple of 32 for Tela H3, 16 for Wan 2.2)."
                     ),
                 },
                 "duration_sec": {
                     "type": "number",
-                    "minimum": 3.0,
+                    "minimum": 2.0,
                     "maximum": 15.0,
                     "default": 5.0,
-                    "description": "Video duration in seconds (3..15).",
+                    "description": (
+                        "Video duration in seconds (3..15 for Tela H3; 2..6 for Wan 2.2)."
+                    ),
                 },
                 "count": {
                     "type": "integer",
@@ -311,8 +330,31 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "steps": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 32,
-                    "description": "Optional denoising steps override.",
+                    "maximum": 50,
+                    "description": (
+                        "Optional denoising steps override (Wan 2.2 native supports up to 50)."
+                    ),
+                },
+                "negative_prompt": {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "description": "Wan 2.2 native CFG mode only: negative prompt.",
+                },
+                "guidance_scale": {
+                    "type": "number",
+                    "minimum": 0.5,
+                    "maximum": 15.0,
+                    "description": (
+                        "Wan 2.2 high-noise CFG scale (default 1.0 Lightning / 4.0 native)."
+                    ),
+                },
+                "guidance_scale_2": {
+                    "type": "number",
+                    "minimum": 0.5,
+                    "maximum": 15.0,
+                    "description": (
+                        "Wan 2.2 low-noise CFG scale (default 1.0 Lightning / 3.0 native)."
+                    ),
                 },
                 "generate_audio": {
                     "type": "boolean",
@@ -552,7 +594,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "h3_models",
         "description": (
-            "List all 12 switchable image & video models sorted by VRAM -> RAM hot-park -> "
+            "List all 14 switchable image & video models sorted by VRAM -> RAM hot-park -> "
             "hybrid -> disk -> not_downloaded, with exact switch ETA."
         ),
         "inputSchema": {
@@ -642,6 +684,9 @@ _VIDEO_FORWARD_KEYS = (
     "count",
     "seed",
     "steps",
+    "negative_prompt",
+    "guidance_scale",
+    "guidance_scale_2",
     "generate_audio",
     "audio_mode",
     "dynamic_prompts",
@@ -829,6 +874,19 @@ class H3ComboMcpServer:
         payload: dict[str, Any] = {
             key: args[key] for key in _VIDEO_FORWARD_KEYS if key in args and args[key] is not None
         }
+        if "recipe" not in payload:
+            model_name = args.get("model")
+            entry = (
+                MODEL_REGISTRY_BY_MODEL_ID.get(str(model_name))
+                if isinstance(model_name, str)
+                else None
+            )
+            if entry is not None and isinstance(entry.recipe, VideoRecipe):
+                payload["recipe"] = entry.recipe.model_dump()
+                if entry.recipe.model == "wan2.2-i2v-a14b" and "mode" not in payload:
+                    payload["mode"] = "fl2va"
+                elif entry.recipe.model == "wan2.2-t2v-a14b" and "mode" not in payload:
+                    payload["mode"] = "t2v"
         return self._request_json("POST", "/jobs/video/tela", json_body=payload)
 
     def _tool_get_job(self, args: dict[str, Any]) -> Any:

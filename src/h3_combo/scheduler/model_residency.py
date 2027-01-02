@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from h3_combo.benchmark_recipes import (
     ImageRecipe,
     VideoRecipe,
-    is_diffusers_image_model,
+    is_diffusers_model,
 )
 from h3_combo.model_registry import (
     MODEL_REGISTRY,
@@ -315,8 +315,8 @@ def build_model_residency_snapshot(
             resident_short_label if (is_matched and resident_short_label) else slot.short_label
         )
 
-        # 隔离 Diffusers 轻量小模型分支（Qwen-Image 2.1 / FLUX 3 Klein）
-        if isinstance(eff_recipe, ImageRecipe) and is_diffusers_image_model(eff_recipe.model):
+        # 隔离 Diffusers 模型分支（Qwen-Image 2.1 / FLUX 3 Klein / Wan 2.2 A14B）
+        if is_diffusers_model(eff_recipe.model):
             dspec = DIFFUSERS_MODEL_SPECS[eff_recipe.model]
             d_total_gib = round(dspec.estimated_ram_gib, 2)
             is_vram = is_matched and tela_resident and not tela_parked
@@ -358,7 +358,10 @@ def build_model_residency_snapshot(
             elif cached_repo:
                 d_tier = "disk"
                 d_state_label = "硬盘已缓存"
-                d_est_switch_s = round(max(6.0, estimator.estimate_load_s("cold_diffusers")), 1)
+                base_cold = max(6.0, estimator.estimate_load_s("cold_diffusers"))
+                d_est_switch_s = round(
+                    base_cold if dspec.ram_cacheable else max(35.0, base_cold), 1
+                )
                 d_transition = "cold_diffusers"
                 d_ram_pct = 0.0
                 d_disk_only_pct = 100.0
@@ -369,7 +372,10 @@ def build_model_residency_snapshot(
             else:
                 d_tier = "not_downloaded"
                 d_state_label = f"按需下载 · 约 {d_total_gib:.1f}G"
-                d_est_switch_s = round(max(8.0, estimator.estimate_load_s("cold_diffusers")), 1)
+                base_cold = max(8.0, estimator.estimate_load_s("cold_diffusers"))
+                d_est_switch_s = round(
+                    base_cold if dspec.ram_cacheable else max(35.0, base_cold), 1
+                )
                 d_transition = "cold_diffusers"
                 d_ram_pct = 0.0
                 d_disk_only_pct = 0.0
@@ -391,7 +397,7 @@ def build_model_residency_snapshot(
                 detail_label=eff_recipe.label,
                 category=slot.category,
                 tab=slot.tab,
-                video_mode=None,
+                video_mode=eff_vmode if slot.tab == "tela" else None,
                 model_id=eff_recipe.model,
                 tier=d_tier,
                 state_label=d_state_label,

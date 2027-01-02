@@ -142,6 +142,7 @@ export type ArtifactReuseTarget =
   | "ideogram-ref-frame"
   | "image-canvas-inpaint"
   | "video-first-frame"
+  | "wan22-i2v"
   | "video-last-frame"
   | "video-ref-image"
   | "video-ref-video"
@@ -177,6 +178,9 @@ export interface StoredJobParams {
   facefix?: boolean;
   extend_anchor?: "tail" | "head";
   remake_pins?: string | null;
+  negative_prompt?: string;
+  guidance_scale?: number;
+  guidance_scale_2?: number;
   seed?: number;
   variation_strength?: number;
   variation_seed?: number;

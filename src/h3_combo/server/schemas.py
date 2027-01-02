@@ -16,8 +16,11 @@ from h3_combo.benchmark_recipes import (
     SUPPORTED,
     VIGGLE_SUPPORTED,
     VIGGLE_SWAP_DEFAULT,
+    WAN22_I2V_SUPPORTED,
+    WAN22_T2V_SUPPORTED,
     ImageRecipe,
     VideoRecipe,
+    is_diffusers_video_model,
 )
 from h3_combo.catalog import FeatureId
 from h3_combo.config import HardwareProfile, LiveMemoryTelemetry
@@ -82,6 +85,9 @@ TelaWeightBundleId = Literal[
     "ostris_image_vae",
     "flux3_klein",
     "qwen_image_21_turbo",
+    "wan22_i2v_a14b",
+    "wan22_t2v_a14b",
+    "wan22_lightning_lora",
     "ideogram_46",
     "upscaler_seedvr2_3b",
     "upscaler_seedvr2_7b",
@@ -428,13 +434,42 @@ class TelaVideoRequest(TelaNoise):
             "或 'none' 禁用自动锚点；省略时由引擎自动选择首尾锚点）。"
         ),
     )
-    width: int | None = Field(default=None, ge=256, le=1920, multiple_of=32, strict=True)
-    height: int | None = Field(default=None, ge=256, le=1920, multiple_of=32, strict=True)
+    width: int | None = Field(default=None, ge=256, le=1920, multiple_of=16, strict=True)
+    height: int | None = Field(default=None, ge=256, le=1920, multiple_of=16, strict=True)
     resolution: Literal["480p", "720p"] | None = Field(
         default=None,
-        description="可选快捷分辨率标签（未传 width/height 时生效，默认 720p = 1280×768）。",
+        description=(
+            "可选快捷分辨率标签（未传 width/height 时生效："
+            "H3 720p=1280×768；Wan 2.2 720p=1280×720）。"
+        ),
     )
-    duration_sec: float = Field(default=5.0, ge=3.0, le=15.0, description="视频时长（3～15 秒）。")
+    duration_sec: float = Field(
+        default=5.0,
+        ge=2.0,
+        le=15.0,
+        description="视频时长（Tela H3：3～15 秒；Wan 2.2 A14B：2～6 秒，16fps）。",
+    )
+    negative_prompt: str = Field(
+        default="",
+        max_length=2000,
+        description="仅 Wan 2.2 原生 CFG 精绘模式生效：负向提示词。",
+    )
+    guidance_scale: float | None = Field(
+        default=None,
+        ge=1.0,
+        le=12.0,
+        description=(
+            "仅 Wan 2.2 原生 CFG 精绘模式生效：高噪阶段引导强度（默认 4.0；LightX2V 固定 1.0）。"
+        ),
+    )
+    guidance_scale_2: float | None = Field(
+        default=None,
+        ge=1.0,
+        le=12.0,
+        description=(
+            "仅 Wan 2.2 原生 CFG 精绘模式生效：低噪阶段引导强度（默认 3.0；LightX2V 固定 1.0）。"
+        ),
+    )
     generate_audio: bool = Field(default=True, description="是否同步生成 32kHz 立体声音轨。")
     audio_mode: Literal["auto", "generate", "forced", "none"] = Field(
         default="auto",
@@ -512,7 +547,11 @@ class TelaVideoRequest(TelaNoise):
         description="是否开启视频 FaceFix 高精局部裁切修复（需同时提供 canvas_video 与 mask）。",
     )
     steps: int | None = Field(
-        default=None, ge=1, le=32, strict=True, description="可选步数覆盖（留空使用配方默认步数）。"
+        default=None,
+        ge=1,
+        le=50,
+        strict=True,
+        description="可选步数覆盖（留空使用配方默认步数；Tela H3 上限 32，Wan 2.2 原生上限 50）。",
     )
     count: int = Field(default=1, ge=1, le=4, strict=True, description="单次批量生成条数（1～4）。")
 
@@ -528,6 +567,10 @@ class TelaVideoRequest(TelaNoise):
     def resolved_size(self) -> tuple[int, int]:
         if self.width is not None and self.height is not None:
             return self.width, self.height
+        recipe = self.resolved_recipe
+        if is_diffusers_video_model(recipe.model):
+            res = self.resolution or "480p"
+            return (1280, 720) if res == "720p" else (832, 480)
         res = self.resolution or "720p"
         return (1280, 768) if res == "720p" else (832, 480)
 
@@ -542,7 +585,66 @@ class TelaVideoRequest(TelaNoise):
             raise ValueError("width 与 height 必须同时指定或同时省略")
         recipe = self.resolved_recipe
         if recipe not in ALL_VIDEO_SUPPORTED:
-            raise ValueError("仅支持兼容的 Tela 组合")
+            raise ValueError("仅支持兼容的视频配方组合")
+
+        if is_diffusers_video_model(recipe.model):
+            if 0 < self.variation_strength < 100:
+                raise ValueError("Wan 2.2 暂不支持中间 SLERP 随机度，请选择 0% 或 100%")
+            if not (2.0 <= self.duration_sec <= 6.0):
+                raise ValueError("Wan 2.2 A14B 单条视频时长范围 2～6 秒（16fps，防 L4 爆显存）")
+            if (
+                self.width is not None
+                and self.height is not None
+                and not (480 <= self.width <= 1280 and 480 <= self.height <= 1280)
+            ):
+                raise ValueError("Wan 2.2 A14B 单边分辨率范围 480～1280 px")
+            if (
+                self.reference_image_asset_ids
+                or self.reference_video_asset_ids
+                or self.reference_audio_asset_ids
+                or self.canvas_video_asset_id
+                or self.mask_asset_id
+                or self.facefix
+                or self.extend_video_asset_id
+                or self.dub_video_asset_id
+            ):
+                raise ValueError("Wan 2.2 仅支持文生视频 (t2v) 与首尾帧图生视频 (fl2va)")
+            if recipe in WAN22_T2V_SUPPORTED:
+                if self.mode != "t2v":
+                    raise ValueError("Wan 2.2 T2V 配方仅适用于文生视频 (t2v) 模式")
+                if self.first_frame_asset_id or self.last_frame_asset_id:
+                    raise ValueError("Wan 2.2 T2V 模式不支持首尾帧，请切换至 Wan 2.2 I2V")
+            elif recipe in WAN22_I2V_SUPPORTED:
+                if self.mode != "fl2va":
+                    raise ValueError("Wan 2.2 I2V 配方仅适用于首尾帧图生视频 (fl2va) 模式")
+                if not self.first_frame_asset_id:
+                    raise ValueError("Wan 2.2 I2V 模式必须提供首帧图片 (first_frame_asset_id)")
+            if recipe.sampler != "wan-native":
+                if self.steps is not None and not (4 <= self.steps <= 16):
+                    raise ValueError("Wan 2.2 LightX2V 蒸馏加速模式步数范围 4～16")
+            else:
+                if self.steps is not None and not (8 <= self.steps <= 50):
+                    raise ValueError("Wan 2.2 原生 CFG 精绘模式步数范围 8～50")
+            if "\x00" in self.prompt or "\x00" in self.negative_prompt:
+                raise ValueError("提示词不支持空字符")
+            return self
+
+        if self.duration_sec < 3.0:
+            raise ValueError("Tela H3 视频时长至少 3 秒")
+        if self.steps is not None and self.steps > 32:
+            raise ValueError("Tela H3 视频步数上限为 32")
+        if (
+            self.width is not None
+            and self.height is not None
+            and (self.width % 32 != 0 or self.height % 32 != 0)
+        ):
+            raise ValueError("Tela H3 视频宽高必须为 32 的倍数")
+        if (
+            self.negative_prompt.strip()
+            or self.guidance_scale is not None
+            or self.guidance_scale_2 is not None
+        ):
+            raise ValueError("负向提示词与 CFG 引导强度仅适用于 Wan 2.2 原生精绘模式")
 
         if self.mode == "extend":
             if recipe not in (*SUPPORTED, *REF2VA_SUPPORTED):
