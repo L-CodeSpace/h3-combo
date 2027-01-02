@@ -1582,7 +1582,7 @@ class _WorkerState:
         total_steps: int,
         force_reapply: bool = False,
     ) -> None:
-        """为 Wan 2.2 启用块级异步 CUDA Stream Group Offload，失败回退组件级 Offload。"""
+        """Wan 2.2 显存自适应 Offload：>=20GiB 走组件级整专家驻留，低显存走块级流式预取。"""
         import torch
 
         pipe = entry.pipe
@@ -1592,9 +1592,20 @@ class _WorkerState:
             return
 
         label = _MODEL_LABELS.get(entry.model_key, entry.model_key)
-        use_group = _env_flag("H3_DIFFUSERS_WAN_GROUP_OFFLOAD", True) and hasattr(
-            pipe, "enable_group_offload"
-        )
+        raw_group = os.environ.get("H3_DIFFUSERS_WAN_GROUP_OFFLOAD", "").strip().lower()
+        if raw_group in ("1", "true", "yes", "on"):
+            want_group = True
+        elif raw_group in ("0", "false", "no", "off"):
+            want_group = False
+        else:
+            total_vram_gib = 24.0
+            if torch.cuda.is_available():
+                with contextlib.suppress(Exception):
+                    total_vram_gib = torch.cuda.mem_get_info()[1] / (1024**3)
+            # L4 (22.5 GiB) 可整块装下单个 14B 4-bit 专家，组件级 offload 零锁页且单步更快
+            want_group = total_vram_gib < 20.0
+
+        use_group = want_group and hasattr(pipe, "enable_group_offload")
         if use_group:
             try:
                 if (
@@ -1637,6 +1648,17 @@ class _WorkerState:
                 return
 
         if hasattr(pipe, "enable_model_cpu_offload"):
+            if force_reapply and entry.offload_mode == "model_cpu":
+                return
+            _emit(
+                {
+                    "event": "progress",
+                    "step": 0,
+                    "total_steps": total_steps,
+                    "fraction": 0.19,
+                    "message": f"正在为 {label} 启用组件级 CPU Offload（整专家驻留显存）…",
+                }
+            )
             pipe.enable_model_cpu_offload()
             entry.offload_mode = "model_cpu"
 
