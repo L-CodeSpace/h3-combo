@@ -88,8 +88,8 @@ export function TelaWeightsModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl">
-        <DialogHeader>
+      <DialogContent className="w-[calc(100vw-2rem)] max-w-none sm:max-w-none">
+        <DialogHeader className="min-w-0">
           <div className="flex items-center justify-between gap-2 pr-6">
             <DialogTitle className="flex items-center gap-2 text-base">
               <CloudDownload className="size-4 text-primary" />
@@ -115,9 +115,9 @@ export function TelaWeightsModal({
         </DialogHeader>
 
         {status?.downloading && (
-          <div className="space-y-1.5 rounded-lg border border-primary/35 bg-primary/5 px-3 py-2.5 text-xs">
-            <div className="flex items-center justify-between gap-2 font-medium text-foreground">
-              <span className="flex items-center gap-1.5 truncate">
+          <div className="min-w-0 space-y-1.5 rounded-lg border border-primary/35 bg-primary/5 px-3 py-2.5 text-xs">
+            <div className="flex min-w-0 items-center justify-between gap-2 font-medium text-foreground">
+              <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate">
                 <Loader2 className="size-3.5 shrink-0 animate-spin text-primary" />
                 {status.message || "正在后台预下载权重..."}
               </span>

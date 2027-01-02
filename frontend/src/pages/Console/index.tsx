@@ -192,7 +192,7 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
       />
 
       <Dialog open={llmDialogOpen} onOpenChange={setLlmDialogOpen}>
-        <DialogContent className="max-w-xl p-0 overflow-hidden">
+        <DialogContent className="sm:max-w-xl overflow-hidden p-0">
           <DialogHeader className="sr-only">
             <DialogTitle>外接提示词润色模型配置</DialogTitle>
           </DialogHeader>

@@ -1,8 +1,8 @@
 {
   "files": {
-    "contract.json": "f61f81f9e1101542e82bc0095b6f75bbe3fa6616fd1f827cad9df31da8a5cd37",
+    "contract.json": "f49f3f69d84f91d84446df62cb864c1c5f159be400b27efaaa6ae333f626d792",
     "contracts.ts": "86068e2dac29130d8ad0670642219080f37ad844a6a5f5cc431ca633de777b72",
-    "generation-report.json": "866a67db53d0b62ed539de1ba0f86e536aa8f0f4278b53c7bbdecae1358d1d57",
+    "generation-report.json": "6678bb31d474bef58d083fb8ed9339918e6ed3bf3499aaefc2220431848426c4",
     "incoming.ts": "92bbec12876cc14bb7a9250790ba5527848dd0fbb484cd8e7339345479256931",
     "index.ts": "e6eab4b46dbb5c36d65d74dfdfe6ccc5b1fe6b1273e934fc7ec9e3337eafe6e1",
     "operations.ts": "dbe000f0923bd1b845a05f1947f5c20257386a7fb0e722aa7bb6fac496db9c69",
@@ -13,6 +13,6 @@
   "generator": "api-contract",
   "importExtension": ".js",
   "pathPrefix": "",
-  "sourceSha256": "fc0bcc057e382c8facea337863c1f9e67a59fc07317629c69db557b757fffb9a",
+  "sourceSha256": "95ee02b3cbd66dfab17090a2f9f7af818b2aa86c53e0d578ea526fddf7fea8bf",
   "version": "3.0.0"
 }
