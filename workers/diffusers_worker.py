@@ -228,12 +228,11 @@ def _snap_dim(val: int, *, step: int = 16, lo: int = 512, hi: int = 2048) -> int
 
 
 def _maybe_apply_sdnq_triton(pipe: Any) -> bool:
-    """仅对固定序列长度的 transformer 启用 SDNQ Triton 量化矩阵乘，不对变长 text_encoder 启用。
+    """按需对 transformer 启用 SDNQ Triton 量化矩阵乘（默认关闭，免去每换分辨率 2 分钟编译）。
 
-    实机 L4 验证：对 text_encoder 启用 use_quantized_matmul 会因每次提示词长度变化反复触发
-    Triton 重编译（卡顿 40~70s）；仅对 transformer 启用可保持 DiT 满速且彻底消除文本编码重编译。
+    如需同尺寸大批量连抽追求极限单步速度，可设置环境变量 H3_DIFFUSERS_TRITON_MM=1 开启。
     """
-    if not _env_flag("H3_DIFFUSERS_TRITON_MM", True):
+    if not _env_flag("H3_DIFFUSERS_TRITON_MM", False):
         return False
     try:
         import torch
@@ -1389,8 +1388,7 @@ class _WorkerState:
             f"vram_peak={vram_peak_gb}GB",
             f"attn={entry.attn_backend}",
         ]
-        if entry.triton_mm:
-            diagnostics.append("triton_mm=dit_only")
+        diagnostics.append("triton_mm=dit_only" if entry.triton_mm else "triton_mm=off")
         if entry.fbcache_threshold is not None:
             diagnostics.append(f"fbcache={entry.fbcache_threshold:.2f}")
         if native_rgba:
@@ -1650,8 +1648,7 @@ class _WorkerState:
             f"vram_peak={vram_peak_gb}GB",
             f"attn={entry.attn_backend}",
         ]
-        if entry.triton_mm:
-            diagnostics.append("triton_mm=dit_only")
+        diagnostics.append("triton_mm=dit_only" if entry.triton_mm else "triton_mm=off")
         if hook_state["preview_frames"] > 0:
             diagnostics.append(f"preview=latent2rgb(wan16,{hook_state['preview_frames']})")
         if last_img is not None:

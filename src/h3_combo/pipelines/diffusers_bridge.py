@@ -389,6 +389,11 @@ class DiffusersSubprocessSession:
         inductor_dir.mkdir(parents=True, exist_ok=True)
         env.setdefault("TRITON_CACHE_DIR", str(triton_dir))
         env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(inductor_dir))
+        # 默认关闭 SDNQ Triton/TorchInductor 现场编译，消除首次及切换分辨率时 115~165s 编译卡顿；
+        # 若显式开启 H3_DIFFUSERS_TRITON_MM=1 则允许 SDNQ 启用 torch.compile 加速同尺寸连抽。
+        triton_mm_flag = env.get("H3_DIFFUSERS_TRITON_MM", "").strip().lower()
+        if triton_mm_flag not in ("1", "true", "yes", "on"):
+            env.setdefault("SDNQ_USE_TORCH_COMPILE", "0")
         if self._hf_token and not env.get("HF_TOKEN"):
             env["HF_TOKEN"] = self._hf_token
         return env
