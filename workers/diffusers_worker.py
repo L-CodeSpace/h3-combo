@@ -884,11 +884,13 @@ class _CachedPipe:
     triton_mm: bool = False
     attn_backend: str = "sdpa"
     fbcache_threshold: float | None = None
+    offload_mode: str = "none"
     pinned_tensors: int = 0
     latent_rgb_proj: tuple[Any, Any, int] | None = None
     latent_rgb_calibrated: bool = False
     wan_lora_loaded: bool = False
     wan_lora_active: bool = False
+    wan_fbcache_active: bool = False
     prompt_embed_cache: OrderedDict[str, tuple[Any, Any]] = field(default_factory=OrderedDict)
 
 
@@ -1204,7 +1206,13 @@ class _WorkerState:
         pipe, use_offload, perf_meta = self._build_pipeline(
             model_key, repo_id, total_steps=total_steps, for_cpu_park=False
         )
-        if use_offload and hasattr(pipe, "enable_model_cpu_offload"):
+        is_wan_video = model_key in ("wan2.2-t2v-a14b", "wan2.2-i2v-a14b")
+        offload_mode = "none"
+        if use_offload and is_wan_video:
+            # Wan 2.2 延迟至 LoRA 同步后再挂载块级异步流式 Group Offload，确保 LoRA 权重同步纳管
+            on_cuda = False
+            offload_mode = "pending_wan"
+        elif use_offload and hasattr(pipe, "enable_model_cpu_offload"):
             _emit(
                 {
                     "event": "progress",
@@ -1216,6 +1224,7 @@ class _WorkerState:
             )
             pipe.enable_model_cpu_offload()
             on_cuda = False
+            offload_mode = "model_cpu"
         else:
             _emit(
                 {
@@ -1240,6 +1249,7 @@ class _WorkerState:
             triton_mm=bool(perf_meta.get("triton_mm")),
             attn_backend=str(perf_meta.get("attn_backend") or "sdpa"),
             fbcache_threshold=perf_meta.get("fbcache"),
+            offload_mode=offload_mode,
         )
         self.pool[key] = entry
         self.pool.move_to_end(key)
@@ -1565,6 +1575,138 @@ class _WorkerState:
             "diagnostics": diagnostics,
         }
 
+    def _ensure_wan_offload(
+        self,
+        entry: _CachedPipe,
+        *,
+        total_steps: int,
+        force_reapply: bool = False,
+    ) -> None:
+        """为 Wan 2.2 启用块级异步 CUDA Stream Group Offload，失败回退组件级 Offload。"""
+        import torch
+
+        pipe = entry.pipe
+        if not entry.offloaded:
+            return
+        if entry.offload_mode in ("group_stream", "model_cpu") and not force_reapply:
+            return
+
+        label = _MODEL_LABELS.get(entry.model_key, entry.model_key)
+        use_group = _env_flag("H3_DIFFUSERS_WAN_GROUP_OFFLOAD", True) and hasattr(
+            pipe, "enable_group_offload"
+        )
+        if use_group:
+            try:
+                if (
+                    force_reapply
+                    and entry.offload_mode == "group_stream"
+                    and hasattr(pipe, "remove_all_hooks")
+                ):
+                    pipe.remove_all_hooks()
+                raw_blocks = os.environ.get("H3_DIFFUSERS_WAN_BLOCKS_PER_GROUP", "4").strip()
+                try:
+                    blocks_per_group = max(1, min(16, int(raw_blocks or "4")))
+                except ValueError:
+                    blocks_per_group = 4
+                _emit(
+                    {
+                        "event": "progress",
+                        "step": 0,
+                        "total_steps": total_steps,
+                        "fraction": 0.19,
+                        "message": f"正在为 {label} 启用块级异步流式预取（group_offload）…",
+                    }
+                )
+                pipe.enable_group_offload(
+                    onload_device=torch.device("cuda"),
+                    offload_device=torch.device("cpu"),
+                    offload_type="block_level",
+                    num_blocks_per_group=blocks_per_group,
+                    non_blocking=True,
+                    use_stream=True,
+                    record_stream=True,
+                )
+                entry.offload_mode = "group_stream"
+            except Exception as exc:
+                sys.stderr.write(
+                    f"[diffusers-worker] Wan group_offload skipped ({exc}); "
+                    "falling back to enable_model_cpu_offload.\n"
+                )
+                sys.stderr.flush()
+            else:
+                return
+
+        if hasattr(pipe, "enable_model_cpu_offload"):
+            pipe.enable_model_cpu_offload()
+            entry.offload_mode = "model_cpu"
+
+    def _sync_wan_fbcache(
+        self,
+        entry: _CachedPipe,
+        *,
+        use_lightning: bool,
+        steps: int,
+    ) -> float | None:
+        """仅在 Wan 2.2 原生多步 CFG（>=16 步）启用 First-Block Cache；4/8 步蒸馏关闭。"""
+        pipe = entry.pipe
+        want_enable = (
+            (not use_lightning) and steps >= 16 and _env_flag("H3_DIFFUSERS_WAN_FBCACHE", True)
+        )
+        transformers = [
+            mod
+            for attr in ("transformer", "transformer_2")
+            if (mod := getattr(pipe, attr, None)) is not None
+        ]
+        if not transformers:
+            return None
+
+        if want_enable:
+            if entry.wan_fbcache_active:
+                return entry.fbcache_threshold
+            try:
+                raw_thr = os.environ.get("H3_DIFFUSERS_WAN_FBCACHE_THRESHOLD", "0.12").strip()
+                threshold = max(0.02, min(0.30, float(raw_thr or "0.12")))
+            except ValueError:
+                threshold = 0.12
+            try:
+                from diffusers.hooks import FirstBlockCacheConfig
+
+                enabled_any = False
+                for mod in transformers:
+                    if hasattr(mod, "enable_cache"):
+                        mod.enable_cache(FirstBlockCacheConfig(threshold=threshold))
+                        enabled_any = True
+                if enabled_any:
+                    entry.wan_fbcache_active = True
+                    entry.fbcache_threshold = threshold
+                    return threshold
+            except Exception as exc:
+                sys.stderr.write(f"[diffusers-worker] Wan First-Block Cache skipped: {exc}\n")
+                sys.stderr.flush()
+            return None
+
+        if entry.wan_fbcache_active:
+            for mod in transformers:
+                if hasattr(mod, "disable_cache"):
+                    with contextlib.suppress(Exception):
+                        mod.disable_cache()
+            entry.wan_fbcache_active = False
+            entry.fbcache_threshold = None
+        return None
+
+    def _reset_wan_fbcache_state(self, entry: _CachedPipe) -> None:
+        if not entry.wan_fbcache_active:
+            return
+        pipe = entry.pipe
+        for attr in ("transformer", "transformer_2"):
+            mod = getattr(pipe, attr, None)
+            if mod is None:
+                continue
+            reset_fn = getattr(mod, "_reset_stateful_cache", None)
+            if callable(reset_fn):
+                with contextlib.suppress(Exception):
+                    reset_fn()
+
     def _sync_wan_lightning_lora(
         self,
         entry: _CachedPipe,
@@ -1572,7 +1714,7 @@ class _WorkerState:
         use_lightning: bool,
         lightning_repo: str,
         total_steps: int,
-    ) -> str:
+    ) -> tuple[str, bool]:
         pipe = entry.pipe
         if not use_lightning:
             if entry.wan_lora_loaded and entry.wan_lora_active:
@@ -1581,9 +1723,14 @@ class _WorkerState:
                 elif hasattr(pipe, "set_adapters"):
                     pipe.set_adapters(["high", "low"], adapter_weights=[0.0, 0.0])
                 entry.wan_lora_active = False
-            return "native_cfg"
+            return "native_cfg", False
 
+        newly_loaded = False
         if not entry.wan_lora_loaded:
+            if entry.offload_mode == "group_stream" and hasattr(pipe, "remove_all_hooks"):
+                with contextlib.suppress(Exception):
+                    pipe.remove_all_hooks()
+                entry.offload_mode = "pending_wan"
             subdir = _WAN22_LIGHTNING_SUBDIRS[entry.model_key]
             _emit(
                 {
@@ -1612,6 +1759,7 @@ class _WorkerState:
                 **lora_kw,
             )
             entry.wan_lora_loaded = True
+            newly_loaded = True
 
         if not entry.wan_lora_active:
             if hasattr(pipe, "enable_lora"):
@@ -1619,7 +1767,7 @@ class _WorkerState:
             if hasattr(pipe, "set_adapters"):
                 pipe.set_adapters(["high", "low"], adapter_weights=[1.0, 1.0])
             entry.wan_lora_active = True
-        return "lightx2v"
+        return "lightx2v", newly_loaded
 
     def generate_video(self, req: dict[str, Any]) -> dict[str, Any]:
         import torch
@@ -1665,11 +1813,17 @@ class _WorkerState:
             raise _GenerationCancelled("cancelled before video inference")
 
         t_lora = time.perf_counter()
-        lora_mode = self._sync_wan_lightning_lora(
+        lora_mode, lora_newly_loaded = self._sync_wan_lightning_lora(
             entry,
             use_lightning=use_lightning,
             lightning_repo=lightning_repo,
             total_steps=steps,
+        )
+        self._ensure_wan_offload(entry, total_steps=steps, force_reapply=lora_newly_loaded)
+        wan_fbcache_thr = self._sync_wan_fbcache(
+            entry,
+            use_lightning=use_lightning,
+            steps=steps,
         )
         load_s = round(load_s + (time.perf_counter() - t_lora), 3)
         if self.cancel_event.is_set():
@@ -1734,6 +1888,52 @@ class _WorkerState:
             if negative_prompt and _accepts_kw("negative_prompt"):
                 call_kwargs["negative_prompt"] = negative_prompt
 
+        # UMT5-XXL Prompt Embedding LRU 缓存：同提示词重抽/换种子跳过 5GB 文本编码器搬运与计算
+        prompt_cache_hit = False
+        do_cfg = not use_lightning
+        if _accepts_kw("prompt_embeds") and hasattr(pipe, "encode_prompt"):
+            cache_key = f"wan:{int(do_cfg)}:{prompt}\0{negative_prompt if do_cfg else ''}"
+            cached_pair = entry.prompt_embed_cache.get(cache_key)
+            if cached_pair is not None:
+                entry.prompt_embed_cache.move_to_end(cache_key)
+                p_cpu, n_cpu = cached_pair
+                call_kwargs.pop("prompt", None)
+                call_kwargs.pop("negative_prompt", None)
+                call_kwargs["prompt_embeds"] = p_cpu.to("cuda", non_blocking=True)
+                if do_cfg and n_cpu is not None and _accepts_kw("negative_prompt_embeds"):
+                    call_kwargs["negative_prompt_embeds"] = n_cpu.to("cuda", non_blocking=True)
+                prompt_cache_hit = True
+            else:
+                try:
+                    with torch.inference_mode():
+                        enc_out = pipe.encode_prompt(
+                            prompt=prompt,
+                            negative_prompt=(negative_prompt or "") if do_cfg else None,
+                            do_classifier_free_guidance=do_cfg,
+                            device=torch.device("cuda"),
+                            dtype=torch.bfloat16,
+                        )
+                    if isinstance(enc_out, tuple) and len(enc_out) >= 2:
+                        p_emb, n_emb = enc_out[0], enc_out[1]
+                        p_cpu = p_emb.detach().cpu() if hasattr(p_emb, "detach") else p_emb
+                        n_cpu = (
+                            n_emb.detach().cpu()
+                            if (n_emb is not None and hasattr(n_emb, "detach"))
+                            else n_emb
+                        )
+                        entry.prompt_embed_cache[cache_key] = (p_cpu, n_cpu)
+                        entry.prompt_embed_cache.move_to_end(cache_key)
+                        while len(entry.prompt_embed_cache) > _MAX_PROMPT_EMBED_CACHE:
+                            entry.prompt_embed_cache.popitem(last=False)
+                        call_kwargs.pop("prompt", None)
+                        call_kwargs.pop("negative_prompt", None)
+                        call_kwargs["prompt_embeds"] = p_emb
+                        if do_cfg and n_emb is not None and _accepts_kw("negative_prompt_embeds"):
+                            call_kwargs["negative_prompt_embeds"] = n_emb
+                except Exception as exc:
+                    sys.stderr.write(f"[diffusers-worker] Wan UMT5 prompt cache skipped: {exc}\n")
+                    sys.stderr.flush()
+
         try:
             with (
                 _scheduler_step_preview_hook(
@@ -1757,6 +1957,7 @@ class _WorkerState:
                 )
                 sys.stderr.flush()
                 _reset_attention_to_sdpa(entry)
+                self._reset_wan_fbcache_state(entry)
                 call_kwargs["generator"] = torch.Generator(device="cpu").manual_seed(seed)
                 with (
                     _scheduler_step_preview_hook(
@@ -1774,6 +1975,8 @@ class _WorkerState:
                     result = pipe(**call_kwargs)
             else:
                 raise
+        finally:
+            self._reset_wan_fbcache_state(entry)
 
         if self.cancel_event.is_set():
             raise _GenerationCancelled("cancelled before video encode")
@@ -1806,16 +2009,25 @@ class _WorkerState:
         if torch.cuda.is_available():
             vram_peak_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 2)
 
+        offload_diag = (
+            f"offload={entry.offload_mode}"
+            if entry.offload_mode != "none"
+            else f"offload={'on' if entry.offloaded else 'off'}"
+        )
         diagnostics = [
             f"diffusers_subprocess:{model_key}",
             f"repo={repo_id}",
             f"mode={lora_mode}",
             f"frames={len(frames_seq)}@16fps",
-            f"offload={'on' if entry.offloaded else 'off'}",
+            offload_diag,
             f"vram_peak={vram_peak_gb}GB",
             f"attn={entry.attn_backend}",
         ]
         diagnostics.append("triton_mm=dit_only" if entry.triton_mm else "triton_mm=off")
+        if wan_fbcache_thr is not None:
+            diagnostics.append(f"fbcache={wan_fbcache_thr:.2f}")
+        if prompt_cache_hit:
+            diagnostics.append("prompt_embed_cache=hit")
         if hook_state["preview_frames"] > 0:
             diagnostics.append(f"preview=latent2rgb(wan16,{hook_state['preview_frames']})")
         if last_img is not None:
@@ -1825,6 +2037,7 @@ class _WorkerState:
             "engine": "diffusers_subprocess",
             "model": model_key,
             "repo_id": repo_id,
+            "cache_hit": prompt_cache_hit,
             "load_s": load_s,
             "elapsed_s": elapsed_s,
             "total_s": round(load_s + elapsed_s, 3),

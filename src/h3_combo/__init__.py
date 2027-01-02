@@ -6,7 +6,7 @@ from typing import Any
 # 默认禁用易卡死的 hf-xet 协议，改用稳定可续传的 HTTP / hf-transfer 通道。
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
-APP_VERSION = "0.18.11"
+APP_VERSION = "0.18.12"
 
 
 def create_app(*args: Any, **kwargs: Any) -> Any:
