@@ -256,31 +256,96 @@ def _maybe_apply_sdnq_triton(pipe: Any) -> bool:
     return False
 
 
+def _kernels_supports_hub_sage() -> bool:
+    """检查是否已安装 kernels>=0.12（支持 Diffusers 原生拉取预编译 SageAttention 2 CUDA .so）。"""
+    if importlib.util.find_spec("kernels") is None:
+        return False
+    try:
+        from importlib import metadata as importlib_metadata
+
+        raw_ver = importlib_metadata.version("kernels")
+        parts = tuple(int(p) for p in raw_ver.split(".")[:2] if p.isdigit())
+    except Exception:
+        return False
+    else:
+        return parts >= (0, 12)
+
+
 def _maybe_enable_attention_backend(pipe: Any) -> str:
-    """若环境已安装 SageAttention 2 则自动启用（L4 SM89 注意力提速 25%~40%），否则走 Flash SDPA。"""
+    """优先启用预编译 SageAttention 2（Hub 预编译 sage_hub -> 本地 sage），否则走 Flash SDPA。"""
     if not _env_flag("H3_DIFFUSERS_SAGEATTN", True):
         return "sdpa"
     transformer = getattr(pipe, "transformer", None)
     if transformer is None or not hasattr(transformer, "set_attention_backend"):
         return "sdpa"
-    if importlib.util.find_spec("sageattention") is None:
+    candidates: list[str] = []
+    if _kernels_supports_hub_sage():
+        candidates.append("sage_hub")
+    if importlib.util.find_spec("sageattention") is not None:
+        candidates.append("sage")
+    if not candidates:
         return "sdpa"
-    try:
-        transformer.set_attention_backend("sage")
-        transformer_2 = getattr(pipe, "transformer_2", None)
-        if transformer_2 is not None and hasattr(transformer_2, "set_attention_backend"):
+
+    transformer_2 = getattr(pipe, "transformer_2", None)
+    for backend in candidates:
+        try:
+            transformer.set_attention_backend(backend)
+            if transformer_2 is not None and hasattr(transformer_2, "set_attention_backend"):
+                with contextlib.suppress(Exception):
+                    transformer_2.set_attention_backend(backend)
+        except Exception as exc:
+            sys.stderr.write(f"[diffusers-worker] Attention backend '{backend}' skipped: {exc}\n")
+            sys.stderr.flush()
+            continue
+        else:
+            return backend
+    return "sdpa"
+
+
+def _reset_attention_to_sdpa(entry: Any) -> None:
+    """当某模型推理期触发 SageAttention 约束（如带 attn_mask）时自动安全退回原生 Flash SDPA。"""
+    pipe = entry.pipe
+    for attr in ("transformer", "transformer_2"):
+        mod = getattr(pipe, attr, None)
+        if mod is not None and hasattr(mod, "set_attention_backend"):
             with contextlib.suppress(Exception):
-                transformer_2.set_attention_backend("sage")
+                mod.set_attention_backend("native")
+    entry.attn_backend = "sdpa"
+
+
+def _register_flux3_blocks_for_fbcache() -> None:
+    """为 Diffusers 尚未内置注册的 Flux3 块类型注册 First-Block Cache 元数据。"""
+    try:
+        from diffusers.hooks._helpers import TransformerBlockMetadata, TransformerBlockRegistry
+        from diffusers.models.transformers.transformer_flux3 import (
+            Flux3ModeTransformerBlock,
+            Flux3SingleTransformerBlock,
+        )
+
+        registry = getattr(TransformerBlockRegistry, "_registry", {})
+        if Flux3SingleTransformerBlock not in registry:
+            TransformerBlockRegistry.register(
+                model_class=Flux3SingleTransformerBlock,
+                metadata=TransformerBlockMetadata(
+                    return_hidden_states_index=1,
+                    return_encoder_hidden_states_index=0,
+                ),
+            )
+        if Flux3ModeTransformerBlock not in registry:
+            TransformerBlockRegistry.register(
+                model_class=Flux3ModeTransformerBlock,
+                metadata=TransformerBlockMetadata(
+                    return_hidden_states_index=0,
+                    return_encoder_hidden_states_index=None,
+                ),
+            )
     except Exception as exc:
-        sys.stderr.write(f"[diffusers-worker] SageAttention backend skipped: {exc}\n")
+        sys.stderr.write(f"[diffusers-worker] Flux3 FBCache block register skipped: {exc}\n")
         sys.stderr.flush()
-        return "sdpa"
-    else:
-        return "sage"
 
 
 def _maybe_enable_fbcache(pipe: Any, model_key: str) -> float | None:
-    """为 16 步 FLUX 3 Klein 按需挂载 Diffusers First-Block Cache（跳过高相似去噪步，提速约 35%）。
+    """为 16 步 FLUX 3 Klein 按需挂载 Diffusers First-Block Cache（跳过高相似去噪步，提速约 30%）。
 
     8 步 Qwen-Image 2.1 Turbo 步数极少，为保证中英文文字锐度不启用 FBCache。
     """
@@ -297,6 +362,7 @@ def _maybe_enable_fbcache(pipe: Any, model_key: str) -> float | None:
     try:
         from diffusers.hooks import FirstBlockCacheConfig, apply_first_block_cache
 
+        _register_flux3_blocks_for_fbcache()
         apply_first_block_cache(transformer, FirstBlockCacheConfig(threshold=threshold))
     except Exception as exc:
         sys.stderr.write(f"[diffusers-worker] First-Block Cache skipped: {exc}\n")
@@ -1335,20 +1401,46 @@ class _WorkerState:
                         ["latents"] if enable_preview else []
                     )
 
-        with (
-            _scheduler_step_preview_hook(
-                pipe,
-                steps=steps,
-                width=width,
-                height=height,
-                label=label,
-                enable_preview=enable_preview,
-                proj=entry.latent_rgb_proj,
-                cancel_event=self.cancel_event,
-            ) as hook_state,
-            torch.inference_mode(),
-        ):
-            result = pipe(**call_kwargs)
+        try:
+            with (
+                _scheduler_step_preview_hook(
+                    pipe,
+                    steps=steps,
+                    width=width,
+                    height=height,
+                    label=label,
+                    enable_preview=enable_preview,
+                    proj=entry.latent_rgb_proj,
+                    cancel_event=self.cancel_event,
+                ) as hook_state,
+                torch.inference_mode(),
+            ):
+                result = pipe(**call_kwargs)
+        except Exception as exc:
+            if entry.attn_backend in ("sage_hub", "sage") and not self.cancel_event.is_set():
+                sys.stderr.write(
+                    f"[diffusers-worker] Attention '{entry.attn_backend}' incompatible for "
+                    f"{model_key} ({exc}); falling back to native SDPA and retrying.\n"
+                )
+                sys.stderr.flush()
+                _reset_attention_to_sdpa(entry)
+                call_kwargs["generator"] = torch.Generator(device=gen_device).manual_seed(seed)
+                with (
+                    _scheduler_step_preview_hook(
+                        pipe,
+                        steps=steps,
+                        width=width,
+                        height=height,
+                        label=label,
+                        enable_preview=enable_preview,
+                        proj=entry.latent_rgb_proj,
+                        cancel_event=self.cancel_event,
+                    ) as hook_state,
+                    torch.inference_mode(),
+                ):
+                    result = pipe(**call_kwargs)
+            else:
+                raise
         if self.cancel_event.is_set():
             raise _GenerationCancelled("cancelled before save")
 
@@ -1593,20 +1685,46 @@ class _WorkerState:
             if negative_prompt and _accepts_kw("negative_prompt"):
                 call_kwargs["negative_prompt"] = negative_prompt
 
-        with (
-            _scheduler_step_preview_hook(
-                pipe,
-                steps=steps,
-                width=width,
-                height=height,
-                label=label,
-                enable_preview=enable_preview,
-                proj=entry.latent_rgb_proj,
-                cancel_event=self.cancel_event,
-            ) as hook_state,
-            torch.inference_mode(),
-        ):
-            result = pipe(**call_kwargs)
+        try:
+            with (
+                _scheduler_step_preview_hook(
+                    pipe,
+                    steps=steps,
+                    width=width,
+                    height=height,
+                    label=label,
+                    enable_preview=enable_preview,
+                    proj=entry.latent_rgb_proj,
+                    cancel_event=self.cancel_event,
+                ) as hook_state,
+                torch.inference_mode(),
+            ):
+                result = pipe(**call_kwargs)
+        except Exception as exc:
+            if entry.attn_backend in ("sage_hub", "sage") and not self.cancel_event.is_set():
+                sys.stderr.write(
+                    f"[diffusers-worker] Attention '{entry.attn_backend}' incompatible for "
+                    f"{model_key} ({exc}); falling back to native SDPA and retrying.\n"
+                )
+                sys.stderr.flush()
+                _reset_attention_to_sdpa(entry)
+                call_kwargs["generator"] = torch.Generator(device="cpu").manual_seed(seed)
+                with (
+                    _scheduler_step_preview_hook(
+                        pipe,
+                        steps=steps,
+                        width=width,
+                        height=height,
+                        label=label,
+                        enable_preview=enable_preview,
+                        proj=entry.latent_rgb_proj,
+                        cancel_event=self.cancel_event,
+                    ) as hook_state,
+                    torch.inference_mode(),
+                ):
+                    result = pipe(**call_kwargs)
+            else:
+                raise
 
         if self.cancel_event.is_set():
             raise _GenerationCancelled("cancelled before video encode")

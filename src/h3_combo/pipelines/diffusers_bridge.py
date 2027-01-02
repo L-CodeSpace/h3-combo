@@ -248,6 +248,7 @@ class DiffusersSubprocessSession:
         self._last_used: float = 0.0
         self._resolved_python: str | None = None
         self._bootstrapped_models: set[str] = set()
+        self._kernels_checked: bool = False
 
     @property
     def site_dir(self) -> Path:
@@ -398,6 +399,67 @@ class DiffusersSubprocessSession:
             env["HF_TOKEN"] = self._hf_token
         return env
 
+    def _ensure_optional_kernels(
+        self,
+        python_exe: str,
+        env: dict[str, str],
+        notify: NotifyFn,
+    ) -> None:
+        """非阻断引导轻量 kernels>=0.12，供 Diffusers 拉取预编译 SageAttention 2 CUDA 内核。"""
+        if self._kernels_checked or not self._auto_install:
+            return
+        self._kernels_checked = True
+        sage_flag = env.get("H3_DIFFUSERS_SAGEATTN", "").strip().lower()
+        if sage_flag in ("0", "false", "no", "off"):
+            return
+        probe_code = (
+            "import importlib.metadata, kernels; "
+            "v = tuple(int(p) for p in importlib.metadata.version('kernels').split('.')[:2] "
+            "if p.isdigit()); assert v >= (0, 12), v"
+        )
+        if (
+            subprocess.run(
+                [python_exe, "-c", probe_code],
+                env=env,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            ).returncode
+            == 0
+        ):
+            return
+        uv_bin = shutil.which("uv")
+        if not uv_bin:
+            return
+        self.site_dir.mkdir(parents=True, exist_ok=True)
+        _emit_notify(notify, "正在安装预编译注意力内核加载器（kernels>=0.12）…", 0.03, 0)
+        inst = subprocess.run(
+            [
+                uv_bin,
+                "pip",
+                "install",
+                "--python",
+                python_exe,
+                "--target",
+                str(self.site_dir),
+                "--no-deps",
+                "--upgrade",
+                "kernels>=0.12",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        if inst.returncode == 0:
+            logger.info("已在隔离目录就绪 kernels>=0.12（支持预编译 SageAttention 2）")
+        else:
+            logger.warning(
+                "安装可选加速依赖 kernels 失败（将自动回退原生 Flash SDPA）：%s",
+                (inst.stderr or inst.stdout).strip()[-240:],
+            )
+
     def _ensure_dependencies(
         self,
         python_exe: str,
@@ -408,6 +470,7 @@ class DiffusersSubprocessSession:
             return
         spec = DIFFUSERS_MODEL_SPECS[model_id]
         env = self._build_env()
+        self._ensure_optional_kernels(python_exe, env, notify)
 
         check_parts = [f"from diffusers import {spec.pipeline_class}"]
         if spec.requires_sdnq:
