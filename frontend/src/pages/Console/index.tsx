@@ -17,6 +17,7 @@ import { LogsPage } from "./components/LogsPage";
 import { ModelResidencyBar } from "./components/ModelResidencyBar";
 import { PromptLlmCard } from "./components/PromptLlmCard";
 import { ServerActivityBar } from "./components/ServerActivityBar";
+import { SystemUpdateModal } from "./components/SystemUpdateModal";
 import { TelaWeightsModal } from "./components/TelaWeightsModal";
 import {
   WorkbenchCard,
@@ -24,6 +25,7 @@ import {
 } from "./components/WorkbenchCard";
 import { useConsoleData } from "./hooks/useConsoleData";
 import { useJobMonitor } from "./hooks/useJobMonitor";
+import { getAdminSecret } from "./services/clientIdentity";
 
 interface ConsolePageProps {
   theme: ThemeMode;
@@ -35,6 +37,10 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
   const [activeView, setActiveView] = useState<ConsoleViewMode>("studio");
   const [weightsDialogOpen, setWeightsDialogOpen] = useState(false);
   const [llmDialogOpen, setLlmDialogOpen] = useState(false);
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const [hasAdminSecret, setHasAdminSecret] = useState(() =>
+    Boolean(getAdminSecret())
+  );
 
   const consoleData = useConsoleData();
   const jobMonitor = useJobMonitor(() => {
@@ -55,6 +61,8 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
         }}
         onOpenWeightsDialog={() => setWeightsDialogOpen(true)}
         onOpenLlmDialog={() => setLlmDialogOpen(true)}
+        onOpenUpdateDialog={() => setUpdateDialogOpen(true)}
+        hasAdminSecret={hasAdminSecret}
         onUseResidentModel={(model) => {
           setActiveView("studio");
           workbenchRef.current?.applyResidentModel(
@@ -189,6 +197,15 @@ export function ConsolePage({ theme, onThemeChange }: ConsolePageProps) {
       <TelaWeightsModal
         open={weightsDialogOpen}
         onOpenChange={setWeightsDialogOpen}
+      />
+
+      <SystemUpdateModal
+        open={updateDialogOpen}
+        onOpenChange={setUpdateDialogOpen}
+        onAdminSecretChanged={() => {
+          setHasAdminSecret(Boolean(getAdminSecret()));
+          void consoleData.refreshAll(true);
+        }}
       />
 
       <Dialog open={llmDialogOpen} onOpenChange={setLlmDialogOpen}>

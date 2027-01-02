@@ -1,4 +1,5 @@
 import {
+  ArrowUpCircle,
   CloudDownload,
   Cpu,
   ListOrdered,
@@ -43,6 +44,8 @@ interface ConsoleHeaderProps {
   onRefresh: () => void;
   onOpenWeightsDialog: () => void;
   onOpenLlmDialog: () => void;
+  onOpenUpdateDialog: () => void;
+  hasAdminSecret?: boolean;
   onUseResidentModel?: (model: ResidentModelInfo) => void;
   theme: ThemeMode;
   onThemeChange: (mode: ThemeMode) => void;
@@ -67,6 +70,8 @@ export function ConsoleHeader({
   onRefresh,
   onOpenWeightsDialog,
   onOpenLlmDialog,
+  onOpenUpdateDialog,
+  hasAdminSecret = false,
   onUseResidentModel,
   theme,
   onThemeChange,
@@ -201,6 +206,20 @@ export function ConsoleHeader({
             >
               <Terminal className="size-3.5" />
               <span>{activeView === "logs" ? "返回创作台" : "实时日志"}</span>
+            </Button>
+
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={onOpenUpdateDialog}
+              className="h-7 gap-1.5 rounded-full px-3 text-xs font-medium"
+            >
+              <ArrowUpCircle className="size-3.5" />
+              <span>系统更新</span>
+              {hasAdminSecret && (
+                <span className="size-1.5 rounded-full bg-emerald-500" />
+              )}
             </Button>
 
             {queue && hasActiveQueue && (

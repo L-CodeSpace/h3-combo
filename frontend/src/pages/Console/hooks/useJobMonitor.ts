@@ -10,6 +10,7 @@ import {
   type ListJobsArgs,
 } from "@/api/generated/operations";
 import {
+  ADMIN_SECRET_CHANGED_EVENT,
   ADMIN_SECRET_STORAGE_KEY,
   USER_ID_OVERRIDE_STORAGE_KEY,
   getAdminSecret,
@@ -486,11 +487,19 @@ export function useJobMonitor(onJobTerminal: () => void) {
         void syncServerJobs();
       }
     };
+    const handleAdminChanged = () => {
+      void syncServerJobs();
+    };
     window.addEventListener("storage", handleStorageChange);
+    window.addEventListener(ADMIN_SECRET_CHANGED_EVENT, handleAdminChanged);
 
     const streams = activeStreamsRef.current;
     return () => {
       window.removeEventListener("storage", handleStorageChange);
+      window.removeEventListener(
+        ADMIN_SECRET_CHANGED_EVENT,
+        handleAdminChanged
+      );
       for (const close of streams.values()) {
         close();
       }

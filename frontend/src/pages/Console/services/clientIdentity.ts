@@ -1,5 +1,6 @@
 export const USER_ID_OVERRIDE_STORAGE_KEY = "h3_combo_user_id_override";
 export const ADMIN_SECRET_STORAGE_KEY = "h3_combo_admin_secret";
+export const ADMIN_SECRET_CHANGED_EVENT = "h3-admin-secret-changed";
 
 const VALID_USER_ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 
@@ -254,7 +255,27 @@ export async function resetToBrowserFingerprint(): Promise<string> {
   return getBrowserFingerprint();
 }
 
-/** 每次动态读取控制台注入的管理员密钥（localStorage.setItem("h3_combo_admin_secret", "...")）。 */
+/** 每次动态读取管理员密钥（由更新弹窗或控制台注入 localStorage）。 */
 export function getAdminSecret(): string | null {
   return readStorageItem(ADMIN_SECRET_STORAGE_KEY);
+}
+
+/** 保存或清除管理员密钥，并通知同标签页内的监听组件立即刷新权限态。 */
+export function setAdminSecret(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    removeStorageItem(ADMIN_SECRET_STORAGE_KEY);
+  } else {
+    writeStorageItem(ADMIN_SECRET_STORAGE_KEY, trimmed);
+  }
+  try {
+    window.dispatchEvent(new CustomEvent(ADMIN_SECRET_CHANGED_EVENT));
+  } catch {
+    // ignore event dispatch errors
+  }
+  return trimmed || null;
+}
+
+export function clearAdminSecret(): void {
+  setAdminSecret("");
 }
