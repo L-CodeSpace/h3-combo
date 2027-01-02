@@ -20,12 +20,12 @@ from typing import Any
 
 import httpx
 
-VERSION = "0.6.3"
+VERSION = "0.6.4"
 SLERP_RELEASE = "tela-slerp-v0.6.1-1"
 SLERP_SHA256 = "df11f775ceaac9791013b79fa930b7e832bdb04cc0b07fab7bc9c9d2044ef148"
 ARCHIVES = {
-    "cu128": "d96497dcbb8c9d11392de5737e4914a652366796f8f5e2db6816a799f9eef363",
-    "cu134": "a649931eaaf68bf9c1e70bc02c8d792a72a076d38955d011eb9cdcb58247ca76",
+    "cu128": "82a99888305b3caa8af5768b2294f10c4b717747c42e61f04afc63e3c77ee183",
+    "cu134": "3f01e386dee953514b63db1413d5a6b761e663447540dab473059425c1e0810d",
 }
 
 
@@ -328,13 +328,6 @@ INT4 = Weight(
     "dit/minimax-h3-fl2va-int4.safetensors",
     11773627872,
 )
-IMAGE_INT4 = Weight(
-    INT4.repo,
-    INT4.revision,
-    "dit/minimax-h3-image-int4.safetensors",
-    11778080728,
-    local_rel="minimax-h3-image-int4.safetensors",
-)
 TEXT_INT4 = Weight(
     INT4.repo, INT4.revision, "text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors", 14725124160
 )
@@ -380,22 +373,6 @@ PI_VAE = {
     )
     for steps in (2, 4)
 }
-
-IMAGE = Weight(
-    "Comfy-Org/MiniMax-H3-Image",
-    "bacff39403ac8e4a4cb6e34d5a130455b3da3bf2",
-    "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
-    20979314802,
-)
-IMAGE_VAE = Weight(
-    IMAGE.repo, IMAGE.revision, "vae/minimax_h3_image_vae_fp16.safetensors", 1168505312
-)
-OSTRIS_IMAGE_VAE = Weight(
-    "ostris/ostris_h3_image_vae",
-    "98d01c458011fb20f48c27a81ec260729daf4a3f",
-    "ostris_h3_image_vae_fp16.safetensors",
-    1168505512,
-)
 
 # Ideogram 4.6 dev (9.3B INT8-ConvRot + Qwen3-VL-8B INT8 + Flux.2 32-ch VAE，门控仓库需 HF_TOKEN)
 IDEOGRAM_REPO = "ideogram-ai/Ideogram-4.6-dev-Comfy"
@@ -785,42 +762,6 @@ WEIGHT_BUNDLES: tuple[WeightBundle, ...] = (
             ("loras", DWD[4]),
             ("vae", AUDIO),
         ),
-    ),
-    WeightBundle(
-        bundle_id="h3_image",
-        name="MiniMax H3-Image 4K 生图",
-        description=(
-            "H3-Image INT8 主干 + 共享 32B W4A8 文本编码器 + H3 原版 FP16 解码器（最高 16.82 MP）"
-        ),
-        category="image",
-        weights=(
-            ("diffusion_models", IMAGE),
-            ("text_encoders", TEXT_INT4),
-            ("vae", IMAGE_VAE),
-        ),
-    ),
-    WeightBundle(
-        bundle_id="h3_image_int4",
-        name="MiniMax H3-Image INT4 轻量秒切（10.97 GiB）",
-        description=(
-            "Sfumato 全 Hessian 校准 W4A8 生图主干（10.97 GiB，峰值显存 13.1 GiB），"
-            "支持在 53 GB 内存下与 π-H3 INT4 / Viggle INT4 三模型同驻热停泊 3 秒秒切"
-        ),
-        category="image",
-        weights=(
-            ("diffusion_models", IMAGE_INT4),
-            ("text_encoders", TEXT_INT4),
-            ("vae", IMAGE_VAE),
-        ),
-    ),
-    WeightBundle(
-        bundle_id="ostris_image_vae",
-        name="Ostris 2D VAE（H3-Image 高清细节解码器 · 1.11 GiB）",
-        description=(
-            "Tela 0.6.3 推荐的 H3-Image 替代 2D VAE（免 HF_TOKEN），细节锐度优于原版解码器"
-        ),
-        category="image",
-        weights=(("vae", OSTRIS_IMAGE_VAE),),
     ),
     *_diffusers_snapshot_bundles(),
     WeightBundle(

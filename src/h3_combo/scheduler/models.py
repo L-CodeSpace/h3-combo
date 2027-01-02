@@ -168,16 +168,12 @@ def build_resident_model_info(
     if isinstance(recipe, ImageRecipe):
         if recipe.model == "ideogram-4.6":
             short = "Ideogram 4.6"
-        elif recipe.model == "tela-image-w4a8":
-            short = "H3-Image INT4"
         elif recipe.model == "qwen-image-2.1-turbo":
             short = "Qwen-Image 2.1"
-        elif recipe.model == "flux-3-klein":
-            short = "FLUX 3 Klein"
         elif recipe.model == "krea-2-turbo":
             short = "Krea-2-Turbo"
         else:
-            short = "H3-Image"
+            short = "FLUX 3 Klein"
         return ResidentModelInfo(
             tab="image_tela",
             model_id=recipe.model,

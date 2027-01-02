@@ -154,7 +154,7 @@ export function videoRecipeToSwitchTarget(
     shortLabel = "AnyFlow 6步";
   }
   return {
-    modelId: recipe.model ?? "tela-image",
+    modelId: recipe.model ?? "tela-int8",
     shortLabel,
   };
 }
@@ -163,20 +163,16 @@ export function imageRecipeToSwitchTarget(
   recipe: ImageRecipe | undefined
 ): BackboneSwitchTarget | null {
   if (!recipe) return null;
-  let shortLabel = "H3-Image";
+  let shortLabel = "FLUX 3 Klein";
   if (recipe.model === "ideogram-4.6") {
     shortLabel = "Ideogram 4.6";
-  } else if (recipe.model === "tela-image-w4a8") {
-    shortLabel = "H3-Image INT4";
   } else if (recipe.model === "qwen-image-2.1-turbo") {
     shortLabel = "Qwen-Image 2.1";
-  } else if (recipe.model === "flux-3-klein") {
-    shortLabel = "FLUX 3 Klein";
   } else if (recipe.model === "krea-2-turbo") {
     shortLabel = "Krea-2-Turbo";
   }
   return {
-    modelId: recipe.model ?? "tela-image",
+    modelId: recipe.model ?? "flux-3-klein",
     shortLabel,
   };
 }

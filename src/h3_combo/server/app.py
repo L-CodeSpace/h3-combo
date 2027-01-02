@@ -38,7 +38,7 @@ OPENAPI_TAGS: list[dict[str, str]] = [
     {
         "name": "任务提交",
         "description": (
-            "提交 Tela 视频（t2v / fl2va / ref2va）、H3-Image 与 Ideogram 4.6 任务；"
+            "提交视频（Tela H3 / Wan 2.2）与图像（FLUX 3 / Qwen 2.1 / Krea 2 / Ideogram 4.6）任务；"
             "全面支持 Dynamic Prompts（动态提示词）批量独立展开与可选 ONNX 透明背景抠图。"
         ),
     },
@@ -135,9 +135,9 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             "（`POST /jobs/{job_id}/artifacts/{filename}/interpolate`）与独立原生超分 "
             "SeedVR2 3B/7B ×2 / RelayVSR ×2/×4"
             "（`POST /jobs/{job_id}/artifacts/{filename}/upscale`）。\n"
-            "- **Tela 图像生成**（`POST /jobs/image/tela`，1～10 张批量）：支持 MiniMax-H3-Image"
-            "（INT8 / 10.97 GiB W4A8 轻量，最高 16.82 MP、6 步 PDD、SLERP 随机度）与 "
-            "Ideogram 4.6 dev（精准文字排版与 1～4 张参考图 `--snapback` 编辑）。\n"
+            "- **图像生成与编辑**（`POST /jobs/image/tela`，1～10 张批量）：支持 FLUX 3 Klein"
+            "（默认免 Token 4-bit）、Qwen-Image 2.1 Turbo（原生 RGBA 与多图编辑）、Krea-2-Turbo"
+            "（8 步写实文生图）与 Ideogram 4.6 dev（精准排版、1～4 图 `--snapback` 与遮罩重绘）。\n"
             "- **Dynamic Prompts（动态提示词）**：默认开启（`dynamic_prompts=true`），支持多行"
             " `{A|B|C}`、空分支 `{|发光}`、权重 `{3::A|1::B}`、多选与范围 `{2$$A|B|C}` / "
             "`{1-3$$、$$A|B|C}`、任意嵌套与转义（`\\{` `\\}` `\\|` `\\\\`）。模板最长 `16000` "

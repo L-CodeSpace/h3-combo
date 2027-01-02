@@ -1,6 +1,6 @@
 [project]
 name = "h3-combo"
-version = "0.18.4"
+version = "0.18.5"
 description = "基于 Tela 原生 C++/CUDA 引擎的 MiniMax-H3 (pi-H3 1.5 / H3-Image) 与 Ideogram 4.6 零 PyTorch 生成套件"
 readme = "README.md"
 authors = [
@@ -8,25 +8,25 @@ authors = [
 ]
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "fastapi>=0.170.1",
+    "fastapi>=0.170.9",
     "httpx>=0.29.0",
-    "pillow>=13.0.0",
+    "pillow>=13.1.0",
     "psutil>=7.2.2",
     "pydantic>=2.14.4",
-    "pydantic-settings>=2.16.4",
+    "pydantic-settings>=2.17.0",
     "python-multipart>=0.0.37",
-    "sse-starlette>=5.0.0",
+    "sse-starlette>=5.0.1",
     "uvicorn[standard]>=0.58.0",
 ]
 
 [project.optional-dependencies]
 cuda = [
-    "av>=19.1.0",
+    "av>=19.2.0",
     "hf-transfer>=0.1.9",
-    "huggingface-hub>=2.8.0",
+    "huggingface-hub>=2.9.0",
     "numpy>=2.6.0",
-    "onnxruntime-gpu>=1.30.0; sys_platform == 'linux'",
-    "onnxruntime>=1.22.0; sys_platform != 'linux'",
+    "onnxruntime-gpu>=1.32.0; sys_platform == 'linux'",
+    "onnxruntime>=1.32.0; sys_platform != 'linux'",
 ]
 colab = [
     "h3-combo[cuda]",

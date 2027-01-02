@@ -334,9 +334,9 @@ export type SubmitTelaImagesResponses = {
 const planSubmitTelaImages = {"bodies":{"application/json":{"kind":"json"}},"bodyRequired":true,"method":"POST","parameters":[{"explode":false,"in":"header","name":"X-H3-Admin-Secret","required":false,"shape":"scalar","style":"simple"},{"explode":false,"in":"header","name":"X-H3-User-Id","required":false,"shape":"scalar","style":"simple"}],"path":"/jobs/image/tela","servers":[{"name":null,"url":"/","variables":{}}]} as const satisfies OperationPlan;
 
 /**
- * 提交 Tela 图片生成 / Ideogram 4.6 多图编辑任务（支持 1～10 张批量）
+ * 提交图像生成与编辑任务（FLUX 3 Klein / Qwen-Image 2.1 / Krea-2-Turbo / Ideogram 4.6，支持 1～10 张批量）
  * 
- * 按同一配方提交 1～10 张独立 PNG（支持 MiniMax H3-Image 与 Ideogram 4.6 dev）。
+ * 按同一配方提交 1～10 张独立 PNG（FLUX 3 / Qwen 2.1 / Krea 2 / Ideogram 4.6）。
  * 
  * - 支持 Dynamic Prompts（默认开启）：批内每张图独立展开不同组合，`prompt_preview` 显示展开文本，
  *   `params_summary.dynamic_prompt_template` 保留原模板。

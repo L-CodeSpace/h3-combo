@@ -122,44 +122,22 @@ export function readImageRecipe(value: unknown): ImageRecipe | undefined {
       snapback: "off",
     };
   }
-  // 历史缓存中已移除的旧 Diffusers 模型自动回退到 MiniMax H3-Image
-  if (model === "z-image-turbo") {
+  // 历史缓存中已移除的旧图像模型自动回退到 FLUX 3 Klein
+  if (
+    model === "z-image-turbo" ||
+    model === "tela-image" ||
+    model === "tela-image-w4a8"
+  ) {
     return {
-      model: "tela-image",
-      encoder: "text-w4a8",
+      model: "flux-3-klein",
+      encoder: "qwen3vl-4b-sdnq4",
       attention: "dense",
       spectral: "off",
-      decoder: "h3-image-fp16",
+      decoder: "flux3-vae",
       canvas: "native",
       cleanup: "raw",
-      steps: 6,
-      snapback: "on",
-    };
-  }
-  const {
-    attention,
-    spectral,
-    decoder = "h3-image-fp16",
-    canvas = "native",
-    cleanup = "raw",
-  } = raw;
-  if (
-    (model === "tela-image" || model === "tela-image-w4a8") &&
-    (attention === "spark" || attention === "dense") &&
-    (spectral === "on" || spectral === "off")
-  ) {
-    if (canvas !== "native" && canvas !== "min-4mp") return;
-    if (cleanup !== "raw" && cleanup !== "flat") return;
-    return {
-      model,
-      encoder: "text-w4a8",
-      attention,
-      spectral,
-      decoder: decoder === "ostris-vae" ? "ostris-vae" : "h3-image-fp16",
-      canvas,
-      cleanup,
-      steps: 6,
-      snapback: "on",
+      steps: 16,
+      snapback: "off",
     };
   }
 }

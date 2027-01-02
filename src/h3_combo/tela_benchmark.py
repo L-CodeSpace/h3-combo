@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from PIL import Image, ImageChops, ImageFilter
+from PIL import Image
 
 from h3_combo import tela_assets as assets
 from h3_combo.benchmark_recipes import ImageRecipe, TelaAttention, VideoRecipe
@@ -67,9 +67,7 @@ class NativeCase:
     text_encoder: assets.Weight = assets.TEXT_INT4
     video_decoder: assets.Weight = assets.VIDEO
     host_refiner: bool = False
-    image_decoder: assets.Weight = assets.IMAGE_VAE
-    large_canvas: bool = False
-    clean_flat: bool = False
+    image_decoder: assets.Weight = assets.IDEOGRAM_VAE
     duration_sec: float = 5.0
     generate_audio: bool = True
     audio_mode: AudioModeOption = "generate"
@@ -100,7 +98,7 @@ class NativeCase:
 
     @property
     def is_image(self) -> bool:
-        return self.checkpoint in (assets.IMAGE, assets.IMAGE_INT4, assets.IDEOGRAM_DIT)
+        return self.checkpoint == assets.IDEOGRAM_DIT
 
     @property
     def is_ref2va(self) -> bool:
@@ -130,7 +128,7 @@ class NativeCase:
         )
 
     def _inpaint_options(self) -> list[str]:
-        """构造 Tela 0.6.3 局部重绘/图生图/FaceFix 原生选项，未启用时显式重置防止热切残留。"""
+        """构造 Tela 0.6.4 局部重绘/图生图/FaceFix 原生选项，未启用时显式重置防止热切残留。"""
         opts: list[str] = []
         if self.canvas_path:
             opts.append(f"canvas={self.canvas_path}")
@@ -161,11 +159,7 @@ class NativeCase:
     def generation_size(self) -> tuple[int, int]:
         if self.width <= 0 or self.height <= 0:
             return 0, 0
-        if self.is_ideogram or not self.large_canvas or self.width * self.height >= 2048**2:
-            return self.width, self.height
-        # 先等比放大再对齐视觉 token。极宽/长图仍遵守项目的单边上限。
-        scale = min(2048 / math.sqrt(self.width * self.height), 4736 / max(self.width, self.height))
-        return math.ceil(self.width * scale / 32) * 32, math.ceil(self.height * scale / 32) * 32
+        return self.width, self.height
 
     @classmethod
     def from_image(
@@ -184,45 +178,24 @@ class NativeCase:
         facefix: bool = False,
         has_reference_images: bool = False,
     ) -> NativeCase:
-        has_canvas = bool(canvas_path)
-        if recipe.model == "ideogram-4.6":
-            eff_steps = steps if steps is not None else recipe.steps
-            return cls(
-                width=width,
-                height=height,
-                steps=eff_steps,
-                checkpoint=assets.IDEOGRAM_DIT,
-                adapter=None,
-                attention="dense",
-                spectral=False,
-                text_encoder=assets.IDEOGRAM_TEXT,
-                image_decoder=assets.IDEOGRAM_VAE,
-                large_canvas=False,
-                clean_flat=False,
-                generate_audio=False,
-                snapback=recipe.snapback == "on",
-                preview=preview,
-                canvas_path=canvas_path,
-                mask_path=mask_path,
-                denoise=denoise,
-                mask_feather=mask_feather,
-                mask_invert=mask_invert,
-                facefix=facefix,
+        del has_reference_images
+        if recipe.model != "ideogram-4.6":
+            raise ValueError(
+                f"Tela 原生图像引擎仅支持 Ideogram 4.6 dev，收到不兼容模型：{recipe.model}"
             )
-        img_vae = assets.OSTRIS_IMAGE_VAE if recipe.decoder == "ostris-vae" else assets.IMAGE_VAE
+        eff_steps = steps if steps is not None else recipe.steps
         return cls(
             width=width,
             height=height,
-            steps=6,
-            checkpoint=assets.IMAGE_INT4 if recipe.model == "tela-image-w4a8" else assets.IMAGE,
+            steps=eff_steps,
+            checkpoint=assets.IDEOGRAM_DIT,
             adapter=None,
-            attention=recipe.attention,
-            image_decoder=img_vae,
-            large_canvas=(not has_canvas) and recipe.canvas == "min-4mp",
-            clean_flat=recipe.cleanup == "flat",
-            spectral=(not has_canvas) and recipe.spectral == "on",
-            text_encoder=assets.TEXT_INT4,
+            attention="dense",
+            spectral=False,
+            text_encoder=assets.IDEOGRAM_TEXT,
+            image_decoder=assets.IDEOGRAM_VAE,
             generate_audio=False,
+            snapback=recipe.snapback == "on",
             preview=preview,
             canvas_path=canvas_path,
             mask_path=mask_path,
@@ -230,7 +203,6 @@ class NativeCase:
             mask_feather=mask_feather,
             mask_invert=mask_invert,
             facefix=facefix,
-            has_reference_images=has_reference_images,
         )
 
     @classmethod
@@ -361,11 +333,6 @@ class NativeCase:
             files.append(("loras", self.adapter))
         if self.is_image:
             files.append(("vae", self.image_decoder))
-            # MiniMax H3-Image 的 2D VAE（原版与 Ostris）均为纯解码器；
-            # 使用底图局部重绘（--canvas）或参考图融合（<Picture 1..8>）时，Tela 需挂载
-            # minimax_h3_video_vae_fp16.safetensors（含编码器）对输入图像编码入潜空间。
-            if not self.is_ideogram and (self.canvas_path is not None or self.has_reference_images):
-                files.append(("vae", assets.VIDEO_FP16))
         else:
             if self.effective_audio_mode != "none":
                 files.append(("vae", assets.AUDIO))
@@ -400,7 +367,6 @@ class NativeCase:
         int4 = self.checkpoint in (
             assets.INT4,
             assets.REF2VA_INT4,
-            assets.IMAGE_INT4,
             assets.VIGGLE_SWAP_INT4,
             assets.VIGGLE_EDIT_INT4,
         )
@@ -414,20 +380,6 @@ class NativeCase:
             "spectral=on" if self.spectral else "spectral=off",
             "one-shot=off",
         ]
-        if self.checkpoint in (assets.IMAGE, assets.IMAGE_INT4):
-            # Tela 仅在未指定 steps/knots 时采用权重内的六步 PDD 时间表。
-            if self.attention == "spark":
-                opts.append("spark-min-rows=0")
-            img_opts = [
-                *opts,
-                "audio=none",
-                "lora=none",
-                "sampler=euler",
-                f"image-vae={self.image_decoder.name}",
-            ]
-            if self.canvas_path or self.mask_path or self.facefix or self.denoise < 1.0:
-                img_opts.extend(self._inpaint_options())
-            return img_opts
 
         if self.is_viggle_remake:
             knots = (
@@ -535,20 +487,6 @@ def _check_rgb(out: Outputs, inputs: Inputs, scale: int) -> None:
         raise ValueError("Tela RGB 输出分辨率与请求不符")
 
 
-def _clean_flat_areas(image: Image.Image) -> Image.Image:
-    """仅在低对比区域抑制解码颗粒。以 RGB 最大偏差保护彩色细线和边缘。"""
-    delta = ImageChops.difference(image, image.filter(ImageFilter.BoxBlur(4)))
-    red, green, blue = delta.split()
-    peak = ImageChops.lighter(red, ImageChops.lighter(green, blue))
-    contrast = peak.filter(ImageFilter.BoxBlur(2))
-    mask = contrast.point([max(0, min(192, (6 - x) * 64)) for x in range(256)])
-    mask = mask.filter(ImageFilter.BoxBlur(1))
-    mask = ImageChops.darker(
-        mask, peak.point([max(0, min(192, (12 - x) * 48)) for x in range(256)])
-    )
-    return Image.composite(image.filter(ImageFilter.GaussianBlur(1.35)), image, mask)
-
-
 def _write_media(
     out: Outputs,
     inputs: Inputs,
@@ -556,7 +494,6 @@ def _write_media(
     *,
     scale: int = 1,
     image_size: tuple[int, int] | None = None,
-    clean_flat: bool = False,
     expect_audio: bool = True,
     forced_audio: bool = False,
 ) -> tuple[int, int]:
@@ -571,8 +508,6 @@ def _write_media(
         image = frames[0]
         if image_size and image_size[0] > 0 and image_size[1] > 0 and image_size != size:
             image = image.resize(image_size, Image.Resampling.LANCZOS)
-        if clean_flat:
-            image = _clean_flat_areas(image)
         image.save(path, "PNG")
         return image.size
 
@@ -1009,7 +944,6 @@ class NativeEngine:
                 path,
                 scale=1,
                 image_size=image_size,
-                clean_flat=case.clean_flat,
                 expect_audio=expect_audio,
                 forced_audio=case.effective_audio_mode == "forced",
             )
@@ -1019,8 +953,7 @@ class NativeEngine:
         if image:
             metrics.update(
                 generation_size=[width or final_w, height or final_h],
-                schedule="ideogram-euler" if case.is_ideogram else "pdd",
-                flat_denoise=case.clean_flat,
+                schedule="ideogram-euler",
             )
         metrics["stage_wall_s"]["save" if image else "mux"] = round(end - rendered, 4)
         progress("正在校验成片", None)

@@ -21,11 +21,10 @@ from h3_combo.config import AppSettings
 
 logger = logging.getLogger(__name__)
 
-# 纯 Tela 下 H3-Video (pi-H3 1.5 / AnyFlow 2.0)、H3-Image 与 Ideogram 4.6 均为免 CFG 蒸馏推理
+# 纯 Tela 下 H3-Video (pi-H3 1.5 / AnyFlow 2.0) 与 Ideogram 4.6 及蒸馏生图均为免 CFG 推理
 _DISTILLED_NO_NEGATIVE_FEATURES: frozenset[FeatureId] = frozenset(
     {
         FeatureId.VIDEO_TELA,
-        FeatureId.IMAGE_T2I,
         FeatureId.IMAGE_IDEOGRAM,
         FeatureId.IMAGE_DIFFUSERS,
     }
@@ -117,8 +116,8 @@ def _derive_target_model(ctx: PromptCallContext) -> str:
         )
     if ctx.feature_id == FeatureId.IMAGE_IDEOGRAM or ctx.mode == "image_edit":
         return "Ideogram 4.6 dev"
-    if ctx.feature_id == FeatureId.IMAGE_T2I or ctx.mode == "image_t2i":
-        return "MiniMax-H3-Image"
+    if ctx.feature_id == FeatureId.IMAGE_DIFFUSERS or ctx.mode == "image_t2i":
+        return "FLUX 3 Image Klein"
     if ctx.video_mode == "remake":
         return "Viggle-Remake-INT4 (MiniMax-H3)"
     if (
@@ -175,13 +174,13 @@ def _derive_scene_meta(ctx: PromptCallContext) -> tuple[str, str]:
         )
         return ("ideogram_t2i", f"Ideogram 4.6 生图{suffix}")
 
-    if fid == FeatureId.IMAGE_T2I or ctx.mode == "image_t2i":
+    if fid == FeatureId.IMAGE_DIFFUSERS or ctx.mode == "image_t2i":
         suffix = (
             f" · {ctx.width}x{ctx.height} ({_format_aspect_ratio(ctx.width, ctx.height)})"
             if ctx.width and ctx.height and ctx.width > 0 and ctx.height > 0
             else ""
         )
-        return ("image_t2i", f"H3-Image 文生图{suffix}")
+        return ("image_t2i", f"图像文生图{suffix}")
 
     if ctx.video_mode == "remake":
         return ("video_remake", f"Viggle 角色换人/编辑 · {dur_short} · 保留原声")

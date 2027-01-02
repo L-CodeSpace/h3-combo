@@ -869,7 +869,7 @@ class TelaSession:
         eff_steps = steps if steps is not None else recipe.steps
         needs_slerp = (0 < variation_strength < 100) and not is_ideogram
         # 同模型家族跨用户共享常驻 CUDA 子进程与持久化文本编码缓存：
-        # 常规任务走官方最新 Tela v0.6.3（R580+ cu134 L2::cache_hint），
+        # 常规任务走官方最新 Tela v0.6.4（R580+ cu134 L2::cache_hint），
         # 仅在显式请求中间 SLERP 随机度 (1..99%) 时按需切换 SM 8.9 libtela-slerp.so；
         # 若当前已驻留 SLERP 子进程，后续 0%/100% 任务继续复用避免无谓重装。
         reuse_existing = (
@@ -995,11 +995,7 @@ def pool_slot_key(recipe: Recipe) -> PoolSlotKey:
 def estimate_slot_parked_ram_gib(recipe: Recipe) -> float:
     """估算单个模型经 tela_free_vram 热停泊至主机内存后占用的进程 RAM（GiB）。"""
     if isinstance(recipe, ImageRecipe):
-        if recipe.model == "ideogram-4.6":
-            return 10.0
-        if recipe.model == "tela-image-w4a8":
-            return 11.5
-        return 20.0
+        return 10.0
     if recipe.model in (
         "tela-w4a8",
         "tela-ref2va-w4a8",
@@ -1014,8 +1010,9 @@ def estimate_slot_parked_ram_gib(recipe: Recipe) -> float:
 
 def _is_tight_vram_job(recipe: Recipe, size: tuple[int, int]) -> bool:
     """高显存峰值任务（22.5 GiB L4 下需收缩多余停泊进程的 0.21 GiB CUDA 上下文）。"""
+    del size
     if isinstance(recipe, ImageRecipe):
-        return recipe.model == "tela-image" and (size[0] * size[1] > 4_200_000)
+        return False
     return recipe.model in ("tela-ref2va-int8", "tela-ref2va-singularity-v3")
 
 

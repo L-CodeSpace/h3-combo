@@ -58,7 +58,7 @@ _SDNQ_PROBE = (
     "import importlib.metadata, sdnq; "
     "parts = importlib.metadata.version('sdnq').split('.')[:3]; "
     "ver = tuple(int(x) for x in parts if x.isdigit()); "
-    "assert ver >= (0, 2, 8), ver"
+    "assert ver >= (0, 3, 1), ver"
 )
 
 NotifyFn = (
@@ -462,7 +462,7 @@ class DiffusersSubprocessSession:
                 == 0
             )
             if not sdnq_ok:
-                pkgs_to_install.append("sdnq>=0.2.8")
+                pkgs_to_install.append("sdnq>=0.3.1")
 
         extra_mods: list[tuple[str, str]] = [
             ("accelerate", "accelerate"),

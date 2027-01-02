@@ -387,13 +387,7 @@ export function JobCard({
   const isCompleted = snap.status === "completed";
   const paramW = meta?.params?.width ?? 0;
   const paramH = meta?.params?.height ?? 0;
-  const canHdRefineImage = Boolean(
-    isCompleted &&
-      onHdRefineJob &&
-      reuseEntry &&
-      snap.feature_id === "image_t2i" &&
-      (paramW <= 0 || paramH <= 0 || paramW * paramH < 2_500_000)
-  );
+  const canHdRefineImage = false;
   const canHdRefineVideo = Boolean(
     isCompleted &&
       onHdRefineJob &&

@@ -91,7 +91,28 @@ function buildTemplates(
     ];
   }
 
-  // MiniMax H3-Image & Ideogram 4.6（Tela 原生 <Picture 1..N> 语法）
+  if (modelFamily === "krea-2-turbo") {
+    return [
+      {
+        id: "krea-editorial",
+        label: "杂志人像写真",
+        hint: "Krea-2-Turbo 8 步写实光影与胶片质感人像",
+        prompt:
+          "Editorial fashion portrait of a young woman standing by a sunlit travertine window, natural warm golden hour rim light, soft 85mm depth of field, tactile linen textures, subtle 35mm film grain, candid serene expression",
+        icon: Sparkles,
+      },
+      {
+        id: "krea-product",
+        label: "极简静物摄影",
+        hint: "棚拍级玻璃与自然光材质细节",
+        prompt:
+          "Minimalist commercial still life photography of an amber glass perfume bottle resting on wet dark slate beside fresh eucalyptus sprigs, crisp directional studio lighting, delicate water droplets, clean negative space, 100mm macro lens",
+        icon: Wand2,
+      },
+    ];
+  }
+
+  // Ideogram 4.6（Tela 原生 <Picture 1..4> 语法）
   return [
     {
       id: "change-bg",

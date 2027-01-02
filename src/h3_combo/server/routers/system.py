@@ -15,8 +15,8 @@ from sse_starlette.sse import EventSourceResponse
 
 from h3_combo import APP_VERSION
 from h3_combo.benchmark_recipes import (
+    DEFAULT_IMAGE_RECIPE,
     DEFAULT_TELA,
-    IMAGE_QUALITY,
     REF2VA_DEFAULT,
     VIGGLE_SWAP_DEFAULT,
     ImageRecipe,
@@ -210,7 +210,7 @@ def estimate_submission(
             recipe = (
                 ImageRecipe.model_validate(body.recipe)
                 if body.recipe is not None
-                else IMAGE_QUALITY
+                else DEFAULT_IMAGE_RECIPE
             )
         else:
             if body.recipe is not None:

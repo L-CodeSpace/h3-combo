@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "H3-Combo：纯 Tela 原生视频与图像创作引擎",
-    "description": "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务（项目仓库：https://github.com/L-CodeSpace/h3-combo/ ）。\n\n> **AI Agent 快速接入**：直接读取 [`GET /llms.txt`](/llms.txt) 获取精简 Markdown 调用指南，读取 [`GET /tips.md`](/tips.md) 获取实测使用技巧与底层原因，读取 [`/openapi.json`](/openapi.json) 获取完整 Schema，或直接通过零额外依赖标准 MCP 服务 `h3-combo-mcp`（stdio JSON-RPC 2.0）接入。\n\n### 核心能力\n- **Tela 视频生成**（`POST /jobs/video/tela`，1～4 条批量；批量图生 `POST /jobs/batch-fl2va`，1～10 条）：支持文生视频 `t2v`（π-H3 1.5 / AnyFlow 2.0，支持 INT8 与 10.97 GiB W4A8 轻量秒切、DWD 与 Spark-Full）、首尾帧图生 `fl2va`（支持首尾同图循环）、多模态参考 `ref2va`（最多 8 张参考图 `<Picture 1..8>` + 4 段参考视频 `<Video 1..4>` + 4 段参考音频 `<Audio 1..4>`，支持 AnyFlow 2.0 / Singularity V3 电影动感 / Singularity W4A8 INT4 轻量 / Pika Flex / 32kHz 立体声）与 `remake`（Viggle Remake INT4 6 步角色换人与视频编辑，无损保留源视频原声）；支持去噪步实时低清草图预览（`preview_data_url`）与 `tela_cancel` 步边界热取消止损（保留驻留显存权重），以及零 PyTorch ONNX GPU RIFE 4.25 Lite 一键 48fps 插帧（`POST /jobs/{job_id}/artifacts/{filename}/interpolate`）与独立原生超分 SeedVR2 3B/7B ×2 / RelayVSR ×2/×4（`POST /jobs/{job_id}/artifacts/{filename}/upscale`）。\n- **Tela 图像生成**（`POST /jobs/image/tela`，1～10 张批量）：支持 MiniMax-H3-Image（INT8 / 10.97 GiB W4A8 轻量，最高 16.82 MP、6 步 PDD、SLERP 随机度）与 Ideogram 4.6 dev（精准文字排版与 1～4 张参考图 `--snapback` 编辑）。\n- **Dynamic Prompts（动态提示词）**：默认开启（`dynamic_prompts=true`），支持多行 `{A|B|C}`、空分支 `{|发光}`、权重 `{3::A|1::B}`、多选与范围 `{2$$A|B|C}` / `{1-3$$、$$A|B|C}`、任意嵌套与转义（`\\{` `\\}` `\\|` `\\\\`）。模板最长 `16000` 字符，单条展开后校验 `1..4000` 字符；批量生成逐条独立展开（`random` 批内去重 / `combinatorial` 顺序组合），`prompt_preview` 记录实际展开文本，`params_summary.dynamic_prompt_template` 保留原模板。\n- **零 PyTorch 透明通道 PNG 抠图与批量产物操作**：ONNX Runtime CPU/GPU 推理，支持 `ben2`（极速 213MB）与 `birefnet`（发丝精细 897MB）；生图可设 `remove_background=true` 自动附带透明 PNG（保留原图），支持单条去背景 `POST /jobs/{job_id}/artifacts/{filename}/remove-background`、批量去背景 `POST /jobs/batch-remove-background` 与批量 ZIP 打包下载 `POST /jobs/batch-zip`。\n- **结构化参数透传提示词润色（无硬编码 Skills）**：`POST /prompts/enhance` 直接将目标模型、模式、分辨率、步数、参考素材与配方以结构化 JSON 透传给润色模型，原生适配多模态参考图。\n- **参考素材归档、时间戳筛选与零上传复用**：`GET /artifacts` 与 `GET /jobs` 支持按 `job_id`、`started_after`/`started_before`（Unix 秒/毫秒或 ISO-8601）、`media_type`（`image`/`video`）与 `q` 组合检索；`POST /assets/from-artifact` 支持复用产物或归档参考素材。\n- **多槽热停泊显存池、120s 亲和排队与持久化 EMA 预估**：`GET /system/status` 返回 `queue.resident_model`（同家族直出免重载）与 `queue.estimated_queue_remaining_seconds`；`GET /system/models` 展示 10 个模型槽位的显存/内存热停泊/页缓存分布并支持空闲时一键 `warm_park` 预载至内存（约 3.5 秒秒切）；`GET /system/queue` 返回真实亲和执行顺位并自动脱敏其他用户隐私；`POST /system/queue/estimate` 提供提交前无副作用换模与排队预估；配合 `mincore(2)` 页缓存热度二阶亲和与 `timing_ema.json` 持久化耗时学习；`POST /system/tela/release` 支持热停泊归还显存（`mode=vram`）或彻底释放（`mode=full`）。\n\n### 身份隔离与请求头\n- **普通调用免登录**：不传 `X-H3-User-Id` 提交的任务归为公开产物（`owner_id=null`，所有访客可见且可删）；传入 `X-H3-User-Id` 则仅本人可见/可删。\n- **管理员密钥**：传入 `X-H3-Admin-Secret` 可查看/管理全部任务、采集资源并调用热更新接口（`POST /system/update`）。",
-    "version": "0.18.4"
+    "description": "面向 Google Colab CUDA 的零 PyTorch 纯 Tela 原生 C ABI 推理服务（项目仓库：https://github.com/L-CodeSpace/h3-combo/ ）。\n\n> **AI Agent 快速接入**：直接读取 [`GET /llms.txt`](/llms.txt) 获取精简 Markdown 调用指南，读取 [`GET /tips.md`](/tips.md) 获取实测使用技巧与底层原因，读取 [`/openapi.json`](/openapi.json) 获取完整 Schema，或直接通过零额外依赖标准 MCP 服务 `h3-combo-mcp`（stdio JSON-RPC 2.0）接入。\n\n### 核心能力\n- **Tela 视频生成**（`POST /jobs/video/tela`，1～4 条批量；批量图生 `POST /jobs/batch-fl2va`，1～10 条）：支持文生视频 `t2v`（π-H3 1.5 / AnyFlow 2.0，支持 INT8 与 10.97 GiB W4A8 轻量秒切、DWD 与 Spark-Full）、首尾帧图生 `fl2va`（支持首尾同图循环）、多模态参考 `ref2va`（最多 8 张参考图 `<Picture 1..8>` + 4 段参考视频 `<Video 1..4>` + 4 段参考音频 `<Audio 1..4>`，支持 AnyFlow 2.0 / Singularity V3 电影动感 / Singularity W4A8 INT4 轻量 / Pika Flex / 32kHz 立体声）与 `remake`（Viggle Remake INT4 6 步角色换人与视频编辑，无损保留源视频原声）；支持去噪步实时低清草图预览（`preview_data_url`）与 `tela_cancel` 步边界热取消止损（保留驻留显存权重），以及零 PyTorch ONNX GPU RIFE 4.25 Lite 一键 48fps 插帧（`POST /jobs/{job_id}/artifacts/{filename}/interpolate`）与独立原生超分 SeedVR2 3B/7B ×2 / RelayVSR ×2/×4（`POST /jobs/{job_id}/artifacts/{filename}/upscale`）。\n- **图像生成与编辑**（`POST /jobs/image/tela`，1～10 张批量）：支持 FLUX 3 Klein（默认免 Token 4-bit）、Qwen-Image 2.1 Turbo（原生 RGBA 与多图编辑）、Krea-2-Turbo（8 步写实文生图）与 Ideogram 4.6 dev（精准排版、1～4 图 `--snapback` 与遮罩重绘）。\n- **Dynamic Prompts（动态提示词）**：默认开启（`dynamic_prompts=true`），支持多行 `{A|B|C}`、空分支 `{|发光}`、权重 `{3::A|1::B}`、多选与范围 `{2$$A|B|C}` / `{1-3$$、$$A|B|C}`、任意嵌套与转义（`\\{` `\\}` `\\|` `\\\\`）。模板最长 `16000` 字符，单条展开后校验 `1..4000` 字符；批量生成逐条独立展开（`random` 批内去重 / `combinatorial` 顺序组合），`prompt_preview` 记录实际展开文本，`params_summary.dynamic_prompt_template` 保留原模板。\n- **零 PyTorch 透明通道 PNG 抠图与批量产物操作**：ONNX Runtime CPU/GPU 推理，支持 `ben2`（极速 213MB）与 `birefnet`（发丝精细 897MB）；生图可设 `remove_background=true` 自动附带透明 PNG（保留原图），支持单条去背景 `POST /jobs/{job_id}/artifacts/{filename}/remove-background`、批量去背景 `POST /jobs/batch-remove-background` 与批量 ZIP 打包下载 `POST /jobs/batch-zip`。\n- **结构化参数透传提示词润色（无硬编码 Skills）**：`POST /prompts/enhance` 直接将目标模型、模式、分辨率、步数、参考素材与配方以结构化 JSON 透传给润色模型，原生适配多模态参考图。\n- **参考素材归档、时间戳筛选与零上传复用**：`GET /artifacts` 与 `GET /jobs` 支持按 `job_id`、`started_after`/`started_before`（Unix 秒/毫秒或 ISO-8601）、`media_type`（`image`/`video`）与 `q` 组合检索；`POST /assets/from-artifact` 支持复用产物或归档参考素材。\n- **多槽热停泊显存池、120s 亲和排队与持久化 EMA 预估**：`GET /system/status` 返回 `queue.resident_model`（同家族直出免重载）与 `queue.estimated_queue_remaining_seconds`；`GET /system/models` 展示 10 个模型槽位的显存/内存热停泊/页缓存分布并支持空闲时一键 `warm_park` 预载至内存（约 3.5 秒秒切）；`GET /system/queue` 返回真实亲和执行顺位并自动脱敏其他用户隐私；`POST /system/queue/estimate` 提供提交前无副作用换模与排队预估；配合 `mincore(2)` 页缓存热度二阶亲和与 `timing_ema.json` 持久化耗时学习；`POST /system/tela/release` 支持热停泊归还显存（`mode=vram`）或彻底释放（`mode=full`）。\n\n### 身份隔离与请求头\n- **普通调用免登录**：不传 `X-H3-User-Id` 提交的任务归为公开产物（`owner_id=null`，所有访客可见且可删）；传入 `X-H3-User-Id` 则仅本人可见/可删。\n- **管理员密钥**：传入 `X-H3-Admin-Secret` 可查看/管理全部任务、采集资源并调用热更新接口（`POST /system/update`）。",
+    "version": "0.18.5"
   },
   "paths": {
     "/system/queue": {
@@ -1868,8 +1868,8 @@
         "tags": [
           "任务提交"
         ],
-        "summary": "提交 Tela 图片生成 / Ideogram 4.6 多图编辑任务（支持 1～10 张批量）",
-        "description": "按同一配方提交 1～10 张独立 PNG（支持 MiniMax H3-Image 与 Ideogram 4.6 dev）。\n\n- 支持 Dynamic Prompts（默认开启）：批内每张图独立展开不同组合，`prompt_preview` 显示展开文本，\n  `params_summary.dynamic_prompt_template` 保留原模板。\n- 可开启 `remove_background=true` 在出图后由 ONNX CPU 抠出透明 PNG（保留原图）。\n- 不传 `X-H3-Owner-Id` 时创建的任务为公开产物，所有人可见。",
+        "summary": "提交图像生成与编辑任务（FLUX 3 Klein / Qwen-Image 2.1 / Krea-2-Turbo / Ideogram 4.6，支持 1～10 张批量）",
+        "description": "按同一配方提交 1～10 张独立 PNG（FLUX 3 / Qwen 2.1 / Krea 2 / Ideogram 4.6）。\n\n- 支持 Dynamic Prompts（默认开启）：批内每张图独立展开不同组合，`prompt_preview` 显示展开文本，\n  `params_summary.dynamic_prompt_template` 保留原模板。\n- 可开启 `remove_background=true` 在出图后由 ONNX CPU 抠出透明 PNG（保留原图）。\n- 不传 `X-H3-Owner-Id` 时创建的任务为公开产物，所有人可见。",
         "operationId": "submitTelaImages",
         "parameters": [
           {
@@ -4113,7 +4113,6 @@
         "enum": [
           "video_tela",
           "video_diffusers",
-          "image_t2i",
           "image_ideogram",
           "image_diffusers"
         ],
@@ -4246,73 +4245,56 @@
           "model": {
             "type": "string",
             "enum": [
-              "tela-image",
-              "tela-image-w4a8",
               "ideogram-4.6",
               "qwen-image-2.1-turbo",
               "flux-3-klein",
               "krea-2-turbo"
             ],
             "title": "Model",
-            "default": "tela-image"
+            "default": "flux-3-klein"
           },
           "encoder": {
             "type": "string",
             "enum": [
-              "text-w4a8",
               "qwen3vl-8b-int8",
               "qwen3vl-8b-sdnq4",
               "qwen3vl-4b-sdnq4"
             ],
             "title": "Encoder",
-            "default": "text-w4a8"
+            "default": "qwen3vl-4b-sdnq4"
           },
           "attention": {
             "type": "string",
-            "enum": [
-              "dense",
-              "spark"
-            ],
+            "const": "dense",
             "title": "Attention",
             "default": "dense"
           },
           "spectral": {
             "type": "string",
-            "enum": [
-              "off",
-              "on"
-            ],
+            "const": "off",
             "title": "Spectral",
             "default": "off"
           },
           "decoder": {
             "type": "string",
             "enum": [
-              "h3-image-fp16",
-              "ostris-vae",
               "flux2-vae",
               "qwen21-vae",
               "flux3-vae",
               "krea2-vae"
             ],
             "title": "Decoder",
-            "default": "h3-image-fp16"
+            "default": "flux3-vae"
           },
           "canvas": {
             "type": "string",
-            "enum": [
-              "native",
-              "min-4mp"
-            ],
+            "const": "native",
             "title": "Canvas",
             "default": "native"
           },
           "cleanup": {
             "type": "string",
-            "enum": [
-              "raw",
-              "flat"
-            ],
+            "const": "raw",
             "title": "Cleanup",
             "default": "raw"
           },
@@ -4321,7 +4303,7 @@
             "maximum": 50.0,
             "minimum": 4.0,
             "title": "Steps",
-            "default": 6
+            "default": 16
           },
           "snapback": {
             "type": "string",
@@ -4330,7 +4312,7 @@
               "off"
             ],
             "title": "Snapback",
-            "default": "on"
+            "default": "off"
           }
         },
         "additionalProperties": false,
@@ -6441,90 +6423,6 @@
       },
       "RecipeCatalog": {
         "properties": {
-          "image_fast": {
-            "$ref": "#/components/schemas/ImageRecipe",
-            "default": {
-              "model": "tela-image",
-              "encoder": "text-w4a8",
-              "attention": "dense",
-              "spectral": "on",
-              "decoder": "h3-image-fp16",
-              "canvas": "native",
-              "cleanup": "raw",
-              "steps": 6,
-              "snapback": "on"
-            }
-          },
-          "image_fast_large": {
-            "$ref": "#/components/schemas/ImageRecipe",
-            "default": {
-              "model": "tela-image",
-              "encoder": "text-w4a8",
-              "attention": "spark",
-              "spectral": "on",
-              "decoder": "h3-image-fp16",
-              "canvas": "native",
-              "cleanup": "raw",
-              "steps": 6,
-              "snapback": "on"
-            }
-          },
-          "image_quality": {
-            "$ref": "#/components/schemas/ImageRecipe",
-            "default": {
-              "model": "tela-image",
-              "encoder": "text-w4a8",
-              "attention": "dense",
-              "spectral": "off",
-              "decoder": "h3-image-fp16",
-              "canvas": "min-4mp",
-              "cleanup": "flat",
-              "steps": 6,
-              "snapback": "on"
-            }
-          },
-          "image_balanced": {
-            "$ref": "#/components/schemas/ImageRecipe",
-            "default": {
-              "model": "tela-image",
-              "encoder": "text-w4a8",
-              "attention": "dense",
-              "spectral": "off",
-              "decoder": "h3-image-fp16",
-              "canvas": "native",
-              "cleanup": "raw",
-              "steps": 6,
-              "snapback": "on"
-            }
-          },
-          "image_int4_quality": {
-            "$ref": "#/components/schemas/ImageRecipe",
-            "default": {
-              "model": "tela-image-w4a8",
-              "encoder": "text-w4a8",
-              "attention": "dense",
-              "spectral": "off",
-              "decoder": "h3-image-fp16",
-              "canvas": "min-4mp",
-              "cleanup": "flat",
-              "steps": 6,
-              "snapback": "on"
-            }
-          },
-          "image_int4_balanced": {
-            "$ref": "#/components/schemas/ImageRecipe",
-            "default": {
-              "model": "tela-image-w4a8",
-              "encoder": "text-w4a8",
-              "attention": "dense",
-              "spectral": "off",
-              "decoder": "h3-image-fp16",
-              "canvas": "native",
-              "cleanup": "raw",
-              "steps": 6,
-              "snapback": "on"
-            }
-          },
           "image_ideogram": {
             "$ref": "#/components/schemas/ImageRecipe",
             "default": {
@@ -6580,16 +6478,6 @@
               "steps": 8,
               "snapback": "off"
             }
-          },
-          "image_spark_min_pixels": {
-            "type": "integer",
-            "title": "Image Spark Min Pixels",
-            "default": 1114112
-          },
-          "image_fast_large_pixels": {
-            "type": "integer",
-            "title": "Image Fast Large Pixels",
-            "default": 12582912
           },
           "default_tela": {
             "$ref": "#/components/schemas/VideoRecipe",
@@ -6842,8 +6730,6 @@
             "type": "object",
             "title": "Labels",
             "default": {
-              "tela-image": "Tela H3-Image INT8",
-              "tela-image-w4a8": "Tela H3-Image W4A8 (轻量)",
               "ideogram-4.6": "Ideogram 4.6 INT8",
               "qwen-image-2.1-turbo": "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 10.7G)",
               "flux-3-klein": "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G)",
@@ -6871,17 +6757,13 @@
               "wan-lightning4": "LightX2V · 4 步极速",
               "wan-lightning8": "LightX2V · 8 步高质",
               "wan-native": "原生 CFG 精绘",
-              "h3-image-fp16": "H3 原版 FP16",
-              "ostris-vae": "Ostris 2D VAE (推荐)",
               "flux2-vae": "Flux.2 32ch VAE",
               "qwen21-vae": "Qwen-Image 2.1 Texture-Fix VAE",
               "flux3-vae": "FLUX.3 32ch VAE",
               "krea2-vae": "Krea 2 VAE",
               "wan22-vae": "Wan 2.2 3D VAE",
               "native": "按输出尺寸生成",
-              "flat": "平坦区降噪",
               "raw": "关闭降噪",
-              "min-4mp": "4 MP 超采缩小",
               "auto": "自动",
               "host": "主机内存",
               "spark": "Spark",
@@ -6903,7 +6785,6 @@
             "default": {
               "Tela 0.6.3 · 量化/采样/稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#benchmarks",
               "Ideogram 4.6 dev (9.3B INT8)": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
-              "Ostris 2D Image VAE (免 Token)": "https://huggingface.co/ostris/ostris_h3_image_vae",
               "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 文生+多图编辑)": "https://huggingface.co/SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256",
               "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G 文生+多图编辑)": "https://huggingface.co/OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit",
               "Krea-2-Turbo (SDNQ 4-bit · 10.2G 8 步写实文生图)": "https://huggingface.co/OzzyGT/Krea_2_Turbo_sdnq_dynamic_4bit",
@@ -7302,14 +7183,14 @@
           },
           "width": {
             "type": "integer",
-            "maximum": 4736.0,
+            "maximum": 4096.0,
             "minimum": 256.0,
             "title": "Width",
             "default": 1024
           },
           "height": {
             "type": "integer",
-            "maximum": 4736.0,
+            "maximum": 4096.0,
             "minimum": 256.0,
             "title": "Height",
             "default": 1024
@@ -7341,7 +7222,7 @@
             "type": "array",
             "maxItems": 8,
             "title": "Reference Asset Ids",
-            "description": "参考图片 asset_id：MiniMax H3-Image / Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张（H3-Image 用 <Picture 1..8>）；Ideogram 4.6 支持 1～4 张（--snapback）。",
+            "description": "参考图片 asset_id：Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张；Ideogram 4.6 支持 1～4 张（--snapback）。",
             "default": []
           },
           "match_ref_size": {
@@ -7360,7 +7241,7 @@
               }
             ],
             "title": "Canvas Asset Id",
-            "description": "可选（H3-Image / Ideogram 4.6）：局部重绘或图生图底图 asset_id（--canvas）。"
+            "description": "可选（Ideogram 4.6）：局部重绘或图生图底图 asset_id（--canvas）。"
           },
           "mask_asset_id": {
             "anyOf": [
@@ -7372,7 +7253,7 @@
               }
             ],
             "title": "Mask Asset Id",
-            "description": "可选（H3-Image / Ideogram 4.6）：黑白/灰度重绘遮罩 asset_id（白=重绘，黑=保留，需配合 canvas_asset_id）。"
+            "description": "可选（Ideogram 4.6）：黑白/灰度重绘遮罩 asset_id（白=重绘，黑=保留，需配合 canvas_asset_id）。"
           },
           "denoise": {
             "type": "number",
@@ -7894,9 +7775,6 @@
               "ref2va_singularity_v3",
               "viggle_remake_int4",
               "pih3_dwd",
-              "h3_image",
-              "h3_image_int4",
-              "ostris_image_vae",
               "flux3_klein",
               "qwen_image_21_turbo",
               "krea2_turbo",
@@ -7988,9 +7866,6 @@
               "ref2va_singularity_v3",
               "viggle_remake_int4",
               "pih3_dwd",
-              "h3_image",
-              "h3_image_int4",
-              "ostris_image_vae",
               "flux3_klein",
               "qwen_image_21_turbo",
               "krea2_turbo",
@@ -8331,7 +8206,7 @@
     },
     {
       "name": "任务提交",
-      "description": "提交 Tela 视频（t2v / fl2va / ref2va）、H3-Image 与 Ideogram 4.6 任务；全面支持 Dynamic Prompts（动态提示词）批量独立展开与可选 ONNX 透明背景抠图。"
+      "description": "提交视频（Tela H3 / Wan 2.2）与图像（FLUX 3 / Qwen 2.1 / Krea 2 / Ideogram 4.6）任务；全面支持 Dynamic Prompts（动态提示词）批量独立展开与可选 ONNX 透明背景抠图。"
     },
     {
       "name": "进度监控",

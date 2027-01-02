@@ -1287,6 +1287,7 @@ class VramPriorityJobQueue:
             "backbone_switch",
             "cold_ideogram",
             "cold_h3",
+            "cold_diffusers",
         )
         total_load_s = round(sum(estimates[hid].estimated_load_seconds for hid in hyp_ids), 1)
         total_infer_s = round(sum(estimates[hid].estimated_infer_seconds for hid in hyp_ids), 1)
@@ -2013,7 +2014,6 @@ class VramPriorityJobQueue:
                     "tela-ref2va-w4a8",
                     "tela-viggle-swap-w4a8",
                     "tela-viggle-edit-w4a8",
-                    "tela-image-w4a8",
                     "ideogram-4.6",
                 )
                 if self._diffusers.ready:

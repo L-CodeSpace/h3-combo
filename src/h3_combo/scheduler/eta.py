@@ -53,8 +53,6 @@ _DEFAULT_LOAD_S: dict[TransitionKind, float] = {
 
 # 初始推理耗时基线（秒，不含权重载入）
 _DEFAULT_INFER_S: dict[str, float] = {
-    "h3_image_1mp": 4.8,
-    "h3_image_4mp": 18.0,
     "ideogram_1mp_12": 10.5,
     "diffusers_qwen21_1mp": 14.0,
     "diffusers_flux3_klein_1mp": 12.0,
@@ -161,11 +159,9 @@ def classify_transition(
 
 
 def recipe_bundle_ids(recipe: Recipe, payload: dict[str, Any]) -> tuple[str, ...]:
-    """返回该配方运行时依赖的本地权重包 ID（由 ModelRegistry 派生，含 Diffusers/Ostris）。"""
+    """返回该配方运行时依赖的本地权重包 ID（由 ModelRegistry 派生，含 Diffusers 与抠图）。"""
     bundles: list[str] = [bundle_id_for_recipe(recipe)]
     if isinstance(recipe, ImageRecipe):
-        if recipe.decoder == "ostris-vae":
-            bundles.append("ostris_image_vae")
         if payload.get("remove_background"):
             m = str(payload.get("matting_model") or "ben2")
             bundles.append("matting_birefnet" if m == "birefnet" else "matting_ben2")
@@ -290,11 +286,9 @@ class QueueTimingEstimator:
                 return "ideogram_1mp_12"
             if recipe.model == "qwen-image-2.1-turbo":
                 return "diffusers_qwen21_1mp"
-            if recipe.model == "flux-3-klein":
-                return "diffusers_flux3_klein_1mp"
             if recipe.model == "krea-2-turbo":
                 return "diffusers_krea2_turbo_1mp"
-            return "h3_image_4mp" if recipe.canvas == "min-4mp" else "h3_image_1mp"
+            return "diffusers_flux3_klein_1mp"
         if is_diffusers_video_model(recipe.model):
             return "diffusers_wan22_480_5s"
         if recipe.model in (
@@ -335,20 +329,11 @@ class QueueTimingEstimator:
                 est = max(4.0, base * max(0.45, scale))
                 if cold_encoder:
                     est += 18.0
-            elif is_diffusers_image_model(recipe.model):
+            else:
                 steps = int(payload.get("steps") or recipe.steps)
                 ref_steps = 16.0 if recipe.model == "flux-3-klein" else 8.0
                 scale = (pixels / (1024 * 1024)) ** 0.75 * (steps / ref_steps)
                 est = max(3.0, base * max(0.45, scale))
-            else:
-                if recipe.canvas == "min-4mp":
-                    eff_pixels = max(pixels, 4_000_000)
-                    scale = (eff_pixels / 4_000_000) ** 0.75
-                else:
-                    scale = (pixels / (1024 * 1024)) ** 0.75
-                est = max(3.0, base * max(0.55, scale))
-                if cold_encoder:
-                    est += 11.0
             if payload.get("remove_background"):
                 m = str(payload.get("matting_model") or "ben2")
                 est += _MATTING_S.get(m, 9.5)

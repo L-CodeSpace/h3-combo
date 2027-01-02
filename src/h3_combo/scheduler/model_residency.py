@@ -522,7 +522,6 @@ def build_model_residency_snapshot(
             if transition == "backbone_switch":
                 base_s = min(base_s, estimator.estimate_load_s("cold_h3"))
             if eff_recipe.model in (
-                "tela-image-w4a8",
                 "tela-ref2va-w4a8",
                 "tela-w4a8",
                 "tela-viggle-swap-w4a8",
@@ -554,7 +553,6 @@ def build_model_residency_snapshot(
                 if transition == "backbone_switch":
                     base_s = min(base_s, estimator.estimate_load_s("cold_h3"))
                 if eff_recipe.model in (
-                    "tela-image-w4a8",
                     "tela-ref2va-w4a8",
                     "tela-w4a8",
                     "tela-viggle-swap-w4a8",

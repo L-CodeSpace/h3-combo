@@ -9,12 +9,6 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 TelaAttention = Literal["dense", "spark", "spark-full"]
 
-# H3-Image 每个视觉 token 覆盖 32×32 像素，Spark 至少需要 17 个 64-token 块。
-IMAGE_SPARK_MIN_PIXELS = 17 * 64 * 32 * 32
-# 极速档按 Tela 原生 12,288 行阈值选择大图路径。自定义仍可在 2K 对照 Spark。
-IMAGE_FAST_LARGE_PIXELS = 12_288 * 32 * 32
-
-
 DIFFUSERS_IMAGE_MODELS: tuple[str, ...] = (
     "qwen-image-2.1-turbo",
     "flux-3-klein",
@@ -50,33 +44,28 @@ class ImageRecipe(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     model: Literal[
-        "tela-image",
-        "tela-image-w4a8",
         "ideogram-4.6",
         "qwen-image-2.1-turbo",
         "flux-3-klein",
         "krea-2-turbo",
-    ] = "tela-image"
+    ] = "flux-3-klein"
     encoder: Literal[
-        "text-w4a8",
         "qwen3vl-8b-int8",
         "qwen3vl-8b-sdnq4",
         "qwen3vl-4b-sdnq4",
-    ] = "text-w4a8"
-    attention: Literal["dense", "spark"] = "dense"
-    spectral: Literal["off", "on"] = "off"
+    ] = "qwen3vl-4b-sdnq4"
+    attention: Literal["dense"] = "dense"
+    spectral: Literal["off"] = "off"
     decoder: Literal[
-        "h3-image-fp16",
-        "ostris-vae",
         "flux2-vae",
         "qwen21-vae",
         "flux3-vae",
         "krea2-vae",
-    ] = "h3-image-fp16"
-    canvas: Literal["native", "min-4mp"] = "native"
-    cleanup: Literal["raw", "flat"] = "raw"
-    steps: int = Field(default=6, ge=4, le=50)
-    snapback: Literal["on", "off"] = "on"
+    ] = "flux3-vae"
+    canvas: Literal["native"] = "native"
+    cleanup: Literal["raw"] = "raw"
+    steps: int = Field(default=16, ge=4, le=50)
+    snapback: Literal["on", "off"] = "off"
 
     @model_validator(mode="after")
     def _validate_family(self) -> ImageRecipe:
@@ -85,19 +74,11 @@ class ImageRecipe(BaseModel):
                 raise ValueError("Ideogram 4.6 必须使用 Qwen3-VL 8B INT8 编码器。")
             if self.decoder != "flux2-vae":
                 raise ValueError("Ideogram 4.6 必须使用 Flux.2 32-ch VAE。")
-            if self.attention != "dense" or self.spectral != "off":
-                raise ValueError("Ideogram 4.6 使用内置 WHT256 FP8 注意力，不支持 Spark/Spectral。")
-            if self.canvas != "native" or self.cleanup != "raw":
-                raise ValueError("Ideogram 4.6 仅支持按输出尺寸原生生成且无需平坦区降噪。")
         elif self.model == "qwen-image-2.1-turbo":
             if self.encoder != "qwen3vl-8b-sdnq4":
                 raise ValueError("Qwen-Image 2.1 Turbo 必须使用 Qwen3-VL 8B SDNQ 4-bit 编码器。")
             if self.decoder != "qwen21-vae":
                 raise ValueError("Qwen-Image 2.1 Turbo 必须使用 Qwen-Image 2.1 Texture-Fix VAE。")
-            if self.attention != "dense" or self.spectral != "off":
-                raise ValueError("Qwen-Image 2.1 Turbo 不支持 Tela Spark/Spectral 选项。")
-            if self.canvas != "native" or self.cleanup != "raw":
-                raise ValueError("Qwen-Image 2.1 Turbo 仅支持按输出尺寸原生生成。")
             if not (4 <= self.steps <= 50):
                 raise ValueError("Qwen-Image 2.1 步数范围 4～50（Turbo 默认 8 步）。")
         elif self.model == "flux-3-klein":
@@ -105,10 +86,6 @@ class ImageRecipe(BaseModel):
                 raise ValueError("FLUX 3 Image Klein 必须使用 Qwen3-VL 4B SDNQ 4-bit 编码器。")
             if self.decoder != "flux3-vae":
                 raise ValueError("FLUX 3 Image Klein 必须使用 FLUX.3/2 32-ch VAE。")
-            if self.attention != "dense" or self.spectral != "off":
-                raise ValueError("FLUX 3 Image Klein 不支持 Tela Spark/Spectral 选项。")
-            if self.canvas != "native" or self.cleanup != "raw":
-                raise ValueError("FLUX 3 Image Klein 仅支持按输出尺寸原生生成。")
             if not (4 <= self.steps <= 50):
                 raise ValueError("FLUX 3 Image Klein 步数范围 4～50（蒸馏默认 16 步）。")
         elif self.model == "krea-2-turbo":
@@ -116,19 +93,8 @@ class ImageRecipe(BaseModel):
                 raise ValueError("Krea-2-Turbo 必须使用 Qwen3-VL 8B SDNQ 4-bit 编码器。")
             if self.decoder != "krea2-vae":
                 raise ValueError("Krea-2-Turbo 必须使用 Krea 2 VAE。")
-            if self.attention != "dense" or self.spectral != "off":
-                raise ValueError("Krea-2-Turbo 不支持 Tela Spark/Spectral 选项。")
-            if self.canvas != "native" or self.cleanup != "raw":
-                raise ValueError("Krea-2-Turbo 仅支持按输出尺寸原生生成。")
             if not (4 <= self.steps <= 20):
                 raise ValueError("Krea-2-Turbo 步数范围 4～20（蒸馏默认 8 步）。")
-        else:
-            if self.encoder != "text-w4a8":
-                raise ValueError("H3-Image 仅支持 32B W4A8 文本编码器。")
-            if self.decoder not in ("h3-image-fp16", "ostris-vae"):
-                raise ValueError("H3-Image 仅支持 H3 原版 FP16 或 Ostris 2D Image VAE 解码器。")
-            if self.steps != 6:
-                raise ValueError("H3-Image 固定使用 6 步 PDD 调度。")
         return self
 
     @property
@@ -137,26 +103,11 @@ class ImageRecipe(BaseModel):
             return f"Ideogram 4.6 INT8 · {self.steps} 步"
         if self.model == "qwen-image-2.1-turbo":
             return f"Qwen-Image 2.1 Turbo 4-bit (Diffusers) · {self.steps} 步"
-        if self.model == "flux-3-klein":
-            return f"FLUX 3 Image Klein 4-bit (Diffusers) · {self.steps} 步"
         if self.model == "krea-2-turbo":
             return f"Krea-2-Turbo 4-bit (Diffusers) · {self.steps} 步"
-        parts: list[str] = [self.model, self.encoder, self.attention, self.spectral, self.decoder]
-        if self.canvas != "native":
-            parts.append(self.canvas)
-        if self.cleanup != "raw":
-            parts.append(self.cleanup)
-        return " · ".join(LABELS[v] for v in parts)
+        return f"FLUX 3 Image Klein 4-bit (Diffusers) · {self.steps} 步"
 
 
-IMAGE_QUALITY = ImageRecipe(decoder="h3-image-fp16", canvas="min-4mp", cleanup="flat")
-IMAGE_BALANCED = ImageRecipe(decoder="h3-image-fp16")
-IMAGE_FAST = ImageRecipe(decoder="h3-image-fp16", spectral="on")
-IMAGE_FAST_LARGE = ImageRecipe(decoder="h3-image-fp16", attention="spark", spectral="on")
-IMAGE_INT4_QUALITY = ImageRecipe(
-    model="tela-image-w4a8", decoder="h3-image-fp16", canvas="min-4mp", cleanup="flat"
-)
-IMAGE_INT4_BALANCED = ImageRecipe(model="tela-image-w4a8", decoder="h3-image-fp16")
 IDEOGRAM_DEFAULT = ImageRecipe(
     model="ideogram-4.6",
     encoder="qwen3vl-8b-int8",
@@ -201,6 +152,7 @@ KREA2_TURBO_DEFAULT = ImageRecipe(
     steps=8,
     snapback="off",
 )
+DEFAULT_IMAGE_RECIPE = FLUX3_KLEIN_DEFAULT
 
 
 class VideoRecipe(BaseModel):
@@ -256,8 +208,6 @@ class VideoRecipe(BaseModel):
 
 
 LABELS: dict[str, str] = {
-    "tela-image": "Tela H3-Image INT8",
-    "tela-image-w4a8": "Tela H3-Image W4A8 (轻量)",
     "ideogram-4.6": "Ideogram 4.6 INT8",
     "qwen-image-2.1-turbo": "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 10.7G)",
     "flux-3-klein": "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G)",
@@ -285,17 +235,13 @@ LABELS: dict[str, str] = {
     "wan-lightning4": "LightX2V · 4 步极速",
     "wan-lightning8": "LightX2V · 8 步高质",
     "wan-native": "原生 CFG 精绘",
-    "h3-image-fp16": "H3 原版 FP16",
-    "ostris-vae": "Ostris 2D VAE (推荐)",
     "flux2-vae": "Flux.2 32ch VAE",
     "qwen21-vae": "Qwen-Image 2.1 Texture-Fix VAE",
     "flux3-vae": "FLUX.3 32ch VAE",
     "krea2-vae": "Krea 2 VAE",
     "wan22-vae": "Wan 2.2 3D VAE",
     "native": "按输出尺寸生成",
-    "flat": "平坦区降噪",
     "raw": "关闭降噪",
-    "min-4mp": "4 MP 超采缩小",
     "auto": "自动",
     "host": "主机内存",
     "spark": "Spark",
@@ -577,18 +523,10 @@ ALL_VIDEO_SUPPORTED = (*SUPPORTED, *REF2VA_SUPPORTED, *VIGGLE_SUPPORTED, *WAN22_
 
 
 class RecipeCatalog(BaseModel):
-    image_fast: ImageRecipe = IMAGE_FAST
-    image_fast_large: ImageRecipe = IMAGE_FAST_LARGE
-    image_quality: ImageRecipe = IMAGE_QUALITY
-    image_balanced: ImageRecipe = IMAGE_BALANCED
-    image_int4_quality: ImageRecipe = IMAGE_INT4_QUALITY
-    image_int4_balanced: ImageRecipe = IMAGE_INT4_BALANCED
     image_ideogram: ImageRecipe = IDEOGRAM_DEFAULT
     image_qwen_image_21_turbo: ImageRecipe = QWEN_IMAGE_21_TURBO_DEFAULT
     image_flux3_klein: ImageRecipe = FLUX3_KLEIN_DEFAULT
     image_krea2_turbo: ImageRecipe = KREA2_TURBO_DEFAULT
-    image_spark_min_pixels: int = IMAGE_SPARK_MIN_PIXELS
-    image_fast_large_pixels: int = IMAGE_FAST_LARGE_PIXELS
     default_tela: VideoRecipe = DEFAULT_TELA
     quality_tela: VideoRecipe = QUALITY_TELA
     quality_int4_tela: VideoRecipe = QUALITY_INT4_TELA
@@ -613,9 +551,8 @@ class RecipeCatalog(BaseModel):
     wan22_choices: tuple[VideoRecipe, ...] = Field(default_factory=lambda: WAN22_SUPPORTED)
     labels: dict[str, str] = LABELS
     sources: dict[str, str] = {
-        "Tela 0.6.3 · 量化/采样/稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#benchmarks",
+        "Tela 0.6.4 · 量化/采样/稀疏注意力": "https://github.com/sfumato-ai/tela/blob/v0.6.4/README.md#benchmarks",
         "Ideogram 4.6 dev (9.3B INT8)": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
-        "Ostris 2D Image VAE (免 Token)": "https://huggingface.co/ostris/ostris_h3_image_vae",
         "Qwen-Image 2.1 Turbo (SDNQ 4-bit · 文生+多图编辑)": "https://huggingface.co/SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit-dynamic-hadamard256",
         "FLUX 3 Image Klein (SDNQ 4-bit · 6.2G 文生+多图编辑)": "https://huggingface.co/OzzyGT/Flux_3_Image_Klein_sdnq_dynamic_4bit",
         "Krea-2-Turbo (SDNQ 4-bit · 10.2G 8 步写实文生图)": "https://huggingface.co/OzzyGT/Krea_2_Turbo_sdnq_dynamic_4bit",
@@ -629,7 +566,7 @@ class RecipeCatalog(BaseModel):
         "Singularity V3 (电影动感 Ref2VA)": "https://huggingface.co/DataifyResearch/Minimax-h3_Singularity_V3",
         "Viggle Remake INT4 (角色换人/编辑)": "https://huggingface.co/sfumato-ai/Viggle-Remake-INT4",
         "Pika Flex Ref2VA (6 步)": "https://huggingface.co/Comfy-Org/MiniMax-H3",
-        "Spectral 叠加 Spark": "https://github.com/sfumato-ai/tela/blob/v0.6.3/README.md#spectral-tracing---spectral",
+        "Spectral 叠加 Spark": "https://github.com/sfumato-ai/tela/blob/v0.6.4/README.md#spectral-tracing---spectral",
         "RelayVSR ×2 / ×4": "https://huggingface.co/Comfy-Org/RelayVSR",
         "SeedVR2 3B / 7B Sharp ×2": "https://huggingface.co/Comfy-Org/SeedVR2",
         "RIFE 4.25 Lite ONNX (2× 插帧)": "https://huggingface.co/t9749/rife-4.25-lite-onnx",

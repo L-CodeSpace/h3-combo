@@ -128,13 +128,16 @@ def _resolve_batch_prompts(
     response_model=list[JobProgressSnapshot],
     status_code=status.HTTP_202_ACCEPTED,
     operation_id="submitTelaImages",
-    summary="提交 Tela 图片生成 / Ideogram 4.6 多图编辑任务（支持 1～10 张批量）",
+    summary=(
+        "提交图像生成与编辑任务"
+        "（FLUX 3 Klein / Qwen-Image 2.1 / Krea-2-Turbo / Ideogram 4.6，支持 1～10 张批量）"
+    ),
     tags=["任务提交"],
 )
 def submit_tela_images(
     body: TelaImageRequest, container: ContainerDep, identity: ClientIdentityDep
 ) -> list[JobProgressSnapshot]:
-    """按同一配方提交 1～10 张独立 PNG（支持 MiniMax H3-Image 与 Ideogram 4.6 dev）。
+    """按同一配方提交 1～10 张独立 PNG（FLUX 3 / Qwen 2.1 / Krea 2 / Ideogram 4.6）。
 
     - 支持 Dynamic Prompts（默认开启）：批内每张图独立展开不同组合，`prompt_preview` 显示展开文本，
       `params_summary.dynamic_prompt_template` 保留原模板。
@@ -174,12 +177,7 @@ def submit_tela_images(
     noise_list = body.noise_batch(body.count)
     expanded_prompts, dynamic_meta = _resolve_batch_prompts(body, noise_list)
 
-    if is_diffusers:
-        feature_id = FeatureId.IMAGE_DIFFUSERS
-    elif is_ideogram:
-        feature_id = FeatureId.IMAGE_IDEOGRAM
-    else:
-        feature_id = FeatureId.IMAGE_T2I
+    feature_id = FeatureId.IMAGE_IDEOGRAM if is_ideogram else FeatureId.IMAGE_DIFFUSERS
     with model_admission(container):
         try:
             return [

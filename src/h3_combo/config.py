@@ -302,7 +302,7 @@ def _classify_tier(
     device_name: str, total_vram_gb: float, sm_major: int, sm_minor: int
 ) -> tuple[HardwareTier, tuple[str, ...]]:
     name_upper = device_name.upper()
-    default_recs = ("video_tela", "image_ideogram", "image_t2i")
+    default_recs = ("video_tela", "image_diffusers", "image_ideogram")
     if "H100" in name_upper or "H200" in name_upper or "B200" in name_upper or sm_major >= 9:
         return (HardwareTier.H100_80G, default_recs)
     if "A100" in name_upper and total_vram_gb >= 70.0:
@@ -345,7 +345,7 @@ def probe_hardware(settings: AppSettings) -> HardwareProfile:
             supports_fp8=True,
             cpu_count=cpu_count,
             hardware_tier=HardwareTier.MOCK_DEV,
-            recommended_features=("video_tela", "image_ideogram", "image_t2i"),
+            recommended_features=("video_tela", "image_diffusers", "image_ideogram"),
         )
 
     assert gpu_info is not None

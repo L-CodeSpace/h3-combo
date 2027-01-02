@@ -360,7 +360,7 @@ export type EngineMode = (("auto" | "cuda" | "mock") & string);
 /**
  * 纯 Tela 引擎支持的生成功能标识。
  */
-export type FeatureId = (("video_tela" | "video_diffusers" | "image_t2i" | "image_ideogram" | "image_diffusers") & string);
+export type FeatureId = (("video_tela" | "video_diffusers" | "image_ideogram" | "image_diffusers") & string);
 
 export type HTTPValidationError = {
   "detail"?: Array<ValidationError>;
@@ -434,14 +434,14 @@ export type HardwareProfile = {
 export type HardwareTier = (("L4_24G" | "A100_40G" | "A100_80G" | "H100_80G" | "CUSTOM_CUDA" | "MOCK_DEV") & string);
 
 export type ImageRecipe = {
-  "attention"?: (("dense" | "spark") & string);
-  "canvas"?: (("native" | "min-4mp") & string);
-  "cleanup"?: (("raw" | "flat") & string);
-  "decoder"?: (("h3-image-fp16" | "ostris-vae" | "flux2-vae" | "qwen21-vae" | "flux3-vae" | "krea2-vae") & string);
-  "encoder"?: (("text-w4a8" | "qwen3vl-8b-int8" | "qwen3vl-8b-sdnq4" | "qwen3vl-4b-sdnq4") & string);
-  "model"?: (("tela-image" | "tela-image-w4a8" | "ideogram-4.6" | "qwen-image-2.1-turbo" | "flux-3-klein" | "krea-2-turbo") & string);
+  "attention"?: ("dense" & string);
+  "canvas"?: ("native" & string);
+  "cleanup"?: ("raw" & string);
+  "decoder"?: (("flux2-vae" | "qwen21-vae" | "flux3-vae" | "krea2-vae") & string);
+  "encoder"?: (("qwen3vl-8b-int8" | "qwen3vl-8b-sdnq4" | "qwen3vl-4b-sdnq4") & string);
+  "model"?: (("ideogram-4.6" | "qwen-image-2.1-turbo" | "flux-3-klein" | "krea-2-turbo") & string);
   "snapback"?: (("on" | "off") & string);
-  "spectral"?: (("off" | "on") & string);
+  "spectral"?: ("off" & string);
   /**
    * @minimum 4.0
    * @maximum 50.0
@@ -1280,18 +1280,10 @@ export type RecipeCatalog = {
   "choices"?: Array<VideoRecipe>;
   "default_tela"?: VideoRecipe;
   "fast_tela"?: VideoRecipe;
-  "image_balanced"?: ImageRecipe;
-  "image_fast"?: ImageRecipe;
-  "image_fast_large"?: ImageRecipe;
-  "image_fast_large_pixels"?: number;
   "image_flux3_klein"?: ImageRecipe;
   "image_ideogram"?: ImageRecipe;
-  "image_int4_balanced"?: ImageRecipe;
-  "image_int4_quality"?: ImageRecipe;
   "image_krea2_turbo"?: ImageRecipe;
-  "image_quality"?: ImageRecipe;
   "image_qwen_image_21_turbo"?: ImageRecipe;
-  "image_spark_min_pixels"?: number;
   "labels"?: {
   [key: string]: string;
 };
@@ -1474,7 +1466,7 @@ export type SystemStatusResponse = {
  */
 export type TelaImageRequest = {
   /**
-   * 可选（H3-Image / Ideogram 4.6）：局部重绘或图生图底图 asset_id（--canvas）。
+   * 可选（Ideogram 4.6）：局部重绘或图生图底图 asset_id（--canvas）。
    */
   "canvas_asset_id"?: (string | null);
   /**
@@ -1502,11 +1494,11 @@ export type TelaImageRequest = {
   "facefix"?: boolean;
   /**
    * @minimum 256.0
-   * @maximum 4736.0
+   * @maximum 4096.0
    */
   "height"?: number;
   /**
-   * 可选（H3-Image / Ideogram 4.6）：黑白/灰度重绘遮罩 asset_id（白=重绘，黑=保留，需配合 canvas_asset_id）。
+   * 可选（Ideogram 4.6）：黑白/灰度重绘遮罩 asset_id（白=重绘，黑=保留，需配合 canvas_asset_id）。
    */
   "mask_asset_id"?: (string | null);
   /**
@@ -1539,7 +1531,7 @@ export type TelaImageRequest = {
   "prompt": string;
   "recipe"?: (ImageRecipe | null);
   /**
-   * 参考图片 asset_id：MiniMax H3-Image / Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张（H3-Image 用 <Picture 1..8>）；Ideogram 4.6 支持 1～4 张（--snapback）。
+   * 参考图片 asset_id：Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张；Ideogram 4.6 支持 1～4 张（--snapback）。
    * @maxItems 8
    */
   "reference_asset_ids"?: Array<string>;
@@ -1562,7 +1554,7 @@ export type TelaImageRequest = {
   "variation_strength"?: number;
   /**
    * @minimum 256.0
-   * @maximum 4736.0
+   * @maximum 4096.0
    */
   "width"?: number;
 };
@@ -1761,7 +1753,7 @@ export type TelaVideoRequest = {
  * 单个 Tela 权重包的本地缓存状态。
  */
 export type TelaWeightBundleStatus = {
-  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ostris_image_vae" | "flux3_klein" | "qwen_image_21_turbo" | "krea2_turbo" | "wan22_i2v_a14b" | "wan22_t2v_a14b" | "wan22_lightning_lora" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
+  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "flux3_klein" | "qwen_image_21_turbo" | "krea2_turbo" | "wan22_i2v_a14b" | "wan22_t2v_a14b" | "wan22_lightning_lora" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
   "cached_files": number;
   "cached_gib": number;
   "category": (("video" | "image") & string);
@@ -1778,7 +1770,7 @@ export type TelaWeightBundleStatus = {
  * 发起指定 Tela 权重包的后台预下载。
  */
 export type TelaWeightPrefetchRequest = {
-  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "h3_image" | "h3_image_int4" | "ostris_image_vae" | "flux3_klein" | "qwen_image_21_turbo" | "krea2_turbo" | "wan22_i2v_a14b" | "wan22_t2v_a14b" | "wan22_lightning_lora" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
+  "bundle_id": (("pih3_vae" | "pih3_int4" | "ref2va" | "ref2va_int4" | "ref2va_singularity_v3" | "viggle_remake_int4" | "pih3_dwd" | "flux3_klein" | "qwen_image_21_turbo" | "krea2_turbo" | "wan22_i2v_a14b" | "wan22_t2v_a14b" | "wan22_lightning_lora" | "ideogram_46" | "upscaler_seedvr2_3b" | "upscaler_seedvr2_7b" | "upscaler_relayvsr_x4" | "matting_ben2" | "matting_birefnet" | "rife_v425") & string);
 };
 
 /**

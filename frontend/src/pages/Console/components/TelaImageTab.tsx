@@ -12,7 +12,6 @@ import {
   Sparkles,
   Wand2,
   X,
-  Zap,
 } from "lucide-react";
 import {
   useEffect,
@@ -33,7 +32,6 @@ import {
   IDEOGRAM_DIMENSION_STEP,
   IDEOGRAM_DIM_MAX,
   IDEOGRAM_RESOLUTION_OPTIONS,
-  IMAGE_DIM_MAX,
   inferImageQualityPreset,
   snapToStep,
 } from "../constants";
@@ -86,15 +84,13 @@ import {
 } from "./WorkbenchPrimitives";
 
 export type ImageModelFamily =
-  | "tela-image"
-  | "ideogram-4.6"
-  | "qwen-image-2.1-turbo"
   | "flux-3-klein"
-  | "krea-2-turbo";
+  | "qwen-image-2.1-turbo"
+  | "krea-2-turbo"
+  | "ideogram-4.6";
 
 export interface TelaImageDraft extends NoiseDraft {
   modelFamily: ImageModelFamily;
-  imageQuant: "int8" | "int4";
   prompt: string;
   dynamicPrompts: boolean;
   dynamicPromptMode: DynamicPromptMode;
@@ -102,8 +98,6 @@ export interface TelaImageDraft extends NoiseDraft {
   height: number;
   count: number;
   steps: number | null;
-  mode: "fast" | "balanced" | "quality" | "custom";
-  custom?: ImageRecipe;
   snapback: boolean;
   matchRefSize: boolean;
   removeBackground: boolean;
@@ -137,13 +131,6 @@ interface Props extends TelaControls {
   openMaskEditorSeq?: number;
 }
 
-const H3_MODES = [
-  ["quality", "高质量"],
-  ["balanced", "均衡"],
-  ["fast", "极速"],
-  ["custom", "自定义"],
-] as const;
-
 export function TelaImageTab({
   draft,
   onChange,
@@ -175,12 +162,10 @@ export function TelaImageTab({
   const ideogramInputId = useId();
   const {
     modelFamily,
-    imageQuant,
     width,
     height,
     count,
     steps,
-    mode,
     snapback,
     matchRefSize,
     removeBackground,
@@ -237,15 +222,14 @@ export function TelaImageTab({
       }
     };
   }, [refPreviews]);
-  const isH3Image = modelFamily === "tela-image";
   const isIdeogram = modelFamily === "ideogram-4.6";
   const isQwen21 = modelFamily === "qwen-image-2.1-turbo";
   const isFlux3 = modelFamily === "flux-3-klein";
   const isKrea2 = modelFamily === "krea-2-turbo";
   const isDiffusers = isQwen21 || isFlux3 || isKrea2;
   const supportsRefEditing = !isKrea2;
-  const supportsInpaint = isH3Image || isIdeogram;
-  const usesPictureTags = isH3Image || isIdeogram;
+  const supportsInpaint = isIdeogram;
+  const usesPictureTags = isIdeogram;
   const maxRefCount = isIdeogram ? 4 : 8;
   const formatRefTag = (idx: number): string => {
     if (usesPictureTags) return `<Picture ${idx + 1}>`;
@@ -260,14 +244,6 @@ export function TelaImageTab({
   const effectiveNativeRgba = isQwen21 && nativeRgba;
   const transparentEnabled = removeBackground || effectiveNativeRgba;
   const queue = system?.queue;
-  const pixels = width * height;
-  const canSpark = Boolean(
-    catalog && pixels >= (catalog.image_spark_min_pixels ?? 0)
-  );
-  const fast =
-    catalog && pixels >= (catalog.image_fast_large_pixels ?? 0)
-      ? catalog.image_fast_large
-      : catalog?.image_fast;
 
   let recipe: ImageRecipe | undefined;
   if (isIdeogram) {
@@ -279,33 +255,10 @@ export function TelaImageTab({
       : undefined;
   } else if (isQwen21) {
     recipe = catalog?.image_qwen_image_21_turbo;
-  } else if (isFlux3) {
-    recipe = catalog?.image_flux3_klein;
   } else if (isKrea2) {
     recipe = catalog?.image_krea2_turbo;
   } else {
-    const baseFast = fast;
-    const targetModel = imageQuant === "int4" ? "tela-image-w4a8" : "tela-image";
-    if (mode === "quality") {
-      recipe =
-        imageQuant === "int4" && catalog?.image_int4_quality
-          ? catalog.image_int4_quality
-          : catalog?.image_quality;
-    } else if (mode === "balanced") {
-      recipe =
-        imageQuant === "int4" && catalog?.image_int4_balanced
-          ? catalog.image_int4_balanced
-          : catalog?.image_balanced;
-    } else if (mode === "custom") {
-      const baseCustom = draft.custom ?? baseFast;
-      recipe = baseCustom ? { ...baseCustom, model: targetModel } : undefined;
-    } else {
-      recipe = baseFast ? { ...baseFast, model: targetModel } : undefined;
-    }
-    // 局部重绘/图生图模式下自动关闭 spectral 与 min-4mp 缩放，确保像素严格对齐底图
-    if (recipe && canvasFile) {
-      recipe = { ...recipe, spectral: "off", canvas: "native" };
-    }
+    recipe = catalog?.image_flux3_klein;
   }
 
   const prompt = draft.prompt.trim();
@@ -315,9 +268,7 @@ export function TelaImageTab({
   const defaultDiffusersSteps = isFlux3 ? 16 : 8;
   const effectiveSteps = isIdeogram
     ? (steps ?? 12)
-    : isDiffusers
-      ? (steps ?? defaultDiffusersSteps)
-      : 6;
+    : (steps ?? defaultDiffusersSteps);
 
   let problem = "";
   if (!recipe || !catalog) {
@@ -341,7 +292,7 @@ export function TelaImageTab({
     if (!problem) {
       problem = noiseProblem(draft, system?.hardware, count, false);
     }
-  } else if (isDiffusers) {
+  } else {
     const label = isQwen21
       ? "Qwen-Image 2.1"
       : isKrea2
@@ -358,42 +309,20 @@ export function TelaImageTab({
     if (!problem) {
       problem = noiseProblem(draft, system?.hardware, count, false);
     }
-  } else {
-    if (pixels > 3552 * 4736) {
-      problem = "MiniMax H3-Image 最大支持 16.82 MP，请缩小尺寸";
-    } else if (width % 32 !== 0 || height % 32 !== 0) {
-      problem = "MiniMax H3-Image 宽高必须为 32 的倍数";
-    } else if (recipe.attention === "spark" && !canSpark) {
-      problem = "当前尺寸不满足 Spark 最低块数，请选择 Dense 或增大尺寸";
-    } else {
-      problem = noiseProblem(draft, system?.hardware, count, true);
-    }
   }
 
   function switchFamily(nextFamily: ImageModelFamily) {
     if (nextFamily === modelFamily) return;
     const nextIsQwen = nextFamily === "qwen-image-2.1-turbo";
-    const nextIsFlux = nextFamily === "flux-3-klein";
-    const nextIsKrea2 = nextFamily === "krea-2-turbo";
-    const nextIsDiffusers = nextIsQwen || nextIsFlux || nextIsKrea2;
-    const nextStep =
-      nextFamily === "ideogram-4.6" || nextIsFlux || nextIsKrea2
-        ? IDEOGRAM_DIMENSION_STEP
-        : DIMENSION_STEP;
-    const nextMin = nextIsDiffusers ? 512 : 256;
-    const nextMax =
-      nextFamily === "ideogram-4.6"
-        ? IDEOGRAM_DIM_MAX
-        : nextIsDiffusers
-          ? 2048
-          : IMAGE_DIM_MAX;
+    const nextIsIdeogram = nextFamily === "ideogram-4.6";
+    const nextStep = nextIsQwen ? DIMENSION_STEP : IDEOGRAM_DIMENSION_STEP;
+    const nextMin = nextIsIdeogram ? 256 : 512;
+    const nextMax = nextIsIdeogram ? IDEOGRAM_DIM_MAX : 2048;
     const nextW = snapToStep(width, nextStep, nextMin, nextMax);
     const nextH = snapToStep(height, nextStep, nextMin, nextMax);
     const nextStrength =
-      nextFamily !== "tela-image" && draft.strength > 0 && draft.strength < 100
-        ? 0
-        : draft.strength;
-    const nextMaxRefs = nextFamily === "ideogram-4.6" ? 4 : 8;
+      draft.strength > 0 && draft.strength < 100 ? 0 : draft.strength;
+    const nextMaxRefs = nextIsIdeogram ? 4 : 8;
     const nextNativeRgba = nextIsQwen ? draft.nativeRgba : false;
     const nextRemoveBg =
       !nextIsQwen && draft.nativeRgba ? true : draft.removeBackground;
@@ -406,10 +335,9 @@ export function TelaImageTab({
       strength: nextStrength,
       nativeRgba: nextNativeRgba,
       removeBackground: nextRemoveBg,
-      refFiles:
-        nextFamily === "ideogram-4.6"
-          ? draft.refFiles.slice(0, nextMaxRefs)
-          : draft.refFiles,
+      refFiles: nextIsIdeogram
+        ? draft.refFiles.slice(0, nextMaxRefs)
+        : draft.refFiles,
     });
   }
 
@@ -602,113 +530,19 @@ export function TelaImageTab({
     }
   }
 
-  function applyImageDraftMode() {
-    const aspect = width > 0 && height > 0 ? width / height : 1;
-    const targetArea = 768 * 768;
-    const dw = snapToStep(
-      Math.sqrt(targetArea * aspect),
-      DIMENSION_STEP,
-      512,
-      1024
-    );
-    const dh = snapToStep(
-      Math.sqrt(targetArea / aspect),
-      DIMENSION_STEP,
-      512,
-      1024
-    );
-    const nextCount = count < 4 ? 4 : count;
-    onChange({
-      ...draft,
-      modelFamily: "tela-image",
-      mode: "balanced",
-      width: dw,
-      height: dh,
-      count: nextCount,
-      steps: null,
-    });
-    toast.success(`已切换草图快筛（${dw}×${dh} · 原分辨率 ~4s/张）`, {
-      description: "选好满意构图后，可在作品卡片一键同 Seed「2K / 4K 精绘」",
-    });
-  }
-
-  function h3OptionRow<
-    K extends "attention" | "spectral" | "decoder" | "canvas" | "cleanup",
-  >(key: K, title: string, values: ReadonlyArray<ImageRecipe[K]>) {
-    if (
-      !recipe ||
-      !catalog ||
-      recipe.model === "ideogram-4.6" ||
-      recipe.model === "qwen-image-2.1-turbo" ||
-      recipe.model === "flux-3-klein" ||
-      recipe.model === "krea-2-turbo"
-    )
-      return null;
-    const currentRecipe = recipe;
-    return (
-      <div className="flex items-start gap-2">
-        <span className="w-16 shrink-0 pt-1 text-xs text-muted-foreground">
-          {title}
-        </span>
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-          {values.map((value) => (
-            <Button
-              key={String(value)}
-              type="button"
-              size="xs"
-              variant={currentRecipe[key] === value ? "default" : "outline"}
-              aria-pressed={currentRecipe[key] === value}
-              disabled={value === "spark" && !canSpark}
-              onClick={() =>
-                onChange({
-                  ...draft,
-                  custom: { ...currentRecipe, [key]: value },
-                })
-              }
-            >
-              {catalog.labels?.[String(value)] ?? String(value)}
-            </Button>
-          ))}
-        </div>
-      </div>
-    );
-  }
-
   return (
     <TabsContent value="image_tela" onPaste={handleTabPaste}>
       <fieldset
         disabled={busy}
         className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1.22fr)_minmax(320px,0.78fr)]"
       >
-        {/* 左侧：4 大全能生图+编辑模型切换 + 配方 / 多图参考 / 遮罩重绘 + 提示词 */}
+        {/* 左侧：4 大生图/编辑模型 2×2 切换 + 多图参考 / 遮罩重绘 + 提示词 */}
         <div className="min-w-0 space-y-4">
           <div
             className="grid gap-2 sm:grid-cols-2"
             role="radiogroup"
             aria-label="图像模型选择"
           >
-            <button
-              type="button"
-              role="radio"
-              aria-checked={modelFamily === "tela-image"}
-              onClick={() => switchFamily("tela-image")}
-              className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition-colors ${
-                modelFamily === "tela-image"
-                  ? "border-primary bg-primary/8 ring-1 ring-primary/30"
-                  : "border-border bg-muted/20 hover:bg-muted/40"
-              }`}
-            >
-              <div className="flex w-full items-center justify-between gap-2">
-                <span className="text-sm font-semibold">MiniMax H3-Image</span>
-                <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                  免 Token · 6 步 · 全能
-                </span>
-              </div>
-              <span className="text-[11px] text-muted-foreground">
-                16.82 MP 极速直出 · 1–8 图融合 · 涂抹遮罩重绘 &amp; FaceFix · INT4 11G 秒切
-              </span>
-            </button>
-
             <button
               type="button"
               role="radio"
@@ -813,123 +647,6 @@ export function TelaImageTab({
                       : "SamuelTallet/Qwen-Image-2.1-Turbo-SDNQ-4bit（免 HF_TOKEN · 10.74 GiB · 64ch RGBA VAE）；支持原生透明 PNG 直出与透明参考图编辑，多图请用 <image1> / <image2>（单图直接自然语言描述）。"}
                 </p>
               </div>
-            </div>
-          )}
-
-          {!isDiffusers && !isIdeogram && (
-            <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <div
-                  className="inline-flex items-center rounded-lg border border-border/80 bg-background p-0.5"
-                  role="group"
-                  aria-label="H3-Image 主干精度"
-                >
-                  <button
-                    type="button"
-                    aria-pressed={imageQuant === "int8"}
-                    onClick={() =>
-                      onChange({
-                        ...draft,
-                        imageQuant: "int8",
-                        custom: draft.custom
-                          ? { ...draft.custom, model: "tela-image" }
-                          : draft.custom,
-                      })
-                    }
-                    className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
-                      imageQuant === "int8"
-                        ? "bg-primary text-primary-foreground"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    INT8 原版 (19.5G)
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={imageQuant === "int4"}
-                    onClick={() =>
-                      onChange({
-                        ...draft,
-                        imageQuant: "int4",
-                        custom: draft.custom
-                          ? { ...draft.custom, model: "tela-image-w4a8" }
-                          : draft.custom,
-                      })
-                    }
-                    title="10.97 GiB W4A8 轻量主干：53 GB 内存可同时热停泊 3 套 INT4 模型秒切"
-                    className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
-                      imageQuant === "int4"
-                        ? "bg-primary text-primary-foreground"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    INT4 轻量秒切 (11G)
-                  </button>
-                </div>
-                {H3_MODES.map(([id, label]) => (
-                  <Button
-                    key={id}
-                    type="button"
-                    size="sm"
-                    aria-pressed={mode === id}
-                    variant={mode === id ? "default" : "outline"}
-                    onClick={() =>
-                      onChange({
-                        ...draft,
-                        mode: id,
-                        custom:
-                          id === "custom" ? (draft.custom ?? recipe) : draft.custom,
-                      })
-                    }
-                  >
-                    {label}
-                  </Button>
-                ))}
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={applyImageDraftMode}
-                  title="切换为 ~768px native 原分辨率 4 连抽（约 4s/张），选好构图后再一键 2K/4K 精绘"
-                  className="ml-auto gap-1 border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300"
-                >
-                  <Zap className="size-3.5" />
-                  <span>草图快筛</span>
-                </Button>
-              </div>
-              {mode === "custom" ? (
-                <div className="space-y-2">
-                  {h3OptionRow("attention", "注意力", ["dense", "spark"])}
-                  {h3OptionRow("spectral", "空间调度", ["off", "on"])}
-                  {h3OptionRow("decoder", "图像解码", [
-                    "h3-image-fp16",
-                    "ostris-vae",
-                  ])}
-                  {h3OptionRow("canvas", "生成尺寸", ["native", "min-4mp"])}
-                  {h3OptionRow("cleanup", "图像降噪", ["raw", "flat"])}
-                  {!canSpark && (
-                    <p className="text-xs text-muted-foreground">
-                      当前尺寸不足 17 个稀疏块，建议使用 Dense。
-                    </p>
-                  )}
-                </div>
-              ) : (
-                recipe &&
-                catalog && (
-                  <p className="text-xs text-muted-foreground">
-                    {[recipe.encoder, recipe.attention, recipe.spectral]
-                      .filter((k): k is NonNullable<typeof k> => Boolean(k))
-                      .map((k) => catalog.labels?.[k] ?? k)
-                      .join(" · ")}
-                    {mode === "fast"
-                      ? " · 按尺寸选用加速组合"
-                      : recipe.canvas
-                        ? " · " + (catalog.labels?.[recipe.canvas] ?? recipe.canvas)
-                        : ""}
-                    {recipe.cleanup === "flat" && " · 平坦区降噪"}
-                  </p>
-                )
-              )}
             </div>
           )}
 
@@ -1392,16 +1109,18 @@ export function TelaImageTab({
               <span className="flex items-center gap-1.5">
                 <Paintbrush className="size-3.5 text-primary/80" />
                 <span>
-                  当前模型采用无遮罩自然语言局部编辑；如需画笔涂抹遮罩与 FaceFix 精修，可切换 H3-Image。
+                  {isKrea2
+                    ? "Krea-2-Turbo (Diffusers 版) 当前仅支持文生图；如需画笔涂抹遮罩与 FaceFix 精修，可切换 Ideogram 4.6。"
+                    : "当前模型采用无遮罩自然语言局部编辑；如需画笔涂抹遮罩与 FaceFix 精修，可切换 Ideogram 4.6。"}
                 </span>
               </span>
               <Button
                 type="button"
                 size="xs"
                 variant="outline"
-                onClick={() => switchFamily("tela-image")}
+                onClick={() => switchFamily("ideogram-4.6")}
               >
-                切换 H3-Image 涂抹重绘
+                切换 Ideogram 4.6 涂抹重绘
               </Button>
             </div>
           )}
@@ -1490,23 +1209,10 @@ export function TelaImageTab({
             mode="image"
             width={width}
             height={height}
-            step={
-              isIdeogram || isFlux3 || isKrea2
-                ? IDEOGRAM_DIMENSION_STEP
-                : DIMENSION_STEP
-            }
-            maxDimOverride={
-              isIdeogram
-                ? IDEOGRAM_DIM_MAX
-                : isDiffusers
-                  ? 2048
-                  : IMAGE_DIM_MAX
-            }
-            presetsOverride={
-              isIdeogram || isDiffusers
-                ? IDEOGRAM_RESOLUTION_OPTIONS
-                : undefined
-            }
+            step={isQwen21 ? DIMENSION_STEP : IDEOGRAM_DIMENSION_STEP}
+            minDimOverride={isIdeogram ? 256 : 512}
+            maxDimOverride={isIdeogram ? IDEOGRAM_DIM_MAX : 2048}
+            presetsOverride={IDEOGRAM_RESOLUTION_OPTIONS}
             disabled={(supportsRefEditing && matchRefSize && hasRefs) || hasCanvas}
             disabledHint={
               hasCanvas
@@ -1656,7 +1362,7 @@ export function TelaImageTab({
             <TelaNoise
               value={draft}
               count={count}
-              slerpSupported={!isIdeogram && !isDiffusers}
+              slerpSupported={false}
               onChange={(patch) => onChange({ ...draft, ...patch })}
             />
           </AdvancedParamsCollapsible>

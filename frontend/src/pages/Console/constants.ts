@@ -8,11 +8,10 @@ import type {
 export const DIMENSION_STEP = 32;
 export const IDEOGRAM_DIMENSION_STEP = 16;
 export const IMAGE_DIM_MIN = 256;
-export const IMAGE_DIM_MAX = 4736;
+export const IMAGE_DIM_MAX = 4096;
 export const IDEOGRAM_DIM_MAX = 4096;
 export const VIDEO_DIM_MIN = 256;
 export const VIDEO_DIM_MAX = 1920;
-export const IMAGE_NATIVE_MAX_PIXELS = 16_820_000;
 
 export const VIDEO_RESOLUTION_OPTIONS: ReadonlyArray<{
   value: string;
@@ -38,7 +37,6 @@ export const IMAGE_RESOLUTION_OPTIONS: ReadonlyArray<{
   { value: "1536x640", label: "1536×640 (21:9)" },
   { value: "2048x2048", label: "2048×2048 (1:1 · 2K)" },
   { value: "2560x1440", label: "2560×1440 (16:9 · 2K)" },
-  { value: "3552x4736", label: "3552×4736 (3:4 · 4K)" },
   { value: "4096x4096", label: "4096×4096 (1:1 · 4K)" },
 ];
 
@@ -102,9 +100,8 @@ export const IMAGE_ASPECT_SHORTCUTS: ReadonlyArray<{
 export const FEATURE_CREATOR_LABELS: Record<string, string> = {
   video_tela: "Tela 视频 · π-H3 1.5",
   video_diffusers: "Wan 2.2 A14B 视频",
-  image_t2i: "Tela H3-Image",
   image_ideogram: "Ideogram 4.6 dev",
-  image_diffusers: "Diffusers 扩展生图",
+  image_diffusers: "Diffusers 轻量生图",
 };
 
 export const ACTIVITY_PHASE_LABELS: Record<ActivityPhase, string> = {

@@ -17,8 +17,6 @@ from h3_combo.benchmark_recipes import (
     FAST_TELA,
     FLUX3_KLEIN_DEFAULT,
     IDEOGRAM_DEFAULT,
-    IMAGE_INT4_QUALITY,
-    IMAGE_QUALITY,
     KREA2_TURBO_DEFAULT,
     QUALITY_INT4_TELA,
     QUALITY_TELA,
@@ -70,36 +68,6 @@ class ModelRegistryEntry:
 
 
 MODEL_REGISTRY: tuple[ModelRegistryEntry, ...] = (
-    ModelRegistryEntry(
-        slot_id="h3_image",
-        name="MiniMax H3-Image",
-        short_label="H3-Image",
-        category="image",
-        tab="image_tela",
-        video_mode=None,
-        engine="tela",
-        recipe=IMAGE_QUALITY,
-        bundle_id="h3_image",
-        description="H3-Image INT8 全能生图/融合/局部重绘（最高 16.82 MP）",
-        approx_disk_gib=21.0,
-        estimated_vram_gib=20.0,
-        estimated_ram_gib=21.0,
-    ),
-    ModelRegistryEntry(
-        slot_id="h3_image_int4",
-        name="MiniMax H3-Image · INT4 轻量",
-        short_label="H3-Image INT4",
-        category="image",
-        tab="image_tela",
-        video_mode=None,
-        engine="tela",
-        recipe=IMAGE_INT4_QUALITY,
-        bundle_id="h3_image_int4",
-        description="H3-Image W4A8 轻量秒切主干（10.97 GiB，支持 1–8 图参考与遮罩重绘）",
-        approx_disk_gib=11.0,
-        estimated_vram_gib=13.1,
-        estimated_ram_gib=12.5,
-    ),
     ModelRegistryEntry(
         slot_id="ideogram_46",
         name="Ideogram 4.6 dev",
@@ -344,7 +312,7 @@ def slot_id_for_recipe(recipe: Recipe) -> str:
     """将任意图像或视频配方归一化到 `MODEL_REGISTRY` 中的唯一槽位 ID。"""
     if isinstance(recipe, ImageRecipe):
         hit = MODEL_REGISTRY_BY_MODEL_ID.get(recipe.model)
-        return hit.slot_id if hit is not None else "h3_image"
+        return hit.slot_id if hit is not None else "flux3_klein"
     if recipe.model == "wan2.2-i2v-a14b":
         return "wan22_i2v_a14b"
     if recipe.model == "wan2.2-t2v-a14b":

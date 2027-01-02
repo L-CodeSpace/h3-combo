@@ -8,9 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from h3_combo.benchmark_recipes import (
     ALL_VIDEO_SUPPORTED,
+    DEFAULT_IMAGE_RECIPE,
     DEFAULT_TELA,
-    IMAGE_QUALITY,
-    IMAGE_SPARK_MIN_PIXELS,
     REF2VA_DEFAULT,
     REF2VA_SUPPORTED,
     SUPPORTED,
@@ -80,9 +79,6 @@ TelaWeightBundleId = Literal[
     "ref2va_singularity_v3",
     "viggle_remake_int4",
     "pih3_dwd",
-    "h3_image",
-    "h3_image_int4",
-    "ostris_image_vae",
     "flux3_klein",
     "qwen_image_21_turbo",
     "krea2_turbo",
@@ -224,16 +220,16 @@ class TelaImageRequest(TelaNoise):
         default="random",
         description=_DYNAMIC_PROMPT_MODE_DOC,
     )
-    width: int = Field(default=1024, ge=256, le=4736, strict=True)
-    height: int = Field(default=1024, ge=256, le=4736, strict=True)
+    width: int = Field(default=1024, ge=256, le=4096, strict=True)
+    height: int = Field(default=1024, ge=256, le=4096, strict=True)
     count: int = Field(default=1, ge=1, le=10, strict=True)
     steps: int | None = Field(default=None, ge=4, le=50, strict=True)
     reference_asset_ids: tuple[str, ...] = Field(
         default=(),
         max_length=8,
         description=(
-            "参考图片 asset_id：MiniMax H3-Image / Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张"
-            "（H3-Image 用 <Picture 1..8>）；Ideogram 4.6 支持 1～4 张（--snapback）。"
+            "参考图片 asset_id：Qwen-Image 2.1 / FLUX 3 Klein 支持 1～8 张；"
+            "Ideogram 4.6 支持 1～4 张（--snapback）。"
         ),
     )
     match_ref_size: bool = Field(
@@ -245,12 +241,12 @@ class TelaImageRequest(TelaNoise):
     )
     canvas_asset_id: str | None = Field(
         default=None,
-        description="可选（H3-Image / Ideogram 4.6）：局部重绘或图生图底图 asset_id（--canvas）。",
+        description="可选（Ideogram 4.6）：局部重绘或图生图底图 asset_id（--canvas）。",
     )
     mask_asset_id: str | None = Field(
         default=None,
         description=(
-            "可选（H3-Image / Ideogram 4.6）：黑白/灰度重绘遮罩 asset_id（白=重绘，黑=保留，"
+            "可选（Ideogram 4.6）：黑白/灰度重绘遮罩 asset_id（白=重绘，黑=保留，"
             "需配合 canvas_asset_id）。"
         ),
     )
@@ -296,7 +292,7 @@ class TelaImageRequest(TelaNoise):
 
     @property
     def resolved_recipe(self) -> ImageRecipe:
-        return self.recipe or IMAGE_QUALITY
+        return self.recipe or DEFAULT_IMAGE_RECIPE
 
     @property
     def resolved_steps(self) -> int:
@@ -381,28 +377,7 @@ class TelaImageRequest(TelaNoise):
                     raise ValueError(f"{label} 宽高必须为 {dim_step} 的倍数")
             return self
 
-        # MiniMax H3-Image (INT8 / INT4 W4A8)：支持 0~8 张 <Picture 1..8> 与 canvas/mask/facefix
-        if self.native_rgba:
-            raise ValueError(
-                "原生 RGBA 透明直出仅支持 Qwen-Image 2.1；H3-Image 请使用 remove_background"
-            )
-        if self.match_ref_size:
-            raise ValueError("跟随首图尺寸仅适用于 Ideogram 4.6 / Qwen-Image 2.1 / FLUX 3 Klein")
-        if (self.mask_asset_id or self.denoise < 1.0) and not self.canvas_asset_id:
-            raise ValueError("使用遮罩或去噪强度 < 1.0 时必须提供底图 canvas_asset_id")
-        if self.facefix and not (self.canvas_asset_id and self.mask_asset_id):
-            raise ValueError("开启 FaceFix 必须同时提供底图 canvas_asset_id 与遮罩 mask_asset_id")
-        if self.steps is not None and self.steps != 6:
-            raise ValueError("MiniMax H3-Image 固定使用 6 步 PDD 调度")
-        if not self.canvas_asset_id:
-            if self.width % 32 != 0 or self.height % 32 != 0:
-                raise ValueError("MiniMax H3-Image 宽高必须为 32 的倍数")
-            pixels = self.width * self.height
-            if pixels > 3552 * 4736:
-                raise ValueError("Tela H3-Image 最大支持 16.82 MP")
-            if pixels < IMAGE_SPARK_MIN_PIXELS and recipe.attention == "spark":
-                raise ValueError("图像不足 17 个稀疏块，请使用 Dense 或增大尺寸")
-        return self
+        raise ValueError(f"不支持的图像模型：{recipe.model}")
 
 
 class TelaVideoRequest(TelaNoise):

@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowLeftRight } from "lucide-react";
+import { ArrowLeftRight } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -20,7 +20,6 @@ import {
   IMAGE_ASPECT_SHORTCUTS,
   IMAGE_DIM_MAX,
   IMAGE_DIM_MIN,
-  IMAGE_NATIVE_MAX_PIXELS,
   IMAGE_RESOLUTION_OPTIONS,
   VIDEO_ASPECT_SHORTCUTS,
   VIDEO_DIM_MAX,
@@ -79,8 +78,6 @@ export function ResolutionControl({
   const totalPixels = width * height;
   const megaPixels = totalPixels / 1_000_000;
   const aspectRatio = formatAspectRatio(width, height);
-  const isOverNative4K =
-    mode === "image" && !disabled && totalPixels > IMAGE_NATIVE_MAX_PIXELS;
 
   const handlePresetChange = (val: string | null) => {
     if (disabled || !val || val === CUSTOM_SENTINEL) return;
@@ -205,15 +202,6 @@ export function ResolutionControl({
             unit="px"
             onChange={(nextH) => onChange(width, nextH)}
           />
-        </div>
-      )}
-
-      {isOverNative4K && (
-        <div className="flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
-          <AlertTriangle className="size-3.5 shrink-0" />
-          <span>
-            当前 {megaPixels.toFixed(2)} MP 超过 Tela H3-Image 上限（16.82 MP），请缩小尺寸
-          </span>
         </div>
       )}
     </div>

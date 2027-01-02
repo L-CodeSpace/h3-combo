@@ -58,11 +58,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "h3_generate_image",
         "description": (
-            "Submit 1..10 image generation/editing jobs across MiniMax H3-Image (INT8/INT4, "
-            "1..8 <Picture 1..8> refs, mask inpainting & FaceFix, optional Ostris 2D VAE), "
-            "FLUX 3 Klein (ungated 4-bit 6.2G, 1..8 ref edit), Qwen-Image 2.1 Turbo (ungated "
-            "4-bit 10.7G, 1..8 ref edit, native RGBA), Krea-2-Turbo (ungated 4-bit 10.2G, "
-            "8-step photorealistic T2I), and Ideogram 4.6 dev (gated, 1..4 refs + inpainting). "
+            "Submit 1..10 image generation/editing jobs across FLUX 3 Klein (default, ungated "
+            "4-bit 6.2G, 1..8 ref edit), Qwen-Image 2.1 Turbo (ungated 4-bit 10.7G, 1..8 ref "
+            "edit, native RGBA), Krea-2-Turbo (ungated 4-bit 10.2G, 8-step photorealistic T2I), "
+            "and Ideogram 4.6 dev (gated Tela INT8, 1..4 refs + mask inpainting & FaceFix). "
             "Supports Dynamic Prompts and optional ONNX RGBA transparent PNG cutout."
         ),
         "inputSchema": {
@@ -80,8 +79,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "model": {
                     "type": "string",
                     "enum": [
-                        "tela-image",
-                        "tela-image-w4a8",
                         "flux-3-klein",
                         "qwen-image-2.1-turbo",
                         "krea-2-turbo",
@@ -91,29 +88,24 @@ MCP_TOOLS: list[dict[str, Any]] = [
                         "Shorthand image model family (ignored if explicit 'recipe' is provided)."
                     ),
                 },
-                "decoder": {
-                    "type": "string",
-                    "enum": ["h3-image-fp16", "ostris-vae"],
-                    "description": "Optional H3-Image 2D VAE selector ('ostris-vae' recommended).",
-                },
                 "width": {
                     "type": "integer",
                     "minimum": 256,
-                    "maximum": 4736,
+                    "maximum": 4096,
                     "default": 1024,
                     "description": (
-                        "Output width in px (multiple of 32 for H3-Image, "
-                        "16 for Ideogram/Diffusers)."
+                        "Output width in px (multiple of 32 for Qwen-Image 2.1, "
+                        "16 for FLUX 3 / Krea-2 / Ideogram)."
                     ),
                 },
                 "height": {
                     "type": "integer",
                     "minimum": 256,
-                    "maximum": 4736,
+                    "maximum": 4096,
                     "default": 1024,
                     "description": (
-                        "Output height in px (multiple of 32 for H3-Image, "
-                        "16 for Ideogram/Diffusers)."
+                        "Output height in px (multiple of 32 for Qwen-Image 2.1, "
+                        "16 for FLUX 3 / Krea-2 / Ideogram)."
                     ),
                 },
                 "count": {
@@ -133,7 +125,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "minimum": 4,
                     "maximum": 50,
                     "description": (
-                        "Denoising steps (H3-Image fixed 6; Ideogram 4..24; FLUX 3/Qwen 2.1 4..50)."
+                        "Denoising steps (Ideogram 4..24; Krea-2 4..20; FLUX 3/Qwen 2.1 4..50)."
                     ),
                 },
                 "dynamic_prompts": {
@@ -185,9 +177,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "canvas_asset_id": {
                     "type": "string",
-                    "description": (
-                        "H3-Image / Ideogram 4.6 base canvas image asset ID for img2img/inpaint."
-                    ),
+                    "description": ("Ideogram 4.6 base canvas image asset ID for img2img/inpaint."),
                 },
                 "mask_asset_id": {
                     "type": "string",
@@ -596,7 +586,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "h3_models",
         "description": (
-            "List all 15 switchable image & video models sorted by VRAM -> RAM hot-park -> "
+            "List all 13 switchable image & video models sorted by VRAM -> RAM hot-park -> "
             "hybrid -> disk -> not_downloaded, with exact switch ETA."
         ),
         "inputSchema": {
@@ -857,16 +847,7 @@ class H3ComboMcpServer:
                 else None
             )
             if entry is not None and isinstance(entry.recipe, ImageRecipe):
-                recipe_dict = entry.recipe.model_dump()
-                if entry.recipe.model in ("tela-image", "tela-image-w4a8") and args.get(
-                    "decoder"
-                ) in ("h3-image-fp16", "ostris-vae"):
-                    recipe_dict["decoder"] = args["decoder"]
-                payload["recipe"] = recipe_dict
-            elif args.get("decoder") == "ostris-vae":
-                base = MODEL_REGISTRY_BY_MODEL_ID["tela-image"].recipe.model_dump()
-                base["decoder"] = "ostris-vae"
-                payload["recipe"] = base
+                payload["recipe"] = entry.recipe.model_dump()
         return self._request_json("POST", "/jobs/image/tela", json_body=payload)
 
     def _tool_generate_video(self, args: dict[str, Any]) -> Any:

@@ -150,8 +150,7 @@ export function WorkbenchCard({
   });
 
   const [telaImage, setTelaImage] = useState<TelaImageDraft>({
-    modelFamily: "tela-image",
-    imageQuant: "int8",
+    modelFamily: "flux-3-klein",
     prompt: "",
     dynamicPrompts: true,
     dynamicPromptMode: "random",
@@ -160,7 +159,6 @@ export function WorkbenchCard({
     height: 1024,
     count: 1,
     steps: null,
-    mode: "quality",
     snapback: true,
     matchRefSize: false,
     removeBackground: false,
@@ -504,7 +502,7 @@ export function WorkbenchCard({
         ...prev,
         refFiles: [...prev.refFiles, file].slice(0, maxRefs),
       }));
-      return curFam === "tela-image" || curFam === "ideogram-4.6"
+      return curFam === "ideogram-4.6"
         ? `<Picture ${nextIdx}>`
         : curFam === "qwen-image-2.1-turbo"
           ? `<image${nextIdx}>`
@@ -604,48 +602,11 @@ export function WorkbenchCard({
     if (telaImage.modelFamily === "qwen-image-2.1-turbo") {
       return catalog?.image_qwen_image_21_turbo;
     }
-    if (telaImage.modelFamily === "flux-3-klein") {
-      return catalog?.image_flux3_klein;
-    }
     if (telaImage.modelFamily === "krea-2-turbo") {
       return catalog?.image_krea2_turbo;
     }
-    const targetModel: "tela-image" | "tela-image-w4a8" =
-      telaImage.imageQuant === "int4" ? "tela-image-w4a8" : "tela-image";
-    const pixels = telaImage.width * telaImage.height;
-    const fast =
-      catalog && pixels >= (catalog.image_fast_large_pixels ?? 0)
-        ? catalog.image_fast_large
-        : catalog?.image_fast;
-    if (telaImage.mode === "quality") {
-      const base =
-        telaImage.imageQuant === "int4" && catalog?.image_int4_quality
-          ? catalog.image_int4_quality
-          : (catalog?.image_quality ?? fast);
-      return base ? { ...base, model: targetModel } : undefined;
-    }
-    if (telaImage.mode === "balanced") {
-      const base =
-        telaImage.imageQuant === "int4" && catalog?.image_int4_balanced
-          ? catalog.image_int4_balanced
-          : (catalog?.image_balanced ?? fast);
-      return base ? { ...base, model: targetModel } : undefined;
-    }
-    if (telaImage.mode === "custom") {
-      const base = telaImage.custom ?? fast;
-      return base ? { ...base, model: targetModel } : undefined;
-    }
-    return fast ? { ...fast, model: targetModel } : undefined;
-  }, [
-    telaImage.modelFamily,
-    telaImage.imageQuant,
-    telaImage.snapback,
-    telaImage.width,
-    telaImage.height,
-    telaImage.mode,
-    telaImage.custom,
-    catalog,
-  ]);
+    return catalog?.image_flux3_klein;
+  }, [telaImage.modelFamily, telaImage.snapback, catalog]);
 
   const queueTotalQueued = system?.queue.total_queued ?? 0;
   const queueRunningFeature = system?.queue.running_feature ?? null;
@@ -850,10 +811,6 @@ export function WorkbenchCard({
       return;
     }
     const isIdeogram = telaImage.modelFamily === "ideogram-4.6";
-    const isDiffusersFam =
-      telaImage.modelFamily === "qwen-image-2.1-turbo" ||
-      telaImage.modelFamily === "flux-3-klein" ||
-      telaImage.modelFamily === "krea-2-turbo";
     const isKrea2 = telaImage.modelFamily === "krea-2-turbo";
     const hasEditInputs =
       !isKrea2 &&
@@ -887,11 +844,7 @@ export function WorkbenchCard({
           prompt: trimmed,
           mode,
           language: "auto",
-          feature_id: isIdeogram
-            ? "image_ideogram"
-            : isDiffusersFam
-              ? "image_diffusers"
-              : "image_t2i",
+          feature_id: isIdeogram ? "image_ideogram" : "image_diffusers",
           target_model: telaImage.modelFamily,
           width: telaImage.width,
           height: telaImage.height,
@@ -900,9 +853,7 @@ export function WorkbenchCard({
             : telaImage.modelFamily === "qwen-image-2.1-turbo" ||
                 telaImage.modelFamily === "krea-2-turbo"
               ? (telaImage.steps ?? 8)
-              : telaImage.modelFamily === "flux-3-klein"
-                ? (telaImage.steps ?? 16)
-                : 6,
+              : (telaImage.steps ?? 16),
           ref_image_count: isKrea2 ? 0 : telaImage.refFiles.length,
           remove_background: telaImage.removeBackground,
           native_rgba:
@@ -940,16 +891,13 @@ export function WorkbenchCard({
       if (model.tab === "image_tela") {
         const isIdeogram = model.model_id === "ideogram-4.6";
         const isQwen21 = model.model_id === "qwen-image-2.1-turbo";
-        const isFlux3 = model.model_id === "flux-3-klein";
         const isKrea2 = model.model_id === "krea-2-turbo";
-        const isDiffusers = isQwen21 || isFlux3 || isKrea2;
-        const isImgInt4 = model.model_id === "tela-image-w4a8";
         const parsedImg = readImageRecipe(model.recipe);
         setActiveTab("image_tela");
         setTelaImage((prev) => {
-          const nextStep = isIdeogram || isFlux3 || isKrea2 ? 16 : 32;
-          const nextMin = isDiffusers ? 512 : 256;
-          const nextMax = isIdeogram ? 4096 : isDiffusers ? 2048 : 3552;
+          const nextStep = isQwen21 ? 32 : 16;
+          const nextMin = isIdeogram ? 256 : 512;
+          const nextMax = isIdeogram ? 4096 : 2048;
           const snap = (v: number) =>
             Math.min(
               nextMax,
@@ -961,35 +909,18 @@ export function WorkbenchCard({
               ? "ideogram-4.6"
               : isQwen21
                 ? "qwen-image-2.1-turbo"
-                : isFlux3
-                  ? "flux-3-klein"
-                  : isKrea2
-                    ? "krea-2-turbo"
-                    : "tela-image",
+                : isKrea2
+                  ? "krea-2-turbo"
+                  : "flux-3-klein",
             width: snap(prev.width),
             height: snap(prev.height),
             nativeRgba: isQwen21 ? prev.nativeRgba : false,
             removeBackground:
               !isQwen21 && prev.nativeRgba ? true : prev.removeBackground,
-            imageQuant:
-              isIdeogram || isDiffusers
-                ? prev.imageQuant
-                : isImgInt4
-                  ? "int4"
-                  : "int8",
-            steps:
-              isIdeogram || isDiffusers
-                ? (parsedImg?.steps ?? prev.steps)
-                : null,
+            steps: parsedImg?.steps ?? prev.steps,
             snapback: isIdeogram
               ? parsedImg?.snapback !== "off"
               : prev.snapback,
-            mode:
-              !isIdeogram && !isDiffusers && parsedImg ? "custom" : prev.mode,
-            custom:
-              !isIdeogram && !isDiffusers && parsedImg
-                ? parsedImg
-                : prev.custom,
           };
         });
       } else {
@@ -1144,9 +1075,7 @@ export function WorkbenchCard({
             entry.feature_id === "image_ideogram" ||
             p?.image_recipe?.model === "ideogram-4.6";
           const isQwen21 = p?.image_recipe?.model === "qwen-image-2.1-turbo";
-          const isFlux3 = p?.image_recipe?.model === "flux-3-klein";
           const isKrea2 = p?.image_recipe?.model === "krea-2-turbo";
-          const isDiffusersImg = isQwen21 || isFlux3 || isKrea2;
           setActiveTab("image_tela");
           setTelaImage((prev) => ({
             ...prev,
@@ -1154,13 +1083,9 @@ export function WorkbenchCard({
               ? "ideogram-4.6"
               : isQwen21
                 ? "qwen-image-2.1-turbo"
-                : isFlux3
-                  ? "flux-3-klein"
-                  : isKrea2
-                    ? "krea-2-turbo"
-                    : "tela-image",
-            imageQuant:
-              p?.image_recipe?.model === "tela-image-w4a8" ? "int4" : "int8",
+                : isKrea2
+                  ? "krea-2-turbo"
+                  : "flux-3-klein",
             prompt: nextPrompt || prev.prompt,
             dynamicPrompts: reuseDynamicTemplate ? true : prev.dynamicPrompts,
             dynamicPromptMode: reuseDynamicTemplate
@@ -1169,15 +1094,7 @@ export function WorkbenchCard({
             ...noiseDraft(p, randomizeSeed),
             width: p?.width && p.width >= 256 ? p.width : prev.width,
             height: p?.height && p.height >= 256 ? p.height : prev.height,
-            steps: isIdeogram || isDiffusersImg ? (p?.steps ?? null) : null,
-            mode:
-              !isIdeogram && !isDiffusersImg && p?.image_recipe
-                ? "custom"
-                : "quality",
-            custom:
-              !isIdeogram && !isDiffusersImg && p?.image_recipe
-                ? p.image_recipe
-                : prev.custom,
+            steps: p?.steps ?? null,
             snapback: p?.image_recipe?.snapback !== "off",
             matchRefSize: Boolean(p?.match_ref_size),
             removeBackground: Boolean(p?.remove_background),
@@ -1480,33 +1397,6 @@ export function WorkbenchCard({
             : noiseDraft(p, false);
 
         if (tier === "2k" || tier === "4k") {
-          const [nextW, nextH] = scaleToArea(
-            tier === "4k" ? 3072 * 3072 : 2048 * 2048,
-            32,
-            512,
-            4736,
-            3552 * 4736
-          );
-          setActiveTab("image_tela");
-          setTelaImage((prev) => ({
-            ...prev,
-            modelFamily: "tela-image",
-            prompt: entry.prompt || prev.prompt,
-            dynamicPrompts: false,
-            ...refineNoise,
-            width: nextW,
-            height: nextH,
-            count: 1,
-            steps: null,
-            mode: "quality",
-            removeBackground: Boolean(p?.remove_background),
-            mattingModel: p?.matting_model ?? prev.mattingModel,
-          }));
-          scrollIntoViewSmooth();
-          toast.success(
-            `已载入同 Seed ${tier.toUpperCase()} 高清精绘（${nextW}×${nextH} · 高质量档）`,
-            { description: "已锁定原构图提示词与 Seed，直接点击生成即可出高清终版" }
-          );
           return;
         }
 
@@ -1671,12 +1561,12 @@ export function WorkbenchCard({
 
           if (target === "ideogram-ref" || target === "ideogram-ref-frame") {
             setActiveTab("image_tela");
-            let chosenLabel = "MiniMax H3-Image";
+            let chosenLabel = "FLUX 3 Klein";
             let switchedFromKrea2 = false;
             setTelaImage((prev) => {
               const targetFamily =
                 prev.modelFamily === "krea-2-turbo"
-                  ? "tela-image"
+                  ? "flux-3-klein"
                   : prev.modelFamily;
               if (prev.modelFamily === "krea-2-turbo") {
                 switchedFromKrea2 = true;
@@ -1685,11 +1575,9 @@ export function WorkbenchCard({
               chosenLabel =
                 targetFamily === "qwen-image-2.1-turbo"
                   ? "Qwen-Image 2.1"
-                  : targetFamily === "flux-3-klein"
-                    ? "FLUX 3 Klein"
-                    : targetFamily === "ideogram-4.6"
-                      ? "Ideogram 4.6"
-                      : "MiniMax H3-Image";
+                  : targetFamily === "ideogram-4.6"
+                    ? "Ideogram 4.6"
+                    : "FLUX 3 Klein";
               if (prev.refFiles.length >= maxRefs) {
                 toast.warning(`${chosenLabel} 最多支持 ${maxRefs} 张参考图`);
                 return prev;
@@ -1713,21 +1601,18 @@ export function WorkbenchCard({
 
           if (target === "image-canvas-inpaint") {
             setActiveTab("image_tela");
-            setTelaImage((prev) => {
-              const supportsInpaint =
-                prev.modelFamily === "tela-image" ||
-                prev.modelFamily === "ideogram-4.6";
-              return {
-                ...prev,
-                modelFamily: supportsInpaint ? prev.modelFamily : "tela-image",
-                canvasFile: file,
-                maskFile: null,
-                denoise: 1.0,
-                facefix: false,
-              };
-            });
+            setTelaImage((prev) => ({
+              ...prev,
+              modelFamily: "ideogram-4.6",
+              canvasFile: file,
+              maskFile: null,
+              denoise: 1.0,
+              facefix: false,
+            }));
             setMaskEditorTrigger((n) => n + 1);
-            toast.success("已载入底图，请直接涂抹需要局部重绘的区域");
+            toast.success(
+              "已切至 Ideogram 4.6 dev 并载入底图，请涂抹局部重绘区域"
+            );
             scrollIntoViewSmooth();
             return;
           }

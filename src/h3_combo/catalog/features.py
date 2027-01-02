@@ -9,7 +9,6 @@ class FeatureId(StrEnum):
 
     VIDEO_TELA = "video_tela"
     VIDEO_DIFFUSERS = "video_diffusers"
-    IMAGE_T2I = "image_t2i"
     IMAGE_IDEOGRAM = "image_ideogram"
     IMAGE_DIFFUSERS = "image_diffusers"
 
@@ -61,12 +60,6 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
         supports_audio=False,
         native_fps=16,
     ),
-    FeatureId.IMAGE_T2I: FeatureSpec(
-        id=FeatureId.IMAGE_T2I,
-        display_name="MiniMax-H3-Image (Tela · 原生 16.82 MP)",
-        modality=FeatureModality.IMAGE,
-        default_steps=6,
-    ),
     FeatureId.IMAGE_IDEOGRAM: FeatureSpec(
         id=FeatureId.IMAGE_IDEOGRAM,
         display_name="Ideogram 4.6 dev (Tela · 排版与多图参考编辑)",
@@ -75,7 +68,7 @@ FEATURES: dict[FeatureId, FeatureSpec] = {
     ),
     FeatureId.IMAGE_DIFFUSERS: FeatureSpec(
         id=FeatureId.IMAGE_DIFFUSERS,
-        display_name="Diffusers 轻量图像 (FLUX 3 Klein / Qwen-Image 2.1)",
+        display_name="Diffusers 轻量图像 (FLUX 3 Klein / Qwen-Image 2.1 / Krea-2-Turbo)",
         modality=FeatureModality.IMAGE,
         default_steps=8,
     ),
@@ -90,5 +83,5 @@ def coerce_feature_id(raw: str | FeatureId) -> FeatureId:
         return FeatureId(raw)
     except ValueError:
         if raw.startswith("image_"):
-            return FeatureId.IMAGE_T2I
+            return FeatureId.IMAGE_DIFFUSERS
         return FeatureId.VIDEO_TELA

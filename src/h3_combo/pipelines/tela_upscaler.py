@@ -218,7 +218,7 @@ def _run_mock_upscale(
 
 
 class TelaUpscalerService:
-    """复用 Tela v0.6.3 原生 `tela render --upscaler` 实现零 PyTorch 2D/3D 独立超分。"""
+    """复用 Tela v0.6.4 原生 `tela render --upscaler` 实现零 PyTorch 2D/3D 独立超分。"""
 
     def __init__(
         self,

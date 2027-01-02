@@ -830,7 +830,7 @@ export function JobReuseActions({
             size="xs"
             variant="outline"
             onClick={() => void onAddArtifactRef(jobId, summary, "ideogram-ref")}
-            title="零上传加入当前生图模型的参考图槽位（H3-Image / FLUX 3 / Qwen 2.1 / Ideogram）"
+            title="零上传加入当前生图模型的参考图槽位（FLUX 3 / Qwen 2.1 / Ideogram）"
             className="h-6 gap-1 px-1.5 text-[11px]"
           >
             <Wand2 className="size-3 text-primary" />

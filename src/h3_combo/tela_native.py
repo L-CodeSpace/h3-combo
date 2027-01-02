@@ -1,4 +1,4 @@
-"""Tela 0.6.3 的最小 C ABI 绑定，按发行包 native/include/tela/engine.h 校验布局。"""
+"""Tela 0.6.4 的最小 C ABI 绑定，按发行包 native/include/tela/engine.h 校验布局。"""
 
 from __future__ import annotations
 

@@ -13,7 +13,7 @@
 ## 核心特性
 
 ### 1. 纯 Tela 零 PyTorch 原生架构与亲和排队
-- 核心推理完全运行在原生 C++/CUDA 库 **[Tela 0.6.3](https://github.com/sfumato-ai/tela/releases/tag/v0.6.3)**（R580+ 自动启用 `cu134` `L2::cache_hint`，含切片 Pinned DMA、H3 step-cache 与实时显存 VAE 预算；SM 8.9 请求中间 SLERP 变体时按需加载 `libtela-slerp.so`）之上，Python 端零 `torch` / `diffusers` / `transformers` / `peft` 依赖。
+- 核心推理完全运行在原生 C++/CUDA 库 **[Tela 0.6.4](https://github.com/sfumato-ai/tela/releases/tag/v0.6.4)**（R580+ 自动启用 `cu134` `L2::cache_hint`，含 4 槽并行 `O_DIRECT` + `PinnedUploader`、切片 Pinned DMA、H3 step-cache 与实时显存 VAE 预算；SM 8.9 请求中间 SLERP 变体时按需加载 `libtela-slerp.so`）之上，Python 端零 `torch` / `diffusers` / `transformers` / `peft` 依赖。
 - **多进程显存热停泊池（3.3s–3.5s 跨模型双向秒切）与双热保活预载**：支持 1 个活跃显存进程 + 1～2 个主机内存热停泊进程（`TelaSessionPool` + `tela_free_vram`，Colab L4 实测 `H3-Image ↔ π-H3 1.5 / FL2VA` 双向热恢复 **`3.33s–3.46s`**，较冷载提速 **19～22×**、主机内存仅占 `28.4 / 53.0 GB` 零 OOM）；GPU 空闲点击「预载」走原生热停泊入池（双 20G 模型自动启用**双热保活**：原模型留 RAM 热停泊、新模型直留显存，零驱逐零 OOM）；顶部「模型待机分布与内存预载」实时展示 10 个模型槽位的显存/内存占比、一键切模与单卡 `× 卸载`（`POST /system/models/{model_id}/evict`）。
 - **三层亲和排队、持久化 EMA 与实时队列抽屉**：单卡队列按 `Tier-1 显存同主干` → `Tier-1.5 内存热停泊池` → `Tier-2 mincore(2) Page Cache 热度` 120s 防饿死亲和调度，并将实测载入/推理耗时 EMA 持久化到 `timing_ema.json`；前端支持点击顶部排队/运行胶囊查看实时队列抽屉（`GET /system/queue`，隐私脱敏 + 一键取消排队），并在提交前无副作用实时预估换模与等待耗时（`POST /system/queue/estimate`）。
 - **权重预下载管理**：内置 16 组按需权重包（`pih3_vae` / `pih3_int4` / `ref2va` / `ref2va_int4` / `ref2va_singularity_v3` / `viggle_remake_int4` / `pih3_dwd` / `h3_image` / `h3_image_int4` / `ideogram_46` / `upscaler_seedvr2_3b` / `upscaler_seedvr2_7b` / `upscaler_relayvsr_x4` / `matting_ben2` / `matting_birefnet` / `rife_v425`），支持状态查看与后台预拉取。
