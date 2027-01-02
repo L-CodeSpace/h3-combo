@@ -1,8 +1,11 @@
 import {
   Ban,
   CalendarClock,
+  Check,
+  ChevronDown,
   Clapperboard,
   Clock,
+  Copy,
   Eraser,
   FastForward,
   FileAudio,
@@ -14,12 +17,14 @@ import {
   Maximize2,
   Paintbrush,
   Play,
+  SlidersHorizontal,
   Sparkles,
   User,
   Volume2,
   Wand2,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -130,6 +135,705 @@ export function formatJobElapsed(
   if (remSec === 60) return `${mins + 1} 分`;
   if (remSec === 0) return `${mins} 分`;
   return `${mins} 分 ${remSec} 秒`;
+}
+
+const RECIPE_VALUE_LABELS: Record<string, string> = {
+  "tela-int8": "Tela INT8 (19.5G)",
+  "tela-w4a8": "Tela W4A8 INT4 (11.0G)",
+  "tela-ref2va-int8": "Ref2VA INT8 (19.5G)",
+  "tela-ref2va-w4a8": "Ref2VA W4A8 INT4 (11.0G)",
+  "tela-ref2va-singularity-v3": "Singularity V3 INT8",
+  "tela-viggle-swap-w4a8": "Viggle Swap INT4",
+  "tela-viggle-edit-w4a8": "Viggle Edit INT4",
+  "wan2.2-t2v-a14b": "Wan 2.2 T2V A14B (4-bit)",
+  "wan2.2-i2v-a14b": "Wan 2.2 I2V A14B (4-bit)",
+  "flux-3-klein": "FLUX 3 Klein (SDNQ 4-bit)",
+  "qwen-image-2.1-turbo": "Qwen-Image 2.1 Turbo (4-bit)",
+  "krea-2-turbo": "Krea-2-Turbo (SDNQ 4-bit)",
+  "ideogram-4.6": "Ideogram 4.6 dev (INT8)",
+  piflow2: "π-H3 1.5 · 2 步",
+  piflow4: "π-H3 1.5 · 4 步",
+  anyflow4: "AnyFlow 2.0 · 4 步",
+  anyflow6: "AnyFlow 2.0 · 6 步",
+  base25: "未蒸馏原版 · 25 步 (Euler)",
+  pika6: "Pika Flex · 6 步",
+  viggle6: "Viggle Remake · 6 步",
+  "wan-lightning4": "LightX2V · 4 步",
+  "wan-lightning8": "LightX2V · 8 步",
+  "wan-native": "原生 CFG 精绘",
+  dense: "Dense 稠密",
+  spark: "Spark 稀疏",
+  "spark-full": "Spark 全程稀疏",
+  off: "原分辨率",
+  on: "Spectral",
+  "vae-fp16": "VAE FP16 (5.2G)",
+  "vae-int8": "VAE INT8 (2.6G)",
+  dwd: "DWD 免解码",
+  "wan22-vae": "Wan 2.2 3D VAE",
+  "flux3-vae": "FLUX.3 32ch VAE",
+  "qwen21-vae": "Qwen 2.1 Texture-Fix VAE",
+  "krea2-vae": "Krea 2 VAE",
+  "flux2-vae": "Flux.2 32ch VAE",
+  auto: "自动",
+  host: "主机内存",
+  "text-w4a8": "Qwen3-VL 32B W4A8",
+  "umt5-xxl": "UMT5-XXL",
+  "qwen3vl-8b-int8": "Qwen3-VL 8B INT8",
+  "qwen3vl-8b-sdnq4": "Qwen3-VL 8B 4-bit",
+  "qwen3vl-4b-sdnq4": "Qwen3-VL 4B 4-bit",
+};
+
+const VIDEO_MODE_LABELS: Record<string, string> = {
+  t2v: "文生视频 (T2V)",
+  fl2va: "首尾帧图生 (FL2VA)",
+  ref2va: "多模态参考 (Ref2VA)",
+  remake: "Viggle 换人/编辑",
+  extend: "视音频续写 (Extend)",
+  dub: "无损 AI 配音 (Dub)",
+};
+
+function labelForRecipeToken(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const token = raw.trim();
+  return RECIPE_VALUE_LABELS[token] ?? token;
+}
+
+function readNumField(
+  primary: unknown,
+  fallback: unknown
+): number | undefined {
+  if (typeof primary === "number" && Number.isFinite(primary)) return primary;
+  if (typeof fallback === "number" && Number.isFinite(fallback))
+    return fallback;
+  return undefined;
+}
+
+function readStrField(
+  primary: unknown,
+  fallback: unknown
+): string | undefined {
+  if (typeof primary === "string" && primary.trim()) return primary.trim();
+  if (typeof fallback === "string" && fallback.trim()) return fallback.trim();
+  return undefined;
+}
+
+function readBoolField(
+  primary: unknown,
+  fallback: unknown
+): boolean | undefined {
+  if (typeof primary === "boolean") return primary;
+  if (typeof fallback === "boolean") return fallback;
+  return undefined;
+}
+
+function formatSec(val: unknown): string | null {
+  if (typeof val !== "number" || !Number.isFinite(val)) return null;
+  return `${val.toFixed(1)}s`;
+}
+
+export function JobDetailedParamsCollapsible({
+  params,
+  paramsSummary,
+  metrics: rawMetrics,
+  references,
+  prompt,
+  onPreviewArtifact,
+}: {
+  params?: StoredJobParams;
+  paramsSummary?: Record<string, unknown> | null;
+  metrics?: InferenceMetrics | Record<string, unknown>;
+  references?: ReferenceInputMeta[];
+  prompt?: string;
+  onPreviewArtifact?: (item: LightboxMediaItem) => void;
+}) {
+  const [copiedParams, setCopiedParams] = useState(false);
+
+  const summaryObj =
+    paramsSummary && typeof paramsSummary === "object" ? paramsSummary : {};
+  const recipeRaw =
+    (summaryObj.tela_recipe && typeof summaryObj.tela_recipe === "object"
+      ? (summaryObj.tela_recipe as Record<string, unknown>)
+      : null) ??
+    (params?.image_recipe as Record<string, unknown> | undefined) ??
+    (params?.tela_recipe as Record<string, unknown> | undefined) ??
+    null;
+
+  const modelId = readStrField(recipeRaw?.model, undefined);
+  const samplerId = readStrField(recipeRaw?.sampler, undefined);
+  const attentionId = readStrField(recipeRaw?.attention, undefined);
+  const decoderId = readStrField(recipeRaw?.decoder, undefined);
+  const spectralId = readStrField(recipeRaw?.spectral, undefined);
+  const refinerId = readStrField(recipeRaw?.refiner, undefined);
+  const encoderId = readStrField(recipeRaw?.encoder, undefined);
+  const snapbackId = readStrField(recipeRaw?.snapback, undefined);
+
+  const mode = readStrField(params?.video_mode, summaryObj.mode);
+  const width = readNumField(params?.width, summaryObj.width);
+  const height = readNumField(params?.height, summaryObj.height);
+  const matchRefSize = readBoolField(
+    params?.match_ref_size,
+    summaryObj.match_ref_size
+  );
+  const durationSec = readNumField(
+    params?.duration_sec,
+    summaryObj.duration_sec
+  );
+  const steps = readNumField(params?.steps, summaryObj.steps);
+  const guidanceScale = readNumField(
+    params?.guidance_scale,
+    summaryObj.guidance_scale
+  );
+  const guidanceScale2 = readNumField(
+    params?.guidance_scale_2,
+    summaryObj.guidance_scale_2
+  );
+  const negativePrompt = readStrField(
+    params?.negative_prompt,
+    summaryObj.negative_prompt
+  );
+  const seed = readNumField(params?.seed, summaryObj.seed);
+  const variationStrength = readNumField(
+    params?.variation_strength,
+    summaryObj.variation_strength
+  );
+  const variationSeed = readNumField(
+    params?.variation_seed,
+    summaryObj.variation_seed
+  );
+  const audioMode = readStrField(params?.audio_mode, summaryObj.audio_mode);
+  const generateAudio = readBoolField(
+    params?.generate_audio,
+    summaryObj.generate_audio
+  );
+  const hasCanvas = readBoolField(params?.has_canvas, summaryObj.has_canvas);
+  const hasMask = readBoolField(params?.has_mask, summaryObj.has_mask);
+  const denoise = readNumField(params?.denoise, summaryObj.denoise);
+  const maskFeather = readNumField(undefined, summaryObj.mask_feather);
+  const maskInvert = readBoolField(undefined, summaryObj.mask_invert);
+  const facefix = readBoolField(params?.facefix, summaryObj.facefix);
+  const nativeRgba = readBoolField(params?.native_rgba, summaryObj.native_rgba);
+  const removeBg = readBoolField(
+    params?.remove_background,
+    summaryObj.remove_background
+  );
+  const mattingModel = readStrField(
+    params?.matting_model,
+    summaryObj.matting_model
+  );
+  const extendAnchor = readStrField(
+    params?.extend_anchor,
+    summaryObj.extend_anchor
+  );
+  const extendSoft = readBoolField(undefined, summaryObj.extend_soft);
+  const remakePins = readStrField(params?.remake_pins, summaryObj.remake_pins);
+  const refCount = readNumField(params?.ref_count, summaryObj.ref_count);
+  const refVideoCount = readNumField(
+    params?.ref_video_count,
+    summaryObj.ref_video_count
+  );
+  const refAudioCount = readNumField(
+    params?.ref_audio_count,
+    summaryObj.ref_audio_count
+  );
+  const dynamicTpl = readStrField(
+    params?.dynamic_prompt_template,
+    summaryObj.dynamic_prompt_template
+  );
+  const dynamicMode = readStrField(
+    params?.dynamic_prompt_mode,
+    summaryObj.dynamic_prompt_mode
+  );
+
+  const isTelaVideo = Boolean(
+    modelId &&
+      (modelId.startsWith("tela-") ||
+        samplerId === "piflow2" ||
+        samplerId === "piflow4" ||
+        samplerId === "anyflow4" ||
+        samplerId === "anyflow6" ||
+        samplerId === "base25" ||
+        samplerId === "pika6" ||
+        samplerId === "viggle6")
+  );
+
+  const rows: Array<{ label: string; value: string }> = [];
+  const pushRow = (label: string, value: string | null | undefined) => {
+    if (value && value.trim()) rows.push({ label, value: value.trim() });
+  };
+
+  if (modelId) {
+    pushRow("模型主干", labelForRecipeToken(modelId));
+  }
+  if (mode) {
+    const modeText =
+      mode === "fl2va"
+        ? readBoolField(params?.has_last_frame, summaryObj.has_last_frame)
+          ? "首尾帧图生 (FL2VA)"
+          : "首帧图生 (FL2VA)"
+        : (VIDEO_MODE_LABELS[mode] ?? mode);
+    pushRow("模式", modeText);
+  }
+  if (samplerId) {
+    pushRow("采样与步数", labelForRecipeToken(samplerId));
+  }
+  if (attentionId && isTelaVideo) {
+    pushRow("注意力", labelForRecipeToken(attentionId));
+  }
+  if (decoderId) {
+    pushRow(isTelaVideo ? "视频解码" : "VAE 解码", labelForRecipeToken(decoderId));
+  }
+  if (spectralId && isTelaVideo) {
+    pushRow("分辨率策略", labelForRecipeToken(spectralId));
+  }
+  if (refinerId && isTelaVideo) {
+    pushRow("精炼器驻留", labelForRecipeToken(refinerId));
+  }
+  if (encoderId) {
+    pushRow("文本编码器", labelForRecipeToken(encoderId));
+  }
+  if (snapbackId && modelId === "ideogram-4.6") {
+    pushRow("Snapback", snapbackId === "on" ? "开启" : "关闭");
+  }
+
+  if (matchRefSize) {
+    pushRow("画幅尺寸", "跟随首张参考图");
+  } else if (width && height) {
+    pushRow("画幅尺寸", `${width}×${height}`);
+  }
+  if (durationSec != null) {
+    pushRow("视频时长", `${durationSec}s`);
+  }
+  if (steps != null) {
+    pushRow("推理步数", `${steps} 步`);
+  }
+  if (guidanceScale != null) {
+    if (guidanceScale2 != null) {
+      pushRow(
+        "CFG 引导",
+        `高噪 ${guidanceScale} / 低噪 ${guidanceScale2}`
+      );
+    } else if (samplerId === "base25") {
+      pushRow(
+        "CFG 引导",
+        guidanceScale > 1.0
+          ? `${guidanceScale}（双路 CFG）`
+          : "1.0（单路裸跑）"
+      );
+    } else {
+      pushRow("CFG 引导", `${guidanceScale}`);
+    }
+  }
+  if (seed != null) {
+    const varSuffix =
+      variationStrength && variationSeed != null
+        ? ` · 随机 ${variationStrength}% (${variationSeed})`
+        : variationStrength === 0
+          ? " · 锁定"
+          : "";
+    pushRow("随机种子", `${seed}${varSuffix}`);
+  }
+  if (audioMode === "forced") {
+    pushRow("音轨策略", "强制保留原声");
+  } else if (audioMode === "none" || generateAudio === false) {
+    pushRow("音轨策略", "静音");
+  } else if (audioMode === "generate" || generateAudio === true) {
+    pushRow("音轨策略", "32kHz 立体声");
+  }
+
+  if (hasCanvas) {
+    const parts: string[] = [hasMask ? "遮罩重绘" : "图生图"];
+    if (denoise != null && denoise < 0.999) {
+      parts.push(`去噪 ${denoise.toFixed(2)}`);
+    }
+    if (hasMask && maskFeather != null) {
+      parts.push(`羽化 ${maskFeather}px`);
+    }
+    if (hasMask && maskInvert) {
+      parts.push("反选");
+    }
+    if (facefix) {
+      parts.push("FaceFix");
+    }
+    pushRow("重绘设置", parts.join(" · "));
+  }
+  if (mode === "extend") {
+    const extParts = [extendAnchor === "head" ? "向前补写 (head)" : "向后续写 (tail)"];
+    if (extendSoft === true) extParts.push("平滑边界 (:soft)");
+    pushRow("续写锚点", extParts.join(" · "));
+  }
+  if (remakePins) {
+    pushRow("Remake 锚点", remakePins);
+  }
+  if (nativeRgba) {
+    pushRow("透明直出", "原生 64ch RGBA");
+  }
+  if (removeBg) {
+    pushRow(
+      "自动抠图",
+      `ONNX ${(mattingModel ?? "ben2") === "birefnet" ? "BiRefNet" : "BEN2"}`
+    );
+  }
+  if (
+    (refCount && refCount > 0) ||
+    (refVideoCount && refVideoCount > 0) ||
+    (refAudioCount && refAudioCount > 0)
+  ) {
+    const refParts: string[] = [];
+    if (refCount && refCount > 0) refParts.push(`${refCount} 图`);
+    if (refVideoCount && refVideoCount > 0) refParts.push(`${refVideoCount} 视频`);
+    if (refAudioCount && refAudioCount > 0) refParts.push(`${refAudioCount} 音频`);
+    pushRow("参考素材", refParts.join(" · "));
+  }
+  if (dynamicTpl) {
+    pushRow(
+      "动态提示词",
+      dynamicMode === "combinatorial" ? "穷举组合模式" : "随机抽样模式"
+    );
+  }
+
+  // 解析引擎执行与性能实测指标（兼容 Tela 与 Diffusers / Wan 2.2）
+  const m =
+    rawMetrics && typeof rawMetrics === "object"
+      ? (rawMetrics as Record<string, unknown>)
+      : null;
+  const stageWall =
+    m?.stage_wall_s && typeof m.stage_wall_s === "object"
+      ? (m.stage_wall_s as Record<string, unknown>)
+      : null;
+  const diagnostics = Array.isArray(m?.diagnostics)
+    ? m.diagnostics.filter((x): x is string => typeof x === "string" && !!x)
+    : [];
+
+  const perfItems: string[] = [];
+  if (m) {
+    const isDiffusers = m.engine === "diffusers_subprocess";
+    const isTela = m.engine === "tela" || m.engine_reused != null;
+    if (isTela) {
+      perfItems.push(
+        m.resumed_from_park
+          ? "内存热恢复"
+          : m.engine_reused
+            ? "引擎复用"
+            : "首次装载"
+      );
+      if (formatSec(m.load_s)) perfItems.push(`装载 ${formatSec(m.load_s)}`);
+      if (formatSec(stageWall?.encode)) {
+        perfItems.push(
+          `编码 ${formatSec(stageWall?.encode)}${m.cache_hit ? "(缓存)" : ""}`
+        );
+      }
+      if (formatSec(stageWall?.dit))
+        perfItems.push(`DiT ${formatSec(stageWall?.dit)}`);
+      if (formatSec(stageWall?.decode))
+        perfItems.push(`解码 ${formatSec(stageWall?.decode)}`);
+      if (formatSec(stageWall?.mux))
+        perfItems.push(`封装 ${formatSec(stageWall?.mux)}`);
+      else if (formatSec(stageWall?.save))
+        perfItems.push(`保存 ${formatSec(stageWall?.save)}`);
+      if (typeof m.tela_peak_gib === "number") {
+        perfItems.push(`峰值显存 ${m.tela_peak_gib.toFixed(2)} GiB`);
+      }
+    } else if (isDiffusers) {
+      perfItems.push("Diffusers 4-bit");
+      if (m.resumed_from_park) perfItems.push("内存热恢复");
+      if (formatSec(m.load_s)) perfItems.push(`载入 ${formatSec(m.load_s)}`);
+      if (formatSec(m.elapsed_s))
+        perfItems.push(`推理 ${formatSec(m.elapsed_s)}`);
+      if (m.cache_hit) perfItems.push("文本缓存命中");
+      if (typeof m.vram_peak_gb === "number" && m.vram_peak_gb > 0) {
+        perfItems.push(`峰值显存 ${m.vram_peak_gb.toFixed(2)} GB`);
+      }
+    }
+    if (formatSec(m.matting_s)) {
+      const mm =
+        typeof m.matting_model === "string"
+          ? ` (${m.matting_model.toUpperCase()})`
+          : "";
+      perfItems.push(`抠图 ${formatSec(m.matting_s)}${mm}`);
+    }
+    if (formatSec(m.rife_s)) {
+      const fps = typeof m.rife_fps === "number" ? ` (${m.rife_fps}fps)` : "";
+      perfItems.push(`插帧 ${formatSec(m.rife_s)}${fps}`);
+    }
+    if (formatSec(m.upscale_s)) {
+      const sc =
+        typeof m.upscale_scale === "number" ? ` (${m.upscale_scale}×)` : "";
+      perfItems.push(`超分 ${formatSec(m.upscale_s)}${sc}`);
+    }
+  }
+
+  const hasReferences = Boolean(references && references.length > 0);
+  if (
+    rows.length === 0 &&
+    !negativePrompt &&
+    perfItems.length === 0 &&
+    diagnostics.length === 0 &&
+    !hasReferences
+  ) {
+    return null;
+  }
+
+  // 折叠态 1 行速览（突出 A/B 测试最关键的差异参数）
+  const summaryParts: string[] = [];
+  if (width && height) summaryParts.push(`${width}×${height}`);
+  if (durationSec != null) summaryParts.push(`${durationSec}s`);
+  if (steps != null) summaryParts.push(`${steps}步`);
+  if (decoderId && isTelaVideo) {
+    summaryParts.push(
+      decoderId === "vae-fp16"
+        ? "VAE FP16"
+        : decoderId === "vae-int8"
+          ? "VAE INT8"
+          : "DWD"
+    );
+  }
+  if (attentionId && isTelaVideo) {
+    summaryParts.push(
+      attentionId === "dense"
+        ? "Dense"
+        : attentionId === "spark-full"
+          ? "Spark全程"
+          : "Spark"
+    );
+  }
+  if (guidanceScale != null && guidanceScale > 1.0) {
+    summaryParts.push(`CFG ${guidanceScale}`);
+  }
+  if (nativeRgba) summaryParts.push("原生RGBA");
+  if (seed != null) summaryParts.push(`Seed ${seed}`);
+  if (hasReferences && references) {
+    summaryParts.push(`参考×${references.length}`);
+  }
+
+  const handleCopyAllParams = async (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const lines: string[] = [];
+    if (prompt?.trim()) lines.push(`提示词: ${prompt.trim()}`);
+    if (negativePrompt) lines.push(`负向提示词: ${negativePrompt}`);
+    for (const row of rows) {
+      lines.push(`${row.label}: ${row.value}`);
+    }
+    if (perfItems.length > 0) {
+      lines.push(`性能实测: ${perfItems.join(" · ")}`);
+    }
+    if (diagnostics.length > 0) {
+      lines.push(`诊断: ${diagnostics.join(", ")}`);
+    }
+    const text = lines.join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedParams(true);
+      toast.success("已复制完整生成参数，可直接用于对比记录");
+      window.setTimeout(() => setCopiedParams(false), 1600);
+    } catch {
+      toast.info(text.slice(0, 200));
+    }
+  };
+
+  return (
+    <details className="group rounded-lg border border-border/65 bg-background/70 text-[11px]">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 px-2 py-1.5 select-none [&::-webkit-details-marker]:hidden">
+        <SlidersHorizontal className="size-3 shrink-0 text-primary/80" />
+        <span className="shrink-0 font-medium text-foreground/90">
+          详细参数
+        </span>
+        {summaryParts.length > 0 && (
+          <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-muted-foreground tabular-nums">
+            {summaryParts.join(" · ")}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={(e) => void handleCopyAllParams(e)}
+          title="复制全部详细参数（方便对比不同参数差异）"
+          aria-label="复制全部详细参数"
+          className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        >
+          {copiedParams ? (
+            <Check className="size-3 text-emerald-500" />
+          ) : (
+            <Copy className="size-2.5" />
+          )}
+        </button>
+        <ChevronDown className="size-3 shrink-0 text-muted-foreground transition-transform duration-150 group-open:rotate-180" />
+      </summary>
+
+      <div className="space-y-2 border-t border-border/60 px-2.5 py-2">
+        {rows.length > 0 && (
+          <dl className="grid grid-cols-2 gap-x-3 gap-y-1">
+            {rows.map((row) => (
+              <div
+                key={row.label}
+                className="flex min-w-0 flex-col border-b border-border/35 pb-1 last:border-b-0"
+              >
+                <dt className="text-[10px] text-muted-foreground">
+                  {row.label}
+                </dt>
+                <dd
+                  title={row.value}
+                  className="truncate font-mono text-[10.5px] font-medium text-foreground/90 tabular-nums"
+                >
+                  {row.value}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
+
+        {negativePrompt && (
+          <div className="space-y-0.5 rounded-md border border-border/50 bg-muted/25 px-2 py-1">
+            <div className="text-[10px] font-medium text-muted-foreground">
+              负向提示词 (Negative)
+            </div>
+            <p className="break-words text-[10.5px] leading-relaxed text-foreground/85">
+              {negativePrompt}
+            </p>
+          </div>
+        )}
+
+        {dynamicTpl && (
+          <div className="space-y-0.5 rounded-md border border-border/50 bg-muted/25 px-2 py-1">
+            <div className="text-[10px] font-medium text-muted-foreground">
+              动态提示词模板
+            </div>
+            <p className="line-clamp-3 break-words font-mono text-[10px] text-foreground/80">
+              {dynamicTpl}
+            </p>
+          </div>
+        )}
+
+        {hasReferences && onPreviewArtifact && (
+          <JobReferenceStrip
+            references={references}
+            onPreview={onPreviewArtifact}
+          />
+        )}
+
+        {(perfItems.length > 0 || diagnostics.length > 0) && (
+          <div className="space-y-1 border-t border-border/50 pt-1.5 text-[10px] text-muted-foreground">
+            {perfItems.length > 0 && (
+              <div className="font-mono leading-relaxed tabular-nums">
+                {perfItems.join(" · ")}
+              </div>
+            )}
+            {diagnostics.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                {diagnostics.map((tag) => (
+                  <span
+                    key={tag}
+                    className="rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-[9.5px]"
+                  >
+                    {tag}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </details>
+  );
+}
+
+export function JobExtraActionsCollapsible({
+  jobId,
+  artifact,
+  summary,
+  compact,
+  onAddArtifactRef,
+  onRemoveBackground,
+  mattingBusyModel,
+  onInterpolateVideo,
+  rifeBusy,
+  onUpscaleArtifact,
+  upscaleBusyEngine,
+  canHdRefineVideo,
+  onHdRefineVideo,
+}: {
+  jobId: string;
+  artifact: ArtifactMeta;
+  summary: CachedArtifactSummary;
+  compact: boolean;
+  onAddArtifactRef?: (
+    jobId: string,
+    artifact: CachedArtifactSummary,
+    target: ArtifactReuseTarget
+  ) => Promise<void>;
+  onRemoveBackground?: (model: MattingModelId) => Promise<void>;
+  mattingBusyModel?: MattingModelId | null;
+  onInterpolateVideo?: () => Promise<void>;
+  rifeBusy?: boolean;
+  onUpscaleArtifact?: (engine: UpscaleEngineId) => Promise<void>;
+  upscaleBusyEngine?: UpscaleEngineId | null;
+  canHdRefineVideo?: boolean;
+  onHdRefineVideo?: () => void;
+}) {
+  const isImage = artifact.content_type.startsWith("image/");
+  const isVideo = artifact.content_type.startsWith("video/");
+  const hasAnyAction = Boolean(
+    (isImage || isVideo) &&
+      (onAddArtifactRef ||
+        onRemoveBackground ||
+        onInterpolateVideo ||
+        onUpscaleArtifact ||
+        (canHdRefineVideo && onHdRefineVideo))
+  );
+  if (!hasAnyAction) return null;
+
+  const isBusy = Boolean(
+    mattingBusyModel != null || rifeBusy || upscaleBusyEngine != null
+  );
+  const hint = isImage
+    ? "去背景 · 超分 · 图生视频 · 修图/重绘"
+    : "48fps 插帧 · 超分 · 续写 · 配音";
+
+  return (
+    <details className="group rounded-lg border border-border/65 bg-background/70 text-[11px]">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 px-2 py-1.5 select-none [&::-webkit-details-marker]:hidden">
+        {isBusy ? (
+          <Loader2 className="size-3 shrink-0 animate-spin text-primary" />
+        ) : (
+          <Wand2 className="size-3 shrink-0 text-primary/80" />
+        )}
+        <span className="shrink-0 font-medium text-foreground/90">
+          附加功能
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[10px] text-muted-foreground">
+          {isBusy ? "正在处理中…" : hint}
+        </span>
+        <ChevronDown className="size-3 shrink-0 text-muted-foreground transition-transform duration-150 group-open:rotate-180" />
+      </summary>
+      <div className="space-y-1.5 border-t border-border/60 px-2 py-2">
+        <JobReuseActions
+          jobId={jobId}
+          artifact={artifact}
+          summary={summary}
+          compact={compact}
+          onAddArtifactRef={onAddArtifactRef}
+          onRemoveBackground={onRemoveBackground}
+          mattingBusyModel={mattingBusyModel}
+          onInterpolateVideo={onInterpolateVideo}
+          rifeBusy={rifeBusy}
+          onUpscaleArtifact={onUpscaleArtifact}
+          upscaleBusyEngine={upscaleBusyEngine}
+        />
+        {canHdRefineVideo && onHdRefineVideo && (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={onHdRefineVideo}
+            title="保持相同 Seed 与提示词，升级为 720p · 4 步 Video VAE FP16 高清重拍"
+            className="h-6 gap-1 border-primary/40 bg-primary/8 px-2 text-[11px] text-primary hover:bg-primary/15"
+          >
+            <Sparkles className="size-3" />
+            720p VAE 高清精拍
+          </Button>
+        )}
+      </div>
+    </details>
+  );
 }
 
 export function ParameterChips({ params }: { params?: StoredJobParams }) {

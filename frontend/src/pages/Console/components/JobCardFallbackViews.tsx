@@ -19,7 +19,7 @@ import type {
   CachedArtifactSummary,
   StoredJobEntry,
 } from "../types";
-import { ParameterChips } from "./JobCardPrimitives";
+import { JobDetailedParamsCollapsible } from "./JobCardPrimitives";
 
 export function UnfetchedJobCard({
   jobId,
@@ -118,7 +118,10 @@ export function UnfetchedJobCard({
           </p>
         )}
 
-        <ParameterChips params={meta?.params} />
+        <JobDetailedParamsCollapsible
+          params={meta?.params}
+          prompt={meta?.prompt}
+        />
 
         {cachedArts.length > 0 && (
           <div className="flex flex-wrap gap-2 pt-0.5">
@@ -316,7 +319,10 @@ export function ErrorJobCard({
             {meta.prompt}
           </p>
         )}
-        <ParameterChips params={meta?.params} />
+        <JobDetailedParamsCollapsible
+          params={meta?.params}
+          prompt={meta?.prompt}
+        />
         {cachedArts.some((a) => a.thumbnail_data_url) && (
           <div className="flex flex-wrap gap-2">
             {cachedArts

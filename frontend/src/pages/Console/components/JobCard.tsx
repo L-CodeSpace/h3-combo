@@ -43,14 +43,12 @@ import type {
 import { ErrorJobCard, UnfetchedJobCard } from "./JobCardFallbackViews";
 import {
   JobActiveProgress,
-  JobBackendDetails,
+  JobDetailedParamsCollapsible,
   JobElapsedBadge,
+  JobExtraActionsCollapsible,
   JobGeneratedTimeBadge,
   JobMediaBox,
-  JobReferenceStrip,
-  JobReuseActions,
   OwnerBadge,
-  ParameterChips,
   formatJobElapsed,
   statusBadgeClass,
 } from "./JobCardPrimitives";
@@ -516,12 +514,14 @@ export function JobCard({
             </p>
           )}
 
-          <ParameterChips params={meta?.params} />
-          <JobReferenceStrip
+          <JobDetailedParamsCollapsible
+            params={meta?.params}
+            paramsSummary={snap.params_summary}
+            metrics={snap.metrics}
             references={effectiveReferences}
-            onPreview={onPreviewArtifact}
+            prompt={meta?.prompt}
+            onPreviewArtifact={onPreviewArtifact}
           />
-          <JobBackendDetails metrics={snap.metrics} />
 
           {snap.error && (
             <div className="flex items-start gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1.5 text-[11px] text-destructive">
@@ -531,7 +531,7 @@ export function JobCard({
           )}
 
           {primaryArtifact && primarySummary && (
-            <JobReuseActions
+            <JobExtraActionsCollapsible
               jobId={jobId}
               artifact={primaryArtifact}
               summary={primarySummary}
@@ -549,6 +549,12 @@ export function JobCard({
                 canUpscaleArtifact ? handleUpscaleArtifact : undefined
               }
               upscaleBusyEngine={upscaleBusyEngine}
+              canHdRefineVideo={canHdRefineVideo}
+              onHdRefineVideo={
+                canHdRefineVideo && onHdRefineJob && reuseEntry
+                  ? () => onHdRefineJob(reuseEntry, "720p_vae")
+                  : undefined
+              }
             />
           )}
 
@@ -613,19 +619,6 @@ export function JobCard({
                         4K 精绘
                       </Button>
                     </>
-                  )}
-                  {canHdRefineVideo && onHdRefineJob && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      onClick={() => onHdRefineJob(reuseEntry, "720p_vae")}
-                      title="保持相同 Seed 与提示词，升级为 720p · 4 步 Video VAE FP16 高清重拍"
-                      className="h-6.5 gap-1 border-primary/40 bg-primary/8 px-2 text-[11px] text-primary hover:bg-primary/15"
-                    >
-                      <Sparkles className="size-3" />
-                      720p 精拍
-                    </Button>
                   )}
                 </>
               )}
@@ -911,19 +904,6 @@ export function JobCard({
                       </Button>
                     </>
                   )}
-                  {canHdRefineVideo && onHdRefineJob && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      onClick={() => onHdRefineJob(reuseEntry, "720p_vae")}
-                      title="保持相同 Seed 与提示词，升级为 720p · 4 步 Video VAE FP16 高清重拍"
-                      className="h-6.5 gap-1 border-primary/40 bg-primary/8 px-2 text-[11px] text-primary hover:bg-primary/15"
-                    >
-                      <Sparkles className="size-3" />
-                      720p 精拍
-                    </Button>
-                  )}
                 </>
               )}
               <Button
@@ -1008,12 +988,14 @@ export function JobCard({
             </p>
           )}
 
-          <ParameterChips params={meta?.params} />
-          <JobReferenceStrip
+          <JobDetailedParamsCollapsible
+            params={meta?.params}
+            paramsSummary={snap.params_summary}
+            metrics={snap.metrics}
             references={effectiveReferences}
-            onPreview={onPreviewArtifact}
+            prompt={meta?.prompt}
+            onPreviewArtifact={onPreviewArtifact}
           />
-          <JobBackendDetails metrics={snap.metrics} />
 
           {snap.error && (
             <div className="flex items-start gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
@@ -1024,8 +1006,8 @@ export function JobCard({
         </div>
 
         {primaryArtifact && primarySummary && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
-            <JobReuseActions
+          <div className="space-y-2 border-t border-border/60 pt-2">
+            <JobExtraActionsCollapsible
               jobId={jobId}
               artifact={primaryArtifact}
               summary={primarySummary}
@@ -1043,15 +1025,23 @@ export function JobCard({
                 canUpscaleArtifact ? handleUpscaleArtifact : undefined
               }
               upscaleBusyEngine={upscaleBusyEngine}
+              canHdRefineVideo={canHdRefineVideo}
+              onHdRefineVideo={
+                canHdRefineVideo && onHdRefineJob && reuseEntry
+                  ? () => onHdRefineJob(reuseEntry, "720p_vae")
+                  : undefined
+              }
             />
-            <a
-              href={buildArtifactDownloadUrl(primaryArtifact.download_url)}
-              download={primaryArtifact.filename}
-              className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-secondary px-2 text-[11px] font-medium text-secondary-foreground transition-colors hover:bg-muted"
-            >
-              <Download className="size-3" />
-              下载原件
-            </a>
+            <div className="flex justify-end">
+              <a
+                href={buildArtifactDownloadUrl(primaryArtifact.download_url)}
+                download={primaryArtifact.filename}
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-secondary px-2 text-[11px] font-medium text-secondary-foreground transition-colors hover:bg-muted"
+              >
+                <Download className="size-3" />
+                下载原件
+              </a>
+            </div>
           </div>
         )}
       </div>
